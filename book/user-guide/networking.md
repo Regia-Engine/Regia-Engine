@@ -311,7 +311,8 @@ Each input packet repeats the inputs the server has not acknowledged yet, up to 
 (default 32), so a lost packet heals from the next and a loss burst heals as long as it is shorter than the lead. A
 measured loss raises a lower setting to the copies 0.1 % residual loss needs (ADR-8312).
 
-`due_input_ticks(now)` hands out each tick once, up to `estimated_server_tick(now) + input_lead_ticks()`. The server
+`due_input_ticks(now)` hands out each tick once (after a server stall some come again, see below), up to
+`estimated_server_tick(now) + input_lead_ticks()`. The server
 reports how early or late each player's inputs arrive (a `LinkFeedback` with every tick sync and at once after a late or
 missing input), and the client sets its lead from that: enough that 95 % of inputs arrive at least a tick before they
 are needed, raised at once when they arrive late and lowered a tick after five calm seconds (ADR-8077). This keeps
@@ -321,7 +322,10 @@ is more than 8 ticks behind. It jumps backward only once after the server fell s
 came back steady and more than 8 ticks behind (a server that stalled and skipped its ticks), by at most the silence,
 and only when the round trip did not grow across the silence (a download that starts mid-match delays the syncs too,
 and is slewed toward instead; syncs queued during a client poll stall coalesce in one poll and do not step back)
-(ADR-14458, ADR-15913). It starts on the server's tick: the accept anchors it with
+(ADR-14458, ADR-15913). After such a jump back `due_input_ticks` restarts at the new target, so it returns some ticks a
+second time and inputs resume at once (ADR-16146). A game that needs each tick returned at most once per connection
+sets `ClientConfig { restamp_after_clock_step: false, .. }`; it then gets no due tick, and sends no input, until the
+clock passes the last tick already returned (ADR-17262). It starts on the server's tick: the accept anchors it with
 the round trip the handshake measured, and the first lead already covers the way to the server, so a player on a
 slow path stamps inputs for ticks they can still reach from the first frame (ADR-10096). `ClientEvent::InputsLate { margin_p5 }` tells a HUD that inputs
 arrived late (the lead has already been raised), `client.link_feedback()` returns the last report, and `net.status`

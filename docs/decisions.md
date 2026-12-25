@@ -4379,3 +4379,4 @@ The public tree lists the ADR numbers the documentation cites. The decision text
 ## ADR-17251
 ## ADR-17261
 ## ADR-17248
+## ADR-17262

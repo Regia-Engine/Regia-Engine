@@ -8114,3 +8114,4 @@ Appended by `cargo xtask api-snapshot --update --breaking "<why>"` (see README.m
 | 0.9.2 | regia_net | changed | `session::SessionSettings` | ADR-17231: host-to-client gameplay rules transfer adds RulesBegin/RulesChunk/RulesAck to SessionMsg, PeerRulesAck/RulesActivated to ServerSessionEvent, RulesReceived/RulesApplied/RulesMismatch to ClientSessionEvent, and rules_transfer_max_bytes to SessionSettings |
 | 0.9.2 | regia_agent | changed | `net.play_feel` result | ADR-17233 adds nullable `soak_report`. Strict protocol decoders must accept this field. Rust callers retain existing struct literals. |
 | 0.9.2 | regia_net | changed | `external_replication::ExternalStats` | ADR-17261: ExternalStats adds join_wave to expose simultaneous-join work and delay |
+| 0.9.2 | regia_net | changed | `ClientConfig` | ADR-17262: ClientConfig gained restamp_after_clock_step (default true, today's behavior); a struct literal without ..Default::default() must set it |

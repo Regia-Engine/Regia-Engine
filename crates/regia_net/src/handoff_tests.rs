@@ -347,6 +347,21 @@ fn a_successor_that_cannot_promote_passes_its_turn() {
     assert_eq!(bare.poll_event(), Some(HandoffEvent::NoSuccessor));
 }
 
+/// A resume starts from the caller's config, so the due-tick rule it chose holds on the successor.
+#[test]
+fn a_resume_keeps_the_callers_restamp_setting() {
+    let (_host, mut clients) = scripted(3);
+    let heard = 10_000;
+    let client = clients.get_mut(&2).expect("client");
+    let Some(HandoffAction::Resume(t)) = client.poll(heard + 1_500, link(heard), true) else {
+        panic!("the client resumes to the first successor");
+    };
+    for restamp in [false, true] {
+        let base = ClientConfig::default().with_restamp_after_clock_step(restamp);
+        assert_eq!(t.client_config(base).restamp_after_clock_step, restamp);
+    }
+}
+
 /// A first successor that cannot promote resumes to the second at once and stays with it until the
 /// second's turn is over: the second waits `takeover_ms` for the first before it takes over, so
 /// the first may not give up in that same instant.

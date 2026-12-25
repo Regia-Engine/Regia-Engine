@@ -139,6 +139,14 @@ pub struct ClientConfig {
     /// handshake that follows presents that ticket. Holds a secret, so it is never serialized.
     #[serde(skip)]
     pub resumption: Option<ResumeCredential>,
+    /// What [`NetClient::due_input_ticks`] does when the tick estimate jumps back to or before a
+    /// tick it already returned (a server that came back from a stall). `true`, the default,
+    /// restarts at the new target: some ticks are returned a second time and take a fresh input,
+    /// so inputs resume at once (ADR-16146). `false` returns each tick at most once per connection:
+    /// no tick is due, and no input is sent, until the target passes the last tick returned
+    /// (ADR-17262). Turn it off for a game whose own input or prediction records rely on a tick
+    /// coming once.
+    pub restamp_after_clock_step: bool,
 }
 
 impl ClientConfig {
@@ -147,6 +155,11 @@ impl ClientConfig {
         self.timeout_ms = policy.timeout_ms;
         self.interrupt_ms = policy.interrupt_ms;
         self.start_grace_ms = policy.start_grace_ms;
+        self
+    }
+    /// Sets [`ClientConfig::restamp_after_clock_step`].
+    pub fn with_restamp_after_clock_step(mut self, restamp: bool) -> Self {
+        self.restamp_after_clock_step = restamp;
         self
     }
     /// The effective policy for this endpoint, with every value clamped into range
@@ -186,6 +199,7 @@ impl Default for ClientConfig {
             rekey: RekeyPolicy::default(),
             resume: None,
             resumption: None,
+            restamp_after_clock_step: true,
         }
     }
 }
@@ -1195,6 +1209,8 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
     /// [`NetClient::clock_reanchors`], [`NetClient::clock_steps_back`]), the ticks restart at the
     /// new target and are stamped again with fresh inputs, so the inputs resume at once instead
     /// of after the estimate climbed back past the ticks stamped before the jump (ADR-16146).
+    /// With [`ClientConfig::restamp_after_clock_step`] off they do not restart: no tick is due
+    /// until the target passes the last one returned.
     /// Call once per frame and [`NetClient::send_input`] each tick:
     /// `for tick in client.due_input_ticks(now_ms) { client.send_input(tick, sample())?; }`.
     pub fn due_input_ticks(&mut self, now_ms: u64) -> std::ops::Range<u64> {
@@ -1226,8 +1242,9 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             // target. The record of those ticks goes with them (remembered, arrived, held or in
             // flight), so each is sampled and sent again as a fresh input: the server keeps the
             // first input of a tick it still holds and takes the new one for a tick it dropped
-            // as too far ahead.
-            if self.last_due_tick.is_some_and(|last| last >= target) {
+            // as too far ahead. With the restart off the range below stays empty until the target
+            // passes the last tick returned.
+            if self.config.restamp_after_clock_step && self.last_due_tick.is_some_and(|last| last >= target) {
                 self.inputs.forget_from(target);
                 self.sent_bundles.retain(|b| b.2 < target);
                 if self.held_input.is_some_and(|(held, _)| held >= target) {

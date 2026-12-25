@@ -69,7 +69,10 @@ same home link): its tick syncs arrive late, so its estimate of the server tick 
   the smoothed and the latest round trip, is a queue on the way down, not a silent server, and slews as before. After
   a step back or a re-anchor to or before a tick `due_input_ticks` already returned, it restarts at the new target and
   the client forgets its inputs, arrivals and in-flight bundles from there, so each of those ticks takes a fresh input
-  and inputs resume within a frame or two. The server keeps the first input of a tick it still holds.
+  and inputs resume within a frame or two. The server keeps the first input of a tick it still holds. A client that
+  tracks its inputs on the rule that a tick is returned once connects with
+  `ClientConfig::restamp_after_clock_step` off (default on; ADR-17262): nothing is returned again, and no input is due
+  until the target passes the last tick already returned.
   Until the connection has measured a round trip of its own, the round trip is the handshake's: the shortest of its
   legs, each counted from a flight's first send to the last `receive` that did not hold the answer, less one tick for
   the server's wait (ADR-10096). So the estimate is on the server's tick from the accept on, on any path; before, it

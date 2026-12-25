@@ -161,7 +161,7 @@ ClaimVerdict	#[cfg(feature = "ecs")] pub enum ClaimVerdict { Valid(LagHit), Inva
 ClaimVerdict impl Clone	#[cfg(feature = "ecs")] derive(Clone)
 ClaimVerdict impl Debug	#[cfg(feature = "ecs")] derive(Debug)
 ClaimVerdict impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
-ClientConfig	pub struct ClientConfig { pub name: String, pub role: PeerRole, pub build: String, pub password: Option<String>, pub link: LinkConfig, pub conditioner: ConditionerConfig, pub input_redundancy: usize, pub connect_timeout_ms: u64, pub handshake_resend_ms: u64, pub timeout_ms: u64, pub interrupt_ms: u64, pub start_grace_ms: u64, pub crypto: CryptoMode, pub server_key: Option<ServerKey>, pub rekey: RekeyPolicy, pub resume: Option<[u8; RESUME_TICKET_BYTES]>, pub resumption: Option<ResumeCredential> }
+ClientConfig	pub struct ClientConfig { pub name: String, pub role: PeerRole, pub build: String, pub password: Option<String>, pub link: LinkConfig, pub conditioner: ConditionerConfig, pub input_redundancy: usize, pub connect_timeout_ms: u64, pub handshake_resend_ms: u64, pub timeout_ms: u64, pub interrupt_ms: u64, pub start_grace_ms: u64, pub crypto: CryptoMode, pub server_key: Option<ServerKey>, pub rekey: RekeyPolicy, pub resume: Option<[u8; RESUME_TICKET_BYTES]>, pub resumption: Option<ResumeCredential>, pub restamp_after_clock_step: bool }
 ClientConfig impl Clone	derive(Clone)
 ClientConfig impl Debug	derive(Debug)
 ClientConfig impl Default	impl Default for ClientConfig
@@ -169,6 +169,7 @@ ClientConfig impl Deserialize	derive(Deserialize)
 ClientConfig impl PartialEq	derive(PartialEq)
 ClientConfig impl Serialize	derive(Serialize)
 ClientConfig::timeouts	pub fn timeouts(&self) -> crate::session::TimeoutPolicy
+ClientConfig::with_restamp_after_clock_step	pub fn with_restamp_after_clock_step(mut self, _: bool) -> Self
 ClientConfig::with_timeouts	pub fn with_timeouts(mut self, _: crate::session::TimeoutPolicy) -> Self
 ClientEnd	pub enum ClientEnd { Denied { reason: DenyReason, detail: String }, Disconnected(DisconnectReason), ConnectTimeout, Closed, EncryptionUnavailable, ServerKeyMismatch }
 ClientEnd impl Clone	derive(Clone)

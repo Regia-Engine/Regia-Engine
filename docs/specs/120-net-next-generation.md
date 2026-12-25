@@ -1461,6 +1461,11 @@ spell raised the lead once per record. "Calm" is every record for 5 s showing a 
 stays at least 1 and two ticks inside the server's input buffer. Startup lead before the first record: two ticks plus two
 measured jitters (the handshake round trip is not used; the first record arrives within about 250 ms plus one way).
 
+**Built (ADR-17262):** `ClientConfig::restamp_after_clock_step` (default `true`) selects what `due_input_ticks` does when
+the estimate stepped back or re-anchored to or before a tick already returned: `true` restarts at the new target
+(ADR-16146), `false` returns each tick at most once per connection and leaves the inputs out until the target passes the
+last tick returned.
+
 **Built (v0.7, v07-net-staleness-rtt, ADR-10096):** the startup lead is this section's: two ticks, two measured jitters and
 the path's one-way delay as the handshake of § 9.1 measured it (half its shortest round trip with one tick of the server's
 wait taken off; not the connection's round trip, which grows with every queue the first seconds build: a startup lead that

@@ -79,10 +79,17 @@ struct Rig {
     ticks: Vec<(u64, bool)>,
     /// Client frames on which `due_input_ticks` returned at least one tick.
     due_at: Vec<u64>,
+    /// Every tick `due_input_ticks` returned, in the order it did: `(ms, tick)`.
+    due: Vec<(u64, u64)>,
 }
 
 impl Rig {
     fn new(seed: u64) -> Self {
+        Self::with_config(seed, ClientConfig::default())
+    }
+
+    /// A rig whose client connects with `base`, the crypto mode and the conditioner set over it.
+    fn with_config(seed: u64, base: ClientConfig) -> Self {
         let net = LoopbackNet::new();
         let server_config = ServerConfig {
             crypto: CryptoMode::Required,
@@ -94,7 +101,7 @@ impl Rig {
         let client_config = ClientConfig {
             crypto: CryptoMode::Required,
             conditioner: conditioner(seed * 2 + 2, ONE_WAY_MS, 0.0),
-            ..ClientConfig::default()
+            ..base
         };
         let client = NetClient::connect(net.bind(addr(0)).expect("bind"), addr(SERVER), client_config, &())
             .expect("connect");
@@ -107,6 +114,7 @@ impl Rig {
             off: Vec::new(),
             ticks: Vec::new(),
             due_at: Vec::new(),
+            due: Vec::new(),
         };
         while !rig.client.is_connected() && rig.now < 10_000 {
             rig.step(true, true);
@@ -141,6 +149,7 @@ impl Rig {
                     self.due_at.push(now);
                 }
                 for tick in due {
+                    self.due.push((now, tick));
                     let _ = self.client.send_input(tick, tick as i32);
                 }
                 let off = self.client.estimated_server_tick(now) as i64 - self.server.driver().tick() as i64;
@@ -207,6 +216,17 @@ impl Rig {
             last = at;
         }
         worst.max(self.now.saturating_sub(last))
+    }
+
+    /// Ticks `due_input_ticks` returned more than once over the whole run, as `(ms, tick)` of each
+    /// repeat.
+    fn repeated_due(&self) -> Vec<(u64, u64)> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.due
+            .iter()
+            .copied()
+            .filter(|(_, tick)| !seen.insert(*tick))
+            .collect()
     }
 
     fn report(&self, name: &str, from: u64) {
@@ -401,4 +421,97 @@ fn a_bufferbloat_spell_recovers_within_a_second_and_a_half() {
         rig.due_gap(from)
     );
     assert_eq!(rig.client.clock_steps_back(), 0, "no step back");
+}
+
+/// Server stalls that make the clock step back, milliseconds.
+const RESTAMP_STALLS: [u64; 2] = [700, 1_300];
+/// Longest spacing of two tick syncs, milliseconds: how far the target stood past the last sync
+/// when the server stopped decides how many ticks a step back meets again, so the restamp tests
+/// start their stall at each client frame of one spacing.
+const SYNC_SPACING_MS: u64 = 256;
+
+/// One run per client frame of a sync spacing: a client with `config` whose server stalls
+/// `stall_ms` from that frame on and comes back. Returns each rig and the instant of the return.
+fn stalls_at_every_sync_phase(config: &ClientConfig, stall_ms: u64) -> Vec<(Rig, u64)> {
+    (0..SYNC_SPACING_MS)
+        .step_by(FRAME_MS as usize)
+        .map(|phase| {
+            let mut rig = Rig::with_config(9, config.clone());
+            rig.run(phase, true, true);
+            rig.run(stall_ms, false, true);
+            let back = rig.now;
+            rig.run(AFTER_MS, true, true);
+            (rig, back)
+        })
+        .collect()
+}
+
+/// With `restamp_after_clock_step` off, a step back hands no tick out a second time: the due ticks
+/// wait for the target to pass the last one returned and go on from the tick after it, without a
+/// hole, and the inputs then reach the server on time again.
+#[test]
+fn without_restamping_no_due_tick_is_returned_twice_after_a_server_stall() {
+    let config = ClientConfig::default().with_restamp_after_clock_step(false);
+    for stall in RESTAMP_STALLS {
+        let mut stepped = 0;
+        for (rig, back) in stalls_at_every_sync_phase(&config, stall) {
+            let name = format!("server-stall-{stall}ms-no-restamp at {back} ms");
+            rig.report(&name, back);
+            stepped += rig.client.clock_steps_back();
+            let repeated = rig.repeated_due();
+            assert!(
+                repeated.is_empty(),
+                "{name}: {} ticks returned twice, the first at (ms, tick) {:?}",
+                repeated.len(),
+                repeated.first()
+            );
+            for pair in rig.due.windows(2) {
+                assert_eq!(
+                    pair[1].1,
+                    pair[0].1 + 1,
+                    "{name}: no tick skipped at {} ms",
+                    pair[1].0
+                );
+            }
+            // The estimate ran ahead by the stall at most, so by then it is past the old ticks.
+            let settled = back + stall + STALL_BACK_MS;
+            assert!(
+                rig.due_gap(settled) <= DUE_GAP_MS,
+                "{name}: the due ticks resume: a gap of {} ms",
+                rig.due_gap(settled)
+            );
+            assert_eq!(
+                rig.missed(settled),
+                0,
+                "{name}: inputs on time once the target passed the last tick stamped"
+            );
+        }
+        assert!(stepped > 0, "{stall} ms: the clock steps back");
+    }
+}
+
+/// By default a step back restarts the due ticks at the new target, once: ticks already returned
+/// are returned a second time (ADR-16146). The runs are those of the test above, so each stall
+/// there is one that repeats ticks with the setting on.
+#[test]
+fn by_default_due_ticks_restart_after_a_server_stall() {
+    let config = ClientConfig::default();
+    assert!(config.restamp_after_clock_step, "on by default");
+    for stall in RESTAMP_STALLS {
+        let mut repeats = 0;
+        for (rig, back) in stalls_at_every_sync_phase(&config, stall) {
+            let name = format!("server-stall-{stall}ms-restamp at {back} ms");
+            rig.report(&name, back);
+            repeats += rig.repeated_due().len();
+            let restarts = rig.due.windows(2).filter(|p| p[1].1 <= p[0].1).count() as u64;
+            assert!(
+                restarts <= rig.client.clock_steps_back(),
+                "{name}: {restarts} restarts, at most one for each step back"
+            );
+        }
+        assert!(
+            repeats > 0,
+            "{stall} ms: ticks at and after the new target are returned again"
+        );
+    }
 }
