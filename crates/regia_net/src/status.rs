@@ -152,6 +152,13 @@ pub struct EndpointTotals {
     /// ticket took their place (ADR-8858 A1, A3). Nothing was admitted for them.
     #[serde(default)]
     pub resume_lapsed: u64,
+    /// Server: removals of sealed peers for flooding, malformed traffic or a protocol error,
+    /// each a strike against the peer's address block under the abuse policy (ADR-16173).
+    #[serde(default)]
+    pub abuse_strikes: u64,
+    /// Server: address blocks the abuse policy banned after repeated strikes (ADR-16173).
+    #[serde(default)]
+    pub abuse_bans: u64,
 }
 
 impl EndpointTotals {
@@ -242,6 +249,11 @@ pub struct NetStatus {
     /// a client's own refusal, or the last client a server refused. `None` until one happens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_mismatch: Option<crate::version_probe::VersionMismatchReport>,
+    /// The typed reason of the last version or build refusal (ADR-16185): `old_client`,
+    /// `new_client`, `schema_mismatch` or `build_mismatch`. A client's own refusal, or the last
+    /// one a server sent. `None` until one happens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<crate::build_check::RefusalReason>,
     /// Clients: input lead, clock resyncs and the server's last input feedback (ADR-8077).
     #[serde(default)]
     pub input_timing: Option<crate::feedback::InputTiming>,
@@ -280,6 +292,83 @@ pub struct NetStatus {
     /// skip. Absent from the JSON when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick_timeline: Option<u8>,
+    /// Servers with an in-process player (a listen server, ADR-16182): its id and inbox.
+    /// Clients and servers without one: absent. Absent from the JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_seat: Option<LocalSeatStatus>,
+    /// On a server, the sizes of its per-peer and per-source tables ([`ServerTables`]); `None` on
+    /// a client. Absent from the JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables: Option<ServerTables>,
+    /// Servers with [`ServerConfig::flush_budget`](crate::ServerConfig::flush_budget) on: the
+    /// budget, what its window has carried and the peers waiting for the next one. Absent from the
+    /// JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flush_budget: Option<crate::flush_budget::FlushBudgetStatus>,
+    /// Servers with [`ServerConfig::payload_compression`](crate::ServerConfig::payload_compression)
+    /// on: how many clients take compressed messages, and what the stage saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_compression: Option<crate::payload_compress::PayloadCompressionStatus>,
+}
+
+/// A listen server's in-process player, as `net.status` reports it (ADR-16182).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSeatStatus {
+    /// The seat's peer id (`0` is `PeerId::SERVER`).
+    pub peer: u32,
+    /// Messages waiting in the seat's inbox.
+    pub inbox: usize,
+    /// The most the inbox holds before a send to the seat is refused with backpressure.
+    pub inbox_capacity: usize,
+    /// Messages the server delivered to the seat (sends and broadcasts).
+    pub delivered: u64,
+    /// Sends to the seat refused (inbox full, unknown stream, too large).
+    pub refused: u64,
+    /// Inputs the seat pushed into the tick driver.
+    pub inputs: u64,
+    /// Messages the seat sent to the server.
+    pub messages_in: u64,
+}
+
+/// Rows a server holds in each of its per-peer and per-source tables, as `net.status` reports
+/// them under `tables`. Every row of a peer that left must be gone once its holds end (the
+/// dormant grace, an address hold, the cookie window), so after join and leave churn these
+/// return to what the same number of connected peers held before it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerTables {
+    /// Connections, one per connected peer.
+    pub connections: usize,
+    /// Session tokens indexed to a peer.
+    pub tokens: usize,
+    /// Peers in the session.
+    pub session_peers: usize,
+    /// Ids held for a resume (dormant peers).
+    pub session_reserved: usize,
+    /// Peers the tick driver collects inputs for.
+    pub driver_peers: usize,
+    /// Peers with inputs held past the input buffer.
+    pub early_inputs: usize,
+    /// Peers in the reliable send governor.
+    pub send_governor: usize,
+    /// Dormant players held for a resume.
+    pub dormant: usize,
+    /// Per-address slots held for players that left with a ticket.
+    pub address_holds: usize,
+    /// Held slots claimed by a join and not confirmed yet.
+    pub hold_claims: usize,
+    /// Key exchanges answered and waiting for their join.
+    pub pending_handshakes: usize,
+    /// One-round-trip resumes answered and not confirmed yet.
+    pub pending_resumes: usize,
+    /// Join answers remembered for the cookie window.
+    pub admitted_nonces: usize,
+    /// Peers with a refusal row (bounded; rows of peers that left stay until evicted).
+    pub rejection_rows: usize,
+    /// Source prefixes with a pre-proof answer share.
+    pub answer_prefixes: usize,
+    /// `KeyInit`s waiting for a later pass's key-exchange budget (a join burst over
+    /// `server::MAX_KEY_EXCHANGES_PER_RECEIVE` per pass).
+    pub deferred_key_inits: usize,
 }
 
 /// A client's automatic reconnect after a timeout, as `net.status` reports it (ADR-8352).
@@ -360,6 +449,14 @@ pub struct PeerRow {
     /// The reliable streams of this peer's link (spec 120 § 5.1, ADR-8302).
     #[serde(default)]
     pub streams: Vec<crate::connection::StreamStatus>,
+    /// What the compression stage did with this peer's messages
+    /// ([`ServerConfig::payload_compression`](crate::ServerConfig::payload_compression)). Absent
+    /// from the JSON until the peer accepts the server's offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<crate::payload_compress::PayloadCompressionStats>,
+    /// Per-seat client health and host-side degradation state (ADR-17190).
+    #[serde(default)]
+    pub seat_health: crate::slow_seat::SeatHealth,
 }
 
 /// Session-wide summary for a HUD or admin overlay.
@@ -455,6 +552,17 @@ impl DiagnosticsOverlay {
     }
 }
 
+/// One live link's host-selected silence policy, published by `net.status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerSilence {
+    /// Server-side peer id; [`crate::session::PeerId::SERVER`] for a client's server link.
+    pub peer: crate::session::PeerId,
+    /// Host-selected override; remote packets cannot set this value.
+    pub timeout: crate::session::PeerTimeout,
+    /// Effective sanitized policy, or `None` when silence is never expired.
+    pub effective: Option<crate::session::TimeoutPolicy>,
+}
+
 /// What one endpoint last published.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EndpointReport {
@@ -532,6 +640,16 @@ impl RejectionsByPeer {
         self.rows.get(&peer).map(|(_, row)| row)
     }
 
+    /// Peers with a row.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// True with no row.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
     /// Peer rows the bound evicted.
     pub fn evicted(&self) -> u64 {
         self.evicted
@@ -543,6 +661,7 @@ impl RejectionsByPeer {
 #[cfg_attr(feature = "ecs", derive(Resource))]
 pub struct NetAgentState {
     reports: BTreeMap<String, EndpointReport>,
+    silence: BTreeMap<String, Vec<PeerSilence>>,
     passwords: BTreeMap<String, PendingPassword>,
     lockstep: BTreeMap<String, crate::lockstep::LockstepStatus>,
     relays: BTreeMap<String, crate::relay::RelayReport>,
@@ -559,6 +678,8 @@ pub struct NetAgentState {
     migration: BTreeMap<String, crate::migration::JournalStatus>,
     /// The `handoff` object of `net.migration` (ADR-8901): each host's or client's hand-off status.
     handoff: BTreeMap<String, crate::handoff::HandoffStatus>,
+    /// The `reliable` object of `net.migration` (ADR-16229): each side's reliable-message counters.
+    reliable: BTreeMap<String, crate::handoff::reliable::ReliableCounters>,
     requests: Vec<(u64, Option<String>, ConditionerConfig)>,
     applied: BTreeMap<String, u64>,
     generation: u64,
@@ -592,7 +713,9 @@ impl NetAgentState {
     }
 
     /// Stores the latest report of endpoint `label` (for example `"server"` or `"client"`).
+    /// Clears that label's silence rows; the endpoint publishes them again with the report.
     pub fn publish(&mut self, label: &str, report: EndpointReport) {
+        self.silence.remove(label);
         self.applied.entry(label.to_owned()).or_insert(self.generation);
         self.reports.insert(label.to_owned(), report);
     }
@@ -600,8 +723,20 @@ impl NetAgentState {
     /// Forgets an endpoint (call when it shuts down).
     pub fn remove(&mut self, label: &str) {
         self.reports.remove(label);
+        self.silence.remove(label);
         self.passwords.remove(label);
         self.applied.remove(label);
+    }
+
+    /// Latest live-link silence policies of an endpoint; empty if it has not published any.
+    #[must_use]
+    pub fn peer_silence(&self, label: &str) -> &[PeerSilence] {
+        self.silence.get(label).map_or(&[], Vec::as_slice)
+    }
+
+    /// Replaces the silence rows of `label`. Called by the endpoint after [`Self::publish`].
+    pub(crate) fn publish_peer_silence(&mut self, label: &str, peers: Vec<PeerSilence>) {
+        self.silence.insert(label.to_owned(), peers);
     }
 
     /// Every published endpoint, by label.
@@ -698,6 +833,25 @@ impl NetAgentState {
     /// Every published hand-off status, by label.
     pub fn handoff(&self) -> &BTreeMap<String, crate::handoff::HandoffStatus> {
         &self.handoff
+    }
+
+    /// Stores the latest reliable-message counters of the host or client `label` (the `reliable`
+    /// object of `net.migration`, ADR-16229). At most 64 labels are kept.
+    pub fn publish_reliable(&mut self, label: &str, counters: crate::handoff::reliable::ReliableCounters) {
+        if self.reliable.len() >= 64 && !self.reliable.contains_key(label) {
+            return;
+        }
+        self.reliable.insert(label.to_owned(), counters);
+    }
+
+    /// Forgets a side's reliable-message counters (call when its match ends).
+    pub fn remove_reliable(&mut self, label: &str) {
+        self.reliable.remove(label);
+    }
+
+    /// Every published set of reliable-message counters, by label.
+    pub fn reliable(&self) -> &BTreeMap<String, crate::handoff::reliable::ReliableCounters> {
+        &self.reliable
     }
 
     /// Stores the desync diagnosis of the lockstep host or seat `label` (`net.desync`, ADR-8455):
@@ -852,6 +1006,7 @@ mod tests {
             link: None,
             crypto: CryptoStatus::default(),
             version_mismatch: None,
+            refusal: None,
             input_timing: None,
             reconnect: None,
             streams: Vec::new(),
@@ -861,6 +1016,10 @@ mod tests {
             spectators: None,
             password_backoff: None,
             tick_timeline: None,
+            local_seat: None,
+            tables: None,
+            flush_budget: None,
+            payload_compression: None,
         }
     }
 
@@ -962,6 +1121,8 @@ mod tests {
             path_mirrored: 0,
             inbound: Default::default(),
             streams: Vec::new(),
+            compression: None,
+            seat_health: crate::slow_seat::SeatHealth::default(),
         };
         let o = DiagnosticsOverlay::new(
             status("server"),

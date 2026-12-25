@@ -7,8 +7,15 @@ use regia_core::math::Vec3;
 /// name.
 pub(crate) type PropValues = Vec<(String, crate::ScriptValue)>;
 
-/// World access for mod calls. Entities are the ECS entity bits (index and generation), so a
-/// handle to a despawned entity, or to a slot reused by a new entity, is simply not alive.
+/// World access for mod calls. Entities are 64-bit handles the world issues: the ECS entity bits
+/// (index and generation) under the `ecs` feature, or whatever a game-owned world packs, such as
+/// `generation << 32 | slot`. A handle to a despawned entity, or to a slot reused by a new entity,
+/// must simply not be alive.
+///
+/// Two bit patterns are the host's: handles whose high 32 bits are all ones stand for entities
+/// spawned during a running parallel tick, and `u64::MAX` for none. A world never issues them, so
+/// a world that packs a generation into the high half stops reusing a slot before its generation
+/// reaches `0xffff_ffff`.
 ///
 /// Every method answers `None`/`false` for a dead entity; none may panic.
 pub trait ModWorld {
@@ -73,6 +80,13 @@ pub trait ModWorld {
     fn component_props(&mut self, _entity: u64, _decl: &str) -> Option<PropValues> {
         None
     }
+    /// One of the entity's values for component `decl`; `None` when it does not carry the component
+    /// or the property. The default reads every property.
+    fn component_prop(&mut self, entity: u64, decl: &str, key: &str) -> Option<crate::ScriptValue> {
+        self.component_props(entity, decl)?
+            .into_iter()
+            .find_map(|(name, value)| (name == key).then_some(value))
+    }
     /// Replaces the entity's values for component `decl`; `false` when it does not carry it.
     fn set_component_props(&mut self, _entity: u64, _decl: &str, _props: PropValues) -> bool {
         false
@@ -111,6 +125,74 @@ pub trait ModWorld {
     }
     /// The metadata keys of `entity`, in order; empty for a dead entity or one without metadata.
     fn metadata_keys(&mut self, _entity: u64) -> Vec<String> {
+        Vec::new()
+    }
+    /// The world as several mods may read it at once, for the mods that tick in parallel
+    /// ([`LuaModManifest::parallel_tick`](crate::LuaModManifest::parallel_tick)). The answers must
+    /// be those of the methods above. `None` (the default): this world has no shared view, and
+    /// those mods tick one after the other like the rest.
+    fn view(&mut self) -> Option<&dyn ModWorldView> {
+        None
+    }
+}
+
+/// A [`ModWorld`] read by several mods at once ([`ModWorld::view`]). Nothing changes the world while
+/// a view of it exists, so the answers do not depend on which mod asks first.
+///
+/// Every method answers `None`/`false` for a dead entity; none may panic.
+pub trait ModWorldView: Sync {
+    /// [`ModWorld::find_except`].
+    fn find_except(&self, name: &str, except: &[u64]) -> Option<u64>;
+    /// How many entities one [`find_except`](Self::find_except) walks: what
+    /// [`ModWorld::take_scanned`] answers after one lookup. Charged to the mod's budget.
+    fn find_scanned(&self) -> u64 {
+        0
+    }
+    /// [`ModWorld::find_cost`].
+    fn find_cost(&self) -> u64 {
+        1
+    }
+    /// [`ModWorld::alive`].
+    fn alive(&self, entity: u64) -> bool;
+    /// [`ModWorld::name`].
+    fn name(&self, entity: u64) -> Option<String>;
+    /// [`ModWorld::position`].
+    fn position(&self, entity: u64) -> Option<Vec3>;
+    /// [`ModWorld::owned`].
+    fn owned(&self, owner: &str) -> Vec<u64>;
+    /// [`ModWorld::owned_count`].
+    fn owned_count(&self, owner: &str) -> usize {
+        self.owned(owner).len()
+    }
+    /// Whether mod `owner` spawned the live `entity`.
+    fn owns(&self, owner: &str, entity: u64) -> bool;
+    /// The script component the live entity carries.
+    fn component(&self, _entity: u64) -> Option<crate::LuaComponent> {
+        None
+    }
+    /// [`ModWorld::has_component`].
+    fn has_component(&self, entity: u64, decl: &str) -> bool {
+        self.component(entity).is_some_and(|c| c.decl == decl)
+    }
+    /// [`ModWorld::component_prop`].
+    fn component_prop(&self, entity: u64, decl: &str, key: &str) -> Option<crate::ScriptValue> {
+        let component = self.component(entity).filter(|c| c.decl == decl)?;
+        component.props.get(key).map(crate::LuaValue::to_script)
+    }
+    /// [`ModWorld::entities_with`].
+    fn entities_with(&self, _decl: &str) -> Vec<u64> {
+        Vec::new()
+    }
+    /// [`ModWorld::component_cost`].
+    fn component_cost(&self) -> u64 {
+        1
+    }
+    /// [`ModWorld::metadata`].
+    fn metadata(&self, _entity: u64, _key: &str) -> Option<crate::ScriptValue> {
+        None
+    }
+    /// [`ModWorld::metadata_keys`].
+    fn metadata_keys(&self, _entity: u64) -> Vec<String> {
         Vec::new()
     }
 }

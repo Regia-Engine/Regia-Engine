@@ -16,7 +16,7 @@ next to the font files in the engine's source (see the fonts README for the full
 third-party file compiled into the demo is listed with its copyright lines under "Bundled fonts and
 assets" below, followed by the licence text.
 
-428 crates under 31 licence expressions.
+427 crates under 31 licence expressions.
 
 | Crate | Version | Licence | Source |
 |---|---|---|---|
@@ -423,7 +423,6 @@ assets" below, followed by the licence text.
 | windows-threading | 0.2.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows_x86_64_msvc | 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows_x86_64_msvc | 0.53.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
-| winit | 0.30.13 | Apache-2.0 | https://github.com/rust-windowing/winit |
 | winnow | 1.0.4 | MIT | https://github.com/winnow-rs/winnow |
 | writeable | 0.6.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | x11-dl | 2.21.0 | MIT | https://github.com/AltF02/x11-rs.git |
@@ -1049,6 +1048,19 @@ file keeps the original copyright and licence notice in its header.
   - into `crates/regia_phys_core/src/solver/mod.rs`
   - into `crates/regia_phys_core/src/solver/contact.rs`
 
+### LightCraft (bb23c0d718c786d538b6de440dfb9464b9977c8e)
+
+- Source: https://github.com/storytold/lightcraft at commit `bb23c0d718c786d538b6de440dfb9464b9977c8e`
+- Licence: MIT OR Apache-2.0
+- Copyright (c) 2026 ArtCraft Team and the LightCraft contributors
+- Files:
+  - from `crates/color/src/spline.rs`
+  - from `crates/gpu/src/wgsl/finish.wgsl`
+  - from `crates/gpu/src/wgsl/map.wgsl`
+  - into `crates/regia_render/src/grade.rs`
+  - into `crates/regia_render/src/local_tone.rs`
+  - into `crates/regia_render/shaders/local_tone.wgsl`
+
 ### Piston graphics (13dadef)
 
 - Source: https://github.com/PistonDevelopers/graphics at commit `13dadef`
@@ -1080,6 +1092,108 @@ file keeps the original copyright and licence notice in its header.
   - into `crates/regia_nav/src/tile_cache.rs`
   - into `crates/regia_nav/src/crowd.rs`
 
+### Swash (339d120)
+
+- Source: https://github.com/Zicore/swash at commit `339d120`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/sim/water.wgsl`
+  - from `src/sim/Water.ts`
+  - from `src/sim/surf.wgsl`
+  - from `src/shaders/foam.wgsl`
+  - from `src/shaders/noise.wgsl`
+  - from `lab/water/tests.ts`
+  - from `lab/sea/homma.ts`
+  - into `crates/regia_terrain/src/water_body/swash.rs`
+  - into `crates/regia_terrain/src/water_body/swash_gpu.rs`
+  - into `crates/regia_terrain/src/water_body/water_swash.wgsl`
+  - into `crates/regia_terrain/src/water_body/water_swash_draw.wgsl`
+
+### Swash (339d120)
+
+- Source: https://github.com/zicore/swash at commit `339d120`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/shaders/foam.wgsl`
+  - from `src/render/foam/foamBake.wgsl`
+  - from `src/render/foam/foamTextures.ts`
+  - from `src/shaders/ocean.wgsl`
+  - from `src/ocean/mips.wgsl`
+  - into `crates/regia_terrain/src/water_body/ocean_foam_look.rs`
+  - into `crates/regia_terrain/src/water_body/ocean_filter.rs`
+  - into `crates/regia_terrain/src/water_body/water_body.wgsl`
+
+### Swash (339d120)
+
+- Source: https://github.com/Zicore/swash at commit `339d120`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/render/underwater/drops.ts`
+  - from `src/render/underwater/Lens.ts`
+  - from `src/render/underwater/lens.wgsl`
+  - from `src/render/underwater/optics.ts`
+  - from `src/render/underwater/optics.wgsl`
+  - from `src/render/underwater/waterline.wgsl`
+  - from `src/render/underwater/Medium.ts`
+  - from `src/render/underwater/medium.wgsl`
+  - into `crates/regia_render/src/underwater_optics.rs`
+  - into `crates/regia_render/src/underwater_lens.rs`
+  - into `crates/regia_render/src/underwater_medium.rs`
+  - into `crates/regia_render/shaders/underwater_lens.wgsl`
+  - into `crates/regia_render/shaders/underwater_medium.wgsl`
+
+### Swash (339d120f44c268ef43c3d9b30b94b7cc63fcadc8)
+
+- Source: https://github.com/Zicore/swash at commit `339d120f44c268ef43c3d9b30b94b7cc63fcadc8`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/audio/dsp/surf.ts`
+  - from `src/audio/dsp/rings.ts`
+  - from `src/audio/dsp/wind.ts`
+  - from `src/audio/dsp/math.ts`
+  - from `src/audio/dsp/random.ts`
+  - into `crates/regia_audio/src/surf/math.rs`
+  - into `crates/regia_audio/src/surf/random.rs`
+  - into `crates/regia_audio/src/surf/rings.rs`
+  - into `crates/regia_audio/src/surf/wind.rs`
+  - into `crates/regia_audio/src/surf/synth.rs`
+
+### Swash (339d120f44c268ef43c3d9b30b94b7cc63fcadc8)
+
+- Source: https://github.com/Zicore/swash at commit `339d120f44c268ef43c3d9b30b94b7cc63fcadc8`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/shaders/sand.wgsl`
+  - from `src/render/materials/sand.wgsl`
+  - from `src/world/rocks/rock.wgsl`
+  - into `crates/regia_terrain/src/sand_wet.rs`
+  - into `crates/regia_terrain/src/gpu/sand_wet.wgsl`
+
+### Swash (339d120f44c268ef43c3d9b30b94b7cc63fcadc8)
+
+- Source: https://github.com/Zicore/swash at commit `339d120f44c268ef43c3d9b30b94b7cc63fcadc8`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/physics/waterForces.ts`
+  - into `crates/regia_terrain/src/water_body/hull_water.rs`
+
+### Swash (339d120f44c268ef43c3d9b30b94b7cc63fcadc8)
+
+- Source: https://github.com/Zicore/swash at commit `339d120f44c268ef43c3d9b30b94b7cc63fcadc8`
+- Licence: MIT
+- Copyright (c) 2026 Zicore
+- Files:
+  - from `src/sim/sand/law.ts`
+  - from `src/sim/sand/common.wgsl`
+  - from `src/sim/sand/grid.wgsl`
+  - into `crates/regia_terrain/src/sand_slump.rs`
+
 ### Wicked Engine (7f776d0209)
 
 - Source: https://github.com/turanszkij/WickedEngine at commit `7f776d0209`
@@ -1098,6 +1212,60 @@ file keeps the original copyright and licence notice in its header.
   - into `crates/regia_terrain/src/gpu/impostor.wgsl`
   - into `crates/regia_terrain/src/scatter/impostor.rs`
   - into `crates/regia_terrain/src/gpu/vt.wgsl`
+
+### Wicked Engine (d801e9eab2)
+
+- Source: https://github.com/turanszkij/WickedEngine at commit `d801e9eab2`
+- Licence: MIT
+- Copyright (c) 2026 Turánszki János
+- Files:
+  - from `WickedEngine/shaders/mesh_blend_prepareCS.hlsl`
+  - from `WickedEngine/shaders/mesh_blend_expandCS.hlsl`
+  - from `WickedEngine/shaders/mesh_blendPS.hlsl`
+  - into `crates/regia_render/src/mesh_blend.rs`
+  - into `crates/regia_render/shaders/mesh_blend.wgsl`
+  - into `crates/regia_render/src/frame/mesh_blend_pass.rs`
+
+### Wicked Engine (d801e9eab2)
+
+- Source: https://github.com/turanszkij/WickedEngine at commit `d801e9eab2`
+- Licence: MIT
+- Copyright (c) 2026 Turánszki János
+- Files:
+  - from `WickedEngine/wiScene.cpp`
+  - from `WickedEngine/wiRenderer.cpp`
+  - into `crates/regia_terrain/src/water_body/contact_ripples.rs`
+
+### Wicked Engine (d801e9eab2)
+
+- Source: https://github.com/turanszkij/WickedEngine at commit `d801e9eab2`
+- Licence: MIT
+- Copyright (c) 2026 Turánszki János
+- Files:
+  - from `WickedEngine/shaders/wetmap_updateCS.hlsl`
+  - from `excerpts/wetmap_refresh.cpp`
+  - into `crates/regia_terrain/src/wave_wet.rs`
+  - into `crates/regia_terrain/src/gpu/wave_wet.wgsl`
+
+### botanic-gen (edf3a8b90a440ac90e0e0e849b318ccdc5a0167d)
+
+- Source: https://github.com/Zicore/botanic-gen at commit `edf3a8b90a440ac90e0e0e849b318ccdc5a0167d`
+- Licence: ISC
+- Copyright (c) Zicore
+- Files:
+  - from `src/tree/generate.js`
+  - from `src/materials/foliageLight.js`
+  - into `crates/regia_render/src/foliage_leaf_light.rs`
+  - into `crates/regia_render/shaders/foliage_leaf_light.wgsl`
+
+### craft-libs (b2d2a1e948c43d95aa769d4f0a06fe6b869edc39)
+
+- Source: https://github.com/storytold/craft-libs at commit `b2d2a1e948c43d95aa769d4f0a06fe6b869edc39`
+- Licence: MIT OR Apache-2.0
+- Copyright (c) 2026 ArtCraft Team and the LightCraft contributors
+- Files:
+  - from `crates/develop/src/curve.rs`
+  - into `crates/regia_render/src/grade.rs`
 
 ### geometry3Sharp (ece336493111ffe372a4bfc7fee5026d4127dade)
 
@@ -1266,6 +1434,8 @@ Licence text of Apache-2.0: https://spdx.org/licenses/Apache-2.0.html (also kept
 Licence text of BSD-3-Clause: https://spdx.org/licenses/BSD-3-Clause.html (also kept in the ported files' headers).
 
 Licence text of BSL-1.0: https://spdx.org/licenses/BSL-1.0.html (also kept in the ported files' headers).
+
+Licence text of ISC: https://spdx.org/licenses/ISC.html (also kept in the ported files' headers).
 
 Licence text of Zlib: https://spdx.org/licenses/Zlib.html (also kept in the ported files' headers).
 

@@ -1958,3 +1958,96 @@ tag = "later"
 needs = ["bodies", "vehicle"]
 owner_lane = "v091-veh-facade-vehicles"
 notes = "two scripted server runs of a networked facade vehicle match on physics digest and encoded NetVehicleState bytes (ADR-15624)"
+
+[[row]]
+path = "crates/regia_physics/tests/contact_manifold_queries.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test contact_manifold_queries"
+tag = "alpha"
+needs = ["bodies", "shapes-convex", "mesh", "heightfield", "queries", "events"]
+owner_lane = "CONTACTQ"
+features = ["phys_v2"]
+notes = "phys_v2-only: geometry-only contact manifolds, sweeps with time of impact, signed distance, batch forms equal to serial calls, and report-only pairs (ADR-16082); the file is empty without the feature"
+
+[[row]]
+path = "crates/regia_physics/tests/execution_settings.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test execution_settings"
+tag = "later"
+needs = ["bodies", "shapes-convex", "compound", "heightfield"]
+owner_lane = "MANYBODIES2"
+features = ["phys_v2"]
+notes = "phys_v2-only: strict and fast mode at 1, 2, 4 and 8 workers end on one core state hash and facade digest (ADR-16071); compound shapes put it outside the alpha set; the file is empty without the feature"
+
+[[row]]
+path = "crates/regia_physics/tests/query_batch.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test query_batch"
+tag = "later"
+needs = ["bodies", "shapes-convex", "compound", "heightfield", "queries", "sensors"]
+owner_lane = "SPATIALBATCH"
+notes = "raycast, shapecast and overlap batches return the single calls' bits in input order at every worker count, after edits and from several threads (ADR-16072); compound shapes put it outside the alpha set"
+
+[[row]]
+path = "crates/regia_physics/tests/contact_batch_reuse.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test contact_batch_reuse"
+tag = "alpha"
+needs = ["bodies", "queries"]
+owner_lane = "CONTACTBATCH"
+features = ["phys_v2"]
+notes = "phys_v2-only: contact batches retain output, geometry and broad-phase buffers across repeated queries without changing simulation"
+
+[[row]]
+path = "crates/regia_physics/tests/crossarch_probe.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test crossarch_probe"
+tag = "later"
+needs = ["bodies", "shapes-convex", "compound", "heightfield"]
+owner_lane = "CROSSARCHPROBE"
+notes = "cross-target digest probe of the default phys_v2 step through the ECS facade; compound shapes put it outside the alpha set"
+
+[[row]]
+path = "crates/regia_physics/tests/mass_removal_probe.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test mass_removal_probe"
+tag = "alpha"
+needs = ["bodies", "sensors"]
+owner_lane = "ITEMREMOVE5"
+notes = "mass removal measurement probe for static sensor bodies (ignored by default)"
+
+[[row]]
+path = "crates/regia_physics/tests/ordered_ray_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test ordered_ray_alloc"
+tag = "alpha"
+needs = ["bodies", "queries"]
+owner_lane = "ORDEREDRAY"
+notes = "warm caller-owned ray buffers allocate nothing on the serial ordered executor"
+
+[[row]]
+path = "crates/regia_physics/tests/resting_sensor_field.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test resting_sensor_field"
+tag = "alpha"
+needs = ["bodies", "sensors"]
+owner_lane = "ITEMREMOVE5"
+notes = "sensor overlap parity between dynamic-side and sensor-side sweeps in a resting sensor field"
+
+[[row]]
+path = "crates/regia_physics/tests/beach_pebble_cost.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test beach_pebble_cost"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "BEACHLAB"
+notes = "spaced dynamic pebble sphere step-cost proof on rapier pipeline (ADR-16534)"

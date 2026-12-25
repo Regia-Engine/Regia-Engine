@@ -1859,6 +1859,13 @@ impl Client {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CLIENT_GAPS: std::cell::RefCell<Vec<Wedge>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -2235,7 +2242,8 @@ impl Server {
                 | ServerEvent::PeerRestored { .. }
                 | ServerEvent::Rejected { .. }
                 | ServerEvent::QualityChanged { .. }
-                | ServerEvent::PasswordRefused { .. } => {}
+                | ServerEvent::PasswordRefused { .. }
+                | ServerEvent::AbuseBanned { .. } => {}
             }
         }
         phases[1] = us(mark);

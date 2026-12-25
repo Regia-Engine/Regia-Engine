@@ -11,8 +11,10 @@
 #![allow(unsafe_code)] // Runtime AVX2 target_feature entry points and disjoint parallel slice views.
 
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::Mode;
 use crate::body::{Body, NULL};
@@ -20,11 +22,15 @@ use crate::constants::{OVERFLOW_INDEX, RELAX_ITERATIONS, SOLVER_ITERATIONS};
 use crate::contact::Contact;
 use crate::contact::sim::{ContactSim, SIM_ENABLE_HIT_EVENT};
 use crate::det_math::DetMath;
+use crate::event::{BodyMoveEvent, ContactHitEvent};
 use crate::graph::BitSet;
-use crate::island::{AWAKE_SET, STATIC_SET};
+use crate::island::{AWAKE_SET, Island, STATIC_SET};
 use crate::joint::{JointBody, JointContext, JointSet};
 use crate::linalg::{Quaternion, Vec3};
 use crate::solver::contact::{self, ContactConstraint};
+use crate::solver::support::{
+    self, ContactRowParams, GIANT_ISLAND_CONTACTS, GiantRowChunk, IslandScratch, SupportTarget,
+};
 use crate::solver::sync_buf::SyncSlice;
 use crate::solver::tasks::{TaskExecutor, block_partition, block_partition_with_factor};
 use crate::solver::wide::contact::{
@@ -42,7 +48,7 @@ use crate::solver::{
     BodyState, SolveStats, SolverMath, StepContext, SubstepConstraintHook, VelocityStep,
     integrate_positions_range,
 };
-use crate::world::World;
+use crate::world::{FinalizeBlockOut, FinalizeShared, World, collect_hit_events_from};
 
 // det-scan: allow(arch_cfg): platform seam for SSE2/AVX2 dispatch on x86_64
 #[cfg(target_arch = "x86_64")]
@@ -54,9 +60,13 @@ use crate::solver::wide::lanes::sse2::Sse2W4;
 #[cfg(target_arch = "aarch64")]
 use crate::solver::wide::lanes::neon::NeonW4;
 
-const MIN_WIDE_GROUP_RANGE: usize = 16;
-const MIN_BODY_RANGE: usize = 256;
+const MIN_WIDE_GROUP_RANGE: usize = 8;
+const MIN_BODY_RANGE: usize = 128;
+const MIN_INIT_BODY_RANGE: usize = 64;
+const MIN_SUPPORT_ISLANDS_RANGE: usize = 4;
+const MIN_GIANT_CONTACT_RANGE: usize = 256;
 const SOLVER_BLOCKS_PER_WORKER: usize = 4;
+const SUPPORT_BLOCKS_PER_WORKER: usize = 8;
 const STAGE_DONE: usize = usize::MAX;
 
 const OP_PREPARE: usize = 0;
@@ -69,6 +79,13 @@ const OP_INTEGRATE_POS: usize = 6;
 const OP_RELAX: usize = 7;
 const OP_RESTITUTION: usize = 8;
 const OP_STORE: usize = 9;
+const OP_SUPPORT_CLEAR: usize = 10;
+const OP_SUPPORT_ISLANDS: usize = 11;
+const OP_GIANT_FREE_BODIES: usize = 12;
+const OP_GIANT_FREE_CONTACTS: usize = 13;
+const OP_GIANT_CONTACT_ROWS: usize = 14;
+const OP_INIT_STATES_VEL: usize = 15;
+const OP_FINALIZE: usize = 16;
 
 /// Spin iterations a stage waiter burns before it starts yielding its time slice.
 ///
@@ -140,16 +157,33 @@ impl Default for WorkStage {
     }
 }
 
-/// Exclusive mutable reference accessed only by worker `0` between stage barriers.
-struct WorkerZeroMut<'a, T>(UnsafeCell<&'a mut T>);
+/// Mutable handle owned by worker `0` between stage barriers, and optionally readable during
+/// read-only stages when no worker mutates it.
+struct WorkerZeroMut<'a, T> {
+    ptr: UnsafeCell<*mut T>,
+    _marker: PhantomData<&'a mut T>,
+}
 
-// SAFETY: only worker `0` dereferences the inner `&mut T` while all other workers are idle between
-// stage barriers, and `T: Send` permits moving exclusive access to worker `0`.
-unsafe impl<T: Send> Sync for WorkerZeroMut<'_, T> {}
+// SAFETY: mutable access occurs exclusively on worker `0` between barriers, and read-only access
+// occurs only during stages where no worker mutates the value.
+unsafe impl<T: Send + Sync> Sync for WorkerZeroMut<'_, T> {}
 
 impl<'a, T> WorkerZeroMut<'a, T> {
     fn new(value: &'a mut T) -> Self {
-        Self(UnsafeCell::new(value))
+        Self {
+            ptr: UnsafeCell::new(core::ptr::from_mut(value)),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Borrow the inner value immutably during a stage where no worker mutates it.
+    ///
+    /// # Safety
+    /// No thread may hold a mutable borrow of the inner value for the duration of the returned borrow.
+    #[inline(always)]
+    unsafe fn as_ref(&self) -> &T {
+        // SAFETY: caller upholds no concurrent mutable access.
+        unsafe { &**self.ptr.get() }
     }
 
     /// Access the inner value mutably on worker `0` between stage barriers.
@@ -160,7 +194,7 @@ impl<'a, T> WorkerZeroMut<'a, T> {
     #[inline(always)]
     unsafe fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         // SAFETY: caller upholds worker-0 exclusivity and non-reentrant access.
-        f(unsafe { &mut **self.0.get() })
+        f(unsafe { &mut **self.ptr.get() })
     }
 }
 
@@ -194,11 +228,13 @@ pub(crate) struct SolverScratch {
     pub(crate) joint_color_lists: Vec<Vec<i32>>,
     velocities: Vec<Option<VelocityStep>>,
     scalar: Vec<ContactConstraint>,
+    scalar_sources: Vec<(i32, usize)>,
     sources: Vec<[i32; MAX_SIMD_WIDTH]>,
     classes: Vec<Vec<i32>>,
     stages: Vec<StageSlot>,
     recovery_stages: Vec<StageSlot>,
     work_stages: Vec<WorkStage>,
+    finalize_blocks: Vec<FinalizeBlockOut>,
     static_convex_bits: BitSet,
     wide: WideScratch,
 }
@@ -715,7 +751,7 @@ pub(crate) fn solve_staged(
             return solve_dispatch::<ScalarW4>(world, ctx, math, hook, executor, 1);
         }
     }
-    let workers = world.contact_workers(executor, || {
+    let workers = world.contact_workers(executor, world.exec.min_parallel_contacts, || {
         world.graph.colors[..OVERFLOW_INDEX]
             .iter()
             .map(|color| color.contacts.len())
@@ -776,6 +812,78 @@ pub(crate) fn solve_staged(
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
                 solve_dispatch::<ScalarW4>(world, ctx, math, hook, executor, workers)
+            }
+        }
+    }
+}
+
+/// Run support preparation, contact/joint solving, hit event collection, and body finalization
+/// inside one persistent multi-worker session (Fast mode, default schedule, `workers > 1`).
+///
+/// Returns `None` when the step does not qualify (e.g. non-`Sync` custom math with live joints or
+/// insufficient parallel work), leaving the caller to fall back to the serial path.
+pub(crate) fn solve_and_finalize_parallel(
+    world: &mut World,
+    ctx: &StepContext,
+    math: SolverMath<'_>,
+    executor: &dyn TaskExecutor,
+    workers: usize,
+) -> Option<(SolveStats, (i32, f32))> {
+    match world.exec.simd_width {
+        SimdWidth::Scalar4 => solve_and_finalize_dispatch::<ScalarW4>(world, ctx, math, executor, workers),
+        SimdWidth::Scalar8 => solve_and_finalize_dispatch::<ScalarW8>(world, ctx, math, executor, workers),
+        SimdWidth::W4 => {
+            // det-scan: allow(arch_cfg): platform seam selects SSE2 on x86_64
+            #[cfg(target_arch = "x86_64")]
+            {
+                solve_and_finalize_dispatch::<Sse2W4>(world, ctx, math, executor, workers)
+            }
+            // det-scan: allow(arch_cfg): platform seam selects NEON on aarch64
+            #[cfg(target_arch = "aarch64")]
+            {
+                solve_and_finalize_dispatch::<NeonW4>(world, ctx, math, executor, workers)
+            }
+            // det-scan: allow(arch_cfg): platform seam scalar fallback on other targets
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                solve_and_finalize_dispatch::<ScalarW4>(world, ctx, math, executor, workers)
+            }
+        }
+        SimdWidth::W8 => {
+            // det-scan: allow(arch_cfg): platform seam selects runtime AVX2 on x86_64
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_avx2_available() {
+                    solve_and_finalize_dispatch::<Avx2W8>(world, ctx, math, executor, workers)
+                } else {
+                    solve_and_finalize_dispatch::<ScalarW8>(world, ctx, math, executor, workers)
+                }
+            }
+            // det-scan: allow(arch_cfg): non-x86_64 fallback for 8-wide mode
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                solve_and_finalize_dispatch::<ScalarW8>(world, ctx, math, executor, workers)
+            }
+        }
+        SimdWidth::Auto => {
+            // det-scan: allow(arch_cfg): platform seam selects runtime AVX2 or SSE2 on x86_64
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_avx2_available() {
+                    solve_and_finalize_dispatch::<Avx2W8>(world, ctx, math, executor, workers)
+                } else {
+                    solve_and_finalize_dispatch::<Sse2W4>(world, ctx, math, executor, workers)
+                }
+            }
+            // det-scan: allow(arch_cfg): platform seam selects NEON on aarch64
+            #[cfg(target_arch = "aarch64")]
+            {
+                solve_and_finalize_dispatch::<NeonW4>(world, ctx, math, executor, workers)
+            }
+            // det-scan: allow(arch_cfg): platform seam scalar fallback on other targets
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                solve_and_finalize_dispatch::<ScalarW4>(world, ctx, math, executor, workers)
             }
         }
     }
@@ -851,16 +959,21 @@ fn row_can_group(contact: &Contact) -> bool {
     contact.sim.manifold_count == 1 && contact.sim.flags & SIM_ENABLE_HIT_EVENT == 0
 }
 
-/// Prepare rows in overflow/color order, retaining unsupported rows in their own color.
+/// Prepare row layout in overflow/color order, retaining unsupported rows in their own color.
+///
+/// Records scalar `(contact_id, manifold_index)` pairs in `scratch.scalar_sources` so wide and
+/// scalar layouts can be computed before `scratch.states` is initialized. When `workers > 1` and
+/// total graph contacts are very large (`>= 32_768`), classifies and packs each color in parallel
+/// across `executor`, preserving exact overflow/color order.
 ///
 /// Returns `(stages, recovery_stages, wide_rows, any_wide_recovery)`.
 fn prepare_layout<W: WideScratchSlot>(
     world: &World,
     scratch: &mut SolverScratch,
-    ctx: &StepContext,
+    executor: &dyn TaskExecutor,
     workers: usize,
 ) -> (Vec<StageSlot>, Vec<StageSlot>, usize, bool) {
-    scratch.scalar.clear();
+    scratch.scalar_sources.clear();
     scratch.sources.clear();
     scratch.static_convex_bits.reset(world.bodies.len());
     let mut any_static_convex = false;
@@ -874,6 +987,116 @@ fn prepare_layout<W: WideScratchSlot>(
     stages.clear();
     let mut recovery_stages = core::mem::take(&mut scratch.recovery_stages);
     recovery_stages.clear();
+
+    let total_contacts: usize = world.graph.colors.iter().map(|c| c.contacts.len()).sum();
+    if workers > 1 && total_contacts >= 32_768 {
+        #[derive(Default)]
+        struct ColorPack {
+            wide_sources: Vec<[i32; MAX_SIMD_WIDTH]>,
+            scalar_sources: Vec<(i32, usize)>,
+            recovery_ranges: Vec<Range<usize>>,
+            color_scalar_recovery: bool,
+            wide_rows: usize,
+            any_wide_recovery: bool,
+        }
+        let non_empty: Vec<usize> = (0..=OVERFLOW_INDEX)
+            .filter(|&c| !world.graph.colors[c].contacts.is_empty())
+            .collect();
+        let next_idx = AtomicUsize::new(0);
+        let packed: Vec<Mutex<ColorPack>> = (0..=OVERFLOW_INDEX)
+            .map(|_| Mutex::new(ColorPack::default()))
+            .collect();
+        let static_bits = &scratch.static_convex_bits;
+        let task_count = workers.min(non_empty.len().max(1));
+        executor.run_workers(task_count, &|_| {
+            let mut classes: Vec<Vec<i32>> = vec![Vec::new(); ROW_CLASSES];
+            loop {
+                let pos = next_idx.fetch_add(1, Ordering::Relaxed);
+                if pos >= non_empty.len() {
+                    break;
+                }
+                let color = non_empty[pos];
+                let contacts = &world.graph.colors[color].contacts;
+                let mut pack = ColorPack::default();
+                let mut used_classes = 0u128;
+                for (k, &id) in contacts.iter().enumerate() {
+                    if k + 8 < contacts.len() {
+                        prefetch_read(&world.contacts[contacts[k + 8] as usize]);
+                    }
+                    let c = &world.contacts[id as usize];
+                    if color != OVERFLOW_INDEX && row_can_group(c) {
+                        let recovery = any_static_convex
+                            && c.sim.manifold.point_count >= 2
+                            && (static_bits.get(c.body_a()) || static_bits.get(c.body_b()));
+                        pack.any_wide_recovery |= recovery;
+                        let cls = row_class_with_recovery(&c.sim, recovery);
+                        used_classes |= 1u128 << cls;
+                        classes[cls].push(id);
+                        pack.wide_rows += 1;
+                    } else {
+                        let finite_convex =
+                            any_static_convex && (static_bits.get(c.body_a()) || static_bits.get(c.body_b()));
+                        for manifold in 0..c.sim.manifold_count {
+                            pack.color_scalar_recovery |=
+                                finite_convex && c.sim.manifolds()[manifold].point_count >= 2;
+                            pack.scalar_sources.push((id, manifold));
+                        }
+                    }
+                }
+                let mut mask = used_classes;
+                while mask != 0 {
+                    let cls = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let class_start = pack.wide_sources.len();
+                    let class = &mut classes[cls];
+                    for chunk in class.chunks(W::LANES) {
+                        let mut ids = [NULL; MAX_SIMD_WIDTH];
+                        ids[..chunk.len()].copy_from_slice(chunk);
+                        pack.wide_sources.push(ids);
+                    }
+                    class.clear();
+                    if (cls & 1) != 0 && class_start != pack.wide_sources.len() {
+                        pack.recovery_ranges.push(class_start..pack.wide_sources.len());
+                    }
+                }
+                *packed[color].lock().unwrap_or_else(|e| e.into_inner()) = pack;
+            }
+        });
+
+        let mut wide_rows = 0;
+        let mut any_wide_recovery = false;
+        for color in core::iter::once(OVERFLOW_INDEX).chain(0..OVERFLOW_INDEX) {
+            let pack = packed[color].lock().unwrap_or_else(|e| e.into_inner());
+            if pack.scalar_sources.is_empty() && pack.wide_sources.is_empty() {
+                continue;
+            }
+            wide_rows += pack.wide_rows;
+            any_wide_recovery |= pack.any_wide_recovery;
+            if !pack.scalar_sources.is_empty() {
+                let scalar_start = scratch.scalar_sources.len();
+                scratch.scalar_sources.extend_from_slice(&pack.scalar_sources);
+                let scalar_range = scalar_start..scratch.scalar_sources.len();
+                if pack.color_scalar_recovery {
+                    recovery_stages.push(StageSlot::new(scalar_range.clone(), true, workers));
+                }
+                stages.push(StageSlot::new(scalar_range, true, workers));
+            }
+            if !pack.wide_sources.is_empty() {
+                let wide_start = scratch.sources.len();
+                scratch.sources.extend_from_slice(&pack.wide_sources);
+                for rr in &pack.recovery_ranges {
+                    recovery_stages.push(StageSlot::new(
+                        (wide_start + rr.start)..(wide_start + rr.end),
+                        false,
+                        workers,
+                    ));
+                }
+                stages.push(StageSlot::new(wide_start..scratch.sources.len(), false, workers));
+            }
+        }
+        return (stages, recovery_stages, wide_rows, any_wide_recovery);
+    }
+
     let mut wide_rows = 0;
     let mut any_wide_recovery = false;
     for color in core::iter::once(OVERFLOW_INDEX).chain(0..OVERFLOW_INDEX) {
@@ -885,7 +1108,7 @@ fn prepare_layout<W: WideScratchSlot>(
         if color != OVERFLOW_INDEX && scratch.classes.len() < ROW_CLASSES {
             scratch.classes.resize_with(ROW_CLASSES, Vec::new);
         }
-        let scalar_start = scratch.scalar.len();
+        let scalar_start = scratch.scalar_sources.len();
         let wide_start = scratch.sources.len();
         let mut used_classes = 0u128;
         let mut color_scalar_recovery = false;
@@ -905,22 +1128,17 @@ fn prepare_layout<W: WideScratchSlot>(
                 scratch.classes[cls].push(id);
                 wide_rows += 1;
             } else {
+                let finite_convex = any_static_convex
+                    && (scratch.static_convex_bits.get(c.body_a())
+                        || scratch.static_convex_bits.get(c.body_b()));
                 for manifold in 0..c.sim.manifold_count {
-                    let row = contact::prepare_from(
-                        &world.bodies,
-                        &world.contacts,
-                        &scratch.states,
-                        id,
-                        manifold,
-                        ctx,
-                    );
-                    color_scalar_recovery |= row.finite_convex_static && row.point_count >= 2;
-                    scratch.scalar.push(row);
+                    color_scalar_recovery |= finite_convex && c.sim.manifolds()[manifold].point_count >= 2;
+                    scratch.scalar_sources.push((id, manifold));
                 }
             }
         }
-        if scalar_start != scratch.scalar.len() {
-            let scalar_range = scalar_start..scratch.scalar.len();
+        if scalar_start != scratch.scalar_sources.len() {
+            let scalar_range = scalar_start..scratch.scalar_sources.len();
             if color_scalar_recovery {
                 recovery_stages.push(StageSlot::new(scalar_range.clone(), true, workers));
             }
@@ -947,6 +1165,28 @@ fn prepare_layout<W: WideScratchSlot>(
         }
     }
     (stages, recovery_stages, wide_rows, any_wide_recovery)
+}
+
+fn fill_scalar_rows(
+    bodies: &[Body],
+    contacts: &[Contact],
+    states: &[BodyState],
+    scalar_sources: &[(i32, usize)],
+    ctx: &StepContext,
+    scalar: &mut Vec<ContactConstraint>,
+) -> bool {
+    scalar.clear();
+    if scalar_sources.is_empty() {
+        return false;
+    }
+    scalar.reserve(scalar_sources.len());
+    let mut has_restitution = false;
+    for &(id, manifold) in scalar_sources {
+        let row = contact::prepare_from(bodies, contacts, states, id, manifold, ctx);
+        has_restitution |= row.has_restitution();
+        scalar.push(row);
+    }
+    has_restitution
 }
 
 /// Serial contact stage execution (`workers <= 1`) with no atomic coordination or block splitting.
@@ -1027,53 +1267,502 @@ fn apply_contacts_serial<W: WideStageOps>(
     changed
 }
 
-/// Shared data views for one persistent multi-worker solver session.
-struct SessionContext<'a, W: WideStageOps> {
-    bodies: &'a [Body],
+/// Disjoint per-island target writing into shared support arrays across parallel workers.
+struct SessionSupportTarget<'a> {
+    contacts: SyncSlice<'a, Contact>,
+    external: SyncSlice<'a, Option<(Vec3, Vec3)>>,
+    initial_velocity: SyncSlice<'a, Option<(Vec3, Vec3)>>,
+    corrections: SyncSlice<'a, (Vec3, Vec3)>,
+    wrote_initial: &'a AtomicBool,
+    wrote_corrections: &'a AtomicBool,
+}
+
+impl SupportTarget for SessionSupportTarget<'_> {
+    #[inline(always)]
+    fn contact(&self, id: usize) -> &Contact {
+        debug_assert!(id < self.contacts.len());
+        // SAFETY: each island owns disjoint touching contact ids; no other thread mutates them.
+        unsafe { &*self.contacts.as_ptr().add(id) }
+    }
+
+    #[inline(always)]
+    fn contact_mut(&mut self, id: usize) -> &mut Contact {
+        debug_assert!(id < self.contacts.len());
+        // SAFETY: each island (and each giant-island contact range) owns disjoint contact ids.
+        unsafe { &mut *self.contacts.as_mut_ptr().add(id) }
+    }
+
+    #[inline(always)]
+    fn set_external(&mut self, local_index: usize, value: (Vec3, Vec3)) {
+        // SAFETY: each awake island owns disjoint awake body `local_index` slots.
+        unsafe {
+            *self.external.elem_mut(local_index) = Some(value);
+        }
+    }
+
+    #[inline(always)]
+    fn set_initial_velocity(&mut self, local_index: usize, value: (Vec3, Vec3)) {
+        // SAFETY: each awake island owns disjoint awake body `local_index` slots.
+        unsafe {
+            *self.initial_velocity.elem_mut(local_index) = Some(value);
+        }
+        self.wrote_initial.store(true, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    fn set_correction(&mut self, local_index: usize, value: (Vec3, Vec3)) {
+        // SAFETY: each awake island owns disjoint awake body `local_index` slots.
+        unsafe {
+            *self.corrections.elem_mut(local_index) = value;
+        }
+        self.wrote_corrections.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Non-generic shared session state (support, state/velocity init, body integration, finalize).
+///
+/// Keeping all backend-independent stages out of `<W: WideStageOps>` avoids duplicating support
+/// and finalization codegen across SIMD lane instantiations.
+struct CommonSession<'a> {
+    bodies: SyncSlice<'a, Body>,
+    islands: &'a [Island],
+    joints: WorkerZeroMut<'a, JointSet>,
     awake_bodies: &'a [i32],
-    velocities: &'a [Option<VelocityStep>],
-    sources: &'a [[i32; MAX_SIMD_WIDTH]],
-    scalar: SyncSlice<'a, ContactConstraint>,
-    wide: SyncWideGroups<'a, W>,
+    velocities: SyncSlice<'a, Option<VelocityStep>>,
+    scalar_sources: &'a [(i32, usize)],
+    scalar: WorkerZeroMut<'a, Vec<ContactConstraint>>,
     states: SyncSlice<'a, BodyState>,
     contacts: SyncSlice<'a, Contact>,
+    small_islands: &'a [i32],
+    external: SyncSlice<'a, Option<(Vec3, Vec3)>>,
+    initial_velocity: SyncSlice<'a, Option<(Vec3, Vec3)>>,
+    corrections: SyncSlice<'a, (Vec3, Vec3)>,
+    worker_scratches: SyncSlice<'a, IslandScratch>,
+    giant_free_chunks: SyncSlice<'a, Vec<(u32, [f64; 6])>>,
+    giant_row_chunks: SyncSlice<'a, GiantRowChunk>,
+    body_move: SyncSlice<'a, BodyMoveEvent>,
+    body_move_base: usize,
+    finalize_blocks: SyncSlice<'a, FinalizeBlockOut>,
+    finalize_shared: FinalizeShared<'a>,
     ctx: &'a StepContext,
+    math_sync: &'a (dyn DetMath + Sync),
+    support_enabled: bool,
+    clear_initial: bool,
+    clear_corrections: bool,
+    wrote_initial: AtomicBool,
+    wrote_corrections: AtomicBool,
+    held_islands: AtomicUsize,
+    active_giant_island: AtomicUsize,
+    active_giant_stack: AtomicBool,
+    giant_free_ptr: AtomicPtr<[f64; 6]>,
+    giant_free_len: AtomicUsize,
+    giant_grav_ptr: AtomicPtr<([f64; 6], f64)>,
+    any_non_identity_pose: AtomicBool,
     restitution: AtomicBool,
     recover_changed: AtomicBool,
 }
 
-impl<W: WideStageOps> SessionContext<'_, W> {
-    fn run_wide_block(&self, op: usize, start: usize, end: usize) {
+impl CommonSession<'_> {
+    #[inline(always)]
+    fn island_target(&self) -> SessionSupportTarget<'_> {
+        SessionSupportTarget {
+            contacts: self.contacts,
+            external: self.external,
+            initial_velocity: self.initial_velocity,
+            corrections: self.corrections,
+            wrote_initial: &self.wrote_initial,
+            wrote_corrections: &self.wrote_corrections,
+        }
+    }
+
+    #[inline(never)]
+    fn run_common_block(&self, op: usize, worker: usize, block: usize, start: usize, end: usize) {
         match op {
-            OP_PREPARE => {
-                // SAFETY: prepare partitions groups across blocks; bodies, contacts and states are read-only.
-                let rows = unsafe {
-                    WideSlicesMut {
-                        hot: self.wide.hot.subslice_mut(start..end),
-                        friction: self.wide.friction.subslice_mut(start..end),
-                        cold: self.wide.cold.subslice_mut(start..end),
+            OP_SUPPORT_CLEAR => {
+                // SAFETY: blocks partition `0..awake_count` disjointly.
+                unsafe {
+                    self.external.subslice_mut(start..end).fill(None);
+                    if self.clear_initial {
+                        self.initial_velocity.subslice_mut(start..end).fill(None);
                     }
+                    if self.clear_corrections {
+                        self.corrections
+                            .subslice_mut(start..end)
+                            .fill((Vec3::ZERO, Vec3::ZERO));
+                    }
+                }
+            }
+            OP_SUPPORT_ISLANDS => {
+                // SAFETY: `bodies` and `joints` are read-only during support, each worker owns its
+                // `worker_scratches[worker]`, and islands own disjoint contacts and awake bodies.
+                let (bodies_ref, joints_ref, scratch) = unsafe {
+                    (
+                        self.bodies.subslice_ref(0..self.bodies.len()),
+                        self.joints.as_ref(),
+                        self.worker_scratches.elem_mut(worker),
+                    )
                 };
-                // SAFETY: no thread writes `contacts` until the store stage after the prepare barrier.
-                let contacts_ref = unsafe { self.contacts.subslice_ref(0..self.contacts.len()) };
-                if W::prepare_range(
-                    rows,
-                    &self.sources[start..end],
-                    self.bodies,
-                    contacts_ref,
-                    self.states,
-                    self.ctx,
-                ) {
-                    self.restitution.store(true, Ordering::Relaxed);
+                let mut target = self.island_target();
+                let mut held = 0usize;
+                for &island_id in &self.small_islands[start..end] {
+                    if scratch.solve_island(
+                        &self.islands[island_id as usize],
+                        bodies_ref,
+                        joints_ref,
+                        &mut target,
+                        self.ctx,
+                        self.math_sync,
+                    ) {
+                        held += 1;
+                    }
+                }
+                if held > 0 {
+                    self.held_islands.fetch_add(held, Ordering::Relaxed);
+                }
+            }
+            OP_GIANT_FREE_BODIES => {
+                let island = &self.islands[self.active_giant_island.load(Ordering::Relaxed)];
+                let stack = self.active_giant_stack.load(Ordering::Relaxed);
+                // SAFETY: `bodies` is read-only; blocks partition `0..island.bodies.len()` disjointly
+                // inside `giant_scratch.free[1..]` and `giant_scratch.gravity`.
+                let (bodies_ref, free_out, grav_out) = unsafe {
+                    let bodies_ref = self.bodies.subslice_ref(0..self.bodies.len());
+                    let free_out = core::slice::from_raw_parts_mut(
+                        self.giant_free_ptr.load(Ordering::Relaxed).add(1 + start),
+                        end - start,
+                    );
+                    let grav_out = if stack {
+                        core::slice::from_raw_parts_mut(
+                            self.giant_grav_ptr.load(Ordering::Relaxed).add(start),
+                            end - start,
+                        )
+                    } else {
+                        &mut []
+                    };
+                    (bodies_ref, free_out, grav_out)
+                };
+                IslandScratch::giant_free_bodies_range(
+                    island, bodies_ref, self.ctx, stack, start, free_out, grav_out,
+                );
+            }
+            OP_GIANT_FREE_CONTACTS => {
+                let island = &self.islands[self.active_giant_island.load(Ordering::Relaxed)];
+                // SAFETY: `bodies` and `contacts` are read-only; each block owns `giant_free_chunks[block]`.
+                let (bodies_ref, contacts_ref, chunk) = unsafe {
+                    (
+                        self.bodies.subslice_ref(0..self.bodies.len()),
+                        self.contacts.subslice_ref(0..self.contacts.len()),
+                        self.giant_free_chunks.elem_mut(block),
+                    )
+                };
+                IslandScratch::giant_free_contacts_range(island, bodies_ref, contacts_ref, start, end, chunk);
+            }
+            OP_GIANT_CONTACT_ROWS => {
+                let island = &self.islands[self.active_giant_island.load(Ordering::Relaxed)];
+                let stack = self.active_giant_stack.load(Ordering::Relaxed);
+                // SAFETY: `bodies` and `free` are read-only; each block touches disjoint contacts and
+                // writes exclusively to `giant_row_chunks[block]`.
+                let (bodies_ref, free_ref, chunk) = unsafe {
+                    (
+                        self.bodies.subslice_ref(0..self.bodies.len()),
+                        core::slice::from_raw_parts(
+                            self.giant_free_ptr.load(Ordering::Relaxed).cast_const(),
+                            self.giant_free_len.load(Ordering::Relaxed),
+                        ),
+                        self.giant_row_chunks.elem_mut(block),
+                    )
+                };
+                let params = ContactRowParams::new(bodies_ref, free_ref, stack, self.ctx);
+                let mut target = self.island_target();
+                IslandScratch::giant_contact_rows_range(island, &params, start..end, &mut target, chunk);
+            }
+            OP_INIT_STATES_VEL => {
+                let has_initial = self.wrote_initial.load(Ordering::Relaxed);
+                let has_corrections = self.wrote_corrections.load(Ordering::Relaxed);
+                // SAFETY: support outputs and `bodies` are read-only after the support barrier;
+                // blocks partition `states` and `velocities` disjointly.
+                let (bodies_ref, init_ref, corr_ref, ext_ref, states_sub, vel_sub) = unsafe {
+                    let bodies_ref = self.bodies.subslice_ref(0..self.bodies.len());
+                    let init_ref = if has_initial {
+                        self.initial_velocity.subslice_ref(0..self.initial_velocity.len())
+                    } else {
+                        &[]
+                    };
+                    let corr_ref = if has_corrections {
+                        self.corrections.subslice_ref(0..self.corrections.len())
+                    } else {
+                        &[]
+                    };
+                    let ext_ref = if self.support_enabled {
+                        self.external.subslice_ref(0..self.external.len())
+                    } else {
+                        &[]
+                    };
+                    let states_sub = self.states.subslice_mut(start..end);
+                    let vel_sub = self.velocities.subslice_mut(start..end);
+                    (bodies_ref, init_ref, corr_ref, ext_ref, states_sub, vel_sub)
+                };
+                let mut non_identity = false;
+                for ((state_slot, vel_slot), &id) in states_sub
+                    .iter_mut()
+                    .zip(vel_sub.iter_mut())
+                    .zip(&self.awake_bodies[start..end])
+                {
+                    let b = &bodies_ref[id as usize];
+                    let state = support::Scratch::body_state_from(
+                        has_initial,
+                        init_ref,
+                        has_corrections,
+                        corr_ref,
+                        b,
+                    );
+                    non_identity |= state.dp != Vec3::ZERO || state.dq != Quaternion::IDENTITY;
+                    *state_slot = state;
+                    *vel_slot = VelocityStep::prepare(b, id, self.ctx.h, self.ctx.gravity, ext_ref);
+                }
+                if non_identity {
+                    self.any_non_identity_pose.store(true, Ordering::Relaxed);
                 }
             }
             OP_INTEGRATE_VEL => {
-                // SAFETY: body integration blocks partition `0..states.len()` disjointly.
-                let states_sub = unsafe { self.states.subslice_mut(start..end) };
-                for (velocity, state) in self.velocities[start..end].iter().zip(states_sub) {
+                // SAFETY: body integration blocks partition `0..states.len()` disjointly; `bodies`
+                // and `velocities` are read-only.
+                let (bodies_ref, vel_sub, states_sub) = unsafe {
+                    (
+                        self.bodies.subslice_ref(0..self.bodies.len()),
+                        self.velocities.subslice_ref(start..end),
+                        self.states.subslice_mut(start..end),
+                    )
+                };
+                for (velocity, state) in vel_sub.iter().zip(states_sub) {
                     if let Some(velocity) = velocity {
-                        velocity.apply(state, self.bodies, self.ctx.h);
+                        velocity.apply(state, bodies_ref, self.ctx.h);
                     }
+                }
+            }
+            OP_INTEGRATE_POS => {
+                // SAFETY: body integration blocks partition `0..states.len()` disjointly; `bodies` is read-only.
+                let (bodies_ref, states_sub) = unsafe {
+                    (
+                        self.bodies.subslice_ref(0..self.bodies.len()),
+                        self.states.subslice_mut(start..end),
+                    )
+                };
+                integrate_positions_range(bodies_ref, self.awake_bodies, states_sub, start, self.ctx);
+            }
+            OP_FINALIZE => {
+                // SAFETY: `states` is read-only; each block owns `finalize_blocks[block]` disjointly.
+                let (states_ref, out) = unsafe {
+                    (
+                        self.states.subslice_ref(start..end),
+                        self.finalize_blocks.elem_mut(block),
+                    )
+                };
+                out.clear();
+                for (offset, (&body_id, state)) in self.awake_bodies[start..end]
+                    .iter()
+                    .zip(states_ref.iter())
+                    .enumerate()
+                {
+                    let idx = start + offset;
+                    // SAFETY: each awake body id in `awake_bodies` is unique across all blocks.
+                    let body = unsafe { self.bodies.elem_mut(body_id as usize) };
+                    let move_index = (self.body_move_base + idx) as i32;
+                    let ev = World::finalize_one_body_parallel(
+                        body,
+                        body_id,
+                        move_index,
+                        state,
+                        &self.finalize_shared,
+                        out,
+                    );
+                    // SAFETY: `body_move_base + idx` is unique to this element across all blocks.
+                    unsafe {
+                        *self.body_move.elem_mut(self.body_move_base + idx) = ev;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn giant_try_hold(&self, giant_id: i32, giant_scratch: &WorkerZeroMut<'_, IslandScratch>) -> bool {
+        let island = &self.islands[giant_id as usize];
+        // SAFETY: all other workers are idle between barriers; `bodies` is read-only and worker 0
+        // owns `giant_scratch` exclusively.
+        unsafe {
+            let bodies_ref = self.bodies.subslice_ref(0..self.bodies.len());
+            giant_scratch.with_mut(|gs| {
+                let mut target = self.island_target();
+                gs.try_hold_giant(island, bodies_ref, &mut target, self.ctx)
+            })
+        }
+    }
+
+    #[inline(never)]
+    fn giant_begin_free(&self, giant_id: i32, giant_scratch: &WorkerZeroMut<'_, IslandScratch>) {
+        let island = &self.islands[giant_id as usize];
+        // SAFETY: worker 0 exclusively prepares `giant_scratch` and drops `&mut` before publish.
+        unsafe {
+            giant_scratch.with_mut(|gs| {
+                gs.begin_giant_free(island);
+                self.active_giant_island
+                    .store(giant_id as usize, Ordering::Relaxed);
+                self.active_giant_stack.store(gs.stack, Ordering::Relaxed);
+                self.giant_free_ptr.store(gs.free.as_mut_ptr(), Ordering::Relaxed);
+                self.giant_free_len.store(gs.free.len(), Ordering::Relaxed);
+                self.giant_grav_ptr
+                    .store(gs.gravity.as_mut_ptr(), Ordering::Relaxed);
+            });
+        }
+    }
+
+    #[inline(never)]
+    fn giant_finish_free(
+        &self,
+        giant_id: i32,
+        gc_count: usize,
+        giant_scratch: &WorkerZeroMut<'_, IslandScratch>,
+    ) {
+        let island = &self.islands[giant_id as usize];
+        // SAFETY: worker 0 exclusively folds per-block free chunks between barriers.
+        unsafe {
+            let bodies_ref = self.bodies.subslice_ref(0..self.bodies.len());
+            let chunks = self.giant_free_chunks.subslice_ref(0..gc_count);
+            let joints_ref = self.joints.as_ref();
+            giant_scratch.with_mut(|gs| {
+                gs.finish_giant_free(chunks, island, bodies_ref, joints_ref, self.ctx, self.math_sync);
+                self.giant_free_ptr.store(gs.free.as_mut_ptr(), Ordering::Relaxed);
+                self.giant_free_len.store(gs.free.len(), Ordering::Relaxed);
+            });
+        }
+    }
+
+    #[inline(never)]
+    fn giant_finish_rows(
+        &self,
+        giant_id: i32,
+        gc_count: usize,
+        giant_scratch: &WorkerZeroMut<'_, IslandScratch>,
+    ) {
+        let island = &self.islands[giant_id as usize];
+        // SAFETY: worker 0 exclusively merges row chunks and solves between barriers.
+        unsafe {
+            let bodies_ref = self.bodies.subslice_ref(0..self.bodies.len());
+            let row_chunks = self.giant_row_chunks.subslice_ref(0..gc_count);
+            giant_scratch.with_mut(|gs| {
+                let mut target = self.island_target();
+                gs.finish_giant_rows_and_solve(row_chunks, island, bodies_ref, &mut target, self.ctx);
+            });
+        }
+    }
+
+    #[inline(never)]
+    fn prepare_scalar_host(&self) {
+        if self.scalar_sources.is_empty() {
+            return;
+        }
+        // SAFETY: all other workers are idle between barriers; worker 0 owns `scalar` exclusively
+        // while `bodies`, `contacts`, and `states` are read-only.
+        let scalar_rest = unsafe {
+            let bodies_ref = self.bodies.subslice_ref(0..self.bodies.len());
+            let contacts_ref = self.contacts.subslice_ref(0..self.contacts.len());
+            let states_ref = self.states.subslice_ref(0..self.states.len());
+            self.scalar.with_mut(|scalar| {
+                fill_scalar_rows(
+                    bodies_ref,
+                    contacts_ref,
+                    states_ref,
+                    self.scalar_sources,
+                    self.ctx,
+                    scalar,
+                )
+            })
+        };
+        if scalar_rest {
+            self.restitution.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(never)]
+    fn finish_post_store_host(
+        &self,
+        hit_candidates: &WorkerZeroMut<'_, Vec<i32>>,
+        contact_hit: &WorkerZeroMut<'_, Vec<ContactHitEvent>>,
+        hit_event_threshold: f32,
+    ) {
+        if !self.scalar_sources.is_empty() {
+            let neg_threshold = -hit_event_threshold;
+            // SAFETY: all other workers are idle between barriers; worker 0 owns `contacts`,
+            // `scalar`, and `hit_candidates` exclusively.
+            unsafe {
+                let contacts = self.contacts.subslice_mut(0..self.contacts.len());
+                self.scalar.with_mut(|scalar| {
+                    hit_candidates.with_mut(|candidates| {
+                        for c in scalar.iter() {
+                            if contact::store(c, contacts, neg_threshold) {
+                                candidates.push(c.contact_id);
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        // SAFETY: all other workers are idle between barriers; `bodies` and `contacts` are read-only.
+        unsafe {
+            let bodies_ref = self.bodies.subslice_ref(0..self.bodies.len());
+            let contacts_ref = self.contacts.subslice_ref(0..self.contacts.len());
+            hit_candidates.with_mut(|candidates| {
+                if !candidates.is_empty() {
+                    contact_hit.with_mut(|out| {
+                        collect_hit_events_from(
+                            bodies_ref,
+                            contacts_ref,
+                            candidates,
+                            hit_event_threshold,
+                            out,
+                        );
+                    });
+                }
+            });
+        }
+    }
+}
+
+/// Shared data views for one persistent multi-worker solver session (support through finalize).
+struct SessionContext<'a, W: WideStageOps> {
+    common: CommonSession<'a>,
+    sources: &'a [[i32; MAX_SIMD_WIDTH]],
+    wide: SyncWideGroups<'a, W>,
+}
+
+impl<W: WideStageOps> SessionContext<'_, W> {
+    fn run_block(&self, op: usize, worker: usize, block: usize, start: usize, end: usize) {
+        match op {
+            OP_PREPARE => {
+                // SAFETY: prepare partitions groups across blocks; `bodies`, `contacts`, and
+                // `states` are read-only until after the prepare barrier.
+                let (rows, bodies_ref, contacts_ref) = unsafe {
+                    (
+                        WideSlicesMut {
+                            hot: self.wide.hot.subslice_mut(start..end),
+                            friction: self.wide.friction.subslice_mut(start..end),
+                            cold: self.wide.cold.subslice_mut(start..end),
+                        },
+                        self.common.bodies.subslice_ref(0..self.common.bodies.len()),
+                        self.common.contacts.subslice_ref(0..self.common.contacts.len()),
+                    )
+                };
+                if W::prepare_range(
+                    rows,
+                    &self.sources[start..end],
+                    bodies_ref,
+                    contacts_ref,
+                    self.common.states,
+                    self.common.ctx,
+                ) {
+                    self.common.restitution.store(true, Ordering::Relaxed);
                 }
             }
             OP_WARM_START => {
@@ -1085,7 +1774,7 @@ impl<W: WideStageOps> SessionContext<'_, W> {
                         cold: self.wide.cold.subslice_ref(start..end),
                     }
                 };
-                W::warm_start_range(rows, self.states);
+                W::warm_start_range(rows, self.common.states);
             }
             OP_PUSH_REUSED | OP_PUSH_RECOMPUTE => {
                 // SAFETY: blocks partition this color's groups; graph coloring gives disjoint dynamic bodies.
@@ -1096,7 +1785,7 @@ impl<W: WideStageOps> SessionContext<'_, W> {
                         cold: self.wide.cold.subslice_mut(start..end),
                     }
                 };
-                W::push_range(rows, self.states, self.ctx, op == OP_PUSH_REUSED);
+                W::push_range(rows, self.common.states, self.common.ctx, op == OP_PUSH_REUSED);
             }
             OP_RECOVER => {
                 // SAFETY: blocks partition this color's groups; graph coloring gives disjoint dynamic bodies.
@@ -1107,14 +1796,9 @@ impl<W: WideStageOps> SessionContext<'_, W> {
                         cold: self.wide.cold.subslice_mut(start..end),
                     }
                 };
-                if W::recover_range(rows, self.states, self.ctx) {
-                    self.recover_changed.store(true, Ordering::Relaxed);
+                if W::recover_range(rows, self.common.states, self.common.ctx) {
+                    self.common.recover_changed.store(true, Ordering::Relaxed);
                 }
-            }
-            OP_INTEGRATE_POS => {
-                // SAFETY: body integration blocks partition `0..states.len()` disjointly.
-                let states_sub = unsafe { self.states.subslice_mut(start..end) };
-                integrate_positions_range(self.bodies, self.awake_bodies, states_sub, start, self.ctx);
             }
             OP_RELAX => {
                 // SAFETY: blocks partition this color's groups; graph coloring gives disjoint dynamic bodies.
@@ -1125,7 +1809,7 @@ impl<W: WideStageOps> SessionContext<'_, W> {
                         cold: self.wide.cold.subslice_mut(start..end),
                     }
                 };
-                W::relax_range(rows, self.states, self.ctx);
+                W::relax_range(rows, self.common.states, self.common.ctx);
             }
             OP_RESTITUTION => {
                 // SAFETY: blocks partition this color's groups; graph coloring gives disjoint dynamic bodies.
@@ -1136,7 +1820,7 @@ impl<W: WideStageOps> SessionContext<'_, W> {
                         cold: self.wide.cold.subslice_mut(start..end),
                     }
                 };
-                W::restitution_range(rows, self.states, self.ctx);
+                W::restitution_range(rows, self.common.states, self.common.ctx);
             }
             OP_STORE => {
                 // SAFETY: store partitions groups across blocks, and each live contact id appears in one lane.
@@ -1147,18 +1831,19 @@ impl<W: WideStageOps> SessionContext<'_, W> {
                         cold: self.wide.cold.subslice_ref(start..end),
                     }
                 };
-                W::store_range(rows, &self.sources[start..end], self.contacts);
+                W::store_range(rows, &self.sources[start..end], self.common.contacts);
             }
-            _ => unreachable!(),
+            _ => self.common.run_common_block(op, worker, block, start, end),
         }
     }
 
-    fn run_work_stage(&self, stage: &WorkStage) {
+    fn run_work_stage(&self, stage: &WorkStage, worker: usize) {
         let op = stage.op.load(Ordering::Relaxed);
         let range_start = stage.start.load(Ordering::Relaxed);
         let range_end = stage.end.load(Ordering::Relaxed);
         let block_size = stage.block_size.load(Ordering::Relaxed);
         let block_count = stage.block_count.load(Ordering::Relaxed);
+        let mut local_done = 0usize;
         loop {
             if stage.next_block.0.load(Ordering::Relaxed) >= block_count {
                 break;
@@ -1169,8 +1854,11 @@ impl<W: WideStageOps> SessionContext<'_, W> {
             }
             let start = range_start + block * block_size;
             let end = (start + block_size).min(range_end);
-            self.run_wide_block(op, start, end);
-            stage.done_blocks.0.fetch_add(1, Ordering::Release);
+            self.run_block(op, worker, block, start, end);
+            local_done += 1;
+        }
+        if local_done > 0 {
+            stage.done_blocks.0.fetch_add(local_done, Ordering::Release);
         }
     }
 }
@@ -1191,7 +1879,7 @@ impl<W: WideStageOps> StageDriver<'_, W> {
             return;
         }
         if block_count <= 1 {
-            self.session.run_wide_block(op, range.start, range.end);
+            self.session.run_block(op, 0, 0, range.start, range.end);
             return;
         }
         let stage = &self.work_stages[self.stage_idx];
@@ -1204,7 +1892,7 @@ impl<W: WideStageOps> StageDriver<'_, W> {
         stage.done_blocks.0.store(0, Ordering::Relaxed);
         self.stage_idx += 1;
         self.published.0.store(self.stage_idx, Ordering::Release);
-        self.session.run_work_stage(stage);
+        self.session.run_work_stage(stage, 0);
         if stage.done_blocks.0.load(Ordering::Acquire) < block_count {
             let mut backoff = StageBackoff::new();
             while stage.done_blocks.0.load(Ordering::Acquire) < block_count {
@@ -1214,23 +1902,34 @@ impl<W: WideStageOps> StageDriver<'_, W> {
     }
 
     fn run_scalar_slot(&mut self, op: usize, range: Range<usize>) {
-        // SAFETY: scalar slots run exclusively on worker 0 between parallel stage barriers.
-        let rows = unsafe { self.session.scalar.subslice_mut(range) };
-        // SAFETY: all other workers are idle between barriers, so worker 0 owns `states` exclusively.
-        let states = unsafe { self.session.states.subslice_mut(0..self.session.states.len()) };
-        let mut recovered = false;
-        for c in rows {
-            match op {
-                OP_WARM_START => contact::warm_start(c, states),
-                OP_PUSH_REUSED | OP_PUSH_RECOMPUTE => contact::push(c, states, self.session.ctx),
-                OP_RECOVER => recovered |= contact::recover_static_slop(c, states, self.session.ctx),
-                OP_RELAX => contact::relax(c, states, self.session.ctx),
-                OP_RESTITUTION => contact::restitution(c, states, self.session.ctx),
-                _ => unreachable!(),
-            }
-        }
+        // SAFETY: all other workers are idle between barriers, so worker 0 owns `scalar` and `states` exclusively.
+        let recovered = unsafe {
+            let states = self
+                .session
+                .common
+                .states
+                .subslice_mut(0..self.session.common.states.len());
+            self.session.common.scalar.with_mut(|scalar| {
+                let mut recovered = false;
+                for c in &mut scalar[range] {
+                    match op {
+                        OP_WARM_START => contact::warm_start(c, states),
+                        OP_PUSH_REUSED | OP_PUSH_RECOMPUTE => {
+                            contact::push(c, states, self.session.common.ctx)
+                        }
+                        OP_RECOVER => {
+                            recovered |= contact::recover_static_slop(c, states, self.session.common.ctx)
+                        }
+                        OP_RELAX => contact::relax(c, states, self.session.common.ctx),
+                        OP_RESTITUTION => contact::restitution(c, states, self.session.common.ctx),
+                        _ => unreachable!(),
+                    }
+                }
+                recovered
+            })
+        };
         if recovered {
-            self.session.recover_changed.store(true, Ordering::Relaxed);
+            self.session.common.recover_changed.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1250,26 +1949,30 @@ impl<W: WideStageOps> StageDriver<'_, W> {
     }
 }
 
-/// Inputs for one persistent multi-worker solver session spanning Prepare through Store.
-struct PersistentSessionArgs<'a, W: WideStageOps> {
+/// Inputs for one persistent multi-worker solver session spanning support through finalize.
+struct UnifiedSessionArgs<'a, W: WideStageOps> {
     session: SessionContext<'a, W>,
     slots: &'a [StageSlot],
     recovery_slots: &'a [StageSlot],
     work_stages: &'a [WorkStage],
-    joints: WorkerZeroMut<'a, JointSet>,
+    giant_islands: &'a [i32],
+    giant_scratch: WorkerZeroMut<'a, IslandScratch>,
     joint_order: &'a [i32],
-    math_sync: Option<&'a (dyn DetMath + Sync)>,
+    hit_candidates: WorkerZeroMut<'a, Vec<i32>>,
+    contact_hit: WorkerZeroMut<'a, Vec<ContactHitEvent>>,
+    hit_event_threshold: f32,
     group_count: usize,
     awake_count: usize,
     substeps: usize,
-    initial_pose_is_identity: bool,
     recovery: bool,
+    finalize_block_size: usize,
+    finalize_block_count: usize,
     workers: usize,
 }
 
-/// Run Prepare, all substeps (velocity, joints, contacts, recovery, position, relax), restitution,
-/// and wide impulse store inside a single `TaskExecutor::run_workers` session.
-fn run_persistent_session<W: WideStageOps>(executor: &dyn TaskExecutor, args: &PersistentSessionArgs<'_, W>) {
+/// Run support, state/velocity init, Prepare, all substeps, restitution, impulse store, hit
+/// events, and body finalization inside a single `TaskExecutor::run_workers` session.
+fn run_unified_session<W: WideStageOps>(executor: &dyn TaskExecutor, args: &UnifiedSessionArgs<'_, W>) {
     let (group_block_size, group_block_count, _) = if args.group_count == 0 {
         (0, 0, 1)
     } else {
@@ -1285,10 +1988,31 @@ fn run_persistent_session<W: WideStageOps>(executor: &dyn TaskExecutor, args: &P
             SOLVER_BLOCKS_PER_WORKER,
         )
     };
+    let (init_block_size, init_block_count, _) = if args.awake_count == 0 {
+        (0, 0, 1)
+    } else {
+        block_partition_with_factor(
+            args.awake_count,
+            MIN_INIT_BODY_RANGE,
+            args.workers,
+            SOLVER_BLOCKS_PER_WORKER,
+        )
+    };
+    let (support_block_size, support_block_count, _) = if args.session.common.small_islands.is_empty() {
+        (0, 0, 1)
+    } else {
+        block_partition_with_factor(
+            args.session.common.small_islands.len(),
+            MIN_SUPPORT_ISLANDS_RANGE,
+            args.workers,
+            SUPPORT_BLOCKS_PER_WORKER,
+        )
+    };
     let contact_only = args.joint_order.is_empty();
     let published = CachePadded(AtomicUsize::new(0));
     executor.run_workers(args.workers, &|worker| {
         if worker == 0 {
+            let common = &args.session.common;
             let mut driver = StageDriver {
                 session: &args.session,
                 slots: args.slots,
@@ -1297,12 +2021,64 @@ fn run_persistent_session<W: WideStageOps>(executor: &dyn TaskExecutor, args: &P
                 published: &published,
                 stage_idx: 0,
             };
-            let jctx = args.math_sync.map(|math| JointContext {
-                h: args.session.ctx.h,
-                inv_h: args.session.ctx.inv_h,
-                enable_warm_starting: args.session.ctx.enable_warm_starting,
-                math,
-            });
+            if common.support_enabled {
+                driver.run_stage(
+                    OP_SUPPORT_CLEAR,
+                    0..args.awake_count,
+                    init_block_size,
+                    init_block_count,
+                );
+                driver.run_stage(
+                    OP_SUPPORT_ISLANDS,
+                    0..common.small_islands.len(),
+                    support_block_size,
+                    support_block_count,
+                );
+                for &giant_id in args.giant_islands {
+                    if common.giant_try_hold(giant_id, &args.giant_scratch) {
+                        common.held_islands.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let island = &common.islands[giant_id as usize];
+                    common.giant_begin_free(giant_id, &args.giant_scratch);
+                    let (gb_size, gb_count, _) = block_partition_with_factor(
+                        island.bodies.len(),
+                        MIN_INIT_BODY_RANGE,
+                        args.workers,
+                        SOLVER_BLOCKS_PER_WORKER,
+                    );
+                    driver.run_stage(OP_GIANT_FREE_BODIES, 0..island.bodies.len(), gb_size, gb_count);
+                    let (gc_size, gc_count, _) = block_partition_with_factor(
+                        island.contacts.len(),
+                        MIN_GIANT_CONTACT_RANGE,
+                        args.workers,
+                        SOLVER_BLOCKS_PER_WORKER,
+                    );
+                    driver.run_stage(
+                        OP_GIANT_FREE_CONTACTS,
+                        0..island.contacts.len(),
+                        gc_size,
+                        gc_count,
+                    );
+                    common.giant_finish_free(giant_id, gc_count, &args.giant_scratch);
+                    driver.run_stage(OP_GIANT_CONTACT_ROWS, 0..island.contacts.len(), gc_size, gc_count);
+                    common.giant_finish_rows(giant_id, gc_count, &args.giant_scratch);
+                }
+            }
+            driver.run_stage(
+                OP_INIT_STATES_VEL,
+                0..args.awake_count,
+                init_block_size,
+                init_block_count,
+            );
+            common.prepare_scalar_host();
+            let initial_pose_is_identity = !common.any_non_identity_pose.load(Ordering::Relaxed);
+            let jctx = JointContext {
+                h: common.ctx.h,
+                inv_h: common.ctx.inv_h,
+                enable_warm_starting: common.ctx.enable_warm_starting,
+                math: common.math_sync,
+            };
             driver.run_stage(
                 OP_PREPARE,
                 0..args.group_count,
@@ -1318,17 +2094,18 @@ fn run_persistent_session<W: WideStageOps>(executor: &dyn TaskExecutor, args: &P
                 );
                 if !args.joint_order.is_empty() {
                     // SAFETY: worker 0 owns `joints` and `states` exclusively between stage barriers.
-                    let states = unsafe { args.session.states.subslice_mut(0..args.session.states.len()) };
+                    let states = unsafe { common.states.subslice_mut(0..common.states.len()) };
                     // SAFETY: worker 0 owns `joints` exclusively between stage barriers.
                     unsafe {
-                        args.joints
+                        common
+                            .joints
                             .with_mut(|joints| joints.warm_start(args.joint_order, states));
                     }
                 }
                 driver.run_contact_phase(OP_WARM_START);
                 let push_op = if contact_only
                     && if substep == 0 {
-                        args.initial_pose_is_identity
+                        initial_pose_is_identity
                     } else {
                         RELAX_ITERATIONS > 0
                     } {
@@ -1337,25 +2114,23 @@ fn run_persistent_session<W: WideStageOps>(executor: &dyn TaskExecutor, args: &P
                     OP_PUSH_RECOMPUTE
                 };
                 for _ in 0..SOLVER_ITERATIONS {
-                    if !args.joint_order.is_empty()
-                        && let Some(ref jctx) = jctx
-                    {
+                    if !args.joint_order.is_empty() {
                         // SAFETY: worker 0 owns `joints` and `states` exclusively between stage barriers.
-                        let states =
-                            unsafe { args.session.states.subslice_mut(0..args.session.states.len()) };
+                        let states = unsafe { common.states.subslice_mut(0..common.states.len()) };
                         // SAFETY: worker 0 owns `joints` exclusively between stage barriers.
                         unsafe {
-                            args.joints
-                                .with_mut(|joints| joints.solve(args.joint_order, states, jctx, true));
+                            common
+                                .joints
+                                .with_mut(|joints| joints.solve(args.joint_order, states, &jctx, true));
                         }
                     }
                     driver.run_contact_phase(push_op);
                 }
                 if args.recovery {
                     for _ in 0..contact::STATIC_SLOP_RECOVERY_PASSES {
-                        args.session.recover_changed.store(false, Ordering::Relaxed);
+                        common.recover_changed.store(false, Ordering::Relaxed);
                         driver.run_contact_phase(OP_RECOVER);
-                        if !args.session.recover_changed.load(Ordering::Relaxed) {
+                        if !common.recover_changed.load(Ordering::Relaxed) {
                             break;
                         }
                     }
@@ -1367,27 +2142,32 @@ fn run_persistent_session<W: WideStageOps>(executor: &dyn TaskExecutor, args: &P
                     body_block_count,
                 );
                 for _ in 0..RELAX_ITERATIONS {
-                    if !args.joint_order.is_empty()
-                        && let Some(ref jctx) = jctx
-                    {
+                    if !args.joint_order.is_empty() {
                         // SAFETY: worker 0 owns `joints` and `states` exclusively between stage barriers.
-                        let states =
-                            unsafe { args.session.states.subslice_mut(0..args.session.states.len()) };
+                        let states = unsafe { common.states.subslice_mut(0..common.states.len()) };
                         // SAFETY: worker 0 owns `joints` exclusively between stage barriers.
                         unsafe {
-                            args.joints
-                                .with_mut(|joints| joints.solve(args.joint_order, states, jctx, false));
+                            common
+                                .joints
+                                .with_mut(|joints| joints.solve(args.joint_order, states, &jctx, false));
                         }
                     }
                     driver.run_contact_phase(OP_RELAX);
                 }
             }
-            if args.session.restitution.load(Ordering::Relaxed) {
-                for _ in 0..args.session.ctx.restitution_iterations {
+            if common.restitution.load(Ordering::Relaxed) {
+                for _ in 0..common.ctx.restitution_iterations {
                     driver.run_contact_phase(OP_RESTITUTION);
                 }
             }
             driver.run_stage(OP_STORE, 0..args.group_count, group_block_size, group_block_count);
+            common.finish_post_store_host(&args.hit_candidates, &args.contact_hit, args.hit_event_threshold);
+            driver.run_stage(
+                OP_FINALIZE,
+                0..args.awake_count,
+                args.finalize_block_size,
+                args.finalize_block_count,
+            );
             published.0.store(STAGE_DONE, Ordering::Release);
         } else {
             let mut cursor = 0usize;
@@ -1404,11 +2184,325 @@ fn run_persistent_session<W: WideStageOps>(executor: &dyn TaskExecutor, args: &P
                 backoff.reset();
                 // Jump to the latest active stage; earlier stages already completed before publish.
                 let idx = avail - 1;
-                args.session.run_work_stage(&args.work_stages[idx]);
+                args.session.run_work_stage(&args.work_stages[idx], worker);
                 cursor = idx + 1;
             }
         }
     });
+}
+
+fn solve_and_finalize_dispatch<W: WideScratchSlot>(
+    world: &mut World,
+    ctx: &StepContext,
+    math: SolverMath<'_>,
+    executor: &dyn TaskExecutor,
+    workers: usize,
+) -> Option<(SolveStats, (i32, f32))> {
+    let _span = tracing::trace_span!("phys_core.solve").entered();
+    let awake_count = world.sets[AWAKE_SET as usize].bodies.len();
+    let awake_islands_count = world.sets[AWAKE_SET as usize].islands.len();
+    let support_enabled = ctx.contact_softness.bias_rate != 0.0 && ctx.enable_warm_starting;
+
+    let mut scratch = core::mem::take(&mut world.solver_scratch);
+    scratch.support.small_islands.clear();
+    scratch.support.giant_islands.clear();
+    let mut any_island_joints = false;
+    let mut max_giant_blocks = 0usize;
+    if support_enabled {
+        for &island_id in &world.sets[AWAKE_SET as usize].islands {
+            let island = &world.islands[island_id as usize];
+            if island.contacts.is_empty() {
+                continue;
+            }
+            any_island_joints |= !island.joints.is_empty();
+            if island.contacts.len() >= GIANT_ISLAND_CONTACTS {
+                scratch.support.giant_islands.push(island_id);
+                let (_, bc, _) = block_partition_with_factor(
+                    island.contacts.len(),
+                    MIN_GIANT_CONTACT_RANGE,
+                    workers,
+                    SOLVER_BLOCKS_PER_WORKER,
+                );
+                max_giant_blocks = max_giant_blocks.max(bc);
+            } else {
+                scratch.support.small_islands.push(island_id);
+            }
+        }
+    }
+
+    world
+        .joints
+        .fill_stage_order(&mut scratch.joint_color_lists, &mut scratch.joint_order);
+    let finish_joints = !scratch.joint_order.is_empty();
+    scratch
+        .joint_order
+        .retain(|&id| world.joint_islands[id as usize].0 != NULL);
+    let math_sync: &(dyn DetMath + Sync) = match math.as_sync() {
+        Some(m) => m,
+        None if scratch.joint_order.is_empty() && !any_island_joints => &crate::PinnedLibm,
+        None => {
+            world.solver_scratch = scratch;
+            return None;
+        }
+    };
+
+    let (slots, recovery_slots, wide_rows, _any_wide_recovery) =
+        prepare_layout::<W>(world, &mut scratch, executor, workers);
+    let scalar_rows = scratch.scalar_sources.len();
+    let group_count = scratch.sources.len();
+    let substeps = if awake_count == 0 { 0 } else { ctx.substeps };
+    let parallel_slots = slots.iter().filter(|s| !s.scalar && s.block_count > 1).count();
+    let recovery_parallel_slots = recovery_slots
+        .iter()
+        .filter(|s| !s.scalar && s.block_count > 1)
+        .count();
+    let has_parallel_work = parallel_slots > 0
+        || group_count > MIN_WIDE_GROUP_RANGE
+        || (substeps > 0 && awake_count > MIN_BODY_RANGE)
+        || (support_enabled
+            && (scratch.support.small_islands.len() >= 16 || !scratch.support.giant_islands.is_empty()));
+    if !has_parallel_work {
+        scratch.stages = slots;
+        scratch.recovery_stages = recovery_slots;
+        world.solver_scratch = scratch;
+        return None;
+    }
+
+    scratch.joint_bodies.clear();
+    if finish_joints {
+        scratch
+            .joint_bodies
+            .extend(world.bodies.iter().map(|b| JointBody {
+                transform: b.transform,
+                center: b.center,
+                local_center: b.local_center,
+                inv_mass: b.inv_mass,
+                inv_inertia_world: b.inv_inertia_world,
+                state_index: if b.set_index == AWAKE_SET {
+                    b.local_index
+                } else {
+                    NULL
+                },
+            }));
+    }
+    world.joints.begin_step();
+    let jctx = JointContext {
+        h: ctx.h,
+        inv_h: ctx.inv_h,
+        enable_warm_starting: ctx.enable_warm_starting,
+        math: math_sync,
+    };
+    world
+        .joints
+        .prepare_batch(&scratch.joint_order, &scratch.joint_bodies, &jctx);
+
+    let recovery = !recovery_slots.is_empty();
+    let recovery_passes = if recovery {
+        contact::STATIC_SLOP_RECOVERY_PASSES
+    } else {
+        0
+    };
+    let full_phases_per_substep = 1 + SOLVER_ITERATIONS + RELAX_ITERATIONS;
+    let support_stages = if support_enabled {
+        2 + 3 * scratch.support.giant_islands.len()
+    } else {
+        0
+    };
+    let max_stages = support_stages
+        + 1
+        + 1
+        + substeps
+            * (2 + full_phases_per_substep * parallel_slots + recovery_passes * recovery_parallel_slots)
+        + ctx.restitution_iterations * parallel_slots
+        + 1
+        + 1;
+    scratch.work_stages.resize_with(max_stages, WorkStage::default);
+
+    let clear_initial = scratch.support.initial_dirty;
+    let clear_corrections = scratch.support.corrections_dirty;
+    if support_enabled {
+        scratch.support.external.resize(awake_count, None);
+        scratch.support.initial_velocity.resize(awake_count, None);
+        scratch
+            .support
+            .corrections
+            .resize(awake_count, (Vec3::ZERO, Vec3::ZERO));
+        if scratch.support.worker_scratches.len() < workers {
+            scratch
+                .support
+                .worker_scratches
+                .resize_with(workers, IslandScratch::default);
+        }
+        if scratch.support.giant_free_chunks.len() < max_giant_blocks {
+            scratch
+                .support
+                .giant_free_chunks
+                .resize_with(max_giant_blocks, Vec::new);
+        }
+        if scratch.support.giant_row_chunks.len() < max_giant_blocks {
+            scratch
+                .support
+                .giant_row_chunks
+                .resize_with(max_giant_blocks, GiantRowChunk::default);
+        }
+    }
+    scratch.states.resize(awake_count, BodyState::IDENTITY);
+    scratch.velocities.resize_with(awake_count, || None);
+
+    let (finalize_block_size, finalize_block_count, _) = if awake_count == 0 {
+        (0, 0, 1)
+    } else {
+        block_partition_with_factor(
+            awake_count,
+            MIN_INIT_BODY_RANGE,
+            workers,
+            SOLVER_BLOCKS_PER_WORKER,
+        )
+    };
+    if scratch.finalize_blocks.len() < finalize_block_count {
+        scratch
+            .finalize_blocks
+            .resize_with(finalize_block_count, FinalizeBlockOut::default);
+    }
+
+    let wide = W::wide_groups_mut(&mut scratch.wide);
+    wide.resize(group_count);
+
+    let body_move_base = world.events.body_move.len();
+    world
+        .events
+        .body_move
+        .resize(body_move_base + awake_count, BodyMoveEvent::EMPTY);
+
+    let finalize_shared = FinalizeShared {
+        islands: &world.islands,
+        ctx,
+        enable_sleep: world.def.enable_sleep,
+        enable_continuous: world.def.enable_continuous,
+        proxies_synced: world.step_scratch.proxies_synced,
+    };
+
+    let (wrote_initial, wrote_corrections, held_islands) = {
+        let args = UnifiedSessionArgs {
+            session: SessionContext {
+                common: CommonSession {
+                    bodies: SyncSlice::from_slice(&mut world.bodies),
+                    islands: &world.islands,
+                    joints: WorkerZeroMut::new(&mut world.joints),
+                    awake_bodies: &world.sets[AWAKE_SET as usize].bodies,
+                    velocities: SyncSlice::from_slice(&mut scratch.velocities),
+                    scalar_sources: &scratch.scalar_sources,
+                    scalar: WorkerZeroMut::new(&mut scratch.scalar),
+                    states: SyncSlice::from_slice(&mut scratch.states),
+                    contacts: SyncSlice::from_slice(&mut world.contacts),
+                    small_islands: &scratch.support.small_islands,
+                    external: SyncSlice::from_slice(&mut scratch.support.external),
+                    initial_velocity: SyncSlice::from_slice(&mut scratch.support.initial_velocity),
+                    corrections: SyncSlice::from_slice(&mut scratch.support.corrections),
+                    worker_scratches: SyncSlice::from_slice(&mut scratch.support.worker_scratches),
+                    giant_free_chunks: SyncSlice::from_slice(&mut scratch.support.giant_free_chunks),
+                    giant_row_chunks: SyncSlice::from_slice(&mut scratch.support.giant_row_chunks),
+                    body_move: SyncSlice::from_slice(&mut world.events.body_move),
+                    body_move_base,
+                    finalize_blocks: SyncSlice::from_slice(&mut scratch.finalize_blocks),
+                    finalize_shared,
+                    ctx,
+                    math_sync,
+                    support_enabled,
+                    clear_initial,
+                    clear_corrections,
+                    wrote_initial: AtomicBool::new(false),
+                    wrote_corrections: AtomicBool::new(false),
+                    held_islands: AtomicUsize::new(0),
+                    active_giant_island: AtomicUsize::new(0),
+                    active_giant_stack: AtomicBool::new(false),
+                    giant_free_ptr: AtomicPtr::new(core::ptr::null_mut()),
+                    giant_free_len: AtomicUsize::new(0),
+                    giant_grav_ptr: AtomicPtr::new(core::ptr::null_mut()),
+                    any_non_identity_pose: AtomicBool::new(false),
+                    restitution: AtomicBool::new(false),
+                    recover_changed: AtomicBool::new(false),
+                },
+                sources: &scratch.sources,
+                wide: SyncWideGroups::from_groups(wide),
+            },
+            slots: &slots,
+            recovery_slots: &recovery_slots,
+            work_stages: &scratch.work_stages,
+            giant_islands: &scratch.support.giant_islands,
+            giant_scratch: WorkerZeroMut::new(&mut scratch.support.island),
+            joint_order: &scratch.joint_order,
+            hit_candidates: WorkerZeroMut::new(&mut world.hit_candidates),
+            contact_hit: WorkerZeroMut::new(&mut world.events.contact_hit),
+            hit_event_threshold: world.def.hit_event_threshold,
+            group_count,
+            awake_count,
+            substeps,
+            recovery,
+            finalize_block_size,
+            finalize_block_count,
+            workers,
+        };
+        let _span = tracing::trace_span!("phys_core.solve_substeps").entered();
+        run_unified_session(executor, &args);
+        (
+            args.session.common.wrote_initial.load(Ordering::Relaxed),
+            args.session.common.wrote_corrections.load(Ordering::Relaxed),
+            args.session.common.held_islands.load(Ordering::Relaxed),
+        )
+    };
+
+    scratch.support.has_initial = wrote_initial;
+    scratch.support.has_corrections = wrote_corrections;
+    if support_enabled {
+        scratch.support.initial_dirty = wrote_initial;
+        scratch.support.corrections_dirty = wrote_corrections;
+    }
+    scratch.support.held_islands = held_islands;
+
+    if finish_joints {
+        world.joints.finish_step();
+    }
+
+    world.step_scratch.awake_bits.reset(awake_islands_count);
+    world.step_scratch.fast_non_bullets.clear();
+    world.step_scratch.bullet_bodies.clear();
+    let mut split = (NULL, 0.0f32);
+    for blk in &scratch.finalize_blocks[..finalize_block_count] {
+        world.fast_bodies += blk.fast_bodies;
+        world
+            .step_scratch
+            .fast_non_bullets
+            .extend_from_slice(&blk.fast_non_bullets);
+        world
+            .step_scratch
+            .bullet_bodies
+            .extend_from_slice(&blk.bullet_bodies);
+        world
+            .step_scratch
+            .dirty_proxies
+            .extend_from_slice(&blk.dirty_proxies);
+        for &local in &blk.awake_island_locals {
+            world.step_scratch.awake_bits.set(local);
+        }
+        if blk.split.0 != NULL && (blk.split.1 > split.1 || (blk.split.1 == split.1 && blk.split.0 > split.0))
+        {
+            split = blk.split;
+        }
+    }
+
+    let stats = SolveStats {
+        constraints: scalar_rows + wide_rows + scratch.joint_order.len(),
+        overflow_constraints: world.graph.colors[OVERFLOW_INDEX].contacts.len(),
+        awake_bodies: awake_count,
+        wide_rows,
+        scalar_rows,
+        held_islands,
+    };
+    scratch.stages = slots;
+    scratch.recovery_stages = recovery_slots;
+    world.solver_scratch = scratch;
+    Some((stats, split))
 }
 
 fn apply_contacts<W: WideStageOps>(
@@ -1581,7 +2675,15 @@ fn solve_dispatch<W: WideScratchSlot>(
         h.prepare(world, ctx);
     }
     let (slots, recovery_slots, wide_rows, any_wide_recovery) =
-        prepare_layout::<W>(world, &mut scratch, ctx, workers);
+        prepare_layout::<W>(world, &mut scratch, executor, workers);
+    let scalar_has_restitution = fill_scalar_rows(
+        &world.bodies,
+        &world.contacts,
+        &scratch.states,
+        &scratch.scalar_sources,
+        ctx,
+        &mut scratch.scalar,
+    );
     let scalar_rows = scratch.scalar.len();
     let group_count = scratch.sources.len();
     scratch
@@ -1603,92 +2705,6 @@ fn solve_dispatch<W: WideScratchSlot>(
     } else {
         ctx.substeps
     };
-    let scalar_has_restitution = scratch.scalar.iter().any(ContactConstraint::has_restitution);
-    let can_persist = workers > 1
-        && hook.is_none()
-        && !capture
-        && (scratch.joint_order.is_empty() || math.as_sync().is_some());
-
-    let mut workers = workers;
-    if can_persist {
-        let parallel_slots = slots.iter().filter(|s| !s.scalar && s.block_count > 1).count();
-        let recovery_parallel_slots = recovery_slots
-            .iter()
-            .filter(|s| !s.scalar && s.block_count > 1)
-            .count();
-        let has_parallel_work = parallel_slots > 0
-            || group_count > MIN_WIDE_GROUP_RANGE
-            || (substeps > 0 && awake_count > MIN_BODY_RANGE);
-        if has_parallel_work {
-            let recovery_passes = if recovery {
-                contact::STATIC_SLOP_RECOVERY_PASSES
-            } else {
-                0
-            };
-            let full_phases_per_substep = 1 + SOLVER_ITERATIONS + RELAX_ITERATIONS;
-            let max_stages = 1
-                + substeps
-                    * (2 + full_phases_per_substep * parallel_slots
-                        + recovery_passes * recovery_parallel_slots)
-                + ctx.restitution_iterations * parallel_slots
-                + 1;
-            scratch.work_stages.resize_with(max_stages, WorkStage::default);
-            let wide = W::wide_groups_mut(&mut scratch.wide);
-            wide.resize(group_count);
-            let args = PersistentSessionArgs {
-                session: SessionContext {
-                    bodies: &world.bodies,
-                    awake_bodies: &world.sets[AWAKE_SET as usize].bodies,
-                    velocities: &scratch.velocities,
-                    sources: &scratch.sources,
-                    scalar: SyncSlice::from_slice(&mut scratch.scalar),
-                    wide: SyncWideGroups::from_groups(wide),
-                    states: SyncSlice::from_slice(&mut scratch.states),
-                    contacts: SyncSlice::from_slice(&mut world.contacts),
-                    ctx,
-                    restitution: AtomicBool::new(scalar_has_restitution),
-                    recover_changed: AtomicBool::new(false),
-                },
-                slots: &slots,
-                recovery_slots: &recovery_slots,
-                work_stages: &scratch.work_stages,
-                joints: WorkerZeroMut::new(&mut world.joints),
-                joint_order: &scratch.joint_order,
-                math_sync: math.as_sync(),
-                initial_pose_is_identity,
-                group_count,
-                awake_count,
-                substeps,
-                recovery,
-                workers,
-            };
-            {
-                let _span = tracing::trace_span!("phys_core.solve_substeps").entered();
-                run_persistent_session(executor, &args);
-            }
-            for c in &scratch.scalar {
-                if contact::store(c, &mut world.contacts, -world.def.hit_event_threshold) {
-                    world.hit_candidates.push(c.contact_id);
-                }
-            }
-            if finish_joints {
-                world.joints.finish_step();
-            }
-            let stats = SolveStats {
-                constraints: scalar_rows + wide_rows + scratch.joint_order.len(),
-                overflow_constraints: world.graph.colors[OVERFLOW_INDEX].contacts.len(),
-                awake_bodies: awake_count,
-                wide_rows,
-                scalar_rows,
-                held_islands: scratch.support.held_islands,
-            };
-            scratch.stages = slots;
-            scratch.recovery_stages = recovery_slots;
-            world.solver_scratch = scratch;
-            return stats;
-        }
-        workers = 1;
-    }
 
     let wide = W::wide_groups_mut(&mut scratch.wide);
     wide.resize(group_count);

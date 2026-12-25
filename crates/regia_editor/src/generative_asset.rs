@@ -283,6 +283,8 @@ struct Pending {
     provider: ProviderConfig,
     seed: u64,
     prompt_hash: String,
+    /// A quote asks for an estimate and does not stage a texture.
+    quote: bool,
 }
 
 struct Validating {
@@ -307,6 +309,8 @@ pub struct GenerativeSession {
     error: Option<String>,
     history: VecDeque<GenerativeHistoryEntry>,
     next_seq: u64,
+    /// Last provider estimate from `quote`. Display only; start does not send it.
+    quote: Option<crate::agent_usage::QuoteEstimate>,
 }
 
 impl GenerativeSession {
@@ -528,6 +532,17 @@ fn status_json(session: &GenerativeSession, window_open: bool) -> Value {
     }
     if let Some(error) = &session.error {
         result["error"] = json!(error);
+    }
+    if let Some(estimate) = &session.quote {
+        let mut object = json!({
+            "amount": estimate.amount.canonical(),
+            "currency": estimate.currency,
+            "text": estimate.sentence(),
+        });
+        if let Some(note) = &estimate.note {
+            object["note"] = json!(note);
+        }
+        result["estimate"] = object;
     }
     result
 }
@@ -980,30 +995,77 @@ fn begin_validation(
     }
 }
 
+/// Stores a quote reply. A `{path, license}` result clears any estimate and is not a failure.
+/// A tool error or a bad `estimate` object is `generative_quote_failed`.
+fn apply_quote(session: &mut GenerativeSession, result: Result<Value, RpcError>) -> Result<(), RpcError> {
+    let rejected = || {
+        bad(
+            "generative_quote_failed",
+            "The provider estimate is missing or not a decimal amount and a 3-letter currency",
+        )
+    };
+    match result {
+        Ok(value) => match crate::agent_usage::read_quote(&value) {
+            crate::agent_usage::QuoteClass::Estimate(estimate) => {
+                session.quote = Some(estimate);
+                session.error = None;
+                Ok(())
+            }
+            crate::agent_usage::QuoteClass::NoEstimate => {
+                session.quote = None;
+                session.error = None;
+                Ok(())
+            }
+            crate::agent_usage::QuoteClass::Malformed => {
+                session.error = Some("generative_quote_failed".to_string());
+                Err(rejected())
+            }
+        },
+        Err(_) => {
+            session.error = Some("generative_quote_failed".to_string());
+            Err(rejected())
+        }
+    }
+}
+
 fn poll(world: &mut World, session: &mut GenerativeSession) {
     if let Some(pending) = session.pending.take() {
         match pending.receiver.try_recv() {
-            Ok(response) => begin_validation(
-                world,
-                session,
-                pending.provider,
-                pending.seed,
-                pending.prompt_hash,
-                response.result.ok_or_else(|| {
+            Ok(response) => {
+                let result = response.result.ok_or_else(|| {
                     response
                         .error
                         .unwrap_or_else(|| bad("generative_provider_failed", "provider returned no result"))
-                }),
-            ),
+                });
+                if pending.quote {
+                    // The status call already returned. The error string is what the next status reads.
+                    let _ = apply_quote(session, result);
+                } else {
+                    begin_validation(
+                        world,
+                        session,
+                        pending.provider,
+                        pending.seed,
+                        pending.prompt_hash,
+                        result,
+                    );
+                }
+            }
             Err(crossbeam_channel::TryRecvError::Empty) => session.pending = Some(pending),
-            Err(crossbeam_channel::TryRecvError::Disconnected) => finish_staging(
-                world,
-                session,
-                pending.provider,
-                pending.seed,
-                pending.prompt_hash,
-                Err(bad("generative_provider_failed", "provider disconnected")),
-            ),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                if pending.quote {
+                    session.error = Some("generative_quote_failed".to_string());
+                } else {
+                    finish_staging(
+                        world,
+                        session,
+                        pending.provider,
+                        pending.seed,
+                        pending.prompt_hash,
+                        Err(bad("generative_provider_failed", "provider disconnected")),
+                    );
+                }
+            }
         }
     }
     if let Some(validating) = session.validating.take() {
@@ -1478,22 +1540,25 @@ fn handle(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         }
         "discard" => {
             if let Some(pending) = session.pending.take() {
-                session.push_history(GenerativeHistoryEntry {
-                    seq: 0,
-                    outcome: HistoryOutcome::Discarded,
-                    provider_tool: pending.provider.tool,
-                    provider_method: pending.provider.method,
-                    model: pending.provider.model,
-                    seed: pending.seed,
-                    prompt_hash: pending.prompt_hash,
-                    license: None,
-                    width: None,
-                    height: None,
-                    digest: None,
-                    asset_path: None,
-                    asset_id: None,
-                    error_code: None,
-                });
+                // A quote never staged a texture, so it has no generation history row.
+                if !pending.quote {
+                    session.push_history(GenerativeHistoryEntry {
+                        seq: 0,
+                        outcome: HistoryOutcome::Discarded,
+                        provider_tool: pending.provider.tool,
+                        provider_method: pending.provider.method,
+                        model: pending.provider.model,
+                        seed: pending.seed,
+                        prompt_hash: pending.prompt_hash,
+                        license: None,
+                        width: None,
+                        height: None,
+                        digest: None,
+                        asset_path: None,
+                        asset_id: None,
+                        error_code: None,
+                    });
+                }
             }
             if let Some(validating) = session.cancel_validating() {
                 session.push_history(GenerativeHistoryEntry {
@@ -1532,6 +1597,7 @@ fn handle(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 });
             }
             session.error = None;
+            session.quote = None;
             Ok(status_json(&session, is_window_open(world)))
         }
         "configure" => {
@@ -1599,6 +1665,60 @@ fn handle(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                         provider,
                         seed: args.seed,
                         prompt_hash: hash,
+                        quote: false,
+                    });
+                }
+            }
+            Ok(status_json(&session, is_window_open(world)))
+        }
+        "quote" => {
+            let provider = session.provider.clone().ok_or_else(|| {
+                bad(
+                    "generative_no_provider",
+                    "configure an external model provider first",
+                )
+            })?;
+            if session.is_busy() {
+                return Err(bad(
+                    "generative_busy",
+                    "discard or accept the current request first",
+                ));
+            }
+            if session.root.is_none() {
+                return Err(bad("generative_no_project", "open a project"));
+            }
+            let prompt = args
+                .prompt
+                .filter(|p| !p.trim().is_empty() && p.len() <= 4096)
+                .ok_or_else(|| bad("generative_bad_params", "prompt must contain 1–4096 bytes"))?;
+            let hash = blake3::hash(prompt.as_bytes()).to_hex().to_string();
+            // A new quote clears the last error. It does not start generation and does not
+            // drop a previous estimate until the provider answers.
+            session.error = None;
+            match regia_agent::call_local(
+                world,
+                "editor.tool_call",
+                json!({
+                    "tool": provider.tool,
+                    "method": provider.method,
+                    "params": {
+                        "quote": true,
+                        "prompt": prompt,
+                        "model": provider.model,
+                        "seed": args.seed,
+                    },
+                    "timeout_ms": 30_000,
+                }),
+                Some("editor:generative"),
+            ) {
+                LocalReply::Done(result) => apply_quote(&mut session, result)?,
+                LocalReply::Pending(receiver) => {
+                    session.pending = Some(Pending {
+                        receiver,
+                        provider,
+                        seed: args.seed,
+                        prompt_hash: hash,
+                        quote: true,
                     });
                 }
             }
@@ -1679,13 +1799,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         MethodSchema {
             name: "editor.generative_asset",
             tool: "generative_asset",
-            description: "Configure a user model-provider tool, generate a PNG into review staging, inspect, discard or explicitly accept a new source asset (undoable on the global undo stack), or inspect session history and discovered provider tools. No bundled model or credentials.",
+            description: "Configure a user model-provider tool, ask it for a cost estimate, generate a PNG into review staging, inspect, discard or explicitly accept a new source asset (undoable on the global undo stack), or inspect session history and discovered provider tools. No bundled model or credentials. quote does not start generation.",
             params: &[
                 ParamSchema {
                     name: "action",
                     kind: "string",
                     required: false,
-                    description: "status, configure, start, discard, accept, history, providers, reveal, open or close.",
+                    description: "status, configure, quote, start, discard, accept, history, providers, reveal, open or close.",
                 },
                 ParamSchema {
                     name: "tool",
@@ -1742,7 +1862,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     description: "History entry for reveal; it must be an accepted entry.",
                 },
             ],
-            result: "{ state?, phase?, progress?, window_open?, history_count?, configured?, provider?, asset?, error?, path?, asset_id?, reviewer?, entries?, count?, capacity?, providers?, revealed?, seq? }",
+            result: "{ state?, phase?, progress?, window_open?, history_count?, configured?, provider?, asset?, error?, path?, asset_id?, reviewer?, entries?, count?, capacity?, providers?, revealed?, seq?, estimate? }. estimate is {amount, currency, note?, text} from quote.",
             mutating: true,
             permission: Permission::Tools,
         },
@@ -1828,6 +1948,10 @@ pub fn error_recovery_text(code: &str) -> String {
         "generative_not_found" => tr!(
             "ed-generative-asset-recover-not-found",
             "That history entry is gone or was not accepted."
+        ),
+        "generative_quote_failed" => tr!(
+            "ed-generative-asset-recover-quote",
+            "The provider did not return a decimal amount and a 3-letter currency. Generation was not started."
         ),
         _ => tr!(
             "ed-generative-asset-recover-provider",
@@ -1960,6 +2084,15 @@ pub fn show_window(ctx: &egui::Context, world: &mut World) {
     let configured = session.is_some_and(|s| s.provider().is_some());
     let staged = session.and_then(GenerativeSession::staged);
     let session_error = session.and_then(GenerativeSession::error_code);
+    let estimate_view = session.and_then(|s| {
+        s.quote.as_ref().map(|quote| {
+            (
+                quote.amount.canonical(),
+                quote.currency.clone(),
+                quote.note.clone(),
+            )
+        })
+    });
     let staged_digest = staged.map(|s| s.digest.as_str());
     if form.reviewed_digest.as_deref() != staged_digest {
         // A new staged image needs its own review.
@@ -2122,6 +2255,38 @@ pub fn show_window(ctx: &egui::Context, world: &mut World) {
                 let drag = ui.add(egui::DragValue::new(&mut form.seed));
                 crate::a11y_audit::named_drag_value(drag, &seed_label, form.seed as f64);
             });
+            if let Some((amount, currency, note)) = &estimate_view {
+                let sentence = match note {
+                    Some(note) => tr!(
+                        "ed-generative-asset-estimate-note",
+                        "The provider estimates { $amount } { $currency }. { $note }",
+                        amount = amount.as_str(),
+                        currency = currency.as_str(),
+                        note = note.as_str()
+                    ),
+                    None => tr!(
+                        "ed-generative-asset-estimate",
+                        "The provider estimates { $amount } { $currency }.",
+                        amount = amount.as_str(),
+                        currency = currency.as_str()
+                    ),
+                };
+                ui.label(sentence);
+            }
+            if crate::agent_parity::action_enabled(
+                ui,
+                configured && !is_busy,
+                &crate::agent_parity::GENERATIVE_QUOTE,
+                None,
+            )
+            .clicked()
+            {
+                action = Some(json!({
+                    "action": "quote",
+                    "prompt": form.prompt,
+                    "seed": form.seed,
+                }));
+            }
             if crate::agent_parity::action_enabled(
                 ui,
                 configured && !is_busy,
@@ -2619,5 +2784,100 @@ mod tests {
             session.history().next_back().expect("newest").seed,
             (MAX_HISTORY_ENTRIES + 9) as u64
         );
+    }
+
+    #[test]
+    fn generative_quote_shows_the_estimate_and_start_stays_unchanged() {
+        let root = regia_test_utils::TempDir::new("generative_quote");
+        let mut world = world(&root);
+        configure(&mut world);
+        let quoted = handle(
+            &mut world,
+            &json!({"action":"quote","prompt":"stone tiles","seed":17}),
+        )
+        .expect("quote");
+        assert_eq!(quoted["state"], "pending");
+        let answer = world
+            .remove_resource::<Answer>()
+            .expect("provider received quote");
+        assert_eq!(
+            answer.params["params"],
+            json!({"quote":true,"prompt":"stone tiles","model":"user-model","seed":17})
+        );
+        assert_eq!(answer.params["timeout_ms"], 30_000);
+        assert!(answer.reply.send(Ok(json!({
+            "estimate": {"amount":"0.042","currency":"usd","note":"rough"}
+        }))));
+        tick(&mut world);
+        let status = handle(&mut world, &json!({})).expect("status");
+        assert_eq!(status["phase"], "idle");
+        assert_eq!(status["estimate"]["amount"], "0.042");
+        assert_eq!(status["estimate"]["currency"], "USD");
+        assert!(
+            status["estimate"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("The provider estimates")
+        );
+        let started = handle(
+            &mut world,
+            &json!({"action":"start","prompt":"stone tiles","seed":17}),
+        )
+        .expect("start");
+        assert_eq!(started["state"], "pending");
+        let start = world
+            .remove_resource::<Answer>()
+            .expect("provider received start");
+        assert_eq!(
+            start.params["params"],
+            json!({"prompt":"stone tiles","model":"user-model","seed":17})
+        );
+        assert_eq!(start.params["timeout_ms"], 120_000);
+    }
+
+    #[test]
+    fn generative_quote_without_an_estimate_still_allows_start() {
+        let root = regia_test_utils::TempDir::new("generative_quote_plain");
+        let path = source(&root);
+        let mut world = world(&root);
+        configure(&mut world);
+        handle(&mut world, &json!({"action":"quote","prompt":"stone"})).expect("quote");
+        let answer = world.remove_resource::<Answer>().expect("quote request");
+        assert!(answer.reply.send(Ok(json!({"path":path,"license":"CC0-1.0"}))));
+        tick(&mut world);
+        let status = handle(&mut world, &json!({})).expect("status");
+        assert!(status.get("estimate").is_none(), "{status}");
+        assert!(status.get("error").is_none(), "{status}");
+        assert_eq!(status["phase"], "idle");
+        let started = handle(&mut world, &json!({"action":"start","prompt":"stone"})).expect("start");
+        assert_eq!(started["state"], "pending");
+    }
+
+    #[test]
+    fn generative_quote_rejects_a_bad_estimate_and_a_tool_error() {
+        let root = regia_test_utils::TempDir::new("generative_quote_bad");
+        let mut world = world(&root);
+        configure(&mut world);
+        handle(&mut world, &json!({"action":"quote","prompt":"stone"})).expect("quote");
+        let answer = world.remove_resource::<Answer>().expect("quote request");
+        assert!(answer.reply.send(Ok(json!({
+            "estimate": {"amount":"1.2.3","currency":"USD"}
+        }))));
+        tick(&mut world);
+        let status = handle(&mut world, &json!({})).expect("status");
+        assert_eq!(status["error"], "generative_quote_failed");
+
+        handle(&mut world, &json!({"action":"discard"})).expect("discard");
+        handle(&mut world, &json!({"action":"quote","prompt":"stone"})).expect("quote again");
+        let answer = world.remove_resource::<Answer>().expect("second quote");
+        assert!(
+            answer
+                .reply
+                .send(Err(bad("generative_provider_failed", "provider failed",)))
+        );
+        tick(&mut world);
+        let status = handle(&mut world, &json!({})).expect("status");
+        assert_eq!(status["error"], "generative_quote_failed");
+        assert_eq!(status["history_count"], 0);
     }
 }

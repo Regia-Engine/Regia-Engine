@@ -131,6 +131,19 @@ impl SnapshotStack {
         Ok(())
     }
 
+    /// Takes the snapshot `name` off the stack wherever it sits, keeping it registered
+    /// (blending back is applied by the caller). Returns whether it was on the stack.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.stack.len();
+        self.stack.retain(|n| n != name);
+        self.stack.len() != before
+    }
+
+    /// Whether `name` is on the stack (active or under another snapshot).
+    pub fn is_pushed(&self, name: &str) -> bool {
+        self.stack.iter().any(|n| n == name)
+    }
+
     /// Pops the top snapshot. `Err` when the stack is empty.
     pub fn pop(&mut self) -> Result<String, crate::error::AudioError> {
         self.stack

@@ -117,3 +117,12 @@ pub(crate) fn macos_system_version_plist() -> Option<String> {
 mod splash;
 #[cfg(target_os = "linux")]
 pub(crate) use splash::{NativeSubmission, present_native_splash};
+
+/// Arms a zero-timeout acquire on this configured native Vulkan swapchain.
+#[cfg(all(target_os = "linux", regia_acquire_poll))]
+#[allow(unsafe_code)]
+pub(crate) fn arm_acquire_poll(surface: &wgpu::Surface<'_>) -> bool {
+    // SAFETY: the guard changes only the next acquire timeout. No handle escapes, and the
+    // guard drops before wgpu takes the surface lock to acquire the image.
+    unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|hal| hal.regia_poll_next_acquire())
+}

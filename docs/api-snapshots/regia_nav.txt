@@ -5,6 +5,7 @@ AvoidanceParams impl Copy	derive(Copy)
 AvoidanceParams impl Debug	derive(Debug)
 AvoidanceParams impl Default	impl Default for AvoidanceParams
 AvoidanceParams impl PartialEq	derive(PartialEq)
+AvoidanceParams impl Tunable	impl Tunable for AvoidanceParams
 CapsuleWalkSettings	pub struct CapsuleWalkSettings { pub agent: NavAgentParams, pub cell_size_m: f32, pub cell_height_m: f32 }
 CapsuleWalkSettings impl Clone	derive(Clone)
 CapsuleWalkSettings impl Debug	derive(Debug)
@@ -54,6 +55,7 @@ CrowdAgentParams impl Copy	derive(Copy)
 CrowdAgentParams impl Debug	derive(Debug)
 CrowdAgentParams impl Default	impl Default for CrowdAgentParams
 CrowdAgentParams impl PartialEq	derive(PartialEq)
+CrowdAgentParams impl Tunable	impl Tunable for CrowdAgentParams
 CrowdAgentParams::new	pub fn new(_: f32, _: f32, _: f32, _: f32) -> Self
 CrowdAgentParams::validate	pub fn validate(&self) -> Result<(), NavCrowdError>
 CrowdAgentState	pub enum CrowdAgentState { Idle, Walking, Arrived, NoPath, OffMeshLink, Dormant, AwaitingTile, LinkQueued, LinkTimedOut, Stuck }
@@ -121,6 +123,7 @@ NavAgent impl Debug	derive(Debug)
 NavAgent impl Default	impl Default for NavAgent
 NavAgent impl PartialEq	derive(PartialEq)
 NavAgent impl Reflect	derive(Reflect)
+NavAgent impl Tunable	impl Tunable for NavAgent
 NavAgent::sanitized	pub fn sanitized(&self) -> Self
 NavAgentParams	pub struct NavAgentParams { pub radius: f32, pub height: f32, pub max_climb: f32, pub max_slope: f32 }
 NavAgentParams impl Clone	derive(Clone)
@@ -1466,7 +1469,20 @@ det::grid::CostOverlay impl Deserialize	derive(Deserialize)
 det::grid::CostOverlay impl Eq	derive(Eq)
 det::grid::CostOverlay impl PartialEq	derive(PartialEq)
 det::grid::CostOverlay impl Serialize	derive(Serialize)
+det::grid::CostRule	pub enum CostRule<'a> { Slope, PerCell(&'a dyn Fn(CostSample) -> u32) }
+det::grid::CostSample	pub struct CostSample { pub move_class: usize, pub x: usize, pub z: usize, pub cell: u32, pub height_cm: i32 }
+det::grid::CostSample impl Clone	derive(Clone)
+det::grid::CostSample impl Copy	derive(Copy)
+det::grid::CostSample impl Debug	derive(Debug)
+det::grid::CostSample impl Eq	derive(Eq)
+det::grid::CostSample impl PartialEq	derive(PartialEq)
 det::grid::DEFAULT_AREA_NAME	pub const DEFAULT_AREA_NAME: &str
+det::grid::DirectedLink	pub struct DirectedLink { pub from: u32, pub to: u32, pub cost: u32 }
+det::grid::DirectedLink impl Clone	derive(Clone)
+det::grid::DirectedLink impl Copy	derive(Copy)
+det::grid::DirectedLink impl Debug	derive(Debug)
+det::grid::DirectedLink impl Eq	derive(Eq)
+det::grid::DirectedLink impl PartialEq	derive(PartialEq)
 det::grid::ExclusionDisc	pub struct ExclusionDisc { pub center_x: f32, pub center_z: f32, pub radius: f32, pub below_y: f32 }
 det::grid::ExclusionDisc impl Clone	derive(Clone)
 det::grid::ExclusionDisc impl Copy	derive(Copy)
@@ -1474,7 +1490,7 @@ det::grid::ExclusionDisc impl Debug	derive(Debug)
 det::grid::ExclusionDisc impl Deserialize	derive(Deserialize)
 det::grid::ExclusionDisc impl PartialEq	derive(PartialEq)
 det::grid::ExclusionDisc impl Serialize	derive(Serialize)
-det::grid::GridError	pub enum GridError { BadCellSize(f32), CanvasTooSmall([usize; 2]), EmptyList(&'static str), TooManyProfiles(usize), BadMoveClass { index: usize }, BadSizeClass { index: usize }, ProfileClassMissing { index: usize, move_class: u8, size_class: u8 }, GroundTooSmall { cols: usize, rows: usize, spacing: f32 }, TooManyCells(usize), BadClusterSize(usize), ClosedMaskLength { got: usize, cells: usize }, BadAreaCost { index: usize }, DuplicateAreaName(String), TooManyAreas(usize), AreaMissing(u8), OverlayLength { got: usize, cells: usize }, BadPolygon(usize) }
+det::grid::GridError	pub enum GridError { BadCellSize(f32), CanvasTooSmall([usize; 2]), EmptyList(&'static str), TooManyProfiles(usize), BadMoveClass { index: usize }, BadSizeClass { index: usize }, ProfileClassMissing { index: usize, move_class: u8, size_class: u8 }, GroundTooSmall { cols: usize, rows: usize, spacing: f32 }, TooManyCells(usize), BadClusterSize(usize), ClosedMaskLength { got: usize, cells: usize }, BadAreaCost { index: usize }, DuplicateAreaName(String), TooManyAreas(usize), AreaMissing(u8), OverlayLength { got: usize, cells: usize }, BadPolygon(usize), BadStepLimit { up_cm: i32, down_cm: i32 }, BadDirectedLink { from: u32, to: u32, cost: u32, cells: usize }, CellOutOfRange { cell: u32, cells: usize }, DynamicMaskLength { got: usize, cells: usize } }
 det::grid::GridError impl Clone	derive(Clone)
 det::grid::GridError impl Debug	derive(Debug)
 det::grid::GridError impl Error	derive(Error)
@@ -1576,13 +1592,18 @@ det::grid::NavGrid::cell_at	pub fn cell_at(&self, _: f32, _: f32) -> u32
 det::grid::NavGrid::cell_center_cm	pub fn cell_center_cm(&self, _: usize, _: usize) -> [i64; 2]
 det::grid::NavGrid::cell_coords	pub fn cell_coords(&self, _: f32, _: f32) -> (i32, i32)
 det::grid::NavGrid::cell_m	pub fn cell_m(&self) -> f32
+det::grid::NavGrid::cell_mask_generation	pub fn cell_mask_generation(&self, _: u32) -> u32
 det::grid::NavGrid::center	pub fn center(&self, _: u32) -> [f32; 2]
 det::grid::NavGrid::clamp_coords	pub fn clamp_coords(&self, _: i32, _: i32) -> (usize, usize)
+det::grid::NavGrid::clear_overlays	pub fn clear_overlays(&mut self) -> usize
+det::grid::NavGrid::clearance_layer	pub fn clearance_layer(&self, _: Profile) -> &[u8]
 det::grid::NavGrid::cluster_cells	pub fn cluster_cells(&self) -> usize
 det::grid::NavGrid::cluster_generation	pub fn cluster_generation(&self, _: usize) -> u64
 det::grid::NavGrid::cluster_of	pub fn cluster_of(&self, _: u32) -> usize
 det::grid::NavGrid::cost	pub fn cost(&self, _: Profile, _: u32) -> u32
+det::grid::NavGrid::directed_links	pub fn directed_links(&self) -> &[DirectedLink]
 det::grid::NavGrid::dirty_clusters	pub fn dirty_clusters(&self) -> &[u32]
+det::grid::NavGrid::dynamic_blocked	pub fn dynamic_blocked(&self, _: u32) -> bool
 det::grid::NavGrid::excluded	pub fn excluded(&self, _: u32) -> bool
 det::grid::NavGrid::exclusions	pub fn exclusions(&self) -> &[ExclusionDisc]
 det::grid::NavGrid::generation	pub fn generation(&self) -> u64
@@ -1591,19 +1612,31 @@ det::grid::NavGrid::in_bounds_world	pub fn in_bounds_world(&self, _: f32, _: f32
 det::grid::NavGrid::index	pub fn index(&self, _: usize, _: usize) -> u32
 det::grid::NavGrid::label	pub fn label(&self, _: Profile, _: u32) -> u8
 det::grid::NavGrid::label_width	pub fn label_width(&self) -> LabelWidth
+det::grid::NavGrid::link_stamp	pub fn link_stamp(&self) -> u64
+det::grid::NavGrid::links_from	pub fn links_from(&self, _: u32) -> &[DirectedLink]
 det::grid::NavGrid::los	pub fn los(&self, _: Profile, _: u32, _: u32, _: u32, _: i32) -> bool
+det::grid::NavGrid::mask_clock	pub fn mask_clock(&self) -> u32
 det::grid::NavGrid::max_regions	pub fn max_regions(&self) -> usize
 det::grid::NavGrid::nearest_passable	pub fn nearest_passable(&self, _: Profile, _: u32, _: i32) -> Option<u32>
 det::grid::NavGrid::new	pub fn new(_: Arc<NavStatic>) -> Result<NavGrid, GridError>
 det::grid::NavGrid::overlay	pub fn overlay(&self) -> Option<&Arc<CostOverlay>>
+det::grid::NavGrid::overlay_count	pub fn overlay_count(&self) -> usize
+det::grid::NavGrid::overlay_slot	pub fn overlay_slot(&self, _: u32) -> Option<&Arc<CostOverlay>>
+det::grid::NavGrid::overlay_slots	pub fn overlay_slots(&self) -> &[(u32, Arc<CostOverlay>)]
 det::grid::NavGrid::paint_area	pub fn paint_area(&mut self, _: &PaintRegion, _: u8) -> Result<usize, GridError>
 det::grid::NavGrid::painted_cells	pub fn painted_cells(&self) -> usize
 det::grid::NavGrid::passable	pub fn passable(&self, _: Profile, _: u32) -> bool
 det::grid::NavGrid::region_label	pub fn region_label(&self, _: Profile, _: u32) -> u16
 det::grid::NavGrid::relabel_cluster	pub fn relabel_cluster(&mut self, _: usize)
+det::grid::NavGrid::set_directed_links	pub fn set_directed_links(&mut self, _: &[DirectedLink]) -> Result<(), GridError>
+det::grid::NavGrid::set_dynamic_blocked	pub fn set_dynamic_blocked(&mut self, _: u32, _: bool) -> Result<(), GridError>
+det::grid::NavGrid::set_dynamic_mask	pub fn set_dynamic_mask(&mut self, _: &[u8]) -> Result<(), GridError>
 det::grid::NavGrid::set_exclusions	pub fn set_exclusions(&mut self, _: &[ExclusionDisc])
 det::grid::NavGrid::set_overlay	pub fn set_overlay(&mut self, _: Option<Arc<CostOverlay>>) -> Result<(), GridError>
+det::grid::NavGrid::set_overlay_slot	pub fn set_overlay_slot(&mut self, _: u32, _: Option<Arc<CostOverlay>>) -> Result<usize, GridError>
 det::grid::NavGrid::settings	pub fn settings(&self) -> &GridSettings
+det::grid::NavGrid::shape_class_bytes	pub fn shape_class_bytes(&self) -> usize
+det::grid::NavGrid::shape_class_count	pub fn shape_class_count(&self) -> usize
 det::grid::NavGrid::shapes	pub fn shapes(&self) -> &[(u32, StampShape)]
 det::grid::NavGrid::stamp	pub fn stamp(&mut self, _: Stamp, _: bool) -> Option<(usize, usize, usize, usize)>
 det::grid::NavGrid::stamp_shape	pub fn stamp_shape(&mut self, _: &StampShape, _: bool) -> Option<(usize, usize, usize, usize)>
@@ -1623,6 +1656,7 @@ det::grid::NavStatic impl Debug	derive(Debug)
 det::grid::NavStatic::bits_hash	pub fn bits_hash(&self) -> u64
 det::grid::NavStatic::build	pub fn build(_: Option<&dyn GridGround>, _: Arc<GridSettings>) -> Result<NavStatic, GridError>
 det::grid::NavStatic::build_sized	pub fn build_sized(_: Option<&dyn GridGround>, _: Option<[f32; 2]>, _: Arc<GridSettings>) -> Result<NavStatic, GridError>
+det::grid::NavStatic::build_with	pub fn build_with(_: Option<&dyn GridGround>, _: Option<[f32; 2]>, _: Arc<GridSettings>, _: &StepRule<'_>, _: &CostRule<'_>) -> Result<NavStatic, GridError>
 det::grid::PaintRegion	pub enum PaintRegion { CellRect { min: [u32; 2], max: [u32; 2] }, Polygon(Vec<[i32; 2]>) }
 det::grid::PaintRegion impl Clone	derive(Clone)
 det::grid::PaintRegion impl Debug	derive(Debug)
@@ -1701,6 +1735,7 @@ det::grid::SizeClass impl Serialize	derive(Serialize)
 det::grid::SizeClass::LARGE	pub const LARGE: SizeClass
 det::grid::SizeClass::MEDIUM	pub const MEDIUM: SizeClass
 det::grid::SizeClass::SMALL	pub const SMALL: SizeClass
+det::grid::SizeClass::layer_bytes	pub const fn layer_bytes(_: usize) -> usize
 det::grid::Stamp	pub struct Stamp { pub x_cm: i32, pub z_cm: i32, pub r_cm: i32 }
 det::grid::Stamp impl Clone	derive(Clone)
 det::grid::Stamp impl Copy	derive(Copy)
@@ -1734,7 +1769,15 @@ det::grid::StampSync impl Default	derive(Default)
 det::grid::StampSync impl Eq	derive(Eq)
 det::grid::StampSync impl PartialEq	derive(PartialEq)
 det::grid::StampSync impl Serialize	derive(Serialize)
+det::grid::StepRule	pub enum StepRule<'a> { SlopeCliff, MaxRise { up_cm: i32, down_cm: i32 }, Predicate(&'a dyn Fn(StepSample) -> bool) }
+det::grid::StepSample	pub struct StepSample { pub move_class: usize, pub from_x: usize, pub from_z: usize, pub to_x: usize, pub to_z: usize, pub dx: i32, pub dz: i32, pub rise_cm: i32 }
+det::grid::StepSample impl Clone	derive(Clone)
+det::grid::StepSample impl Copy	derive(Copy)
+det::grid::StepSample impl Debug	derive(Debug)
+det::grid::StepSample impl Eq	derive(Eq)
+det::grid::StepSample impl PartialEq	derive(PartialEq)
 det::grid::dir_index	pub fn dir_index(_: i32, _: i32) -> Option<usize>
+det::grid::meters_to_cm	pub fn meters_to_cm(_: f32) -> i32
 det::grid::patch_signature	pub fn patch_signature<'a>(_: impl IntoIterator<Item = (usize, usize, &'a[f32])>) -> u64
 det::grid::supercover	pub fn supercover(_: i32, _: i32, _: i32, _: i32, _: impl FnMut(i32, i32, i32, i32) -> bool) -> bool
 det::layer	pub mod layer
@@ -1743,6 +1786,16 @@ det::layer::ATTACH_Y_M	pub const ATTACH_Y_M: f32
 det::layer::CUT_MARGIN_M	pub const CUT_MARGIN_M: f32
 det::layer::FLANK_COST_PCT	pub const FLANK_COST_PCT: u32
 det::layer::FUNNEL_MARGIN_M	pub const FUNNEL_MARGIN_M: f32
+det::layer::FloorTriCm	pub struct FloorTriCm { pub verts: [[i32; 3]; 3], pub passage: u16, pub level: i8 }
+det::layer::FloorTriCm impl Clone	derive(Clone)
+det::layer::FloorTriCm impl Copy	derive(Copy)
+det::layer::FloorTriCm impl Debug	derive(Debug)
+det::layer::FloorTriCm impl Deserialize	derive(Deserialize)
+det::layer::FloorTriCm impl Eq	derive(Eq)
+det::layer::FloorTriCm impl PartialEq	derive(PartialEq)
+det::layer::FloorTriCm impl Serialize	derive(Serialize)
+det::layer::FloorTriCm::from_world_m	pub fn from_world_m(_: [[f32; 3]; 3], _: u16, _: i8) -> Self
+det::layer::FloorTriCm::new	pub const fn new(_: [[i32; 3]; 3], _: u16, _: i8) -> Self
 det::layer::MOUTH_M	pub const MOUTH_M: f32
 det::layer::PORTAL_COST	pub const PORTAL_COST: u32
 det::layer::PRESET_TUNNEL_SIZE_LIMIT	pub const PRESET_TUNNEL_SIZE_LIMIT: u8
@@ -1755,6 +1808,22 @@ det::layer::TNode impl Copy	derive(Copy)
 det::layer::TNode impl Debug	derive(Debug)
 det::layer::TNode impl PartialEq	derive(PartialEq)
 det::layer::TUNNEL_COST_PCT	pub const TUNNEL_COST_PCT: u32
+det::layer::TriangleLayerConfig	pub struct TriangleLayerConfig { pub vertex_weld_cm: i32, pub portal_max_y_gap_cm: i32, pub open_cut_depth_cm: i32, pub cut_margin_cm: i32, pub ramp_min_dy_cm: i32, pub junction_snap_xz_cm: i32, pub junction_max_dy_cm: i32 }
+det::layer::TriangleLayerConfig impl Clone	derive(Clone)
+det::layer::TriangleLayerConfig impl Copy	derive(Copy)
+det::layer::TriangleLayerConfig impl Debug	derive(Debug)
+det::layer::TriangleLayerConfig impl Default	impl Default for TriangleLayerConfig
+det::layer::TriangleLayerConfig impl Deserialize	derive(Deserialize)
+det::layer::TriangleLayerConfig impl Eq	derive(Eq)
+det::layer::TriangleLayerConfig impl PartialEq	derive(PartialEq)
+det::layer::TriangleLayerConfig impl Serialize	derive(Serialize)
+det::layer::TriangleLayerConfig::validate	pub fn validate(&self) -> Result<(), TriangleLayerError>
+det::layer::TriangleLayerError	pub enum TriangleLayerError { NegativeParam(&'static str), TooManyTriangles(usize), BadCellSize }
+det::layer::TriangleLayerError impl Clone	derive(Clone)
+det::layer::TriangleLayerError impl Debug	derive(Debug)
+det::layer::TriangleLayerError impl Eq	derive(Eq)
+det::layer::TriangleLayerError impl Error	derive(Error)
+det::layer::TriangleLayerError impl PartialEq	derive(PartialEq)
 det::layer::TunnelLayer	pub struct TunnelLayer { .. }
 det::layer::TunnelLayer impl Clone	impl Clone for TunnelLayer
 det::layer::TunnelLayer impl Debug	derive(Debug)
@@ -1764,7 +1833,9 @@ det::layer::TunnelLayer.cell_m	pub cell_m: f32
 det::layer::TunnelLayer.junctions	pub junctions: Vec<u32>
 det::layer::TunnelLayer.nodes	pub nodes: Vec<TNode>
 det::layer::TunnelLayer.portals	pub portals: Vec<(u32, u32)>
+det::layer::TunnelLayer::bits_hash	pub fn bits_hash(&self) -> u64
 det::layer::TunnelLayer::build	pub fn build(_: &MapTunnels, _: &NavStatic) -> (TunnelLayer, Vec<u8>)
+det::layer::TunnelLayer::build_from_triangles	pub fn build_from_triangles(_: &[FloorTriCm], _: &NavStatic, _: &TriangleLayerConfig) -> Result<(TunnelLayer, Vec<u8>), TriangleLayerError>
 det::layer::TunnelLayer::closed	pub fn closed(&self) -> Vec<u32>
 det::layer::TunnelLayer::is_closed	pub fn is_closed(&self, _: u32) -> bool
 det::layer::TunnelLayer::is_empty	pub fn is_empty(&self) -> bool
@@ -1776,6 +1847,7 @@ det::layer::TunnelLayer::set_closed	pub fn set_closed(&self, _: Vec<u32>)
 det::layer::TunnelLayer::set_levels	pub fn set_levels(&mut self, _: &[(u32, i8)])
 det::layer::UNDER_M	pub const UNDER_M: f32
 det::layer::layer_for	pub fn layer_for<'a>(_: &NavGrid, _: Option<&'a TunnelLayer>, _: Profile, _: u8) -> Option<&'a TunnelLayer>
+det::layer::octile_cm	pub fn octile_cm(_: i64, _: i64, _: i64, _: i64, _: i64) -> u32
 det::layer::octile_m	pub fn octile_m(_: f32, _: f32, _: f32, _: f32, _: f32) -> u32
 det::layers	pub mod layers
 det::layers::DEFAULT_TILE_MM	pub const DEFAULT_TILE_MM: i32
@@ -1963,6 +2035,7 @@ det::navmesh::NavMesh impl Debug	derive(Debug)
 det::navmesh::NavMesh impl Default	derive(Default)
 det::navmesh::NavMesh::bake	pub fn bake(_: &BakeParts) -> Result<NavMesh, BakeError>
 det::navmesh::NavMesh::bake_id	pub fn bake_id(&self) -> u64
+det::navmesh::NavMesh::bake_id_for	pub fn bake_id_for(_: &BakeParts) -> u64
 det::navmesh::NavMesh::describe	pub fn describe(&self) -> String
 det::navmesh::NavMesh::extent_m	pub fn extent_m(&self) -> f32
 det::navmesh::NavMesh::find_path	pub fn find_path(&self, _: [f32; 3], _: [f32; 3], _: &MeshAgent) -> Option<MeshPlan>
@@ -2023,6 +2096,15 @@ det::region_graph::RegionGraph::generation	pub fn generation(&self) -> u64
 det::region_graph::RegionGraph::repair	pub fn repair(&mut self, _: &NavGrid, _: &[u32]) -> usize
 det::region_graph::RegionGraph::sync	pub fn sync(&mut self, _: &NavGrid) -> usize
 det::requests	pub mod requests
+det::requests::LayeredQuery	pub struct LayeredQuery { pub from: [f32; 2], pub from_tunnel: Option<u32>, pub to: [f32; 2], pub goal_tunnel: Option<u32>, pub profile: Profile, pub tunnel_pct: u32, pub size_limit: Option<u8> }
+det::requests::LayeredQuery impl Clone	derive(Clone)
+det::requests::LayeredQuery impl Copy	derive(Copy)
+det::requests::LayeredQuery impl Debug	derive(Debug)
+det::requests::LayeredQuery impl PartialEq	derive(PartialEq)
+det::requests::LayeredQuery::new	pub const fn new(_: [f32; 2], _: [f32; 2], _: Profile) -> Self
+det::requests::LayeredQuery::with_size_limit	pub const fn with_size_limit(mut self, _: u8) -> Self
+det::requests::LayeredQuery::with_tunnel_pct	pub const fn with_tunnel_pct(mut self, _: u32) -> Self
+det::requests::LayeredQuery::with_tunnels	pub const fn with_tunnels(mut self, _: Option<u32>, _: Option<u32>) -> Self
 det::requests::MAX_CACHED_ROUTES	pub const MAX_CACHED_ROUTES: usize
 det::requests::NO_PLAN_WORK	pub const NO_PLAN_WORK: i64
 det::requests::PathRequests	pub struct PathRequests { .. }
@@ -2038,7 +2120,9 @@ det::requests::PathRequests::poll	pub fn poll(&mut self, _: Ticket) -> Poll
 det::requests::PathRequests::ready	pub fn ready(&self) -> usize
 det::requests::PathRequests::region_graph	pub fn region_graph(&self) -> &RegionGraph
 det::requests::PathRequests::request	pub fn request(&mut self, _: u32, _: [f32; 2], _: [f32; 2], _: Profile) -> Ticket
+det::requests::PathRequests::request_layered	pub fn request_layered(&mut self, _: u32, _: LayeredQuery) -> Ticket
 det::requests::PathRequests::serve	pub fn serve(&mut self, _: &NavGrid, _: &mut Scratch)
+det::requests::PathRequests::serve_layered	pub fn serve_layered(&mut self, _: &NavGrid, _: Option<&TunnelLayer>, _: &mut Scratch)
 det::requests::PathRequests::set_settings	pub fn set_settings(&mut self, _: RequestSettings)
 det::requests::PathRequests::settings	pub fn settings(&self) -> &RequestSettings
 det::requests::PathRequests::state_hash	pub fn state_hash(&self) -> u64
@@ -2104,13 +2188,59 @@ det::search::Scratch	pub struct Scratch { .. }
 det::search::Scratch impl Clone	impl Clone for Scratch
 det::search::Scratch impl Debug	derive(Debug)
 det::search::Scratch impl Default	derive(Default)
+det::search::SearchJob	pub struct SearchJob { .. }
+det::search::SearchJob impl Clone	derive(Clone)
+det::search::SearchJob impl Debug	derive(Debug)
+det::search::SearchJob impl Eq	derive(Eq)
+det::search::SearchJob impl PartialEq	derive(PartialEq)
+det::search::SearchJob::adopt_mask_clock	pub fn adopt_mask_clock(&mut self, _: u32)
+det::search::SearchJob::from_snapshot	pub fn from_snapshot(_: &NavGrid, _: &SearchSnapshot) -> Result<SearchJob, SnapshotError>
+det::search::SearchJob::resume	pub fn resume(mut self, _: &NavGrid, _: u32) -> SearchStatus
+det::search::SearchJob::saw	pub fn saw(&self, _: u32) -> bool
+det::search::SearchJob::snapshot	pub fn snapshot(&self) -> SearchSnapshot
+det::search::SearchJob::spent	pub fn spent(&self) -> u32
+det::search::SearchJob::start	pub fn start(_: &NavGrid, _: Profile, _: u32, _: u32, _: u32) -> SearchStatus
+det::search::SearchSnapshot	pub struct SearchSnapshot { pub start: u32, pub goal: u32, pub profile: u8, pub width: u32, pub height: u32, pub g: Vec<u32>, pub parent: Vec<u32>, pub seen: Vec<u8>, pub closed: Vec<u8>, pub open: Vec<[u32; 3]>, pub phase: u8, pub expand_cell: u32, pub expand_g: u32, pub spent: u32, pub mask_clock: u32, pub link_stamp: u64, pub area_diag: Option<u32> }
+det::search::SearchSnapshot impl Clone	derive(Clone)
+det::search::SearchSnapshot impl Debug	derive(Debug)
+det::search::SearchSnapshot impl Deserialize	derive(Deserialize)
+det::search::SearchSnapshot impl Eq	derive(Eq)
+det::search::SearchSnapshot impl PartialEq	derive(PartialEq)
+det::search::SearchSnapshot impl Serialize	derive(Serialize)
+det::search::SearchStatus	pub enum SearchStatus { Finished { cells: Vec<u32>, expansions: u32 }, Paused(SearchJob), Exhausted { expansions: u32 }, Invalid }
+det::search::SearchStatus impl Clone	derive(Clone)
+det::search::SearchStatus impl Debug	derive(Debug)
+det::search::SearchStatus impl Eq	derive(Eq)
+det::search::SearchStatus impl PartialEq	derive(PartialEq)
+det::search::SnapshotError	pub enum SnapshotError { Shape, Index }
+det::search::SnapshotError impl Clone	derive(Clone)
+det::search::SnapshotError impl Copy	derive(Copy)
+det::search::SnapshotError impl Debug	derive(Debug)
+det::search::SnapshotError impl Eq	derive(Eq)
+det::search::SnapshotError impl PartialEq	derive(PartialEq)
 det::search::fine_expansions_for	pub fn fine_expansions_for(_: usize, _: usize) -> u32
 det::search::octile	pub fn octile(_: &NavGrid, _: u32, _: u32) -> u32
 det::search::path_tick_budget_for	pub fn path_tick_budget_for(_: usize, _: usize) -> i64
 det::search::plan	pub fn plan(_: &NavGrid, _: &mut Scratch, _: Profile, _: [f32; 2], _: [f32; 2]) -> Option<Plan>
 det::search::plan_layered	pub fn plan_layered(_: &NavGrid, _: Option<&TunnelLayer>, _: &mut Scratch, _: Profile, _: [f32; 2], _: Option<u32>, _: [f32; 2], _: Option<u32>, _: u32) -> Option<Plan>
 det::tunnel_bake	pub mod tunnel_bake
+det::tunnel_bake::CookedTunnelNavBake	pub struct CookedTunnelNavBake { .. }
+det::tunnel_bake::CookedTunnelNavBake impl Clone	derive(Clone)
+det::tunnel_bake::CookedTunnelNavBake impl Debug	derive(Debug)
+det::tunnel_bake::CookedTunnelNavBake impl TunnelNavBake	impl TunnelNavBake for CookedTunnelNavBake
+det::tunnel_bake::CookedTunnelNavBake::from_bytes	pub fn from_bytes(_: Option<Vec<u8>>, _: TunnelNavMeshBake) -> Self
+det::tunnel_bake::CookedTunnelNavBake::from_dir	pub fn from_dir(_: &Path, _: &str, _: TunnelNavMeshBake) -> Self
+det::tunnel_bake::CookedTunnelNavBake::resolve	pub fn resolve(&self, _: &SampledLayout, _: Option<&TerrainSampler>) -> Option<(Arc<NavMesh>, bool)>
+det::tunnel_bake::CookedTunnelNavBake::with_fallback	pub fn with_fallback(mut self, _: bool) -> Self
+det::tunnel_bake::CookedTunnelNavError	pub enum CookedTunnelNavError { NoTerrain, InvalidBytes, BakeIdMismatch { cooked: u64, expected: u64 } }
+det::tunnel_bake::CookedTunnelNavError impl Clone	derive(Clone)
+det::tunnel_bake::CookedTunnelNavError impl Copy	derive(Copy)
+det::tunnel_bake::CookedTunnelNavError impl Debug	derive(Debug)
+det::tunnel_bake::CookedTunnelNavError impl Eq	derive(Eq)
+det::tunnel_bake::CookedTunnelNavError impl Error	derive(Error)
+det::tunnel_bake::CookedTunnelNavError impl PartialEq	derive(PartialEq)
 det::tunnel_bake::NavTunnelsState	pub type NavTunnelsState = TunnelsState<NavMesh>
+det::tunnel_bake::TUNNEL_NAVMESH_FILE	pub const TUNNEL_NAVMESH_FILE: &str
 det::tunnel_bake::TunnelNavMeshBake	pub struct TunnelNavMeshBake { pub hover_cliff: f32 }
 det::tunnel_bake::TunnelNavMeshBake impl Clone	derive(Clone)
 det::tunnel_bake::TunnelNavMeshBake impl Copy	derive(Copy)
@@ -2118,8 +2248,14 @@ det::tunnel_bake::TunnelNavMeshBake impl Debug	derive(Debug)
 det::tunnel_bake::TunnelNavMeshBake impl Default	impl Default for TunnelNavMeshBake
 det::tunnel_bake::TunnelNavMeshBake impl PartialEq	derive(PartialEq)
 det::tunnel_bake::TunnelNavMeshBake impl TunnelNavBake	impl TunnelNavBake for TunnelNavMeshBake
+det::tunnel_bake::TunnelNavMeshBake::cook_bytes	pub fn cook_bytes(&self, _: &SampledLayout, _: Option<&TerrainSampler>) -> Option<Vec<u8>>
+det::tunnel_bake::TunnelNavMeshBake::cook_to_dir	pub fn cook_to_dir(&self, _: &Path, _: &str, _: &SampledLayout, _: Option<&TerrainSampler>) -> Result<Option<u64>, std::io::Error>
+det::tunnel_bake::TunnelNavMeshBake::expected_bake_id	pub fn expected_bake_id(&self, _: &SampledLayout, _: Option<&TerrainSampler>) -> Option<u64>
+det::tunnel_bake::TunnelNavMeshBake::load_cooked_verified	pub fn load_cooked_verified(&self, _: &[u8], _: &SampledLayout, _: Option<&TerrainSampler>) -> Result<NavMesh, CookedTunnelNavError>
 det::tunnel_bake::TunnelNavMeshBake::parts	pub fn parts(&self, _: &SampledLayout, _: Option<&TerrainSampler>) -> Option<BakeParts>
+det::tunnel_bake::load_cooked_tunnel_navmesh_bytes	pub fn load_cooked_tunnel_navmesh_bytes(_: &Path, _: &str) -> Option<Vec<u8>>
 det::tunnel_bake::navmesh_ground	pub fn navmesh_ground(_: &TerrainSampler, _: f32) -> GroundRaster
+det::tunnel_bake::tunnel_navmesh_path	pub fn tunnel_navmesh_path(_: &Path, _: &str) -> PathBuf
 det::walls	pub mod walls
 det::walls::segments_from_grid_window	pub fn segments_from_grid_window(_: &NavGrid, _: Profile, _: [f32; 2], _: f32, _: &mut Vec<OrcaSegment>)
 det_view	pub mod det_view
@@ -2162,6 +2298,12 @@ det_view::FlowQueryKind impl Debug	derive(Debug)
 det_view::FlowQueryKind impl Eq	derive(Eq)
 det_view::FlowQueryKind impl PartialEq	derive(PartialEq)
 det_view::FlowQueryKind impl Serialize	derive(Serialize)
+dials	pub mod dials
+dials::NavDialCopy	pub struct NavDialCopy { .. }
+dials::NavDialCopy impl Resource	derive(Resource)
+dials::apply_nav_dials	pub fn apply_nav_dials(_: Option<Res<SharedTune>>, _: Option<ResMut<NavDialCopy>>, _: Query<&mut NavAgent>)
+dials::install	pub fn install(_: &mut World)
+dials::seed	pub fn seed(_: &mut TuneSet) -> Result<(), TuneError>
 formation_heading	pub fn formation_heading(_: Vec3, _: Vec3, _: Option<Vec3>) -> Vec3
 formation_offset_world	pub fn formation_offset_world(_: Vec3, _: Vec3, _: Vec3) -> Vec3
 generate_clear_links	pub fn generate_clear_links(_: &NavMesh, _: &NavLinkGenParams, _: &[[Vec3; 3]]) -> Result<(Vec<OffMeshLink>, usize), NavLinkError>

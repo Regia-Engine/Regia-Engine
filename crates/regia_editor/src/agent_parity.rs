@@ -12,13 +12,14 @@
 //!   path cannot drift apart.
 //! - The allowlist `crates/regia_editor/agent-parity-allow.ron` ([`allowlist`]): every other
 //!   `.button(`, `.small_button(`, `menu_button(`, `selectable_label(`, `.checkbox(`, `Button::new(`,
-//!   `ImageButton::new(`, `radio_value(`, `toggle_value(`, `glyph_button(` and `bare_checkbox(` site
-//!   of non-test editor code, classified (see [`SiteClass`]). A site that changes state and has no
-//!   agent path yet is class `gap`; the scan test fails on a `gap` row its `KNOWN_GAPS` list does not
-//!   name (ADR-7452).
+//!   `ImageButton::new(`, `radio_value(`, `toggle_value(`, `glyph_button(`, `bare_checkbox(`,
+//!   `icon_button(`, `icon_only_button(`, `styled_button(`, `controls::button(`, `tool_button(` and
+//!   `chip::chip(` site of non-test editor code, classified (see [`SiteClass`]). A site that changes
+//!   state and has no agent path yet is class `gap`; the scan test fails on a `gap` row its
+//!   `KNOWN_GAPS` list does not name (ADR-7452).
 //! - Value editors (ADR-7747): every `DragValue::new(`, `ComboBox::`, `selectable_value(`,
 //!   `Slider::new(`, `TextEdit::singleline(`/`multiline(`, `text_edit_singleline(`/`multiline(`,
-//!   `drag_angle(` and `color_edit_button` site is classified the same way, in the allowlist's last
+//!   `controls::text_field(`, `drag_angle(` and `color_edit_button` site is classified the same way, in the allowlist's last
 //!   section ([`is_value_call`]). A value-editor row of class `view_only` or `gap` carries a `note`:
 //!   why the value needs no agent path, or what is missing and which follow-up adds it. The
 //!   reflect-driven Inspector widgets are `method` rows via `editor.set_property`, the generic
@@ -879,6 +880,12 @@ actions! {
     TERRAIN_REGION_EXPORT = ("terrain.region_export", "Export region", "terrain_panel", Method("editor.terrain_region"));
     /// Import a heightmap into the selection.
     TERRAIN_REGION_IMPORT = ("terrain.region_import", "Import region", "terrain_panel", Method("editor.terrain_region"));
+    /// Start an erosion run with the panel's settings.
+    TERRAIN_ERODE = ("terrain.erode", "Erode", "terrain_panel", Method("editor.terrain_erode"));
+    /// Cancel the running erosion job; the terrain stays as it was.
+    TERRAIN_ERODE_CANCEL = ("terrain.erode_cancel", "Cancel erosion", "terrain_panel", Method("editor.cancel_job"));
+    /// Write the erosion maps as mask images.
+    TERRAIN_EROSION_SAVE = ("terrain.erosion_save", "Save masks", "terrain_panel", Method("editor.terrain_erosion_save"));
     /// Viewport kit grid mode.
     KIT_PAINT_MODE = ("kit.paint_mode", "Kit painting", "viewport.toolbar", Method("editor.kit_paint"));
     /// Refresh the kit palette from the selected folder.
@@ -1858,6 +1865,82 @@ actions! {
     PHYSICS_RECORDER_DRAW_USER = ("physics_recorder.draw_user", "User draws", "physics_recorder", ActionPath::ViewOnly);
     /// Physics Recorder → open a second capture on the same step. View state, not a document edit.
     PHYSICS_RECORDER_COMPARE = ("physics_recorder.compare", "Compare", "physics_recorder", ActionPath::ViewOnly);
+    /// Hosted Agent panel: reopen edits after the session budget is reached (ADR-16400).
+    AGENT_BUDGET_CONTINUE = ("agent.continue_budget", "Continue", "agent", Method("editor.agent_sessions"));
+    /// Generative assets → ask the provider for a cost estimate before generating (ADR-16400).
+    GENERATIVE_QUOTE = ("generative.quote", "Quote", "generative_asset", Method("editor.generative_asset"));
+    /// Agent panel → write brief.md from the eight suggested headings. An agent stages the same file with review.propose.
+    AGENT_CREATE_BRIEF = ("agent.create_brief", "Create brief", "agent", Method("review.propose"));
+    /// Agent panel → open brief.md in the text view.
+    AGENT_OPEN_BRIEF = ("agent.open_brief", "Open brief", "agent", Method("editor.brief_open"));
+    /// Agent panel → start a session whose first message is the typed task title.
+    AGENT_TASK_SESSION = ("agent.task_session", "New session for a task…", "agent", Method("editor.agent_sessions"));
+    /// Agent panel → run the checked staged calls and abort, so nothing is saved.
+    AGENT_STAGED_PREVIEW = ("agent.staged_preview", "Preview checked calls", "agent", Method("editor.agent_sessions"));
+    /// Playtest panel → mark the first manual item Works (Alt+W).
+    PLAYTEST_WORKS = ("playtest.works", "Works", "playtest", Method("editor.playtest"));
+    /// Playtest panel → mark the first manual item Broken (Alt+B).
+    PLAYTEST_BROKEN = ("playtest.broken", "Broken", "playtest", Method("editor.playtest"));
+    /// Playtest panel → attach the current frame to a manual item (Alt+S).
+    PLAYTEST_ATTACH = ("playtest.attach", "Attach screenshot", "playtest", Method("editor.playtest"));
+    /// Playtest panel → close the checklist (Alt+Enter).
+    PLAYTEST_CLOSE = ("playtest.close", "Close", "playtest", Method("editor.playtest"));
+    /// Playtest offer → ask the agent for a checklist. Does not start Play.
+    PLAYTEST_CHOICE_CHECKLIST = ("playtest.choice_checklist", "Give me a checklist", "playtest", Method("editor.playtest"));
+    /// Playtest offer → the agent tests with its own play methods. Does not start Play.
+    PLAYTEST_CHOICE_SELF = ("playtest.choice_self", "Test it yourself", "playtest", Method("editor.playtest"));
+    /// Playtest offer → dismiss the question. Does not start Play.
+    PLAYTEST_CHOICE_SKIP = ("playtest.choice_skip", "Skip", "playtest", Method("editor.playtest"));
+    /// Play-check hold dialog → Play anyway (`editor.play { ignore_check: true }`, spec 32 § 14, ADR-16449).
+    PLAY_CHECK_DIALOG_ANYWAY = ("play.check_play_anyway", "Play anyway", "shell.play", Method("editor.play"));
+    /// Play-check hold dialog → Cancel: nothing plays (spec 32 § 14, ADR-16449).
+    PLAY_CHECK_DIALOG_CANCEL = ("play.check_cancel", "Cancel", "shell.play", Confirm("editor.play"));
+    /// Hosted Agent panel: Undo a turn (`editor.agent_sessions { action: "undo_turn" }`).
+    AGENT_UNDO_TURN = ("agent.undo_turn", "Undo turn", "agent", Confirm("editor.agent_sessions"));
+    /// Hosted Agent panel: Force-undo a turn including later edits by you or another session.
+    AGENT_UNDO_TURN_FORCE = ("agent.undo_turn_force", "Undo them as well", "agent", Confirm("editor.agent_sessions"));
+    /// Hosted Agent panel: Retry a turn (`editor.agent_sessions { action: "retry_turn" }`).
+    AGENT_RETRY_TURN = ("agent.retry_turn", "Retry turn", "agent", Confirm("editor.agent_sessions"));
+    /// Undo History panel: Create a named project history marker (`editor.history_mark`).
+    HISTORY_MARK = ("history.mark", "Create marker", "undo_history", Method("editor.history_mark"));
+    /// Undo History panel: Rename a project history marker (`editor.history_markers { action: "rename" }`).
+    HISTORY_MARKER_RENAME = ("history.marker_rename", "Rename marker", "undo_history", Confirm("editor.history_markers"));
+    /// Undo History panel: Delete a project history marker (`editor.history_markers { action: "delete" }`).
+    HISTORY_MARKER_DELETE = ("history.marker_delete", "Delete marker", "undo_history", Confirm("editor.history_markers"));
+    /// Undo History panel: Restore a project history marker (`editor.history_markers { action: "restore", confirm: true }`).
+    HISTORY_MARKER_RESTORE = ("history.marker_restore", "Restore marker", "undo_history", Confirm("editor.history_markers"));
+    /// Launch bar → run a saved external program (no cook, no build).
+    LAUNCH_EXTERNAL = ("launch.external", "External program", "launch_bar", Method("editor.launch"));
+    /// Window → Live Tuning. Opens the dock that drives a launched game's dials.
+    LIVE_TUNING_OPEN = ("live_tuning.open", "Live Tuning", "window", Method("editor.tune_list"));
+    /// Live Tuning → read the running game again.
+    LIVE_TUNING_REFRESH = ("live_tuning.refresh", "Refresh", "live_tuning", Method("editor.tune_list"));
+    /// Live Tuning → shown values against shipped.
+    LIVE_TUNING_DIFF = ("live_tuning.diff", "Diff", "live_tuning", Method("editor.tune_diff"));
+    /// Live Tuning → write the shown values into the project's data. Hidden when shipped values live in code.
+    LIVE_TUNING_SAVE = ("live_tuning.save", "Save to data", "live_tuning", Method("editor.tune_save"));
+    /// Live Tuning → write a patch of the shown values.
+    LIVE_TUNING_EXPORT = ("live_tuning.export", "Export patch", "live_tuning", Method("editor.tune_export"));
+    /// Live Tuning → put every dial back on its shipped value.
+    LIVE_TUNING_REVERT = ("live_tuning.revert", "Revert to shipped", "live_tuning", Method("editor.tune_reset"));
+    /// Live Tuning → store the shown values as a named preset.
+    LIVE_TUNING_PRESET = ("live_tuning.preset", "Save as preset", "live_tuning", Method("editor.tune_preset_save"));
+    /// Live Tuning → show what changed, when, and from where.
+    LIVE_TUNING_JOURNAL = ("live_tuning.journal", "Journal", "live_tuning", Method("editor.tune_journal"));
+    /// Live Tuning → attach an agent directory that was started outside the editor.
+    LIVE_TUNING_ATTACH = ("live_tuning.attach", "Attach", "live_tuning", Method("editor.tune_attach"));
+    /// Live Tuning → copy play-world pin changes onto the edit world, then stop.
+    LIVE_TUNING_KEEP = ("live_tuning.keep", "Keep", "live_tuning", Method("editor.tune_pin_keep"));
+    /// Live Tuning → stop play and drop the tuning changes.
+    LIVE_TUNING_DISCARD = ("live_tuning.discard", "Discard", "live_tuning", Method("editor.stop"));
+    /// Inspector field menu → pin the field into the Live Tuning dock.
+    LIVE_TUNING_PIN_FIELD = ("live_tuning.pin_field", "Pin to Live Tuning", "inspector", Method("editor.tune_pin"));
+    /// Show ▸ Agent changes: outline entities the current turn touched (`editor.agent_changes_highlight`).
+    VIEW_SHOW_AGENT_CHANGES = ("view.show_agent_changes", "Agent changes", "view.show", Method("editor.agent_changes_highlight"));
+    /// Follow the agent focus marker, or a collaborator from that person's row (`editor.collab_follow`).
+    VIEW_FOLLOW = ("view.follow", "Follow", "view.show", Method("editor.collab_follow"));
+    /// Stop copying a collaborator's camera or framing the agent focus (`editor.collab_follow { stop: true }`).
+    VIEW_STOP_FOLLOWING = ("view.stop_following", "Stop following", "view.show", Method("editor.collab_follow"));
 }
 
 /// The registered action called `id`.
@@ -1885,6 +1968,13 @@ struct MenuRecorder {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MENU_RECORDER: std::cell::RefCell<Option<MenuRecorder>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -1956,11 +2046,20 @@ pub fn action_note(action: &EditorAction) {
     note_drawn(action, &action.label_text());
 }
 
-/// A button for a registered action, labeled with its registry label.
+/// The Secondary control (`controls::styled_button`) the plain action buttons draw with, so a
+/// restyle of the Secondary kind reaches every panel's action buttons. A Secondary button sets no
+/// fill, outline or text color of its own, so the label keeps the theme's hover and pressed text
+/// colors and any color a caller's `RichText` carries.
+fn secondary_action_button<'a>(ui: &egui::Ui, atoms: impl egui::IntoAtoms<'a>) -> egui::Button<'a> {
+    let tokens = crate::theme::ui_tokens(ui.ctx());
+    crate::controls::styled_button(crate::controls::ButtonKind::Secondary, atoms, &tokens)
+}
+
+/// A button for a registered action, labeled with its registry label, in the Secondary style.
 pub fn action_button(ui: &mut egui::Ui, action: &EditorAction) -> egui::Response {
     let label = action.label_text();
     note_drawn(action, &label);
-    let response = ui.button(label);
+    let response = ui.add(secondary_action_button(ui, label));
     crate::first_hour_guide::note_action_rect(ui.ctx(), action.id, response.rect, response.layer_id);
     response
 }
@@ -1976,7 +2075,7 @@ pub fn action_menu_item(ui: &mut egui::Ui, action: &EditorAction) -> egui::Respo
 }
 
 /// A button for a registered action whose label carries live state (`Save level *`,
-/// `Undo — Move`). The registry label stays the action's name.
+/// `Undo — Move`), in the Secondary style. The registry label stays the action's name.
 pub fn action_button_text(
     ui: &mut egui::Ui,
     action: &EditorAction,
@@ -1984,7 +2083,39 @@ pub fn action_button_text(
 ) -> egui::Response {
     let text = text.into();
     note_drawn(action, text.text());
-    let response = ui.button(text);
+    let response = ui.add(secondary_action_button(ui, text));
+    crate::first_hour_guide::note_action_rect(ui.ctx(), action.id, response.rect, response.layer_id);
+    response
+}
+
+/// A `kind` button for a registered action whose label carries live state or a dialog's own
+/// wording (`Close`); the registry label stays the action's name.
+pub fn action_button_styled_text(
+    ui: &mut egui::Ui,
+    action: &EditorAction,
+    kind: crate::controls::ButtonKind,
+    text: &str,
+) -> egui::Response {
+    note_drawn(action, text);
+    let response = crate::controls::button(ui, kind, text);
+    crate::first_hour_guide::note_action_rect(ui.ctx(), action.id, response.rect, response.layer_id);
+    response
+}
+
+/// A `kind` button for a registered action, with `icon` (when given) before its label: the
+/// brand's Primary for a panel's or dialog's main action, such as the Inspector's Add component.
+pub fn action_button_styled(
+    ui: &mut egui::Ui,
+    action: &EditorAction,
+    kind: crate::controls::ButtonKind,
+    icon: Option<crate::icons::Icon>,
+) -> egui::Response {
+    let label = action.label_text();
+    note_drawn(action, &label);
+    let response = match icon {
+        Some(icon) => crate::icons::icon_button(ui, kind, icon, &label),
+        None => crate::controls::button(ui, kind, &label),
+    };
     crate::first_hour_guide::note_action_rect(ui.ctx(), action.id, response.rect, response.layer_id);
     response
 }
@@ -2009,8 +2140,8 @@ pub fn action_button_icon_text(
     (response, rect)
 }
 
-/// A button for a registered action that is greyed out unless `enabled`; `text` overrides the
-/// label when given.
+/// A button for a registered action that is greyed out unless `enabled`, in the Secondary style;
+/// `text` overrides the label when given.
 pub fn action_enabled(
     ui: &mut egui::Ui,
     enabled: bool,
@@ -2019,7 +2150,27 @@ pub fn action_enabled(
 ) -> egui::Response {
     let text = text.unwrap_or_else(|| action.label_text());
     note_drawn(action, &text);
-    let response = ui.add_enabled(enabled, egui::Button::new(text));
+    let button = secondary_action_button(ui, text);
+    let response = ui.add_enabled(enabled, button);
+    crate::first_hour_guide::note_action_rect(ui.ctx(), action.id, response.rect, response.layer_id);
+    response
+}
+
+/// [`action_enabled`] drawn as a main-toolbar button ([`crate::toolbar_chrome::tool_button`]):
+/// `icon`, then the label without its leading symbol unless `show` is icon only. The accessible
+/// name stays the full label (`text`, else the registry label), so screen readers, the agent tree
+/// and label lookups find the button as before.
+pub fn action_tool_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    action: &EditorAction,
+    icon: crate::icons::Icon,
+    show: crate::toolbar_chrome::Show,
+    text: Option<String>,
+) -> egui::Response {
+    let text = text.unwrap_or_else(|| action.label_text());
+    note_drawn(action, &text);
+    let response = crate::toolbar_chrome::tool_button(ui, enabled, icon, &text, show, None, &text);
     crate::first_hour_guide::note_action_rect(ui.ctx(), action.id, response.rect, response.layer_id);
     response
 }
@@ -2139,7 +2290,9 @@ pub struct AllowEntry {
     pub line: usize,
     /// Which control: `button`, `small_button`, `menu_button`, `selectable_label`, `checkbox`,
     /// `Button::new`, `ImageButton::new`, `radio_value`, `toggle_value`, `glyph_button` or
-    /// `bare_checkbox` (the `a11y_audit` helpers), or a value editor ([`VALUE_CALLS`]).
+    /// `bare_checkbox` (the `a11y_audit` helpers), `icon_button`, `icon_only_button`,
+    /// `styled_button` or `controls::button` (the themed buttons of `icons` and `controls`),
+    /// `tool_button` or `chip` (the toolbar and chip helpers), or a value editor ([`VALUE_CALLS`]).
     pub call: String,
     /// The trimmed source line, the site's key.
     pub text: String,
@@ -2178,8 +2331,9 @@ pub fn allowlist_text(entries: &[AllowEntry]) -> String {
     let mut out = String::from(
         "// Editor agent parity allowlist (ADR-7307, crate docs of `regia_editor::agent_parity`).\n\
          // Every `.button(`, `.small_button(`, `menu_button(`, `selectable_label(`, `.checkbox(`, `Button::new(`,\n\
-         // `ImageButton::new(`, `radio_value(`, `toggle_value(`, `glyph_button(` and `bare_checkbox(` site of\n\
-         // non-test editor code that is not drawn through an `action_*` helper.\n\
+         // `ImageButton::new(`, `radio_value(`, `toggle_value(`, `glyph_button(`, `bare_checkbox(`,\n\
+         // `icon_button(`, `icon_only_button(`, `styled_button(`, `controls::button(`, `tool_button(` and\n\
+         // `chip::chip(` site of non-test editor code that is not drawn through an `action_*` helper.\n\
          // class: method | command (via = the method or editor.command id), os_dialog (via = the method\n\
          // that takes the path), confirm (via = the method whose params state the choice), view_only,\n\
          // gap (changes state, no agent path yet; the scan fails on one not in its KNOWN_GAPS list).\n\
@@ -2206,7 +2360,7 @@ pub fn allowlist_text(entries: &[AllowEntry]) -> String {
 const VALUE_SECTION_HEADER: &str = concat!(
     "    // Value editors (ADR-7747): `DragValue::new(`, `ComboBox::`, `selectable_value(`, `Slider::new(`,\n",
     "    // `TextEdit::singleline(`/`multiline(`, `text_edit_singleline(`/`multiline(`, `drag_angle(`,\n",
-    "    // `color_edit_button`. method/command: the route that sets the same value; view_only and gap\n",
+    "    // `controls::text_field(`, `color_edit_button`. method/command: the route that sets the same value; view_only and gap\n",
     "    // rows carry a `note` (why no route is needed; what is missing and the follow-up). Reflect-driven\n",
     "    // Inspector widgets: method via editor.set_property.\n",
 );
@@ -2225,6 +2379,7 @@ pub const VALUE_CALLS: &[&str] = &[
     "TextEdit::multiline",
     "text_edit_singleline",
     "text_edit_multiline",
+    "controls::text_field",
     "drag_angle",
     "color_edit_button",
 ];
@@ -2296,6 +2451,14 @@ const PATTERNS: &[(&str, &str, bool)] = &[
     // The named-glyph helpers of `a11y_audit` (ADR-7452): their call sites are the controls.
     ("glyph_button(", "glyph_button", true),
     ("bare_checkbox(", "bare_checkbox", true),
+    // The themed buttons of `icons` and `controls`: their call sites are the controls.
+    ("icon_button(", "icon_button", true),
+    ("icon_only_button(", "icon_only_button", true),
+    ("styled_button(", "styled_button", true),
+    ("controls::button(", "controls::button", true),
+    // The toolbar and chip helpers (ADR-16180): their call sites are the controls.
+    ("tool_button(", "tool_button", true),
+    ("chip::chip(", "chip", true),
     // Value editors (ADR-7747, [`VALUE_CALLS`]).
     ("DragValue::new(", "DragValue::new", true),
     ("ComboBox::", "ComboBox", true),
@@ -2305,12 +2468,13 @@ const PATTERNS: &[(&str, &str, bool)] = &[
     ("TextEdit::multiline(", "TextEdit::multiline", true),
     ("text_edit_singleline(", "text_edit_singleline", true),
     ("text_edit_multiline(", "text_edit_multiline", true),
+    ("controls::text_field(", "controls::text_field", true),
     ("drag_angle(", "drag_angle", true),
     ("color_edit_button", "color_edit_button", true),
 ];
 
 /// Files the scan skips: the helpers themselves.
-const EXEMPT_FILES: &[&str] = &["agent_parity.rs"];
+const EXEMPT_FILES: &[&str] = &["agent_parity.rs", "controls.rs", "icons.rs"];
 
 /// One UI control site in non-test source.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -3227,6 +3391,24 @@ mod tests {
         assert_eq!(refreshed[1].class, SiteClass::Gap, "new site is a gap");
         let text = allowlist_text(&refreshed);
         assert_eq!(parse_allowlist(&text).expect("round trip"), refreshed);
+    }
+
+    #[test]
+    fn action_buttons_keep_the_plain_button_footprint() {
+        let ctx = egui::Context::default();
+        let action = &ACTIONS[0];
+        let mut rects = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            rects.push(ui.button(action.label_text()).rect.size());
+            rects.push(action_button(ui, action).rect.size());
+            rects.push(action_button_text(ui, action, "Probe").rect.size());
+            rects.push(ui.button("Probe").rect.size());
+            rects.push(action_enabled(ui, false, action, None).rect.size());
+        });
+        output.textures_delta.clear();
+        assert_eq!(rects[0], rects[1], "action_button keeps ui.button's size");
+        assert_eq!(rects[2], rects[3], "action_button_text keeps ui.button's size");
+        assert_eq!(rects[0], rects[4], "action_enabled keeps ui.button's size");
     }
 
     #[test]

@@ -15,6 +15,10 @@
 //!
 //! `#[derive(Asset)]` implements `regia_asset::data_asset::Asset` for a custom data asset type
 //! (`.data.ron`, spec 10 § 2.4, ADR-7232).
+//!
+//! `#[derive(Tunable)]` implements `regia_tune::Tunable` for a param struct (ADR-16389).
+
+mod tune;
 
 use proc_macro::TokenStream;
 use proc_macro2::{TokenStream as TokenStream2, TokenTree};
@@ -1335,6 +1339,14 @@ fn expand_asset_tokens(tokens: TokenStream2) -> syn::Result<TokenStream2> {
     expand_asset(&parse_input(tokens)?)
 }
 
+/// `#[derive(Tunable)]`: `regia_tune::Tunable` for a struct whose tuned fields carry `#[tune]`.
+#[proc_macro_derive(Tunable, attributes(tune))]
+pub fn derive_tunable(input: TokenStream) -> TokenStream {
+    tune::expand(input.into())
+        .unwrap_or_else(|err| err.to_compile_error())
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1359,6 +1371,32 @@ mod tests {
         );
         let err = expand_asset_tokens(quote!(union U { a: u32 })).map(|t| t.to_string());
         assert!(err.is_err_and(|e| e.to_string().contains("union")));
+    }
+
+    #[test]
+    fn tunable_emits_a_prefixed_register_and_apply() {
+        let out = tune::expand(quote! {
+            #[tune(group = "GUN", prefix = "weapon.sidearm")]
+            struct Sidearm {
+                #[tune(label = "Bullet speed", min = 50.0, max = 1500.0, step = 10.0, unit = "m/s")]
+                speed: f32,
+                #[tune(kind = "multiplier", min = 0.1, max = 4.0)]
+                kick: f32,
+            }
+        })
+        .map(|tokens| tokens.to_string())
+        .unwrap_or_else(|err| panic!("{err}"));
+        assert!(out.contains("weapon.sidearm.speed"), "{out}");
+        assert!(out.contains("register_f32"), "{out}");
+        assert!(out.contains("register_multiplier"), "{out}");
+        assert!(out.contains("fn apply"), "{out}");
+        let missing = tune::expand(quote! {
+            struct Bare {
+                #[tune(label = "x")]
+                speed: f32,
+            }
+        });
+        assert!(missing.is_err());
     }
 
     fn replicate(input: DeriveInput) -> Result<String, String> {

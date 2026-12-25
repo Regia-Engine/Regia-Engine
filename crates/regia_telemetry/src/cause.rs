@@ -162,7 +162,8 @@ impl Interval {
 }
 
 /// What a hitch frame was doing, for its record and `summary.json`'s `hitches.top_causes`:
-/// `outside_frame` when unaccounted time dominates; else the creation counters (a pipeline
+/// `outside_frame` when unaccounted time dominates; then a dominant measured surface acquire,
+/// then the creation counters (a pipeline
 /// compiled on the frame thread, a blocking poll, a bake, a resource); else the frame thread's
 /// largest span when it explains the excess ([`SPAN_CAUSE_SHARE`]); else the largest measured
 /// phase (`event_loop`, `pacing`, `host_schedules` or `phase_<name>`); else `unknown`. A
@@ -170,6 +171,7 @@ impl Interval {
 pub(crate) fn hitch_cause(
     s: &FrameSample,
     median_ms: f32,
+    interval_acquire_ms: f32,
     frame_top: Option<(&'static str, f32)>,
     interval: Option<&Interval>,
 ) -> String {
@@ -178,6 +180,10 @@ pub(crate) fn hitch_cause(
         && iv.unaccounted_ms >= OUTSIDE_FRAME_SHARE * iv.frame_ms
     {
         return "outside_frame".into();
+    }
+    let excess = (s.frame_ms - median_ms).max(0.0);
+    if interval_acquire_ms > 0.0 && interval_acquire_ms >= SPAN_CAUSE_SHARE * excess {
+        return "surface_acquire".into();
     }
     if s.pipelines > 0 {
         return "pipeline_create".into();
@@ -191,7 +197,6 @@ pub(crate) fn hitch_cause(
     if s.buffers + s.textures > 0 {
         return "gpu_resource_create".into();
     }
-    let excess = (s.frame_ms - median_ms).max(0.0);
     if let Some((name, ms)) = frame_top
         && ms > 0.0
         && ms >= SPAN_CAUSE_SHARE * excess
@@ -227,6 +232,7 @@ pub(crate) struct PendingCause {
     pub frame: u64,
     pub sample: FrameSample,
     pub median_ms: f32,
+    pub interval_acquire_ms: f32,
     pub frame_top: Option<(&'static str, f32)>,
 }
 

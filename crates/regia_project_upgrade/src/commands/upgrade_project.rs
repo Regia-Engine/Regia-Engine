@@ -190,6 +190,16 @@ fn migrate_camera(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("{e} ({})", e.code()))
 }
 
+/// `config/weather.ron` v1 → v2 (ADR-16458): only the version number moves. v2 adds the
+/// particulate kinds and the `particulates` block; a v1 file means the same weather.
+fn migrate_weather(bytes: &[u8], from: u32) -> Result<Vec<u8>, String> {
+    if from != 1 {
+        return Err(format!("no migrator from weather.ron v{from}"));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    regia_vfx::migrate_weather_config_ron(text).map(String::into_bytes)
+}
+
 /// `.vehicle.ron` older than the current version: v1 becomes the `Simple` drivetrain (ADR-2598);
 /// v1 and v2 wheels get the `Damper` tire (v3, ADR-2719); v1 to v3 slip tires get no transients (v4,
 /// ADR-3276).
@@ -344,10 +354,10 @@ fn root_open_paren(text: &str) -> Option<usize> {
     None
 }
 
-/// `.cue.ron` v1 and v2 → v3: every field a newer version added is optional, so the migration only
-/// stamps the version and keeps the rest of the file (comments included) byte for byte. A v1 file
-/// has no `version` field and gets one after the opening parenthesis; a v2 file already has one,
-/// whose number is rewritten in place (ADR-272, ADR-1697).
+/// `.cue.ron` v1, v2 and v3 → v4: every field a newer version added is optional, so the migration
+/// only stamps the version and keeps the rest of the file (comments included) byte for byte. A v1
+/// file has no `version` field and gets one after the opening parenthesis; a later file already
+/// has one, whose number is rewritten in place (ADR-272, ADR-1697, ADR-16443).
 fn migrate_cue(bytes: &[u8], from: u32) -> Result<Vec<u8>, String> {
     stamp_implicit_v1(bytes, from, regia::audio::CUE_VERSION, "cue")
 }
@@ -607,6 +617,13 @@ fn migrate_soft(bytes: &[u8], from: u32) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// `luamod.ron` v1 → v2 (ADR-16075): v2 adds the optional `parallel_tick`. Upgrading rewrites only
+/// `format_version` and keeps every other byte.
+fn migrate_luamod(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
+    regia_script_lua::migrate_luamod_ron(text).map(String::into_bytes)
+}
+
 /// `luastate` v1 → v2 (ADR-10405): decode (v1 gains `mount: None`) and write the current container.
 fn migrate_luastate(bytes: &[u8], from: u32) -> Result<Vec<u8>, String> {
     if from != 1 {
@@ -829,7 +846,7 @@ fn migrate_holes(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     Ok(out.into_bytes())
 }
 
-/// `.vfx.ron`: the loader runs the v1 → v9 chain (`VfxSystemDef::from_ron`), so upgrading is
+/// `.vfx.ron`: the loader runs the v1 → v10 chain (`VfxSystemDef::from_ron`), so upgrading is
 /// load, then re-save at the current version.
 fn migrate_vfx(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
@@ -837,9 +854,9 @@ fn migrate_vfx(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     def.to_ron().map(String::into_bytes).map_err(|e| e.to_string())
 }
 
-/// `.matgraph.ron`: the loader runs the v1 → v7 migration chain (ADR-14432 adds optional
-/// `shared_param_sets`, `layers`, `SharedParam` and named reroute nodes), so upgrading is load →
-/// re-save at the current version.
+/// `.matgraph.ron`: the loader runs the v1 → v8 migration chain (ADR-14432 adds optional
+/// `shared_param_sets`, `layers`, `SharedParam` and named reroute nodes; ADR-16099 the optional
+/// `domain`), so upgrading is load → re-save at the current version.
 fn migrate_matgraph(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     let graph = regia_matgraph::MaterialGraph::from_ron(text).map_err(|e| e.to_string())?;
@@ -892,6 +909,15 @@ fn migrate_animedit(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let document = regia_animation::AnimEditDocument::from_ron_str(text).map_err(|e| e.to_string())?;
     let out = document.to_ron_string().map_err(|e| e.to_string())?;
     Ok(out.into_bytes())
+}
+
+/// `.spring.ron`: v1 → v2 adds optional per-joint angle limits (`joint_limits`, ADR-15797),
+/// empty by default, so upgrading is load → re-save at v2.
+fn migrate_spring(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
+    regia_animation::migrate_spring(text)
+        .map(String::into_bytes)
+        .map_err(|e| e.to_string())
 }
 
 /// `.montage.ron`: v1 → v2 only adds fields with defaults (warp window modes and anchors, the
@@ -1272,6 +1298,20 @@ fn migrate_session(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     .ok_or_else(|| "no root `format_version` number".to_string())
 }
 
+/// `config/validation.ron` v1 → v2 only adds the optional `write_check` field (ADR-16449): a v1
+/// file that parses only needs its version number rewritten.
+fn migrate_validation(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
+    regia_asset_pipeline::validation_rules::ValidationFile::from_ron(text).map_err(|e| e.to_string())?;
+    regia_core::version::rewrite_ron_version(
+        text,
+        "format_version",
+        regia_asset_pipeline::validation_rules::VALIDATION_FILE_FORMAT_VERSION,
+    )
+    .map(String::into_bytes)
+    .ok_or_else(|| "no root `format_version` number".to_string())
+}
+
 /// `config/source_lint.ron` v1 → v2 only adds the optional `input_limits` overlay (ADR-13212): a
 /// v1 policy that parses only needs its version number rewritten.
 fn migrate_source_lint(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
@@ -1286,8 +1326,8 @@ fn migrate_source_lint(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     .ok_or_else(|| "no root `format_version` number".to_string())
 }
 
-/// `input_overrides.ron` v1 (no `format_version`, no `slots`) and v2 (no gyro sources) are subsets
-/// of the current version: read (the reader accepts both) and write back at the current version.
+/// `input_overrides.ron` v1 (no `format_version`, no `slots`), v2 (no gyro sources) and v3 (no
+/// wheel sources) are subsets of the current version: read and write back at the current version.
 fn migrate_input_overrides(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     let overrides = regia_input::InputOverrides::from_ron(text)?;
@@ -1295,6 +1335,12 @@ fn migrate_input_overrides(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> 
         .try_to_ron()
         .map(String::into_bytes)
         .map_err(|e| e.to_string())
+}
+
+/// `config/launch_profiles.ron` v1 -> v2: the external-program fields default, and the writer
+/// stamps `format_version` 2 (ADR-16404).
+fn migrate_launch_profiles(bytes: &[u8], from: u32) -> Result<Vec<u8>, String> {
+    regia_asset_pipeline::launch_profiles::migrate_bytes(bytes, from)
 }
 
 /// A format with no older versions yet. `current` is the format crate's own constant, never a
@@ -1480,13 +1526,15 @@ fn formats() -> Vec<Format> {
             source: VersionSource::Ron,
             migrate: migrate_animedit,
         },
-        // Spring-bone chains and colliders (regia_animation::spring, v1).
-        unmigrated(
-            "spring",
-            &[".spring.ron"],
-            regia_animation::SPRING_FORMAT_VERSION,
-            VersionSource::Ron,
-        ),
+        // Spring-bone chains and colliders (`regia_animation::spring`, v2 adds optional per-joint
+        // angle limits, ADR-15797).
+        Format {
+            name: "spring",
+            suffixes: &[".spring.ron"],
+            current: regia_animation::SPRING_FORMAT_VERSION,
+            source: VersionSource::Ron,
+            migrate: migrate_spring,
+        },
         // Character rig drivers (v2 adds Curve::{pre, post}) and skeleton profiles (v1).
         Format {
             name: "drivers",
@@ -1811,6 +1859,13 @@ fn formats() -> Vec<Format> {
             regia_agent::render_queue::RENDER_QUEUE_FORMAT_VERSION,
             VersionSource::Ron,
         ),
+        // Spline cut-and-fill corridor profiles (regia_terrain::corridor, v1, format batch 4, ADR-16089).
+        unmigrated(
+            "corridor",
+            &[".corridor.ron"],
+            regia_terrain::CORRIDOR_FORMAT_VERSION,
+            VersionSource::Ron,
+        ),
         // The look-review shot list of `seeing.capture_plate` (regia_agent::shot_list, v1, ADR-2463).
         unmigrated(
             "shot",
@@ -1919,13 +1974,15 @@ fn formats() -> Vec<Format> {
             regia::audio::voice_chat::CONFIG_FORMAT_VERSION,
             VersionSource::Ron,
         ),
-        // The project's weather config (`regia_vfx::weather`, v1, spec 99, ADR-1847).
-        unmigrated(
-            "weather",
-            &["weather.ron"],
-            regia_vfx::weather::WEATHER_CONFIG_FORMAT_VERSION,
-            VersionSource::Ron,
-        ),
+        // The project's weather config (`regia_vfx::weather`, v2 adds dust, ash and custom
+        // particulates, spec 99, ADR-1847, ADR-16458). v1 rewrites only `format_version`.
+        Format {
+            name: "weather",
+            suffixes: &["weather.ron"],
+            current: regia_vfx::weather::WEATHER_CONFIG_FORMAT_VERSION,
+            source: VersionSource::Ron,
+            migrate: migrate_weather,
+        },
         // Curve tables and choosers (`regia_framework::{curve_table, chooser}`, v1, spec 51) and
         // attributes, effects and abilities (`regia_framework::abilities`, v1, spec 53); ADR-1695.
         unmigrated(
@@ -1969,7 +2026,7 @@ fn formats() -> Vec<Format> {
         },
         // Motion-matching database sources (`regia_animation::motion_matching::asset`, v2 adds the
         // optional contact labels and the contact and phase weights, spec 52 § 4, ADR-1831,
-        // ADR-2858).
+        // ADR-2858; v3 adds optional per-clip custom feature channels, ADR-15797).
         Format {
             name: "motiondb",
             suffixes: &[".motiondb.ron"],
@@ -2194,18 +2251,20 @@ fn formats() -> Vec<Format> {
             source: VersionSource::Ron,
             migrate: migrate_session,
         },
-        unmigrated(
-            "validation",
-            &["/validation.ron"],
-            regia_asset_pipeline::validation_rules::VALIDATION_FILE_FORMAT_VERSION,
-            VersionSource::Ron,
-        ),
-        unmigrated(
-            "launch-profiles",
-            &["/launch_profiles.ron"],
-            regia_asset_pipeline::launch_profiles::FORMAT_VERSION,
-            VersionSource::Ron,
-        ),
+        Format {
+            name: "validation",
+            suffixes: &["/validation.ron"],
+            current: regia_asset_pipeline::validation_rules::VALIDATION_FILE_FORMAT_VERSION,
+            source: VersionSource::Ron,
+            migrate: migrate_validation,
+        },
+        Format {
+            name: "launch-profiles",
+            suffixes: &["/launch_profiles.ron"],
+            current: regia_asset_pipeline::launch_profiles::FORMAT_VERSION,
+            source: VersionSource::Ron,
+            migrate: migrate_launch_profiles,
+        },
         unmigrated(
             "import-rules",
             &["/import_rules.ron"],
@@ -2790,6 +2849,15 @@ fn formats() -> Vec<Format> {
             source: VersionSource::Probe(overview_descriptor_version),
             migrate: upgrade_overview_descriptor,
         },
+        // `luamod.ron` v2 adds the optional `parallel_tick` (ADR-16075); v1 → v2 rewrites only the
+        // version number.
+        Format {
+            name: "luamod",
+            suffixes: &["/luamod.ron"],
+            current: regia_script_lua::LUAMOD_FORMAT_VERSION,
+            source: VersionSource::Ron,
+            migrate: migrate_luamod,
+        },
         // `luastate` v2 adds mount ownership (KI-GP-036, ADR-10405). A save section is the usual
         // home; a file ending in `.luastate` is the same blob.
         Format {
@@ -2863,6 +2931,18 @@ fn formats() -> Vec<Format> {
             source: VersionSource::Ron,
             migrate: migrate_foliage_config,
         },
+        Format {
+            name: "terrain-layer-rules",
+            suffixes: &[".layerrules.ron"],
+            current: regia_terrain::rules::LAYER_RULES_FORMAT_VERSION,
+            source: VersionSource::CheckedRon(|bytes, _| {
+                let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+                regia_terrain::rules::TerrainRuleSet::from_ron(text)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }),
+            migrate: no_migration,
+        },
         // Content manifest v1 → v2 (ADR-14077): `sequence` defaults to 0. The suffix is the whole
         // file name, so `content-manifest.adopted.ron` is not claimed.
         Format {
@@ -2889,6 +2969,13 @@ fn formats() -> Vec<Format> {
         regia_physics::ragdoll_v2::RAGDOLL_V2_FORMAT,
         &[".ragdoll_v2.ron"],
         regia_physics::ragdoll_v2::RAGDOLL_V2_FORMAT_VERSION,
+        VersionSource::Ron,
+    ));
+    // Live dial overlay (`.tune.ron`), ADR-16389. v1 is the first version.
+    formats.push(unmigrated(
+        regia_tune::TUNE_FORMAT,
+        &[".tune.ron"],
+        regia_tune::TUNE_FORMAT_VERSION,
         VersionSource::Ron,
     ));
     formats
@@ -3045,8 +3132,8 @@ fn migrate_cooked_motion_database(bytes: &[u8], _from: u32) -> Result<Vec<u8>, S
     regia_animation::cooked::migrate_cooked_motion_database_file(bytes)
 }
 
-/// `.motiondb.ron` v1 → v2 only rewrites the version (the contact settings and the new weights are
-/// optional with defaults that leave the database unchanged, ADR-2858).
+/// `.motiondb.ron` v1 → v2 adds optional contact settings and weights (ADR-2858), and v2 → v3
+/// adds optional per-clip `custom_features` (ADR-15797); upgrading is load → re-save.
 fn migrate_motiondb(bytes: &[u8], _from: u32) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     regia_animation::motion_matching::asset::migrate_motiondb(text)
@@ -5758,7 +5845,7 @@ mod tests {
         let new = migrate_cue(old, 1).expect("migrate");
         let text = String::from_utf8(new).expect("utf8");
         assert!(text.starts_with("// kept\n("), "{text}");
-        // The migration leaves the file at the current cue version (3 since ADR-1697).
+        // The migration leaves the file at the current cue version (ADR-16443).
         assert_eq!(
             read_implicit_v1(text.as_bytes()).expect("cue"),
             regia::audio::CUE_VERSION
@@ -6365,6 +6452,65 @@ mod tests {
         assert!(text.contains("specular_occlusion: true"), "{text}");
     }
 
+    #[test]
+    fn material_v7_spring_v1_and_motiondb_v2_upgrade_to_current() {
+        let formats = formats();
+
+        let material = formats.iter().find(|f| f.name == "material").expect("material");
+        let v7 = br#"(
+            format_version: 7,
+            shader: Standard,
+            base: (roughness: 0.2),
+            transmission: (factor: 0.9),
+            transmission_roughness: 0.35,
+        )"#;
+        let out = String::from_utf8((material.migrate)(v7, 7).expect("migrate material")).expect("utf8");
+        assert!(
+            out.contains(&format!(
+                "format_version: {}",
+                regia_asset::MATERIAL_FORMAT_VERSION
+            )),
+            "{out}"
+        );
+        assert!(out.contains("transmission_roughness: Some(0.35)"), "{out}");
+        assert!(
+            !out.contains("real_size_mm") && !out.contains("card_maps"),
+            "{out}"
+        );
+
+        let spring = formats.iter().find(|f| f.name == "spring").expect("spring");
+        let v1 = br#"(
+            format_version: 1,
+            chains: [(name: "ponytail", joints: ["tail_0", "tail_1"])],
+        )"#;
+        let out = String::from_utf8((spring.migrate)(v1, 1).expect("migrate spring")).expect("utf8");
+        assert!(
+            out.contains(&format!(
+                "format_version: {}",
+                regia_animation::SPRING_FORMAT_VERSION
+            )),
+            "{out}"
+        );
+        assert!(!out.contains("joint_limits"), "{out}");
+
+        let motiondb = formats.iter().find(|f| f.name == "motiondb").expect("motiondb");
+        let v2 = br#"(
+            format_version: 2,
+            skeleton: "characters/hero.skeleton",
+            schema: (root_joint: "hips"),
+            entries: [(clip: "anim/walk.clip", looping: true)],
+        )"#;
+        let out = String::from_utf8((motiondb.migrate)(v2, 2).expect("migrate motiondb")).expect("utf8");
+        assert!(
+            out.contains(&format!(
+                "format_version: {}",
+                regia_animation::motion_matching::MOTIONDB_FORMAT_VERSION
+            )),
+            "{out}"
+        );
+        assert!(!out.contains("custom_features"), "{out}");
+    }
+
     /// Every format past its first version has a real migrator from each older version
     /// (ADR-1378). The registry reads `current` from the format crates, so a bump that leaves
     /// [`no_migration`] in place fails here, not in a user's `--write`.
@@ -6389,6 +6535,24 @@ mod tests {
             }
         }
         assert!(gaps.is_empty(), "formats without a migrator: {gaps:?}");
+    }
+
+    /// v1 `weather.ron` becomes v2 by the version number alone (ADR-16458).
+    #[test]
+    fn weather_v1_keeps_every_byte_but_the_version() {
+        let formats = formats();
+        let weather = formats.iter().find(|f| f.name == "weather").expect("weather");
+        let v1 = include_bytes!("../../../regia_agent/tests/fixtures/format-corpus/weather/v1.ron");
+        let out = (weather.migrate)(v1, 1).expect("migrate");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("format_version: 2"));
+        assert!(!text.contains("format_version: 1"));
+        let source = std::str::from_utf8(v1).expect("utf8");
+        let old = source
+            .lines()
+            .find(|line| line.contains("format_version"))
+            .expect("line");
+        assert_eq!(text, source.replacen(old, &old.replace('1', "2"), 1));
     }
 
     /// The registry's `current` is the format crate's constant for every format the crates name
@@ -6457,6 +6621,7 @@ mod tests {
                 "render-queue",
                 regia_agent::render_queue::RENDER_QUEUE_FORMAT_VERSION,
             ),
+            ("corridor", regia_terrain::CORRIDOR_FORMAT_VERSION),
             ("shot", regia_agent::shot_list::SHOT_LIST_FORMAT_VERSION),
             ("cloth", regia::physics::cloth::asset::CLOTH_FORMAT_VERSION),
             ("soft", regia::physics::cloth::asset::SOFT_FORMAT_VERSION),
@@ -6738,6 +6903,7 @@ mod tests {
                 regia_terrain::overview_artifact::TERRAIN_OVERVIEW_FORMAT_NAME,
                 regia_terrain::overview_artifact::OVERVIEW_DESCRIPTOR_VERSION,
             ),
+            ("luamod", regia_script_lua::LUAMOD_FORMAT_VERSION),
             ("luastate", regia_script_lua::LUASTATE_FORMAT_VERSION),
             ("fog-sight", regia_agent::fog_sight::FOG_SIGHT_FORMAT_VERSION),
             ("ai-goap", regia_ai::goap_asset::GOAP_FORMAT_VERSION),
@@ -6773,6 +6939,10 @@ mod tests {
             (
                 "content-manifest",
                 regia_asset::content::CONTENT_MANIFEST_FORMAT_VERSION,
+            ),
+            (
+                "terrain-layer-rules",
+                regia_terrain::rules::LAYER_RULES_FORMAT_VERSION,
             ),
         ];
         // The editor's own files (ADR-7902): the descriptor table is their constant here.
@@ -7110,13 +7280,21 @@ mod tests {
         let v1 = "(format_version: 1, skeleton: \"s\", schema: (root_joint: \"root\", feet: [\"l\"]), \
                   entries: [(clip: \"c\", looping: true)])";
         let text = String::from_utf8(migrate_motiondb(v1.as_bytes(), 1).expect("migrates")).expect("utf8");
-        assert!(text.contains("format_version: 2"), "{text}");
+        // v1 migrates through v2 to the current version (3 since ADR-15797).
+        assert!(
+            text.contains(&format!(
+                "format_version: {}",
+                regia_animation::motion_matching::MOTIONDB_FORMAT_VERSION
+            )),
+            "{text}"
+        );
         let upgraded =
             regia_animation::motion_matching::MotionDatabaseSource::from_ron_str(&text).expect("re-parses");
         let original =
             regia_animation::motion_matching::MotionDatabaseSource::from_ron_str(v1).expect("parses");
         assert_eq!(upgraded, original);
         assert_eq!(upgraded.schema.contacts, None);
+        assert!(upgraded.entries[0].custom_features.is_empty());
         assert!(migrate_motiondb(b"\xff", 1).is_err());
     }
 
@@ -7242,8 +7420,15 @@ mod tests {
             regia_net::NetSettings::from_ron(std::str::from_utf8(&bytes).expect("utf8")).expect("load");
         // Version 4 since ADR-10200 (`session.rate_control.first_flight`, off by default,
         // ADR-10231): a v1 file migrates with the first flight off, as it ran. Version 5 since
-        // ADR-10900 (`prediction.max_correction_speed_mps`, presentation only).
-        assert_eq!(settings.format_version, 5);
+        // ADR-10900 (`prediction.max_correction_speed_mps`, presentation only). Version 6 since
+        // ADR-16447 (`prediction.input_delay`, off by default), with `prediction.tiered`
+        // (ADR-16727, off by default) folded into the unreleased v6 under ADR-7724 and ADR-17213.
+        assert_eq!(settings.format_version, 6);
+        assert_eq!(
+            settings.prediction.input_delay,
+            regia_net::InputDelayPolicy::off()
+        );
+        assert!(!settings.prediction.tiered.enabled);
         assert!(!settings.session.rate_control.first_flight);
         assert_eq!(settings.replication.send_every_ticks, 7);
         assert_eq!(settings.replication.entropy, regia_net::entropy::EntropyMode::Off);
@@ -7252,13 +7437,35 @@ mod tests {
             .iter()
             .find(|f| f.name == "server-toml")
             .expect("registered");
-        for version in [1, 2, 3] {
+        for version in [1, 2, 3, 4] {
             let text = format!("format_version = {version} # keep\n[levels]\nrotation = [\"arena\"]\n");
             let bytes = (server.migrate)(text.as_bytes(), version).expect("server config upgrades");
             let text = std::str::from_utf8(&bytes).expect("utf8");
-            assert!(text.starts_with("format_version = 4 # keep\n"));
-            assert_eq!(server_toml_version(&bytes), Ok(Some(4)));
+            assert!(text.starts_with("format_version = 5 # keep\n"));
+            assert_eq!(server_toml_version(&bytes), Ok(Some(5)));
         }
+    }
+
+    #[test]
+    fn kib_net_nat_config_upgrade_project_migrates_server_toml_v4_to_v5() {
+        let registry = formats();
+        let server = registry
+            .iter()
+            .find(|f| f.name == "server-toml")
+            .expect("server-toml registered");
+        assert_eq!(server.current, 5);
+        let v4 = "# header\nformat_version = 4 # keep\n[levels]\nrotation = [\"arena\"]\n[net]\nmtu_probing = true\n";
+        let bytes = (server.migrate)(v4.as_bytes(), 4).expect("v4 migrates to v5");
+        let text = std::str::from_utf8(&bytes).expect("utf8");
+        assert!(
+            text.starts_with("# header\nformat_version = 5 # keep\n"),
+            "{text}"
+        );
+        assert_eq!(server_toml_version(&bytes), Ok(Some(5)));
+        let v5_off = "format_version = 5\n[levels]\nrotation = [\"arena\"]\n[net]\nport_mapping = false\n";
+        let same = (server.migrate)(v5_off.as_bytes(), 5).expect("v5 idempotent");
+        assert_eq!(same, v5_off.as_bytes());
+        assert!((server.migrate)(b"format_version = 6\n", 6).is_err());
     }
 
     /// `.netprofile.ron` v1 → v2 (ADR-8522): the version is rewritten, comments and fields stay,
@@ -7308,15 +7515,15 @@ mod tests {
             Ok(Some(1))
         );
         assert_eq!(server_toml_version(b"[server]\nport = 7777\n"), Ok(Some(1)));
-        // v1 -> v4 (ADR-7950, ADR-8345): the version line is rewritten, comments and keys stay.
+        // v1 -> v5 (ADR-7950, ADR-8345, ADR-15967): the version line is rewritten, comments and keys stay.
         let v1 = b"# mine\nformat_version = 1 # pinned\n[server]\nport = 7777\n[levels]\nrotation = [\"a.level.ron\"]\n";
-        let v4 = migrate_server_toml(v1, 1).expect("migrates");
-        let v4 = String::from_utf8(v4).expect("utf-8");
-        assert!(v4.contains("format_version = 4 # pinned"), "{v4}");
-        assert!(v4.starts_with("# mine\n"), "{v4}");
-        assert_eq!(server_toml_version(v4.as_bytes()), Ok(Some(4)));
+        let v5 = migrate_server_toml(v1, 1).expect("migrates");
+        let v5 = String::from_utf8(v5).expect("utf-8");
+        assert!(v5.contains("format_version = 5 # pinned"), "{v5}");
+        assert!(v5.starts_with("# mine\n"), "{v5}");
+        assert_eq!(server_toml_version(v5.as_bytes()), Ok(Some(5)));
         let bare = migrate_server_toml(b"[server]\nport = 7777\n", 1).expect("migrates");
-        assert_eq!(server_toml_version(&bare), Ok(Some(4)));
+        assert_eq!(server_toml_version(&bare), Ok(Some(5)));
         assert!(server_toml_version(b"format_version = \"one\"").is_err());
         assert_eq!(
             permutations_version(br#"{"format_version": 1, "platform": "linux"}"#),
@@ -7362,6 +7569,25 @@ mod tests {
         // Not a valid session: refused, not rewritten.
         assert!(migrate_session(b"(format_version: 1, build: Packaged(path: \"g\"), roles: [])", 1).is_err());
         assert!(migrate_session(b"\xff", 1).is_err());
+    }
+
+    #[test]
+    fn validation_v1_upgrades_to_v2_keeping_its_text() {
+        let v1 = "// project validation\n(format_version: 1, cook: Warn, exclude: [\"assets/dev/**\"])\n";
+        let out = String::from_utf8(migrate_validation(v1.as_bytes(), 1).expect("migrates")).expect("utf8");
+        assert_eq!(out, v1.replace("format_version: 1", "format_version: 2"));
+        let parsed = regia_asset_pipeline::validation_rules::ValidationFile::from_ron(&out).expect("parses");
+        assert_eq!(
+            parsed.format_version,
+            regia_asset_pipeline::validation_rules::VALIDATION_FILE_FORMAT_VERSION
+        );
+        assert_eq!(
+            parsed.write_check.mode,
+            regia_asset_pipeline::validation_rules::WriteCheckMode::Report
+        );
+        // Not a valid file: refused, not rewritten.
+        assert!(migrate_validation(b"(format_version: 1, bogus: true)", 1).is_err());
+        assert!(migrate_validation(b"\xff", 1).is_err());
     }
 
     #[test]
@@ -8422,6 +8648,41 @@ TerrainLayers(
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A v9 `.vfx.ron` is re-saved at v10 with no texture, UV rects or particle material and its
+    /// blend kept (ADR-16083), and loads to the same definition as the file it came from.
+    #[test]
+    fn write_upgrades_v9_vfx_to_v10_without_art() {
+        let dir = regia_test_utils::unique_temp_dir("upgrade-vfx-v9");
+        let v9 = r#"(version: 9, name: "x",
+system: (parameters: [(name: "heat", default: Float(1.0))]),
+emitters: [(
+    name: "e", spawn: (mode: Rate(1.0), lifetime: (min: 0.1, max: 0.5)),
+    init: (size: (min: 1.0, max: 1.0)),
+    render: (mode: Billboard, blend: Alpha, flipbook: Some((cols: 2, rows: 2, frames: 4, mode: OverLife))),
+)])"#;
+        let old = dir.join("old.vfx.ron");
+        std::fs::write(&old, v9).expect("fixture");
+        let args = UpgradeProjectArgs {
+            project: dir.clone(),
+            write: true,
+            engine: None,
+            json: false,
+            backup: None,
+        };
+        run_with(&args, &formats()).expect("--write migrates the v9 vfx");
+        let migrated = std::fs::read_to_string(&old).expect("read migrated");
+        assert_eq!(read_ron_version(migrated.as_bytes()).expect("version"), 10);
+        let saved = regia_vfx::VfxSystemDef::from_ron(&migrated).expect("loads");
+        assert_eq!(
+            saved,
+            regia_vfx::VfxSystemDef::from_ron(v9).expect("the original loads")
+        );
+        let render = &saved.emitters[0].render;
+        assert!(render.texture.is_none() && render.uv_rects.is_empty() && render.material.is_none());
+        assert_eq!(render.blend, regia_vfx::format::BlendMode::Alpha);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A v7 `.vfx.ron` mesh particle is re-saved at v8 with no `render.mesh` (it keeps the built-in
     /// cube, ADR-7210) and loads to the same definition as the file it came from.
     #[test]
@@ -9209,7 +9470,7 @@ TerrainLayers(
             read_ron_version(graph.as_bytes()).expect("version"),
             regia_matgraph::MATGRAPH_FORMAT_VERSION
         );
-        assert_eq!(regia_matgraph::MATGRAPH_FORMAT_VERSION, 7);
+        assert_eq!(regia_matgraph::MATGRAPH_FORMAT_VERSION, 8);
         assert_eq!(
             regia_matgraph::MaterialGraph::from_ron(&graph).expect("reparse"),
             graph_expected
@@ -12321,7 +12582,7 @@ mod root_settings_tests {
     }
 
     /// ADR-14451: `--write` on a git-engine game with no `[patch]` and no `.cargo/config.toml`
-    /// adds the naga and wgpu-hal lines at the dependencies' tag, the engine's CXXFLAGS `[env]`
+    /// adds the engine patch lines at the dependencies' tag, the engine's CXXFLAGS `[env]`
     /// and the path remaps; a second run changes nothing.
     #[test]
     fn upgrade_project_writes_the_root_settings_of_a_git_engine_game() {
@@ -12356,8 +12617,11 @@ mod root_settings_tests {
             root,
             format!(
                 "{PARTNER_ROOT}\n{}\n[patch.crates-io]\n\
+egui = {{ git = \"https://example.com/regia.git\", tag = \"v0.9.0\" }}\n\
+egui-wgpu = {{ git = \"https://example.com/regia.git\", tag = \"v0.9.0\" }}\n\
 naga = {{ git = \"https://example.com/regia.git\", tag = \"v0.9.0\" }}\n\
-wgpu-hal = {{ git = \"https://example.com/regia.git\", tag = \"v0.9.0\" }}\n",
+wgpu-hal = {{ git = \"https://example.com/regia.git\", tag = \"v0.9.0\" }}\n\
+winit = {{ git = \"https://example.com/regia.git\", tag = \"v0.9.0\" }}\n",
                 distribution::ENGINE_PATCH_COMMENT
             )
         );
@@ -12553,6 +12817,53 @@ mod ragdoll_v2_upgrade_tests {
             .expect("future registered");
         assert_eq!(item.found, 2);
         assert!(item.status().contains("newer"));
+        std::fs::remove_dir_all(project).expect("cleanup");
+    }
+    #[test]
+    fn upgrade_project_recognizes_terrain_layer_rules_v1_without_rewriting() {
+        let project = regia_test_utils::unique_temp_dir("upgrade-terrain-layer-rules");
+        std::fs::create_dir_all(&project).expect("project");
+        std::fs::write(
+            project.join("Regia.toml"),
+            "[project]\nname = \"Rules\"\nid = \"com.example.rules\"\n",
+        )
+        .expect("manifest");
+        let args = UpgradeProjectArgs {
+            project: project.clone(),
+            write: true,
+            engine: None,
+            json: false,
+            backup: None,
+        };
+        let path = project.join("assets/terrain.layerrules.ron");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("assets");
+        let text = include_str!(
+            "../../../regia_agent/tests/fixtures/format-corpus/terrain-layer-rules/v1.layerrules.ron"
+        );
+        std::fs::write(&path, text).expect("recipe");
+        let rows = formats();
+        let plan = plan_with(&project, &rows).expect("plan");
+        let file = plan
+            .iter()
+            .find(|p| p.format == "terrain-layer-rules")
+            .expect("registered");
+        assert_eq!(file.found, 1);
+        assert!(!file.needs_migration());
+        run_with(&args, &rows).expect("current recipe");
+        assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), text);
+        std::fs::write(&path, text.replace("version: 1", "version: 2")).expect("future version");
+        let future = std::fs::read(&path).expect("future bytes");
+        assert!(
+            plan_with(&project, &rows)
+                .expect("newer version is reported")
+                .iter()
+                .any(|p| p.format == "terrain-layer-rules" && p.found == 2)
+        );
+        assert!(
+            run_with(&args, &rows).is_err(),
+            "checked loader refuses unsupported versions before writing"
+        );
+        assert_eq!(std::fs::read(&path).expect("untouched"), future);
         std::fs::remove_dir_all(project).expect("cleanup");
     }
 }

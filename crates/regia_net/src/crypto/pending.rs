@@ -65,6 +65,12 @@ impl PendingTable {
         }
     }
 
+    /// Resizes the table for a server with `max_peers` peers. Entries past a smaller capacity
+    /// stay until they finish or expire; only new handshakes see the new bound.
+    pub fn set_max_peers(&mut self, max_peers: usize) {
+        self.capacity = max_peers.saturating_mul(2).max(MIN_CAPACITY);
+    }
+
     /// Entries held.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -218,6 +224,11 @@ impl HandshakeGovernor {
             second: 0,
             used: 0,
         }
+    }
+
+    /// Replaces the rate (`0` = no limit); handshakes this second already ran count against it.
+    pub fn set_per_second(&mut self, per_second: u32) {
+        self.per_second = per_second;
     }
 
     /// True when another handshake may run at `now_ms`; counts it.

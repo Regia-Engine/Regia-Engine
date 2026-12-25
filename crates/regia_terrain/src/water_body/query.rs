@@ -4,7 +4,9 @@
 //! Level planes, swell planes, ribbons and the terrains' shoreline planes ([`super::TerrainWater`])
 //! all answer through [`WaterBody::surface_on`]. Where bodies overlap, the highest wet surface
 //! wins (ties: the lower entity), so a lake above the sea answers the lake and a hilltop under a
-//! terrain plane with a shore field answers nothing.
+//! terrain plane with a shore field answers nothing. A lava body is not water: [`surface_at`] and
+//! [`raycast_all`] skip it, and [`lava_surface_at`] and [`lava_raycast_all`] answer only lava,
+//! without a floater wake.
 
 use std::borrow::Cow;
 
@@ -15,6 +17,7 @@ use regia_render::RenderSettings;
 
 use super::plugin::WaterSettings;
 use super::shore::{ShoreField, WaterShore};
+use super::wake::WakeField;
 use super::{WaterBody, WaterClock, WaterHit, WaterSurface, WaterTier};
 
 /// One body as the world query sees it: its entity, the body and its shore field if any.
@@ -28,8 +31,23 @@ pub struct BodyRef<'a> {
     pub shore: Option<&'a ShoreField>,
 }
 
+/// Which bodies a world query answers. Water queries skip lava; lava queries skip water.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryKind {
+    Water,
+    Lava,
+}
+
+fn kind_matches(body: &WaterBody, kind: QueryKind) -> bool {
+    match kind {
+        QueryKind::Water => !body.look.is_lava(),
+        QueryKind::Lava => body.look.is_lava(),
+    }
+}
+
 /// The highest wet surface over world `(x, z)` among `bodies` at the clock's tick; `shore` false
-/// ignores every field (the runtime switch `WaterSettings::shore`).
+/// ignores every field (the runtime switch `WaterSettings::shore`), and `wake` adds the floaters'
+/// wake ([`WakeField`]) on top of the winning surface. Lava bodies are skipped.
 #[must_use]
 pub fn surface_at<'a>(
     bodies: impl IntoIterator<Item = BodyRef<'a>>,
@@ -37,9 +55,38 @@ pub fn surface_at<'a>(
     z: f32,
     clock: &WaterClock,
     shore: bool,
+    wake: Option<&WakeField>,
+) -> Option<(Entity, WaterSurface)> {
+    surface_kind(bodies, x, z, clock, shore, wake, QueryKind::Water)
+}
+
+/// The highest lava surface over world `(x, z)`. Water is skipped, and a floater wake is not
+/// applied.
+#[must_use]
+pub fn lava_surface_at<'a>(
+    bodies: impl IntoIterator<Item = BodyRef<'a>>,
+    x: f32,
+    z: f32,
+    clock: &WaterClock,
+    shore: bool,
+) -> Option<(Entity, WaterSurface)> {
+    surface_kind(bodies, x, z, clock, shore, None, QueryKind::Lava)
+}
+
+fn surface_kind<'a>(
+    bodies: impl IntoIterator<Item = BodyRef<'a>>,
+    x: f32,
+    z: f32,
+    clock: &WaterClock,
+    shore: bool,
+    wake: Option<&WakeField>,
+    kind: QueryKind,
 ) -> Option<(Entity, WaterSurface)> {
     let mut best: Option<(Entity, WaterSurface)> = None;
     for b in bodies {
+        if !kind_matches(b.body, kind) {
+            continue;
+        }
         let field = if shore { b.shore } else { None };
         if !b.body.may_contain_xz(x, z, field.is_some()) {
             continue;
@@ -54,11 +101,18 @@ pub fn surface_at<'a>(
             }
         }
     }
+    if kind == QueryKind::Water
+        && let Some(wake) = wake
+        && let Some((_, surface)) = &mut best
+    {
+        wake.apply(surface, x, z, clock);
+    }
     best
 }
 
 /// The nearest crossing of the ray over all `bodies` ([`WaterBody::raycast_on`]); ties go to the
-/// lower entity.
+/// lower entity. `wake` ([`WakeField`]) is added to the hit's surface, so the reported height,
+/// normal and foam reflect the disturbance the ray's march stepped over. Lava bodies are skipped.
 #[must_use]
 pub fn raycast_all<'a>(
     bodies: impl IntoIterator<Item = BodyRef<'a>>,
@@ -67,11 +121,72 @@ pub fn raycast_all<'a>(
     max_distance: f32,
     clock: &WaterClock,
     shore: bool,
+    wake: Option<&WakeField>,
+) -> Option<(Entity, WaterHit)> {
+    raycast_kind(
+        bodies,
+        Ray {
+            origin,
+            direction,
+            max_distance,
+        },
+        clock,
+        shore,
+        wake,
+        QueryKind::Water,
+    )
+}
+
+/// The nearest lava crossing of the ray. Water is skipped, and a floater wake is not applied.
+#[must_use]
+pub fn lava_raycast_all<'a>(
+    bodies: impl IntoIterator<Item = BodyRef<'a>>,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    max_distance: f32,
+    clock: &WaterClock,
+    shore: bool,
+) -> Option<(Entity, WaterHit)> {
+    raycast_kind(
+        bodies,
+        Ray {
+            origin,
+            direction,
+            max_distance,
+        },
+        clock,
+        shore,
+        None,
+        QueryKind::Lava,
+    )
+}
+
+/// Origin, direction and length of one query ray.
+#[derive(Clone, Copy)]
+struct Ray {
+    origin: [f32; 3],
+    direction: [f32; 3],
+    max_distance: f32,
+}
+
+fn raycast_kind<'a>(
+    bodies: impl IntoIterator<Item = BodyRef<'a>>,
+    ray: Ray,
+    clock: &WaterClock,
+    shore: bool,
+    wake: Option<&WakeField>,
+    kind: QueryKind,
 ) -> Option<(Entity, WaterHit)> {
     let mut best: Option<(Entity, WaterHit)> = None;
     for b in bodies {
+        if !kind_matches(b.body, kind) {
+            continue;
+        }
         let field = if shore { b.shore } else { None };
-        if let Some(hit) = b.body.raycast_on(origin, direction, max_distance, clock, field) {
+        if let Some(hit) = b
+            .body
+            .raycast_on(ray.origin, ray.direction, ray.max_distance, clock, field)
+        {
             let better = match &best {
                 None => true,
                 Some((e, near)) => {
@@ -82,6 +197,14 @@ pub fn raycast_all<'a>(
                 best = Some((b.entity, hit));
             }
         }
+    }
+    if kind == QueryKind::Water
+        && let Some(wake) = wake
+        && let Some((_, hit)) = &mut best
+    {
+        wake.apply(&mut hit.surface, hit.point[0], hit.point[2], clock);
+        hit.point[1] = hit.surface.height;
+        hit.normal = hit.surface.normal;
     }
     best
 }
@@ -301,43 +424,92 @@ impl WaterQuery<'_, '_> {
             .and_then(|s| s.query_tier(self.render.as_deref()))
     }
 
-    /// The highest wet surface over `(x, z)` ([`surface_at`]).
+    /// The highest wet surface over `(x, z)` ([`surface_at`]). `wake` (the floaters' [`WakeField`],
+    /// gated by the caller on `WaterSettings::wake`) is added on top of the winning surface.
+    /// Lava is skipped.
     #[must_use]
-    pub fn surface(&self, x: f32, z: f32) -> Option<(Entity, WaterSurface)> {
+    pub fn surface(&self, x: f32, z: f32, wake: Option<&WakeField>) -> Option<(Entity, WaterSurface)> {
+        self.placed_surface(x, z, wake, QueryKind::Water)
+    }
+
+    /// The highest lava surface over `(x, z)` ([`lava_surface_at`]). Water is skipped and no wake
+    /// is added. Coordinates are local, the same as [`Self::surface`].
+    #[must_use]
+    pub fn lava_surface(&self, x: f32, z: f32) -> Option<(Entity, WaterSurface)> {
+        self.placed_surface(x, z, None, QueryKind::Lava)
+    }
+
+    fn placed_surface(
+        &self,
+        x: f32,
+        z: f32,
+        wake: Option<&WakeField>,
+        kind: QueryKind,
+    ) -> Option<(Entity, WaterSurface)> {
         let at = self.origin();
         let (clock, shore) = (self.clock(), self.shore_enabled());
+        let (wx, wz) = (x + at[0], z + at[2]);
         let found = match self.drawn_tier() {
-            None => surface_at(self.refs(), x + at[0], z + at[2], &clock, shore),
+            None => surface_kind(self.refs(), wx, wz, &clock, shore, wake, kind),
             Some((tier, draw)) if self.caches_current(tier, draw) => {
-                surface_at(self.cached_refs(), x + at[0], z + at[2], &clock, shore)
+                surface_kind(self.cached_refs(), wx, wz, &clock, shore, wake, kind)
             }
             Some((tier, draw)) => {
                 let drawn = self.drawn_now(tier, draw);
-                surface_at(drawn_refs(&drawn), x + at[0], z + at[2], &clock, shore)
+                surface_kind(drawn_refs(&drawn), wx, wz, &clock, shore, wake, kind)
             }
         };
         found.map(|(entity, surface)| (entity, surface_to_local(surface, at)))
     }
 
-    /// The nearest crossing of a ray ([`raycast_all`]).
+    /// The nearest crossing of a ray ([`raycast_all`]). `wake` (the floaters' [`WakeField`], gated by
+    /// the caller on `WaterSettings::wake`) is added to the hit's surface. Lava is skipped.
     #[must_use]
     pub fn raycast(
         &self,
         origin: [f32; 3],
         direction: [f32; 3],
         max_distance: f32,
+        wake: Option<&WakeField>,
+    ) -> Option<(Entity, WaterHit)> {
+        self.placed_raycast(origin, direction, max_distance, wake, QueryKind::Water)
+    }
+
+    /// The nearest lava crossing of a ray ([`lava_raycast_all`]). Water is skipped and no wake is
+    /// added.
+    #[must_use]
+    pub fn lava_raycast(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        max_distance: f32,
+    ) -> Option<(Entity, WaterHit)> {
+        self.placed_raycast(origin, direction, max_distance, None, QueryKind::Lava)
+    }
+
+    fn placed_raycast(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        max_distance: f32,
+        wake: Option<&WakeField>,
+        kind: QueryKind,
     ) -> Option<(Entity, WaterHit)> {
         let at = self.origin();
-        let start = std::array::from_fn(|a| origin[a] + at[a]);
+        let ray = Ray {
+            origin: std::array::from_fn(|a| origin[a] + at[a]),
+            direction,
+            max_distance,
+        };
         let (clock, shore) = (self.clock(), self.shore_enabled());
         let found = match self.drawn_tier() {
-            None => raycast_all(self.refs(), start, direction, max_distance, &clock, shore),
+            None => raycast_kind(self.refs(), ray, &clock, shore, wake, kind),
             Some((tier, draw)) if self.caches_current(tier, draw) => {
-                raycast_all(self.cached_refs(), start, direction, max_distance, &clock, shore)
+                raycast_kind(self.cached_refs(), ray, &clock, shore, wake, kind)
             }
             Some((tier, draw)) => {
                 let drawn = self.drawn_now(tier, draw);
-                raycast_all(drawn_refs(&drawn), start, direction, max_distance, &clock, shore)
+                raycast_kind(drawn_refs(&drawn), ray, &clock, shore, wake, kind)
             }
         };
         found.map(|(entity, mut hit)| {
@@ -381,7 +553,7 @@ mod tests {
             shore: None,
         });
         crate::water_body::SURFACE_ON_CALLS.with(|calls| calls.set(0));
-        let hit = surface_at(refs, 0.0, 0.0, &clock, false);
+        let hit = surface_at(refs, 0.0, 0.0, &clock, false, None);
         assert!(hit.is_some(), "the sample sits in the first lake");
         assert_eq!(
             crate::water_body::SURFACE_ON_CALLS.with(std::cell::Cell::get),
@@ -427,22 +599,27 @@ mod tests {
         let at_world = state
             .get(&world)
             .expect("query")
-            .surface(30.0, -20.0)
+            .surface(30.0, -20.0, None)
             .map(|(_, s)| s)
             .expect("wet");
         // A local point this far away from the origin would be dry without the offset.
         world.insert_resource(regia_scene::streaming::OriginOffset([1024.0, 0.0, -1024.0]));
         let mut state: SystemState<WaterQuery> = SystemState::new(&mut world);
         let query = state.get(&world).expect("query");
-        assert!(query.surface(30.0, -20.0).is_none());
+        assert!(query.surface(30.0, -20.0, None).is_none());
         let local = query
-            .surface(30.0 - 1024.0, -20.0 + 1024.0)
+            .surface(30.0 - 1024.0, -20.0 + 1024.0, None)
             .map(|(_, s)| s)
             .expect("wet");
         assert_eq!(local.height, at_world.height);
         assert_eq!(local.rest, [at_world.rest[0] - 1024.0, at_world.rest[1] + 1024.0]);
         let (_, hit) = query
-            .raycast([30.0 - 1024.0, 12.0, -20.0 + 1024.0], [0.0, -1.0, 0.0], 100.0)
+            .raycast(
+                [30.0 - 1024.0, 12.0, -20.0 + 1024.0],
+                [0.0, -1.0, 0.0],
+                100.0,
+                None,
+            )
             .expect("hit");
         assert!((hit.point[0] - (30.0 - 1024.0)).abs() < 1e-3, "{:?}", hit.point);
         assert!((hit.point[1] - 2.0).abs() < 1e-3, "{:?}", hit.point);
@@ -460,6 +637,7 @@ mod tests {
                 min: [-200.0, -200.0],
                 max: [200.0, 200.0],
                 cell: 1.0,
+                period: 8.0,
             },
             bed,
         )
@@ -510,22 +688,22 @@ mod tests {
             ]
         };
         // The lake on the hill.
-        let (who, s) = surface_at(refs(), 2.0, 3.0, &clock, true).expect("lake");
+        let (who, s) = surface_at(refs(), 2.0, 3.0, &clock, true, None).expect("lake");
         assert_eq!(who, e(2));
         assert_eq!(s.height, 30.0);
         // A dry hillside: the sea's field says the bed is above the level.
-        assert!(surface_at(refs(), 50.0, 0.0, &clock, true).is_none());
+        assert!(surface_at(refs(), 50.0, 0.0, &clock, true, None).is_none());
         // Without the field (switch off) the terrain-wide sea answers there.
-        let (who, _) = surface_at(refs(), 50.0, 0.0, &clock, false).expect("sea, unshoaled");
+        let (who, _) = surface_at(refs(), 50.0, 0.0, &clock, false, None).expect("sea, unshoaled");
         assert_eq!(who, e(1));
         // Open water far out: the sea, with depth and shoreline distance.
-        let (who, s) = surface_at(refs(), 180.0, 0.0, &clock, true).expect("sea");
+        let (who, s) = surface_at(refs(), 180.0, 0.0, &clock, true, None).expect("sea");
         assert_eq!(who, e(1));
         let depth = s.depth.expect("field depth");
         assert!((depth - (0.4 * 180.0 - 40.0)).abs() < 2.0, "{s:?}");
         assert!(s.shore_distance.is_some_and(|d| (d - 80.0).abs() < 4.0), "{s:?}");
         // The stream runs 5 m above the sea: it wins over the sea there.
-        let (who, s) = surface_at(refs(), -140.0, 120.5, &clock, true).expect("stream");
+        let (who, s) = surface_at(refs(), -140.0, 120.5, &clock, true, None).expect("stream");
         assert_eq!(who, e(3));
         assert_eq!(s.depth, Some(0.5));
         assert!(
@@ -533,12 +711,31 @@ mod tests {
             "{s:?}"
         );
         // A ray straight down onto the lake hits the lake, not the sea under the hill.
-        let (who, hit) =
-            raycast_all(refs(), [1.0, 60.0, 1.0], [0.0, -1.0, 0.0], 200.0, &clock, true).expect("hit");
+        let (who, hit) = raycast_all(
+            refs(),
+            [1.0, 60.0, 1.0],
+            [0.0, -1.0, 0.0],
+            200.0,
+            &clock,
+            true,
+            None,
+        )
+        .expect("hit");
         assert_eq!(who, e(2));
         assert!((hit.distance - 30.0).abs() < 1.0e-3);
         // Over the dry hillside the ray finds no water with the field.
-        assert!(raycast_all(refs(), [50.0, 60.0, 0.0], [0.0, -1.0, 0.0], 200.0, &clock, true).is_none());
+        assert!(
+            raycast_all(
+                refs(),
+                [50.0, 60.0, 0.0],
+                [0.0, -1.0, 0.0],
+                200.0,
+                &clock,
+                true,
+                None
+            )
+            .is_none()
+        );
     }
 
     /// Shoaled waves die out toward the shoreline and stay continuous; in deep water the
@@ -563,6 +760,7 @@ mod tests {
                 min: [-200.0, -200.0],
                 max: [200.0, 200.0],
                 cell: 4.0,
+                period: 8.0,
             },
             |_, _| -500.0,
         )
@@ -620,11 +818,19 @@ mod tests {
             "the order is the bits' order"
         );
         for refs in [forward, backward] {
-            let (entity, s) = surface_at(refs, 2.0, 2.0, &clock, false).expect("both are wet here");
+            let (entity, s) = surface_at(refs, 2.0, 2.0, &clock, false, None).expect("both are wet here");
             assert_eq!(entity, lower, "the lower entity wins the tie");
             assert!((s.height - 1.5).abs() < 1e-4, "{}", s.height);
-            let (entity, hit) =
-                raycast_all(refs, [2.0, 10.0, 2.0], [0.0, -1.0, 0.0], 100.0, &clock, false).expect("hit");
+            let (entity, hit) = raycast_all(
+                refs,
+                [2.0, 10.0, 2.0],
+                [0.0, -1.0, 0.0],
+                100.0,
+                &clock,
+                false,
+                None,
+            )
+            .expect("hit");
             assert_eq!(entity, lower, "the lower entity wins an equal-distance ray tie");
             assert!((hit.point[1] - 1.5).abs() < 1e-4, "{:?}", hit.point);
         }
@@ -643,7 +849,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            surface_at(refs, 2.0, 2.0, &clock, false).map(|(e, _)| e),
+            surface_at(refs, 2.0, 2.0, &clock, false, None).map(|(e, _)| e),
             Some(e(9))
         );
     }

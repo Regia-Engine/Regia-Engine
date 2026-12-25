@@ -21,6 +21,10 @@ use super::{MAX_BODIES, WaterBody, WaterShape};
 /// Grid cells per side of a plane body.
 pub const PLANE_GRID: u32 = 8;
 
+/// Most grid cells per side of a plane body drawn finer for the world displacement field
+/// ([`build_mesh_with_plane_cell`], ADR-16462).
+pub const PLANE_GRID_WORLD_MAX: u32 = 128;
+
 /// Half widths beyond which a vertex is "no bank" (a plane): the shader skips the lateral tests.
 pub const PLANE_HALF_WIDTH: f32 = 1.0e9;
 
@@ -71,6 +75,18 @@ pub fn lateral_profile(x: f32) -> f32 {
 /// ([`WaterBody::active_swell`]) gets its index but no vertices (the ring grid draws it).
 #[must_use]
 pub fn build_mesh(bodies: &[&WaterBody]) -> (WaterMesh, Vec<Option<u32>>) {
+    build_mesh_with_plane_cell(bodies, None)
+}
+
+/// [`build_mesh`], with plane bodies split into cells of at most `plane_cell` meters (from
+/// [`PLANE_GRID`] up to [`PLANE_GRID_WORLD_MAX`] cells per side) when it is `Some`: while the
+/// world displacement field runs, the vertex lift then follows a ring narrower than the
+/// [`PLANE_GRID`] cells (ADR-16462). `None` is exactly [`build_mesh`].
+#[must_use]
+pub fn build_mesh_with_plane_cell(
+    bodies: &[&WaterBody],
+    plane_cell: Option<f32>,
+) -> (WaterMesh, Vec<Option<u32>>) {
     let mut mesh = WaterMesh::default();
     let mut slots = Vec::with_capacity(bodies.len());
     let mut next = 0u32;
@@ -85,7 +101,14 @@ pub fn build_mesh(bodies: &[&WaterBody]) -> (WaterMesh, Vec<Option<u32>>) {
                 center,
                 half_extent,
                 flow,
-            } => push_plane(&mut mesh, next, *center, *half_extent, *flow),
+            } => push_plane(
+                &mut mesh,
+                next,
+                *center,
+                *half_extent,
+                *flow,
+                plane_cells(*half_extent, plane_cell),
+            ),
             WaterShape::Ribbon { .. } => push_ribbon(&mut mesh, next, body),
             WaterShape::Outline {
                 level,
@@ -101,9 +124,22 @@ pub fn build_mesh(bodies: &[&WaterBody]) -> (WaterMesh, Vec<Option<u32>>) {
     (mesh, slots)
 }
 
-fn push_plane(mesh: &mut WaterMesh, body: u32, center: [f32; 3], half: [f32; 2], flow: [f32; 2]) {
+/// Cells per side of a plane of half extent `half`: [`PLANE_GRID`], or enough for cells of at
+/// most `cell` meters on the longer side, capped at [`PLANE_GRID_WORLD_MAX`].
+fn plane_cells(half: [f32; 2], cell: Option<f32>) -> u32 {
+    let Some(cell) = cell.filter(|c| c.is_finite() && *c > 0.0) else {
+        return PLANE_GRID;
+    };
+    let want = (2.0 * half[0].max(half[1]) / cell).ceil();
+    if want.is_finite() {
+        (want.min(PLANE_GRID_WORLD_MAX as f32) as u32).max(PLANE_GRID)
+    } else {
+        PLANE_GRID_WORLD_MAX
+    }
+}
+
+fn push_plane(mesh: &mut WaterMesh, body: u32, center: [f32; 3], half: [f32; 2], flow: [f32; 2], n: u32) {
     let base = mesh.vertices.len() as u32;
-    let n = PLANE_GRID;
     for j in 0..=n {
         for i in 0..=n {
             let u = i as f32 / n as f32 * 2.0 - 1.0;
@@ -462,6 +498,24 @@ mod tests {
             row[5].position[2] - row[3].position[2],
         ];
         assert!(side[0] * row[3].right[0] + side[1] * row[3].right[1] > 0.99);
+    }
+
+    #[test]
+    fn plane_cells_follow_the_world_field() {
+        assert_eq!(plane_cells([80.0, 80.0], None), PLANE_GRID);
+        assert_eq!(plane_cells([80.0, 80.0], Some(2.5)), 64);
+        assert_eq!(plane_cells([80.0, 20.0], Some(1.0)), PLANE_GRID_WORLD_MAX);
+        assert_eq!(plane_cells([4.0, 4.0], Some(2.5)), PLANE_GRID);
+        assert_eq!(plane_cells([80.0, 80.0], Some(0.0)), PLANE_GRID);
+        assert_eq!(plane_cells([80.0, 80.0], Some(f32::NAN)), PLANE_GRID);
+        let lake = WaterBody::plane([0.0, 0.0, 0.0], [80.0, 80.0], WaterLook::lake());
+        let (coarse, _) = build_mesh(&[&lake]);
+        let (same, _) = build_mesh_with_plane_cell(&[&lake], None);
+        assert_eq!(coarse.vertices, same.vertices);
+        assert_eq!(coarse.indices, same.indices);
+        let (fine, _) = build_mesh_with_plane_cell(&[&lake], Some(2.5));
+        assert_eq!(fine.vertices.len(), 65 * 65);
+        assert_eq!(fine.indices.len(), 64 * 64 * 6);
     }
 
     #[test]

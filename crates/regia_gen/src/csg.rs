@@ -1,46 +1,38 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Union, difference and intersection of two overlapping closed solids (KI-WD-042, ADR-10235).
+//! Exact-predicate mesh arrangement booleans (`union`, `difference`, `intersection`) of two
+//! overlapping closed solids (KI-WD-042, ADR-10235, ADR-16564).
 //!
-//! Method: binary space partitioning (BSP) trees as in W. Thibault and B. Naylor, "Set operations on
-//! polyhedra using binary space partitioning trees", SIGGRAPH 1987, and B. Naylor, J. Amanatides and
-//! W. Thibault, "Merging BSP trees yields polyhedral set operations", SIGGRAPH 1990. Each solid's
-//! triangles build a tree whose splitting planes are the triangles' planes; the other solid's
-//! polygons are clipped against it, and the kept pieces of both solids form the result. The code
-//! is written from those papers' description of the clip and invert operations; trees live in an
-//! arena and every walk uses an explicit stack, so a deep tree (a convex solid is a chain as long
-//! as its triangle count) cannot overflow the stack.
-//!
-//! Numbers: polygons are held in `f64` (an `f32` mesh converts exactly), classified against a plane
-//! with a tolerance scaled to the operands' size, and a cut point is computed from the edge's two
-//! end points in a canonical order, so the two polygons that share an edge cut it at the same bits.
-//! BSP clipping leaves two kinds of flaws: the cut points where the two solids' surfaces meet are
-//! computed on each side by different expressions (a crack of rounding size), and some polygons
-//! are cut at a point their neighbor across the edge is not (a T-junction). A final pass welds
-//! corners closer than a tolerance (`WELD_TOLERANCE`, relative to the size) and splits every
-//! triangle edge a welded corner lies on, so a closed pair of operands gives a closed result.
-//! Only `+ - * /` and `sqrt` are used, with fixed iteration orders, so the bytes match on every
-//! platform.
-//!
-//! Normals and UVs are carried through the cuts (interpolated along the cut edge); the normals of
-//! a subtracted solid are flipped with its faces. Vertex colors, tangents, skins and morph targets
-//! are not carried (the result has none).
+//! Method:
+//! - Broad-phase AABB BVH finds overlapping triangle pairs across the two solids (untouched
+//!   triangles pass straight through without splitting).
+//! - Fast exact `orient3d` filtering ([`crate::exact::orient3d_sign`], Shewchuk 1997) eliminates
+//!   non-intersecting pairs; intersecting and coplanar pairs compute exact rational intersections
+//!   (`BigRat` LPIs and 2D clipping) and build a per-triangle exact 2D planar straight-line graph
+//!   (PSLG) arrangement (Zhou et al., SIGGRAPH 2016; Cherchi et al., SIGGRAPH Asia 2020).
+//! - Triple-plane intersections on incident triangles resolve to identical canonical 3D rational
+//!   coordinates and global vertex IDs, eliminating cracks and T-junctions even on singular curved
+//!   crossings such as equal-radius cylinders on intersecting axes.
+//! - Canonical DCEL minimal-face extraction and triangulation ensure overlapping coplanar faces
+//!   produce identical conforming sub-triangles.
+//! - Connected patches away from the intersection seam are classified once per patch via exact
+//!   Simulation-of-Simplicity `+X` ray casting (`(C_y + ε, C_z + ε²)`, Edelsbrunner & Mücke 1990).
+//! - Normals, UVs, and vertex colors (when either operand has colors) are interpolated across
+//!   cuts; subtracted faces flip winding and normals. Deterministic bits on every platform.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{CpuMesh, GenError, check_vertices, mesh_stats};
+use crate::exact::{BigRat, cross3_rat, dot3_rat, orient2d_rat, orient3d_sign, sub3_rat};
+use crate::{CpuMesh, GenError, check_vertices, mesh_stats, weld_key};
 
-/// The most triangles one operand may have (the tree of a convex solid is a chain, so the work grows
-/// with the square of this).
+/// The most triangles one operand may have.
 pub const MAX_CSG_TRIANGLES: usize = 12_000;
 
-/// Plane-side tolerance, as a fraction of the larger operand's longest bounding-box edge.
-const SIDE_TOLERANCE: f64 = 1.0e-6;
+/// Maximum arrangement segments per single input triangle before refusing bounded exhaustion.
+const MAX_SEGMENTS_PER_TRI: usize = 8_192;
 
-/// Weld and T-junction tolerance, as a fraction of the same size.
-const WELD_TOLERANCE: f64 = 2.0e-5;
-
-/// Most passes of the T-junction repair.
-const REPAIR_PASSES: usize = 16;
+/// Maximum total sub-triangles across both arranged solids before refusing bounded exhaustion.
+const MAX_ARRANGEMENT_TRIS: usize = crate::MAX_VERTICES / 3;
 
 /// Keeps the volume of `a` and of `b`: the solid whose inside is either's. Both must be closed,
 /// outward-facing meshes ([`crate::mesh_stats`] `watertight` with a positive volume).
@@ -62,8 +54,8 @@ const REPAIR_PASSES: usize = 16;
 /// # Errors
 ///
 /// [`GenError::InvalidInput`] when an operand is not a closed, outward-facing mesh, is empty, or
-/// has a non-finite position; [`GenError::TooLarge`] past [`MAX_CSG_TRIANGLES`] per operand or
-/// [`crate::MAX_VERTICES`] in the result.
+/// has a non-finite position; [`GenError::TooLarge`] past [`MAX_CSG_TRIANGLES`] per operand,
+/// internal arrangement budgets, or [`crate::MAX_VERTICES`] in the result.
 pub fn union(a: &CpuMesh, b: &CpuMesh) -> Result<CpuMesh, GenError> {
     boolean(a, b, Op::Union)
 }
@@ -110,6 +102,8 @@ enum Op {
 }
 
 type V3 = [f64; 3];
+type ExactPt3 = [BigRat; 3];
+type ExactPt2 = [BigRat; 2];
 
 fn sub3(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -127,394 +121,370 @@ fn cross3(a: V3, b: V3) -> V3 {
     ]
 }
 
-/// A polygon corner: position, normal and UV.
+/// Canonical exact vertex table: every distinct exact rational 3D point has one unique global ID.
+struct VertStore {
+    pts: Vec<ExactPt3>,
+    f64s: Vec<V3>,
+    f32s: Vec<[f32; 3]>,
+    map: BTreeMap<ExactPt3, usize>,
+}
+
+impl VertStore {
+    fn new() -> Self {
+        Self {
+            pts: Vec::new(),
+            f64s: Vec::new(),
+            f32s: Vec::new(),
+            map: BTreeMap::new(),
+        }
+    }
+
+    fn intern_f32(&mut self, p: [f32; 3]) -> usize {
+        let exact = [
+            BigRat::from_f32(p[0]),
+            BigRat::from_f32(p[1]),
+            BigRat::from_f32(p[2]),
+        ];
+        if let Some(&id) = self.map.get(&exact) {
+            return id;
+        }
+        let id = self.pts.len();
+        let p_clean = p.map(|c| c + 0.0);
+        self.pts.push(exact.clone());
+        self.f64s.push(p_clean.map(f64::from));
+        self.f32s.push(p_clean);
+        self.map.insert(exact, id);
+        id
+    }
+
+    fn intern_exact(&mut self, exact: ExactPt3) -> usize {
+        if let Some(&id) = self.map.get(&exact) {
+            return id;
+        }
+        let id = self.pts.len();
+        let pf64 = [exact[0].to_f64(), exact[1].to_f64(), exact[2].to_f64()];
+        let pf32 = [
+            exact[0].to_f32() + 0.0,
+            exact[1].to_f32() + 0.0,
+            exact[2].to_f32() + 0.0,
+        ];
+        self.pts.push(exact.clone());
+        self.f64s.push(pf64);
+        self.f32s.push(pf32);
+        self.map.insert(exact, id);
+        id
+    }
+}
+
+/// Exact rational supporting plane `n · p = d` of an input triangle.
+#[derive(Clone)]
+struct ExactPlane {
+    n: ExactPt3,
+    d: BigRat,
+    /// Coordinate axis dropped when projecting onto 2D (`0` -> YZ, `1` -> ZX, `2` -> XY).
+    drop_axis: usize,
+    /// Sign of `n[drop_axis]` (`+1` means the triangle projects CCW in `(u, v)`, `-1` means CW).
+    canon_sign: i8,
+}
+
+impl ExactPlane {
+    fn from_tri(a: &ExactPt3, b: &ExactPt3, c: &ExactPt3) -> Option<Self> {
+        let ab = sub3_rat(b, a);
+        let ac = sub3_rat(c, a);
+        let n = cross3_rat(&ab, &ac);
+        let ax = n[0].abs();
+        let ay = n[1].abs();
+        let az = n[2].abs();
+        let drop_axis = if az >= ay && az >= ax {
+            2
+        } else if ay >= ax {
+            1
+        } else {
+            0
+        };
+        let canon_sign = n[drop_axis].signum();
+        if canon_sign == 0 {
+            return None;
+        }
+        let d = dot3_rat(&n, a);
+        Some(Self {
+            n,
+            d,
+            drop_axis,
+            canon_sign,
+        })
+    }
+
+    fn uv_axes(&self) -> (usize, usize) {
+        match self.drop_axis {
+            0 => (1, 2), // (y, z): e_y x e_z = +e_x
+            1 => (2, 0), // (z, x): e_z x e_x = +e_y
+            _ => (0, 1), // (x, y): e_x x e_y = +e_z
+        }
+    }
+
+    fn project(&self, p: &ExactPt3) -> ExactPt2 {
+        let (u, v) = self.uv_axes();
+        [p[u].clone(), p[v].clone()]
+    }
+
+    fn project_f64(&self, p: V3) -> [f64; 2] {
+        let (u, v) = self.uv_axes();
+        [p[u], p[v]]
+    }
+
+    /// Lifts a 2D point `(u, v)` back onto this plane in exact 3D rational coordinates.
+    fn lift(&self, uv: &ExactPt2) -> ExactPt3 {
+        let (ua, va) = self.uv_axes();
+        let k = self.drop_axis;
+        let rhs = &(&self.d - &(&self.n[ua] * &uv[0])) - &(&self.n[va] * &uv[1]);
+        let wk = &rhs / &self.n[k];
+        let mut out = [BigRat::zero(), BigRat::zero(), BigRat::zero()];
+        out[ua] = uv[0].clone();
+        out[va] = uv[1].clone();
+        out[k] = wk;
+        out
+    }
+
+    fn signed_dist(&self, p: &ExactPt3) -> BigRat {
+        &dot3_rat(&self.n, p) - &self.d
+    }
+}
+
 #[derive(Clone, Copy)]
-struct Corner {
+struct CornerAttr {
     p: V3,
     n: V3,
     uv: [f64; 2],
+    color: [f64; 4],
 }
 
-impl Corner {
-    /// The corner `t` of the way from `self` to `to` (normals renormalized later, in the output).
-    fn lerp(&self, to: &Self, t: f64) -> Self {
-        let mix = |a: f64, b: f64| a + (b - a) * t;
-        Self {
-            p: [
-                mix(self.p[0], to.p[0]),
-                mix(self.p[1], to.p[1]),
-                mix(self.p[2], to.p[2]),
-            ],
-            n: [
-                mix(self.n[0], to.n[0]),
-                mix(self.n[1], to.n[1]),
-                mix(self.n[2], to.n[2]),
-            ],
-            uv: [mix(self.uv[0], to.uv[0]), mix(self.uv[1], to.uv[1])],
-        }
-    }
-}
-
-/// A plane `normal · p = w` with a unit normal.
 #[derive(Clone, Copy)]
-struct Plane {
-    n: V3,
-    w: f64,
+struct Aabb {
+    lo: V3,
+    hi: V3,
 }
 
-impl Plane {
-    /// The plane of the polygon `a b c ...` (counter-clockwise front): its first corners that are
-    /// not collinear. `None` for a polygon with no area.
-    fn of(corners: &[Corner]) -> Option<Self> {
-        let a = corners.first()?.p;
-        for k in 1..corners.len().saturating_sub(1) {
-            let n = cross3(sub3(corners[k].p, a), sub3(corners[k + 1].p, a));
-            let len = dot3(n, n).sqrt();
-            if len > 0.0 && len.is_finite() {
-                let n = [n[0] / len, n[1] / len, n[2] / len];
-                return Some(Self { n, w: dot3(n, a) });
-            }
-        }
-        None
-    }
-
-    fn flip(&mut self) {
-        self.n = [-self.n[0], -self.n[1], -self.n[2]];
-        self.w = -self.w;
-    }
-}
-
-#[derive(Clone)]
-struct Poly {
-    corners: Vec<Corner>,
-    plane: Plane,
-}
-
-impl Poly {
-    fn flip(&mut self) {
-        self.corners.reverse();
-        for c in &mut self.corners {
-            c.n = [-c.n[0], -c.n[1], -c.n[2]];
-        }
-        self.plane.flip();
-    }
-}
-
-const COPLANAR: u8 = 0;
-const FRONT: u8 = 1;
-const BACK: u8 = 2;
-const SPANNING: u8 = 3;
-
-/// Where a polygon lies against a plane, sorted into the four lists. A polygon that spans the
-/// plane is cut; each cut point is computed from the edge's end points in a canonical order.
-struct Sides {
-    coplanar_front: Vec<Poly>,
-    coplanar_back: Vec<Poly>,
-    front: Vec<Poly>,
-    back: Vec<Poly>,
-}
-
-impl Sides {
-    fn new() -> Self {
+impl Aabb {
+    fn from_pts(a: V3, b: V3, c: V3) -> Self {
         Self {
-            coplanar_front: Vec::new(),
-            coplanar_back: Vec::new(),
-            front: Vec::new(),
-            back: Vec::new(),
+            lo: std::array::from_fn(|k| a[k].min(b[k]).min(c[k])),
+            hi: std::array::from_fn(|k| a[k].max(b[k]).max(c[k])),
         }
     }
-}
 
-fn position_key(p: V3) -> [u64; 3] {
-    // `+ 0.0` folds -0.0 into 0.0; the order only has to be the same for both ends of an edge.
-    p.map(|c| {
-        let bits = (c + 0.0).to_bits();
-        // Orders f64 bit patterns as numbers.
-        if bits >> 63 == 1 { !bits } else { bits | (1 << 63) }
-    })
-}
-
-/// Classifies every corner of `poly` against `plane` into `kinds` and `dists`; returns the
-/// polygon's kind (the corners' kinds combined).
-fn classify(plane: &Plane, poly: &Poly, eps: f64, kinds: &mut [u8], dists: &mut [f64]) -> u8 {
-    let mut poly_kind = COPLANAR;
-    for (i, c) in poly.corners.iter().enumerate() {
-        let t = dot3(plane.n, c.p) - plane.w;
-        dists[i] = t;
-        let kind = if t < -eps {
-            BACK
-        } else if t > eps {
-            FRONT
-        } else {
-            COPLANAR
-        };
-        kinds[i] = kind;
-        poly_kind |= kind;
-    }
-    poly_kind
-}
-
-fn split(plane: &Plane, poly: &Poly, eps: f64, out: &mut Sides) {
-    let n = poly.corners.len();
-    if n <= 16 {
-        let (mut kinds, mut dists) = ([COPLANAR; 16], [0.0f64; 16]);
-        let kind = classify(plane, poly, eps, &mut kinds[..n], &mut dists[..n]);
-        sort_polygon(plane, poly, kind, &kinds[..n], &dists[..n], out);
-    } else {
-        // Never made by the triangles' own cuts (a cut adds at most two corners per plane, and
-        // a polygon meets few planes), but cheap to keep correct.
-        let (mut kinds, mut dists) = (vec![COPLANAR; n], vec![0.0f64; n]);
-        let kind = classify(plane, poly, eps, &mut kinds, &mut dists);
-        sort_polygon(plane, poly, kind, &kinds, &dists, out);
-    }
-}
-
-fn sort_polygon(plane: &Plane, poly: &Poly, kind: u8, kinds: &[u8], dists: &[f64], out: &mut Sides) {
-    match kind {
-        COPLANAR => {
-            if dot3(plane.n, poly.plane.n) > 0.0 {
-                out.coplanar_front.push(poly.clone());
-            } else {
-                out.coplanar_back.push(poly.clone());
-            }
-        }
-        FRONT => out.front.push(poly.clone()),
-        BACK => out.back.push(poly.clone()),
-        _ => {
-            debug_assert_eq!(kind, SPANNING);
-            let n = poly.corners.len();
-            let mut f: Vec<Corner> = Vec::with_capacity(n + 2);
-            let mut b: Vec<Corner> = Vec::with_capacity(n + 2);
-            for i in 0..n {
-                let j = (i + 1) % n;
-                let (ti, tj) = (kinds[i], kinds[j]);
-                let (ci, cj) = (poly.corners[i], poly.corners[j]);
-                if ti != BACK {
-                    f.push(ci);
-                }
-                if ti != FRONT {
-                    b.push(ci);
-                }
-                if (ti | tj) == SPANNING {
-                    // From the canonically lower end point, so the neighbor across this edge
-                    // (which visits it the other way round) computes the same bits.
-                    let (lo, hi, dlo, dhi) = if position_key(ci.p) <= position_key(cj.p) {
-                        (ci, cj, dists[i], dists[j])
-                    } else {
-                        (cj, ci, dists[j], dists[i])
-                    };
-                    let t = dlo / (dlo - dhi);
-                    let cut = lo.lerp(&hi, t);
-                    f.push(cut);
-                    b.push(cut);
-                }
-            }
-            // The pieces keep the parent's plane: they lie exactly on it, and a plane recomputed
-            // from a sliver's corners can tilt by more than the tolerance.
-            if let Some(p) = make_poly(f, poly.plane) {
-                out.front.push(p);
-            }
-            if let Some(p) = make_poly(b, poly.plane) {
-                out.back.push(p);
-            }
-        }
-    }
-}
-
-fn make_poly(corners: Vec<Corner>, plane: Plane) -> Option<Poly> {
-    if corners.len() < 3 {
-        return None;
-    }
-    Some(Poly { corners, plane })
-}
-
-/// One node of a BSP tree in an arena.
-struct Node {
-    plane: Option<Plane>,
-    front: Option<usize>,
-    back: Option<usize>,
-    polygons: Vec<Poly>,
-}
-
-/// A BSP tree: nodes in an arena, node 0 the root.
-struct Tree {
-    nodes: Vec<Node>,
-    eps: f64,
-}
-
-impl Tree {
-    fn new(eps: f64) -> Self {
+    fn union(self, other: Self) -> Self {
         Self {
-            nodes: vec![Node {
-                plane: None,
-                front: None,
-                back: None,
-                polygons: Vec::new(),
-            }],
-            eps,
+            lo: std::array::from_fn(|k| self.lo[k].min(other.lo[k])),
+            hi: std::array::from_fn(|k| self.hi[k].max(other.hi[k])),
         }
     }
 
-    fn from_polygons(polygons: Vec<Poly>, eps: f64) -> Self {
-        let mut tree = Self::new(eps);
-        tree.build(polygons);
-        tree
+    fn overlaps(self, other: Self) -> bool {
+        self.lo[0] <= other.hi[0]
+            && self.hi[0] >= other.lo[0]
+            && self.lo[1] <= other.hi[1]
+            && self.hi[1] >= other.lo[1]
+            && self.lo[2] <= other.hi[2]
+            && self.hi[2] >= other.lo[2]
     }
 
-    fn new_node(&mut self) -> usize {
-        self.nodes.push(Node {
-            plane: None,
-            front: None,
-            back: None,
-            polygons: Vec::new(),
-        });
-        self.nodes.len() - 1
+    fn center(self) -> V3 {
+        std::array::from_fn(|k| 0.5 * (self.lo[k] + self.hi[k]))
     }
+}
 
-    /// Adds `polygons` to the tree: each node keeps the polygons on its plane, the rest go on to
-    /// the front or back child.
-    fn build(&mut self, polygons: Vec<Poly>) {
-        let mut stack = vec![(0usize, polygons)];
-        while let Some((at, polys)) = stack.pop() {
-            if polys.is_empty() {
-                continue;
-            }
-            let plane = match self.nodes[at].plane {
-                Some(p) => p,
-                None => {
-                    let p = polys[0].plane;
-                    self.nodes[at].plane = Some(p);
-                    p
-                }
-            };
-            let mut sides = Sides::new();
-            for poly in &polys {
-                split(&plane, poly, self.eps, &mut sides);
-            }
-            let Sides {
-                coplanar_front,
-                coplanar_back,
-                front,
-                back,
-            } = sides;
-            self.nodes[at].polygons.extend(coplanar_front);
-            self.nodes[at].polygons.extend(coplanar_back);
-            // Back first, then front, so the front child is built first (a fixed order).
-            if !back.is_empty() {
-                let child = match self.nodes[at].back {
-                    Some(c) => c,
-                    None => {
-                        let c = self.new_node();
-                        self.nodes[at].back = Some(c);
-                        c
-                    }
-                };
-                stack.push((child, back));
-            }
-            if !front.is_empty() {
-                let child = match self.nodes[at].front {
-                    Some(c) => c,
-                    None => {
-                        let c = self.new_node();
-                        self.nodes[at].front = Some(c);
-                        c
-                    }
-                };
-                stack.push((child, front));
-            }
+struct InputTri {
+    v: [usize; 3],
+    attrs: [CornerAttr; 3],
+    aabb: Aabb,
+    plane: Option<ExactPlane>,
+}
+
+/// Deterministic binary AABB BVH for broad-phase triangle overlap and ray-casting queries.
+struct BvhNode {
+    aabb: Aabb,
+    left: usize,
+    right: usize,
+    /// Non-empty for leaves (`left == usize::MAX`).
+    tris: Vec<usize>,
+}
+
+struct Bvh {
+    nodes: Vec<BvhNode>,
+}
+
+impl Bvh {
+    fn build(tris: &[InputTri]) -> Self {
+        let mut nodes = Vec::new();
+        if tris.is_empty() {
+            return Self { nodes };
         }
+        let mut indices: Vec<usize> = (0..tris.len()).collect();
+        build_bvh_rec(tris, &mut indices, &mut nodes);
+        Self { nodes }
     }
 
-    /// Turns the solid inside out: every polygon and plane flips, front and back swap.
-    fn invert(&mut self) {
-        for node in &mut self.nodes {
-            for poly in &mut node.polygons {
-                poly.flip();
-            }
-            if let Some(p) = &mut node.plane {
-                p.flip();
-            }
-            std::mem::swap(&mut node.front, &mut node.back);
+    fn query_aabb(&self, query: Aabb, out: &mut Vec<usize>) {
+        if self.nodes.is_empty() {
+            return;
         }
-    }
-
-    /// The parts of `polygons` outside this tree's solid.
-    fn clip_polygons(&self, polygons: Vec<Poly>) -> Vec<Poly> {
-        let mut out = Vec::new();
-        let mut stack = vec![(0usize, polygons)];
-        while let Some((at, polys)) = stack.pop() {
-            let node = &self.nodes[at];
-            let Some(plane) = node.plane else {
-                out.extend(polys);
-                continue;
-            };
-            let mut sides = Sides::new();
-            for poly in &polys {
-                split(&plane, poly, self.eps, &mut sides);
-            }
-            let mut front = sides.front;
-            front.extend(sides.coplanar_front);
-            let mut back = sides.back;
-            back.extend(sides.coplanar_back);
-            // The back list of a leaf is inside the solid and is dropped; the front of a leaf is kept.
-            match node.back {
-                Some(child) => stack.push((child, back)),
-                None => drop(back),
-            }
-            match node.front {
-                Some(child) => stack.push((child, front)),
-                None => out.extend(front),
-            }
-        }
-        out
-    }
-
-    /// Removes from this tree's polygons every part inside `other`'s solid.
-    fn clip_to(&mut self, other: &Tree) {
-        for node in &mut self.nodes {
-            if node.polygons.is_empty() {
-                continue;
-            }
-            let polys = std::mem::take(&mut node.polygons);
-            node.polygons = other.clip_polygons(polys);
-        }
-    }
-
-    /// Every polygon, node by node, in a fixed depth-first order.
-    fn all_polygons(&self) -> Vec<Poly> {
-        let mut out = Vec::new();
         let mut stack = vec![0usize];
-        while let Some(at) = stack.pop() {
-            let node = &self.nodes[at];
-            out.extend(node.polygons.iter().cloned());
-            if let Some(b) = node.back {
-                stack.push(b);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni];
+            if !node.aabb.overlaps(query) {
+                continue;
             }
-            if let Some(f) = node.front {
-                stack.push(f);
+            if node.left == usize::MAX {
+                out.extend_from_slice(&node.tris);
+            } else {
+                stack.push(node.right);
+                stack.push(node.left);
             }
         }
-        out
+    }
+
+    /// Queries all triangles whose YZ AABB contains `(cy, cz)` (with `pad`) and `hi[0] >= cx - pad`.
+    fn query_pos_x_ray(&self, c: V3, pad: f64, out: &mut Vec<usize>) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = vec![0usize];
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni];
+            let b = node.aabb;
+            if b.hi[0] < c[0] - pad
+                || b.hi[1] < c[1] - pad
+                || b.lo[1] > c[1] + pad
+                || b.hi[2] < c[2] - pad
+                || b.lo[2] > c[2] + pad
+            {
+                continue;
+            }
+            if node.left == usize::MAX {
+                out.extend_from_slice(&node.tris);
+            } else {
+                stack.push(node.right);
+                stack.push(node.left);
+            }
+        }
     }
 }
 
-fn polygons_of(mesh: &CpuMesh) -> Vec<Poly> {
-    let corner = |i: u32| {
-        let i = i as usize;
-        Corner {
-            p: mesh.positions[i].map(f64::from),
-            n: mesh.normals.get(i).copied().unwrap_or([0.0; 3]).map(f64::from),
-            uv: mesh.uvs.get(i).copied().unwrap_or([0.0; 2]).map(f64::from),
-        }
+fn build_bvh_rec(tris: &[InputTri], indices: &mut [usize], nodes: &mut Vec<BvhNode>) -> usize {
+    let mut aabb = tris[indices[0]].aabb;
+    for &ti in &indices[1..] {
+        aabb = aabb.union(tris[ti].aabb);
+    }
+    let idx = nodes.len();
+    if indices.len() <= 8 {
+        nodes.push(BvhNode {
+            aabb,
+            left: usize::MAX,
+            right: usize::MAX,
+            tris: indices.to_vec(),
+        });
+        return idx;
+    }
+    let ext = [
+        aabb.hi[0] - aabb.lo[0],
+        aabb.hi[1] - aabb.lo[1],
+        aabb.hi[2] - aabb.lo[2],
+    ];
+    let axis = if ext[2] >= ext[1] && ext[2] >= ext[0] {
+        2
+    } else if ext[1] >= ext[0] {
+        1
+    } else {
+        0
     };
+    indices.sort_by(|&a, &b| {
+        tris[a].aabb.center()[axis]
+            .total_cmp(&tris[b].aabb.center()[axis])
+            .then_with(|| a.cmp(&b))
+    });
+    let mid = indices.len() / 2;
+    nodes.push(BvhNode {
+        aabb,
+        left: usize::MAX,
+        right: usize::MAX,
+        tris: Vec::new(),
+    });
+    let (left_slice, right_slice) = indices.split_at_mut(mid);
+    let left = build_bvh_rec(tris, left_slice, nodes);
+    let right = build_bvh_rec(tris, right_slice, nodes);
+    nodes[idx].left = left;
+    nodes[idx].right = right;
+    idx
+}
+
+#[derive(Default)]
+struct TriCuts {
+    points: BTreeSet<usize>,
+    segments: BTreeSet<(usize, usize)>,
+}
+
+impl TriCuts {
+    fn add_point(&mut self, v: usize) {
+        self.points.insert(v);
+    }
+
+    fn add_segment(&mut self, a: usize, b: usize) {
+        if a == b {
+            self.points.insert(a);
+        } else {
+            self.segments.insert((a.min(b), a.max(b)));
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.points.is_empty() && self.segments.is_empty()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SubTri {
+    v: [usize; 3],
+    parent: usize,
+}
+
+fn load_triangles(mesh: &CpuMesh, verts: &mut VertStore) -> Vec<InputTri> {
+    let has_colors = mesh.colors.len() == mesh.positions.len();
     let mut out = Vec::with_capacity(mesh.indices.len() / 3);
     for t in mesh.indices.as_chunks::<3>().0 {
-        let corners = vec![corner(t[0]), corner(t[1]), corner(t[2])];
-        if let Some(plane) = Plane::of(&corners) {
-            out.push(Poly { corners, plane });
+        let ids = t.map(|i| verts.intern_f32(mesh.positions[i as usize]));
+        if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
+            continue;
         }
+        let attrs = t.map(|i| {
+            let i = i as usize;
+            CornerAttr {
+                p: mesh.positions[i].map(f64::from),
+                n: mesh.normals.get(i).copied().unwrap_or([0.0; 3]).map(f64::from),
+                uv: mesh.uvs.get(i).copied().unwrap_or([0.0; 2]).map(f64::from),
+                color: if has_colors {
+                    mesh.colors[i].map(f64::from)
+                } else {
+                    [1.0; 4]
+                },
+            }
+        });
+        let aabb = Aabb::from_pts(verts.f64s[ids[0]], verts.f64s[ids[1]], verts.f64s[ids[2]]);
+        out.push(InputTri {
+            v: ids,
+            attrs,
+            aabb,
+            plane: None,
+        });
     }
     out
+}
+
+fn ensure_plane<'a>(tri: &'a mut InputTri, verts: &VertStore) -> Option<&'a ExactPlane> {
+    if tri.plane.is_none() {
+        tri.plane = ExactPlane::from_tri(&verts.pts[tri.v[0]], &verts.pts[tri.v[1]], &verts.pts[tri.v[2]]);
+    }
+    tri.plane.as_ref()
 }
 
 fn check_operand(name: &str, mesh: &CpuMesh) -> Result<(), GenError> {
@@ -550,346 +520,1334 @@ fn boolean(a: &CpuMesh, b: &CpuMesh, op: Op) -> Result<CpuMesh, GenError> {
     let _span = tracing::trace_span!("regia_gen::csg").entered();
     check_operand("the first operand", a)?;
     check_operand("the second operand", b)?;
-    // The tolerances scale with the operands' size.
-    let mut size = 0.0f64;
-    for mesh in [a, b] {
-        let mut lo = [f64::INFINITY; 3];
-        let mut hi = [f64::NEG_INFINITY; 3];
-        for p in &mesh.positions {
-            lo = std::array::from_fn(|k| lo[k].min(f64::from(p[k])));
-            hi = std::array::from_fn(|k| hi[k].max(f64::from(p[k])));
-        }
-        size = lo.iter().zip(&hi).fold(size, |size, (lo, hi)| size.max(hi - lo));
-    }
-    let size = size.max(f64::MIN_POSITIVE);
-    let eps = SIDE_TOLERANCE * size;
-    let mut ta = Tree::from_polygons(polygons_of(a), eps);
-    let mut tb = Tree::from_polygons(polygons_of(b), eps);
-    match op {
-        Op::Union => {
-            ta.clip_to(&tb);
-            tb.clip_to(&ta);
-            tb.invert();
-            tb.clip_to(&ta);
-            tb.invert();
-            ta.build(tb.all_polygons());
-        }
-        Op::Difference => {
-            ta.invert();
-            ta.clip_to(&tb);
-            tb.clip_to(&ta);
-            tb.invert();
-            tb.clip_to(&ta);
-            tb.invert();
-            ta.build(tb.all_polygons());
-            ta.invert();
-        }
-        Op::Intersection => {
-            ta.invert();
-            tb.clip_to(&ta);
-            tb.invert();
-            ta.clip_to(&tb);
-            tb.clip_to(&ta);
-            ta.build(tb.all_polygons());
-            ta.invert();
+
+    let keep_colors = (!a.colors.is_empty() && a.colors.len() == a.positions.len())
+        || (!b.colors.is_empty() && b.colors.len() == b.positions.len());
+
+    let mut verts = VertStore::new();
+    let mut tris_a = load_triangles(a, &mut verts);
+    let mut tris_b = load_triangles(b, &mut verts);
+
+    let bvh_a = Bvh::build(&tris_a);
+    let bvh_b = Bvh::build(&tris_b);
+
+    let mut cuts_a: Vec<TriCuts> = (0..tris_a.len()).map(|_| TriCuts::default()).collect();
+    let mut cuts_b: Vec<TriCuts> = (0..tris_b.len()).map(|_| TriCuts::default()).collect();
+
+    // Step 1: Broad-phase AABB overlap + exact triangle-triangle intersections.
+    let mut candidates = Vec::new();
+    for ia in 0..tris_a.len() {
+        candidates.clear();
+        bvh_b.query_aabb(tris_a[ia].aabb, &mut candidates);
+        for &ib in &candidates {
+            intersect_tri_pair(
+                &mut tris_a[ia],
+                &mut tris_b[ib],
+                &mut cuts_a[ia],
+                &mut cuts_b[ib],
+                &mut verts,
+            );
         }
     }
-    let polys = ta.all_polygons();
-    let mesh = finish(&polys, WELD_TOLERANCE * size)?;
-    // Two operands that are each closed give a closed result unless their surfaces meet in a
-    // singular way (equal curved surfaces crossing along a curve through shared tangent points
-    // leave a fan of slivers the weld cannot pair up). An open mesh is never returned silently.
-    let stats = mesh_stats(&mesh);
-    if !stats.watertight {
-        return Err(GenError::InvalidInput(format!(
-            "the result is not closed ({} open and {} shared-by-more-than-two edges): the two surfaces meet in a \
-             singular way; move or resize one operand slightly",
-            stats.boundary_edges, stats.non_manifold_edges
-        )));
+
+    // Step 2: Subdivide each intersected triangle by its exact 2D PSLG arrangement.
+    let mut sub_a: Vec<SubTri> = Vec::with_capacity(tris_a.len());
+    for ia in 0..tris_a.len() {
+        if cuts_a[ia].is_empty() {
+            sub_a.push(SubTri {
+                v: tris_a[ia].v,
+                parent: ia,
+            });
+        } else {
+            let plane = ensure_plane(&mut tris_a[ia], &verts).cloned();
+            if let Some(plane) = plane {
+                subdivide_triangle(tris_a[ia].v, ia, &plane, &cuts_a[ia], &mut verts, &mut sub_a)?;
+            }
+        }
+        if sub_a.len() > MAX_ARRANGEMENT_TRIS {
+            return Err(GenError::TooLarge {
+                what: "boolean arrangement triangles",
+                value: sub_a.len(),
+                limit: MAX_ARRANGEMENT_TRIS,
+            });
+        }
+    }
+
+    let mut sub_b: Vec<SubTri> = Vec::with_capacity(tris_b.len());
+    for ib in 0..tris_b.len() {
+        if cuts_b[ib].is_empty() {
+            sub_b.push(SubTri {
+                v: tris_b[ib].v,
+                parent: ib,
+            });
+        } else {
+            let plane = ensure_plane(&mut tris_b[ib], &verts).cloned();
+            if let Some(plane) = plane {
+                subdivide_triangle(tris_b[ib].v, ib, &plane, &cuts_b[ib], &mut verts, &mut sub_b)?;
+            }
+        }
+        if sub_a.len() + sub_b.len() > MAX_ARRANGEMENT_TRIS {
+            return Err(GenError::TooLarge {
+                what: "boolean arrangement triangles",
+                value: sub_a.len() + sub_b.len(),
+                limit: MAX_ARRANGEMENT_TRIS,
+            });
+        }
+    }
+
+    // Step 3: Exact classification (coplanar lookup + connected-patch SoS ray casting).
+    let class_a = classify_sub_triangles(&sub_a, &sub_b, &tris_b, &bvh_b, &verts);
+    let class_b = classify_sub_triangles(&sub_b, &sub_a, &tris_a, &bvh_a, &verts);
+
+    // Step 4: Boolean selection.
+    let mut out_tris: Vec<([usize; 3], bool, usize, bool)> = Vec::new();
+    // tuple: (vert_ids, is_from_b, parent_tri_idx, flip_winding)
+    for (st, &cls) in sub_a.iter().zip(&class_a) {
+        let keep = match op {
+            Op::Union => matches!(cls, Side::Outside | Side::CoplanarSame),
+            Op::Difference => matches!(cls, Side::Outside | Side::CoplanarOpposite),
+            Op::Intersection => matches!(cls, Side::Inside | Side::CoplanarSame),
+        };
+        if keep {
+            out_tris.push((st.v, false, st.parent, false));
+        }
+    }
+    for (st, &cls) in sub_b.iter().zip(&class_b) {
+        let (keep, flip) = match op {
+            Op::Union => (matches!(cls, Side::Outside), false),
+            Op::Difference => (matches!(cls, Side::Inside), true),
+            Op::Intersection => (matches!(cls, Side::Inside), false),
+        };
+        if keep {
+            out_tris.push((st.v, true, st.parent, flip));
+        }
+    }
+
+    // Step 5: Emit CpuMesh with exact f32 vertex rounding, sub-ULP collapse cleanup, and
+    // watertightness check.
+    let mesh = build_output_mesh(&out_tris, &tris_a, &tris_b, &verts, keep_colors)?;
+
+    if !mesh.indices.is_empty() {
+        let stats = mesh_stats(&mesh);
+        if !stats.watertight {
+            return Err(GenError::InvalidInput(format!(
+                "the result is not closed ({} open and {} shared-by-more-than-two edges)",
+                stats.boundary_edges, stats.non_manifold_edges
+            )));
+        }
     }
     Ok(mesh)
 }
 
-/// A triangle corner of the output before welding.
-#[derive(Clone, Copy)]
-struct Tc {
-    /// Welded position id.
-    id: usize,
-    n: V3,
-    uv: [f64; 2],
+// ---------------------------------------------------------------------------------------------
+// Exact triangle-triangle intersection
+// ---------------------------------------------------------------------------------------------
+
+fn intersect_tri_pair(
+    ta: &mut InputTri,
+    tb: &mut InputTri,
+    cuts_a: &mut TriCuts,
+    cuts_b: &mut TriCuts,
+    verts: &mut VertStore,
+) {
+    let pa = ta.v.map(|i| verts.f64s[i]);
+    let pb = tb.v.map(|i| verts.f64s[i]);
+
+    let sa = [
+        orient3d_sign(pb[0], pb[1], pb[2], pa[0]),
+        orient3d_sign(pb[0], pb[1], pb[2], pa[1]),
+        orient3d_sign(pb[0], pb[1], pb[2], pa[2]),
+    ];
+    if (sa[0] > 0 && sa[1] > 0 && sa[2] > 0) || (sa[0] < 0 && sa[1] < 0 && sa[2] < 0) {
+        return;
+    }
+    let sb = [
+        orient3d_sign(pa[0], pa[1], pa[2], pb[0]),
+        orient3d_sign(pa[0], pa[1], pa[2], pb[1]),
+        orient3d_sign(pa[0], pa[1], pa[2], pb[2]),
+    ];
+    if (sb[0] > 0 && sb[1] > 0 && sb[2] > 0) || (sb[0] < 0 && sb[1] < 0 && sb[2] < 0) {
+        return;
+    }
+
+    let Some(plane_a) = ensure_plane(ta, verts).cloned() else {
+        return;
+    };
+    let Some(plane_b) = ensure_plane(tb, verts).cloned() else {
+        return;
+    };
+
+    if sa == [0, 0, 0] {
+        intersect_coplanar(ta.v, tb.v, &plane_a, cuts_a, cuts_b, verts);
+        return;
+    }
+
+    // Transverse intersection: find `ta ∩ plane_b` and `tb ∩ plane_a`, then intersect the two
+    // intervals along the exact intersection line `dir = n_a × n_b`.
+    let seg_a = tri_plane_intersection(ta.v, sa, &plane_b, verts);
+    let seg_b = tri_plane_intersection(tb.v, sb, &plane_a, verts);
+    let (Some((a0, a1)), Some((b0, b1))) = (seg_a, seg_b) else {
+        return;
+    };
+
+    let dir = cross3_rat(&plane_a.n, &plane_b.n);
+    let ax = {
+        let d0 = dir[0].abs();
+        let d1 = dir[1].abs();
+        let d2 = dir[2].abs();
+        if d2 >= d1 && d2 >= d0 {
+            2
+        } else if d1 >= d0 {
+            1
+        } else {
+            0
+        }
+    };
+    if dir[ax].is_zero() {
+        // Numerically impossible when sa != [0,0,0], guarded cleanly.
+        return;
+    }
+
+    let (alo, ahi) = if a0[ax] <= a1[ax] { (a0, a1) } else { (a1, a0) };
+    let (blo, bhi) = if b0[ax] <= b1[ax] { (b0, b1) } else { (b1, b0) };
+
+    let u = if alo[ax] >= blo[ax] { alo } else { blo };
+    let v = if ahi[ax] <= bhi[ax] { ahi } else { bhi };
+
+    match u[ax].cmp(&v[ax]) {
+        Ordering::Greater => {}
+        Ordering::Equal => {
+            let id = verts.intern_exact(u);
+            cuts_a.add_point(id);
+            cuts_b.add_point(id);
+        }
+        Ordering::Less => {
+            let id_u = verts.intern_exact(u);
+            let id_v = verts.intern_exact(v);
+            cuts_a.add_segment(id_u, id_v);
+            cuts_b.add_segment(id_u, id_v);
+        }
+    }
 }
 
-/// Fans the polygons into triangles, welds corners closer than `tol`, splits the edges a welded
-/// corner lies on, and builds the mesh.
-fn finish(polys: &[Poly], tol: f64) -> Result<CpuMesh, GenError> {
-    // Weld: first fit in corner order against a grid of `tol`-sized cells.
-    let mut reps: Vec<V3> = Vec::new();
-    let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
-    let cell = |p: V3| -> [i64; 3] { p.map(|c| (c / tol).floor() as i64) };
-    let mut weld = |p: V3| -> usize {
-        let at = cell(p);
-        for dz in -1..=1 {
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    if let Some(list) = grid.get(&[at[0] + dx, at[1] + dy, at[2] + dz]) {
-                        for &r in list {
-                            let d = sub3(reps[r], p);
-                            if dot3(d, d) <= tol * tol {
-                                return r;
+/// Computes the exact intersection of triangle `tri` (with vertex signs `s` against `plane`)
+/// with `plane`, returning `(p0, p1)` (equal if a single point).
+fn tri_plane_intersection(
+    tri: [usize; 3],
+    s: [i8; 3],
+    plane: &ExactPlane,
+    verts: &VertStore,
+) -> Option<(ExactPt3, ExactPt3)> {
+    let mut hits: Vec<ExactPt3> = Vec::with_capacity(2);
+    for i in 0..3 {
+        if s[i] == 0 {
+            let p = verts.pts[tri[i]].clone();
+            if !hits.contains(&p) {
+                hits.push(p);
+            }
+        }
+    }
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        if (s[i] > 0 && s[j] < 0) || (s[i] < 0 && s[j] > 0) {
+            let pi = &verts.pts[tri[i]];
+            let pj = &verts.pts[tri[j]];
+            let di = plane.signed_dist(pi);
+            let dj = plane.signed_dist(pj);
+            let t = &di / &(&di - &dj);
+            let x = [
+                &pi[0] + &(&t * &(&pj[0] - &pi[0])),
+                &pi[1] + &(&t * &(&pj[1] - &pi[1])),
+                &pi[2] + &(&t * &(&pj[2] - &pi[2])),
+            ];
+            if !hits.contains(&x) {
+                hits.push(x);
+            }
+        }
+    }
+    match hits.len() {
+        0 => None,
+        1 => Some((hits[0].clone(), hits[0].clone())),
+        _ => Some((hits[0].clone(), hits[1].clone())),
+    }
+}
+
+/// Exact 2D clipping of two coplanar triangles against each other on their shared canonical plane.
+fn intersect_coplanar(
+    va: [usize; 3],
+    vb: [usize; 3],
+    plane: &ExactPlane,
+    cuts_a: &mut TriCuts,
+    cuts_b: &mut TriCuts,
+    verts: &mut VertStore,
+) {
+    let mut pa2 = [
+        plane.project(&verts.pts[va[0]]),
+        plane.project(&verts.pts[va[1]]),
+        plane.project(&verts.pts[va[2]]),
+    ];
+    if orient2d_rat(&pa2[0], &pa2[1], &pa2[2]) < 0 {
+        pa2.swap(1, 2);
+    }
+    let mut pb2 = [
+        plane.project(&verts.pts[vb[0]]),
+        plane.project(&verts.pts[vb[1]]),
+        plane.project(&verts.pts[vb[2]]),
+    ];
+    if orient2d_rat(&pb2[0], &pb2[1], &pb2[2]) < 0 {
+        pb2.swap(1, 2);
+    }
+
+    // Clip every edge of `vb` against triangle `pa2`, recording on BOTH `cuts_a` and `cuts_b`.
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let p = plane.project(&verts.pts[vb[i]]);
+        let q = plane.project(&verts.pts[vb[j]]);
+        if let Some((u, v)) = clip_seg_to_ccw_tri(&p, &q, &pa2) {
+            if u == v {
+                let id = verts.intern_exact(plane.lift(&u));
+                cuts_a.add_point(id);
+                cuts_b.add_point(id);
+            } else {
+                let id_u = verts.intern_exact(plane.lift(&u));
+                let id_v = verts.intern_exact(plane.lift(&v));
+                cuts_a.add_segment(id_u, id_v);
+                cuts_b.add_segment(id_u, id_v);
+            }
+        }
+    }
+    // Clip every edge of `va` against triangle `pb2`, recording on BOTH `cuts_b` and `cuts_a`.
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let p = plane.project(&verts.pts[va[i]]);
+        let q = plane.project(&verts.pts[va[j]]);
+        if let Some((u, v)) = clip_seg_to_ccw_tri(&p, &q, &pb2) {
+            if u == v {
+                let id = verts.intern_exact(plane.lift(&u));
+                cuts_b.add_point(id);
+                cuts_a.add_point(id);
+            } else {
+                let id_u = verts.intern_exact(plane.lift(&u));
+                let id_v = verts.intern_exact(plane.lift(&v));
+                cuts_b.add_segment(id_u, id_v);
+                cuts_a.add_segment(id_u, id_v);
+            }
+        }
+    }
+}
+
+/// Exact Cyrus-Beck clipping of 2D segment `[p, q]` against CCW triangle `tri`.
+fn clip_seg_to_ccw_tri(p: &ExactPt2, q: &ExactPt2, tri: &[ExactPt2; 3]) -> Option<(ExactPt2, ExactPt2)> {
+    let mut t_lo = BigRat::zero();
+    let mut t_hi = BigRat::one();
+    for i in 0..3 {
+        let a = &tri[i];
+        let b = &tri[(i + 1) % 3];
+        let f0 = cross2_rat(a, b, p);
+        let f1 = cross2_rat(a, b, q);
+        let s0 = f0.signum();
+        let s1 = f1.signum();
+        if s0 < 0 && s1 < 0 {
+            return None;
+        }
+        if s0 < 0 && s1 >= 0 {
+            let t = &(-&f0) / &(&f1 - &f0);
+            if t > t_lo {
+                t_lo = t;
+            }
+        } else if s0 >= 0 && s1 < 0 {
+            let t = &f0 / &(&f0 - &f1);
+            if t < t_hi {
+                t_hi = t;
+            }
+        }
+        if t_lo > t_hi {
+            return None;
+        }
+    }
+    let lerp2 =
+        |t: &BigRat| -> ExactPt2 { [&p[0] + &(t * &(&q[0] - &p[0])), &p[1] + &(t * &(&q[1] - &p[1]))] };
+    Some((lerp2(&t_lo), lerp2(&t_hi)))
+}
+
+fn cross2_rat(a: &ExactPt2, b: &ExactPt2, c: &ExactPt2) -> BigRat {
+    let abx = &b[0] - &a[0];
+    let aby = &b[1] - &a[1];
+    let acx = &c[0] - &a[0];
+    let acy = &c[1] - &a[1];
+    &(&abx * &acy) - &(&aby * &acx)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-triangle exact 2D PSLG arrangement, DCEL face extraction, and canonical triangulation
+// ---------------------------------------------------------------------------------------------
+
+fn subdivide_triangle(
+    tri_v: [usize; 3],
+    parent: usize,
+    plane: &ExactPlane,
+    cuts: &TriCuts,
+    verts: &mut VertStore,
+    out: &mut Vec<SubTri>,
+) -> Result<(), GenError> {
+    // 1. Collect unique initial segments (triangle boundary + intersection segments) and vertices.
+    let mut seg_set: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for i in 0..3 {
+        let a = tri_v[i];
+        let b = tri_v[(i + 1) % 3];
+        seg_set.insert((a.min(b), a.max(b)));
+    }
+    for &(a, b) in &cuts.segments {
+        if a != b {
+            seg_set.insert((a.min(b), a.max(b)));
+        }
+    }
+    if seg_set.len() > MAX_SEGMENTS_PER_TRI {
+        return Err(GenError::TooLarge {
+            what: "triangle arrangement segments",
+            value: seg_set.len(),
+            limit: MAX_SEGMENTS_PER_TRI,
+        });
+    }
+    let segs: Vec<(usize, usize)> = seg_set.into_iter().collect();
+
+    let mut vert_set: BTreeSet<usize> = BTreeSet::new();
+    vert_set.extend(tri_v);
+    vert_set.extend(cuts.points.iter().copied());
+    for &(a, b) in &segs {
+        vert_set.insert(a);
+        vert_set.insert(b);
+    }
+
+    // Cache 2D rational and f64 projections for all vertices currently in this triangle.
+    let mut proj2: BTreeMap<usize, ExactPt2> = BTreeMap::new();
+    let mut proj2_f64: BTreeMap<usize, [f64; 2]> = BTreeMap::new();
+    for &vid in &vert_set {
+        proj2.insert(vid, plane.project(&verts.pts[vid]));
+        proj2_f64.insert(vid, plane.project_f64(verts.f64s[vid]));
+    }
+
+    let mut splits: Vec<Vec<usize>> = vec![Vec::new(); segs.len()];
+
+    // Precompute f64 2D AABBs for fast pairwise rejection.
+    let seg_boxes: Vec<([f64; 2], [f64; 2])> = segs
+        .iter()
+        .map(|&(a, b)| {
+            let pa = proj2_f64[&a];
+            let pb = proj2_f64[&b];
+            (
+                [pa[0].min(pb[0]), pa[1].min(pb[1])],
+                [pa[0].max(pb[0]), pa[1].max(pb[1])],
+            )
+        })
+        .collect();
+
+    // 2. Pairwise exact 2D segment-segment intersections (resolves all TPIs!).
+    for i in 0..segs.len() {
+        let (a, b) = segs[i];
+        let (lo_i, hi_i) = seg_boxes[i];
+        for j in (i + 1)..segs.len() {
+            let (c, d) = segs[j];
+            let (lo_j, hi_j) = seg_boxes[j];
+            // Generous f64 AABB pad so exact crossings are never rejected.
+            let pad = 1e-6 * (hi_i[0] - lo_i[0]).abs().max((hi_i[1] - lo_i[1]).abs()).max(1.0);
+            if lo_i[0] > hi_j[0] + pad
+                || hi_i[0] < lo_j[0] - pad
+                || lo_i[1] > hi_j[1] + pad
+                || hi_i[1] < lo_j[1] - pad
+            {
+                continue;
+            }
+            let pa = &proj2[&a];
+            let pb = &proj2[&b];
+            let pc = &proj2[&c];
+            let pd = &proj2[&d];
+
+            let o1 = orient2d_rat(pa, pb, pc);
+            let o2 = orient2d_rat(pa, pb, pd);
+            let o3 = orient2d_rat(pc, pd, pa);
+            let o4 = orient2d_rat(pc, pd, pb);
+
+            if (o1 > 0 && o2 > 0) || (o1 < 0 && o2 < 0) || (o3 > 0 && o4 > 0) || (o3 < 0 && o4 < 0) {
+                continue;
+            }
+            if o1 == 0 && o2 == 0 {
+                // Collinear: interior endpoints are added by vertex-on-segment pass below.
+                continue;
+            }
+            // Proper or T-intersection between non-collinear segments.
+            if a == c || a == d || b == c || b == d {
+                continue;
+            }
+            if o1 == 0 {
+                splits[i].push(c);
+                continue;
+            }
+            if o2 == 0 {
+                splits[i].push(d);
+                continue;
+            }
+            if o3 == 0 {
+                splits[j].push(a);
+                continue;
+            }
+            if o4 == 0 {
+                splits[j].push(b);
+                continue;
+            }
+            // Strictly proper crossing: compute exact 2D intersection, lift to 3D, intern globally.
+            let d1 = [&pb[0] - &pa[0], &pb[1] - &pa[1]];
+            let d2 = [&pd[0] - &pc[0], &pd[1] - &pc[1]];
+            let denom = &(&d1[0] * &d2[1]) - &(&d1[1] * &d2[0]);
+            if denom.is_zero() {
+                continue;
+            }
+            let ca = [&pc[0] - &pa[0], &pc[1] - &pa[1]];
+            let t = &(&(&ca[0] * &d2[1]) - &(&ca[1] * &d2[0])) / &denom;
+            let w2 = [&pa[0] + &(&t * &d1[0]), &pa[1] + &(&t * &d1[1])];
+            let w3 = plane.lift(&w2);
+            let wid = verts.intern_exact(w3);
+            proj2.entry(wid).or_insert(w2);
+            proj2_f64
+                .entry(wid)
+                .or_insert_with(|| plane.project_f64(verts.f64s[wid]));
+            vert_set.insert(wid);
+            splits[i].push(wid);
+            splits[j].push(wid);
+        }
+    }
+
+    // 3. Vertex-on-segment splitting (catches collinear overlaps and boundary contact points).
+    let all_verts: Vec<usize> = vert_set.iter().copied().collect();
+    for (i, &(a, b)) in segs.iter().enumerate() {
+        let (lo_i, hi_i) = seg_boxes[i];
+        let pad = 1e-6 * (hi_i[0] - lo_i[0]).abs().max((hi_i[1] - lo_i[1]).abs()).max(1.0);
+        let pa = &proj2[&a];
+        let pb = &proj2[&b];
+        for &vid in &all_verts {
+            if vid == a || vid == b {
+                continue;
+            }
+            let pv64 = proj2_f64[&vid];
+            if pv64[0] < lo_i[0] - pad
+                || pv64[0] > hi_i[0] + pad
+                || pv64[1] < lo_i[1] - pad
+                || pv64[1] > hi_i[1] + pad
+            {
+                continue;
+            }
+            let pv = &proj2[&vid];
+            if orient2d_rat(pa, pb, pv) == 0 && point_strictly_between_2d(pa, pb, pv) {
+                splits[i].push(vid);
+            }
+        }
+    }
+
+    // 4. Split segments into non-overlapping elementary undirected edges.
+    let mut elem_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (i, &(a, b)) in segs.iter().enumerate() {
+        let mut chain = std::mem::take(&mut splits[i]);
+        chain.push(a);
+        chain.push(b);
+        let pa = &proj2[&a];
+        let pb = &proj2[&b];
+        let sort_axis = if (&pb[0] - &pa[0]).abs() >= (&pb[1] - &pa[1]).abs() {
+            0
+        } else {
+            1
+        };
+        let asc = pb[sort_axis] >= pa[sort_axis];
+        chain.sort_by(|&u, &v| {
+            let ord = proj2[&u][sort_axis].cmp(&proj2[&v][sort_axis]);
+            let ord = if asc { ord } else { ord.reverse() };
+            ord.then_with(|| u.cmp(&v))
+        });
+        chain.dedup();
+        for pair in chain.windows(2) {
+            if pair[0] != pair[1] {
+                elem_edges.insert((pair[0].min(pair[1]), pair[0].max(pair[1])));
+            }
+        }
+    }
+
+    // 5. Extract minimal bounded faces via exact DCEL half-edge traversal.
+    let mut half_edges: Vec<(usize, usize)> = Vec::with_capacity(elem_edges.len() * 2);
+    let mut out_adj: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for (u, v) in elem_edges {
+        let he_uv = half_edges.len();
+        half_edges.push((u, v));
+        let he_vu = half_edges.len();
+        half_edges.push((v, u));
+        out_adj.entry(u).or_default().push((v, he_uv));
+        out_adj.entry(v).or_default().push((u, he_vu));
+    }
+    for (&u, list) in &mut out_adj {
+        let ou = &proj2[&u];
+        list.sort_by(|&(va, _), &(vb, _)| cmp_ray_ccw_rat(ou, &proj2[&va], &proj2[&vb]));
+    }
+
+    // Map each directed half-edge (u -> v) to its next half-edge around the minimal face on its left:
+    // at vertex `v`, step CLOCKWISE (index - 1 mod deg) from twin (v -> u).
+    let mut next_he = vec![usize::MAX; half_edges.len()];
+    for (he, &(u, v)) in half_edges.iter().enumerate() {
+        let twin = he ^ 1;
+        let list = &out_adj[&v];
+        if let Some(pos) = list.iter().position(|&(_, h)| h == twin) {
+            let prev_pos = (pos + list.len() - 1) % list.len();
+            next_he[he] = list[prev_pos].1;
+        }
+        let _ = u;
+    }
+
+    let mut visited = vec![false; half_edges.len()];
+    let mut pos_cycles: Vec<(Vec<usize>, BigRat)> = Vec::new();
+    let mut neg_cycles: Vec<(Vec<usize>, BigRat)> = Vec::new();
+
+    for start in 0..half_edges.len() {
+        if visited[start] {
+            continue;
+        }
+        let mut cyc: Vec<usize> = Vec::new();
+        let mut cur = start;
+        while !visited[cur] {
+            visited[cur] = true;
+            cyc.push(half_edges[cur].0);
+            cur = next_he[cur];
+            if cur == usize::MAX {
+                break;
+            }
+        }
+        if cyc.len() < 3 {
+            continue;
+        }
+        let area2 = signed_area2_rat(&cyc, &proj2);
+        match area2.signum() {
+            1 => pos_cycles.push((canonical_rotate(&cyc), area2)),
+            -1 => neg_cycles.push((canonical_rotate(&cyc), area2)),
+            _ => {}
+        }
+    }
+
+    // Discard the single unbounded exterior cycle (largest |area2| among negative-area cycles,
+    // which equals the original triangle's area).
+    if let Some((ext_idx, _)) = neg_cycles
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.1.abs().cmp(&b.1.abs()))
+    {
+        neg_cycles.swap_remove(ext_idx);
+    }
+
+    // Sort outer cycles canonically so output order is completely deterministic.
+    pos_cycles.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Assign any interior hole cycle (remaining negative-area cycles) to its smallest strictly
+    // larger containing outer cycle, testing the midpoint of the hole's first edge so a hole can
+    // never match itself or fail on a shared touching vertex.
+    let two = BigRat::from_i64(2);
+    let mut holes_of: Vec<Vec<Vec<usize>>> = vec![Vec::new(); pos_cycles.len()];
+    for (hole, hole_area) in neg_cycles {
+        let hole_abs = hole_area.abs();
+        let p0 = &proj2[&hole[0]];
+        let p1 = &proj2[&hole[1]];
+        let q = [&(&p0[0] + &p1[0]) / &two, &(&p0[1] + &p1[1]) / &two];
+        let owner = pos_cycles
+            .iter()
+            .enumerate()
+            .filter(|(_, (outer, outer_area))| {
+                outer_area > &hole_abs && point_in_cycle_rat(outer, &q, &proj2)
+            })
+            .min_by(|(ia, (_, aa)), (ib, (_, ab))| aa.cmp(ab).then_with(|| ia.cmp(ib)))
+            .map(|(i, _)| i);
+        if let Some(o) = owner {
+            holes_of[o].push(hole);
+        }
+    }
+
+    // 6. Canonically triangulate every minimal face in exact 2D rational arithmetic.
+    for (idx, (outer, _)) in pos_cycles.into_iter().enumerate() {
+        let mut ring = outer;
+        let holes = &mut holes_of[idx];
+        if !holes.is_empty() {
+            // Sort holes by rightmost 2D vertex descending, ties by canonical vertex sequence.
+            let mut order: Vec<(usize, usize)> = holes
+                .iter()
+                .enumerate()
+                .map(|(hi, h)| (hi, rightmost_in_cycle_rat(h, &proj2)))
+                .collect();
+            order.sort_by(|&(ha, ma), &(hb, mb)| {
+                proj2[&mb][0]
+                    .cmp(&proj2[&ma][0])
+                    .then_with(|| proj2[&ma][1].cmp(&proj2[&mb][1]))
+                    .then_with(|| holes[ha].cmp(&holes[hb]))
+            });
+            for (hi, m) in order {
+                bridge_rat(&mut ring, &holes[hi], m, &proj2);
+            }
+        }
+        let face_tris = clip_ears_rat(ring, &proj2);
+        for mut t in face_tris {
+            if plane.canon_sign < 0 {
+                t.swap(1, 2);
+            }
+            out.push(SubTri { v: t, parent });
+        }
+    }
+    Ok(())
+}
+
+fn point_strictly_between_2d(a: &ExactPt2, b: &ExactPt2, p: &ExactPt2) -> bool {
+    let ax = if (&b[0] - &a[0]).abs() >= (&b[1] - &a[1]).abs() {
+        0
+    } else {
+        1
+    };
+    let (lo, hi) = if a[ax] <= b[ax] {
+        (&a[ax], &b[ax])
+    } else {
+        (&b[ax], &a[ax])
+    };
+    &p[ax] > lo && &p[ax] < hi
+}
+
+fn cmp_ray_ccw_rat(o: &ExactPt2, a: &ExactPt2, b: &ExactPt2) -> Ordering {
+    let ha = a[1] < o[1] || (a[1] == o[1] && a[0] < o[0]);
+    let hb = b[1] < o[1] || (b[1] == o[1] && b[0] < o[0]);
+    match ha.cmp(&hb) {
+        Ordering::Equal => match orient2d_rat(o, a, b) {
+            1 => Ordering::Less,
+            -1 => Ordering::Greater,
+            _ => {
+                let da = dist2_rat(o, a);
+                let db = dist2_rat(o, b);
+                da.cmp(&db)
+            }
+        },
+        ord => ord,
+    }
+}
+
+fn dist2_rat(a: &ExactPt2, b: &ExactPt2) -> BigRat {
+    let dx = &b[0] - &a[0];
+    let dy = &b[1] - &a[1];
+    &(&dx * &dx) + &(&dy * &dy)
+}
+
+fn signed_area2_rat(cycle: &[usize], proj2: &BTreeMap<usize, ExactPt2>) -> BigRat {
+    let n = cycle.len();
+    let mut sum = BigRat::zero();
+    for i in 0..n {
+        let a = &proj2[&cycle[i]];
+        let b = &proj2[&cycle[(i + 1) % n]];
+        let term = &(&a[0] * &b[1]) - &(&b[0] * &a[1]);
+        sum = &sum + &term;
+    }
+    sum
+}
+
+/// Rotates a cyclic vertex list so it starts at its lexicographically smallest rotation.
+fn canonical_rotate(cycle: &[usize]) -> Vec<usize> {
+    let n = cycle.len();
+    if n <= 1 {
+        return cycle.to_vec();
+    }
+    let mut best = 0usize;
+    for start in 1..n {
+        for off in 0..n {
+            match cycle[(start + off) % n].cmp(&cycle[(best + off) % n]) {
+                Ordering::Less => {
+                    best = start;
+                    break;
+                }
+                Ordering::Greater => break,
+                Ordering::Equal => {}
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    out.extend_from_slice(&cycle[best..]);
+    out.extend_from_slice(&cycle[..best]);
+    out
+}
+
+/// Exact ray-crossing point-in-cycle test in 2D rational arithmetic.
+fn point_in_cycle_rat(cycle: &[usize], q: &ExactPt2, proj2: &BTreeMap<usize, ExactPt2>) -> bool {
+    let mut inside = false;
+    let n = cycle.len();
+    for i in 0..n {
+        let a = &proj2[&cycle[i]];
+        let b = &proj2[&cycle[(i + 1) % n]];
+        if (a[1] > q[1]) != (b[1] > q[1]) {
+            let t = &(&q[1] - &a[1]) / &(&b[1] - &a[1]);
+            let x = &a[0] + &(&t * &(&b[0] - &a[0]));
+            if q[0] < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn rightmost_in_cycle_rat(cycle: &[usize], proj2: &BTreeMap<usize, ExactPt2>) -> usize {
+    let mut best = cycle[0];
+    for &v in &cycle[1..] {
+        let pv = &proj2[&v];
+        let pb = &proj2[&best];
+        if pv[0] > pb[0] || (pv[0] == pb[0] && pv[1] < pb[1]) {
+            best = v;
+        }
+    }
+    best
+}
+
+fn in_cone_rat(prev: &ExactPt2, cur: &ExactPt2, next: &ExactPt2, q: &ExactPt2) -> bool {
+    if orient2d_rat(cur, next, prev) >= 0 {
+        orient2d_rat(cur, q, prev) > 0 && orient2d_rat(q, cur, next) > 0
+    } else {
+        !(orient2d_rat(cur, q, next) >= 0 && orient2d_rat(cur, q, prev) >= 0)
+    }
+}
+
+fn in_triangle_rat(p: &ExactPt2, a: &ExactPt2, b: &ExactPt2, c: &ExactPt2) -> bool {
+    orient2d_rat(a, b, p) >= 0 && orient2d_rat(b, c, p) >= 0 && orient2d_rat(c, a, p) >= 0
+}
+
+fn bridge_rat(ring: &mut Vec<usize>, hole: &[usize], m: usize, proj2: &BTreeMap<usize, ExactPt2>) {
+    let mp = &proj2[&m];
+    let n = ring.len();
+    let mut best: Option<(BigRat, usize)> = None;
+    for k in 0..n {
+        let a = &proj2[&ring[k]];
+        let b = &proj2[&ring[(k + 1) % n]];
+        if !(a[1] <= mp[1] && mp[1] <= b[1] && a[1] < b[1]) {
+            continue;
+        }
+        let x = &a[0] + &(&(&(&mp[1] - &a[1]) * &(&b[0] - &a[0])) / &(&b[1] - &a[1]));
+        if x >= mp[0] && best.as_ref().is_none_or(|(bx, _)| &x < bx) {
+            best = Some((x, k));
+        }
+    }
+    let target = match best {
+        None => 0,
+        Some((x, k)) => {
+            let ka = k;
+            let kb = (k + 1) % n;
+            let a = &proj2[&ring[ka]];
+            let b = &proj2[&ring[kb]];
+            let ip = [x, mp[1].clone()];
+            let mut pk = if a[0] > b[0] { ka } else { kb };
+            if &ip == a {
+                pk = ka;
+            } else if &ip == b {
+                pk = kb;
+            } else {
+                let p = &proj2[&ring[pk]];
+                let (t0, t1, t2) = if orient2d_rat(mp, &ip, p) >= 0 {
+                    (mp, &ip, p)
+                } else {
+                    (mp, p, &ip)
+                };
+                // Pick reflex vertex inside (M, I, P) with smallest angle to +x ray (ties: nearer).
+                let mut best_r: Option<(ExactPt2, BigRat, usize)> = None;
+                for r in 0..n {
+                    if r == pk {
+                        continue;
+                    }
+                    let q = &proj2[&ring[r]];
+                    let prev = &proj2[&ring[(r + n - 1) % n]];
+                    let next = &proj2[&ring[(r + 1) % n]];
+                    if orient2d_rat(prev, q, next) > 0 || !in_triangle_rat(q, t0, t1, t2) || q == mp {
+                        continue;
+                    }
+                    let d = [&q[0] - &mp[0], &q[1] - &mp[1]];
+                    let d2 = &(&d[0] * &d[0]) + &(&d[1] * &d[1]);
+                    let better = match &best_r {
+                        None => true,
+                        Some((bd, bd2, _)) => {
+                            // Compare cos²(angle) * sign(cos) = dx*|dx| / d2 without sqrt.
+                            // Larger |dy|/dx means larger angle; compare |dy|*bdx vs |bdy|*dx.
+                            let lhs = &d[1].abs() * &bd[0];
+                            let rhs = &bd[1].abs() * &d[0];
+                            match lhs.cmp(&rhs) {
+                                Ordering::Less => true,
+                                Ordering::Greater => false,
+                                Ordering::Equal => &d2 < bd2,
                             }
+                        }
+                    };
+                    if better {
+                        best_r = Some((d, d2, r));
+                    }
+                }
+                if let Some((_, _, r)) = best_r {
+                    pk = r;
+                }
+            }
+            pk
+        }
+    };
+    let index = ring[target];
+    let mut pk = target;
+    for (r, &v) in ring.iter().enumerate() {
+        if v == index {
+            let prev = &proj2[&ring[(r + n - 1) % n]];
+            let next = &proj2[&ring[(r + 1) % n]];
+            if in_cone_rat(prev, &proj2[&v], next, mp) {
+                pk = r;
+                break;
+            }
+        }
+    }
+    let start = hole.iter().position(|&v| v == m).unwrap_or(0);
+    let mut insert: Vec<usize> = Vec::with_capacity(hole.len() + 2);
+    insert.extend(hole[start..].iter().chain(&hole[..start]).copied());
+    insert.push(m);
+    insert.push(ring[pk]);
+    ring.splice(pk + 1..pk + 1, insert);
+}
+
+/// Exact canonical ear-clipping triangulation of a CCW rational cycle (may include two-way slits
+/// or bridge repetitions).
+fn clip_ears_rat(ring: Vec<usize>, proj2: &BTreeMap<usize, ExactPt2>) -> Vec<[usize; 3]> {
+    let n = ring.len();
+    let mut out = Vec::with_capacity(n.saturating_sub(2));
+    if n < 3 {
+        return out;
+    }
+    let mut prev: Vec<usize> = (0..n).map(|i| (i + n - 1) % n).collect();
+    let mut next: Vec<usize> = (0..n).map(|i| (i + 1) % n).collect();
+    let mut live = n;
+    let mut cur = 0usize;
+    let mut misses = 0usize;
+    while live > 3 {
+        let (a, c) = (prev[cur], next[cur]);
+        let (va, vb, vc) = (ring[a], ring[cur], ring[c]);
+        let (pa, pb, pc) = (&proj2[&va], &proj2[&vb], &proj2[&vc]);
+        let ear = misses < live
+            && va != vb
+            && vb != vc
+            && va != vc
+            && orient2d_rat(pa, pb, pc) > 0
+            && is_ear_rat(&ring, &next, [a, cur, c], proj2);
+        let forced = misses >= live && (misses >= 2 * live || (va != vc && orient2d_rat(pa, pb, pc) >= 0));
+        if ear || forced {
+            if va != vb && vb != vc && va != vc && orient2d_rat(pa, pb, pc) > 0 {
+                out.push([va, vb, vc]);
+            }
+            next[a] = c;
+            prev[c] = a;
+            live -= 1;
+            misses = 0;
+            cur = c;
+        } else {
+            misses += 1;
+            cur = c;
+        }
+    }
+    let (a, c) = (prev[cur], next[cur]);
+    let (va, vb, vc) = (ring[a], ring[cur], ring[c]);
+    if va != vb && vb != vc && va != vc && orient2d_rat(&proj2[&va], &proj2[&vb], &proj2[&vc]) > 0 {
+        out.push([va, vb, vc]);
+    }
+    out
+}
+
+fn is_ear_rat(
+    ring: &[usize],
+    next: &[usize],
+    [a, b, c]: [usize; 3],
+    proj2: &BTreeMap<usize, ExactPt2>,
+) -> bool {
+    let (va, vb, vc) = (ring[a], ring[b], ring[c]);
+    let (pa, pb, pc) = (&proj2[&va], &proj2[&vb], &proj2[&vc]);
+    let mut k = next[c];
+    while k != a {
+        let v = ring[k];
+        if v != va && v != vb && v != vc && in_triangle_rat(&proj2[&v], pa, pb, pc) {
+            return false;
+        }
+        k = next[k];
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exact inside / outside classification via coplanar matching + Simulation-of-Simplicity rays
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Unknown,
+    Outside,
+    Inside,
+    CoplanarSame,
+    CoplanarOpposite,
+}
+
+fn sorted_tri_key(v: [usize; 3]) -> ([usize; 3], bool) {
+    let mut s = v;
+    let mut swaps = 0u8;
+    if s[0] > s[1] {
+        s.swap(0, 1);
+        swaps ^= 1;
+    }
+    if s[1] > s[2] {
+        s.swap(1, 2);
+        swaps ^= 1;
+    }
+    if s[0] > s[1] {
+        s.swap(0, 1);
+        swaps ^= 1;
+    }
+    (s, swaps == 0)
+}
+
+fn classify_sub_triangles(
+    mine: &[SubTri],
+    other_subs: &[SubTri],
+    other_orig: &[InputTri],
+    other_bvh: &Bvh,
+    verts: &VertStore,
+) -> Vec<Side> {
+    // 1. Coplanar lookup table from `other_subs` + seam edge set of `other_subs`.
+    let mut other_tri_map: BTreeMap<[usize; 3], bool> = BTreeMap::new();
+    let mut seam_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for st in other_subs {
+        let (key, parity) = sorted_tri_key(st.v);
+        other_tri_map.insert(key, parity);
+        for k in 0..3 {
+            let u = st.v[k];
+            let v = st.v[(k + 1) % 3];
+            seam_edges.insert((u.min(v), u.max(v)));
+        }
+    }
+
+    let mut sides = vec![Side::Unknown; mine.len()];
+    // Map non-seam undirected edges of `mine` to incident non-coplanar sub-triangles for patch flood.
+    let mut edge_to_tris: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (ti, st) in mine.iter().enumerate() {
+        let (key, parity) = sorted_tri_key(st.v);
+        if let Some(&other_parity) = other_tri_map.get(&key) {
+            sides[ti] = if parity == other_parity {
+                Side::CoplanarSame
+            } else {
+                Side::CoplanarOpposite
+            };
+            continue;
+        }
+        for k in 0..3 {
+            let u = st.v[k];
+            let v = st.v[(k + 1) % 3];
+            let e = (u.min(v), u.max(v));
+            if !seam_edges.contains(&e) {
+                edge_to_tris.entry(e).or_default().push(ti);
+            }
+        }
+    }
+
+    // 2. Flood-fill connected patches across non-seam edges and run ONE exact SoS ray cast per patch.
+    let mut stack = Vec::new();
+    let mut candidates = Vec::new();
+    let three = BigRat::from_i64(3);
+    for start in 0..mine.len() {
+        if sides[start] != Side::Unknown {
+            continue;
+        }
+        // Collect this connected patch.
+        let mut patch = vec![start];
+        stack.clear();
+        stack.push(start);
+        // Temporarily mark with a sentinel; replaced below with the patch's exact Inside/Outside.
+        sides[start] = Side::Outside;
+        while let Some(cur) = stack.pop() {
+            let st = mine[cur];
+            for k in 0..3 {
+                let u = st.v[k];
+                let v = st.v[(k + 1) % 3];
+                let e = (u.min(v), u.max(v));
+                if let Some(neighbors) = edge_to_tris.get(&e) {
+                    for &nb in neighbors {
+                        if sides[nb] == Side::Unknown {
+                            sides[nb] = Side::Outside;
+                            patch.push(nb);
+                            stack.push(nb);
                         }
                     }
                 }
             }
         }
-        reps.push(p);
-        grid.entry(at).or_default().push(reps.len() - 1);
-        reps.len() - 1
-    };
-    let mut tris: Vec<[Tc; 3]> = Vec::new();
-    // A polygon that welded onto the same corners twice (a sliver with many nearly collinear
-    // corners) would otherwise fan into copies of one triangle, which pair up with nothing.
-    let mut seen: std::collections::HashSet<[usize; 3]> = std::collections::HashSet::new();
-    for poly in polys {
-        let mut c: Vec<Tc> = Vec::with_capacity(poly.corners.len());
-        for corner in &poly.corners {
-            let id = weld(corner.p);
-            if c.last().is_none_or(|last| last.id != id) {
-                c.push(Tc {
-                    id,
-                    n: corner.n,
-                    uv: corner.uv,
-                });
+
+        // Compute exact rational barycenter of the patch's largest sub-triangle.
+        let rep = *patch
+            .iter()
+            .max_by(|&&a, &&b| {
+                tri_area2_f64(mine[a].v, verts)
+                    .total_cmp(&tri_area2_f64(mine[b].v, verts))
+                    .then_with(|| b.cmp(&a))
+            })
+            .unwrap_or(&start);
+        let rv = mine[rep].v;
+        let c = [
+            &(&(&verts.pts[rv[0]][0] + &verts.pts[rv[1]][0]) + &verts.pts[rv[2]][0]) / &three,
+            &(&(&verts.pts[rv[0]][1] + &verts.pts[rv[1]][1]) + &verts.pts[rv[2]][1]) / &three,
+            &(&(&verts.pts[rv[0]][2] + &verts.pts[rv[1]][2]) + &verts.pts[rv[2]][2]) / &three,
+        ];
+        let c_f64 = [c[0].to_f64(), c[1].to_f64(), c[2].to_f64()];
+        let pad = 1e-5 * c_f64.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+
+        candidates.clear();
+        other_bvh.query_pos_x_ray(c_f64, pad, &mut candidates);
+        let mut hits = 0usize;
+        for &oi in &candidates {
+            if ray_pos_x_hits_tri_sos(&c, c_f64, pad, other_orig[oi].v, verts) {
+                hits += 1;
             }
         }
-        while c.len() > 1 && c[0].id == c[c.len() - 1].id {
-            c.pop();
-        }
-        if c.len() < 3 {
-            continue;
-        }
-        for k in 1..c.len() - 1 {
-            let t = [c[0], c[k], c[k + 1]];
-            if t[0].id != t[1].id && t[1].id != t[2].id && t[0].id != t[2].id {
-                // The same triangle by rotation counts once.
-                let ids = [t[0].id, t[1].id, t[2].id];
-                let first = (0..3).min_by_key(|&r| ids[r]).unwrap_or(0);
-                if seen.insert([ids[first], ids[(first + 1) % 3], ids[(first + 2) % 3]]) {
-                    tris.push(t);
-                }
-            }
+        let verdict = if hits % 2 == 1 {
+            Side::Inside
+        } else {
+            Side::Outside
+        };
+        for &ti in &patch {
+            sides[ti] = verdict;
         }
     }
-    drop_slivers(&mut tris, &reps, tol);
-    repair_t_junctions(&mut tris, &reps, tol);
-    let corners = tris.len() * 3;
-    check_vertices(corners)?;
+    sides
+}
+
+fn tri_area2_f64(v: [usize; 3], verts: &VertStore) -> f64 {
+    let a = verts.f64s[v[0]];
+    let b = verts.f64s[v[1]];
+    let c = verts.f64s[v[2]];
+    let n = cross3(sub3(b, a), sub3(c, a));
+    dot3(n, n)
+}
+
+/// Exact Simulation-of-Simplicity `+X` ray-triangle intersection test for ray starting at
+/// `C' = (C_x, C_y + ε, C_z + ε²)` (Edelsbrunner & Mücke 1990).
+fn ray_pos_x_hits_tri_sos(c: &ExactPt3, c_f64: V3, pad: f64, tri: [usize; 3], verts: &VertStore) -> bool {
+    let f = tri.map(|i| verts.f64s[i]);
+    let min_y = f[0][1].min(f[1][1]).min(f[2][1]);
+    let max_y = f[0][1].max(f[1][1]).max(f[2][1]);
+    let min_z = f[0][2].min(f[1][2]).min(f[2][2]);
+    let max_z = f[0][2].max(f[1][2]).max(f[2][2]);
+    let max_x = f[0][0].max(f[1][0]).max(f[2][0]);
+    if c_f64[0] > max_x + pad
+        || c_f64[1] < min_y - pad
+        || c_f64[1] > max_y + pad
+        || c_f64[2] < min_z - pad
+        || c_f64[2] > max_z + pad
+    {
+        return false;
+    }
+
+    let p0 = &verts.pts[tri[0]];
+    let p1 = &verts.pts[tri[1]];
+    let p2 = &verts.pts[tri[2]];
+    let yz0 = [p0[1].clone(), p0[2].clone()];
+    let yz1 = [p1[1].clone(), p1[2].clone()];
+    let yz2 = [p2[1].clone(), p2[2].clone()];
+    let cyz = [c[1].clone(), c[2].clone()];
+
+    let area_yz = orient2d_rat(&yz0, &yz1, &yz2);
+    if area_yz == 0 {
+        return false;
+    }
+
+    // Test perturbed point (Cy + ε, Cz + ε²) against all 3 directed edges in YZ.
+    if sos_orient2d_yz(&yz0, &yz1, &cyz) != area_yz
+        || sos_orient2d_yz(&yz1, &yz2, &cyz) != area_yz
+        || sos_orient2d_yz(&yz2, &yz0, &cyz) != area_yz
+    {
+        return false;
+    }
+
+    // Check `x_hit > C_x`: dot((p1 - p0) × (p2 - p0), C - p0) = N_x * (C_x - x_hit) where
+    // `sign(N_x) == area_yz`, so `x_hit > C_x` iff `area_yz * orient3d < 0`.
+    let n = cross3_rat(&sub3_rat(p1, p0), &sub3_rat(p2, p0));
+    let o3 = dot3_rat(&n, &sub3_rat(c, p0)).signum();
+    if o3 != 0 {
+        return i32::from(area_yz) * i32::from(o3) < 0;
+    }
+    // Symbolic tie-break `N_y * ε + N_z * ε²` if `C` ever sits on a distant triangle's plane.
+    let s = if !n[1].is_zero() {
+        n[1].signum()
+    } else {
+        n[2].signum()
+    };
+    i32::from(area_yz) * i32::from(s) < 0
+}
+
+/// Exact sign of `orient2d(a, b, (c_y + ε, c_z + ε²))` in YZ:
+/// `(b_y - a_y)(c_z + ε² - a_z) - (b_z - a_z)(c_y + ε - a_y)`.
+fn sos_orient2d_yz(a: &ExactPt2, b: &ExactPt2, c: &ExactPt2) -> i8 {
+    let o = orient2d_rat(a, b, c);
+    if o != 0 {
+        return o;
+    }
+    match a[1].cmp(&b[1]) {
+        Ordering::Greater => 1,
+        Ordering::Less => -1,
+        Ordering::Equal => match b[0].cmp(&a[0]) {
+            Ordering::Greater => 1,
+            Ordering::Less => -1,
+            Ordering::Equal => 0,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output mesh emission & f32 rounding cleanup
+// ---------------------------------------------------------------------------------------------
+
+struct OutTri {
+    pos: [[f32; 3]; 3],
+    nrm: [[f32; 3]; 3],
+    uv: [[f32; 2]; 3],
+    col: [[f32; 4]; 3],
+    wkeys: [[u32; 3]; 3],
+}
+
+fn interpolate_on_parent(parent: &InputTri, p: V3) -> ([f32; 3], [f32; 2], [f32; 4]) {
+    let a = parent.attrs[0].p;
+    let b = parent.attrs[1].p;
+    let c = parent.attrs[2].p;
+    let v0 = sub3(b, a);
+    let v1 = sub3(c, a);
+    let v2 = sub3(p, a);
+    let d00 = dot3(v0, v0);
+    let d01 = dot3(v0, v1);
+    let d11 = dot3(v1, v1);
+    let d20 = dot3(v2, v0);
+    let d21 = dot3(v2, v1);
+    let denom = d00 * d11 - d01 * d01;
+    let (w0, w1, w2) = if denom.abs() > 0.0 {
+        let v = (d11 * d20 - d01 * d21) / denom;
+        let w = (d00 * d21 - d01 * d20) / denom;
+        (1.0 - v - w, v, w)
+    } else {
+        (1.0, 0.0, 0.0)
+    };
+    let mix3 = |k: usize| parent.attrs[0].n[k] * w0 + parent.attrs[1].n[k] * w1 + parent.attrs[2].n[k] * w2;
+    let n_raw = [mix3(0), mix3(1), mix3(2)];
+    let n_len = dot3(n_raw, n_raw).sqrt();
+    let n = if n_len > 0.0 {
+        [
+            (n_raw[0] / n_len) as f32,
+            (n_raw[1] / n_len) as f32,
+            (n_raw[2] / n_len) as f32,
+        ]
+    } else {
+        let fnrm = cross3(v0, v1);
+        let flen = dot3(fnrm, fnrm).sqrt();
+        if flen > 0.0 {
+            [
+                (fnrm[0] / flen) as f32,
+                (fnrm[1] / flen) as f32,
+                (fnrm[2] / flen) as f32,
+            ]
+        } else {
+            [0.0; 3]
+        }
+    };
+    let uv = [
+        (parent.attrs[0].uv[0] * w0 + parent.attrs[1].uv[0] * w1 + parent.attrs[2].uv[0] * w2) as f32,
+        (parent.attrs[0].uv[1] * w0 + parent.attrs[1].uv[1] * w1 + parent.attrs[2].uv[1] * w2) as f32,
+    ];
+    let col = std::array::from_fn(|k| {
+        (parent.attrs[0].color[k] * w0 + parent.attrs[1].color[k] * w1 + parent.attrs[2].color[k] * w2) as f32
+    });
+    (n, uv, col)
+}
+
+fn build_output_mesh(
+    selected: &[([usize; 3], bool, usize, bool)],
+    tris_a: &[InputTri],
+    tris_b: &[InputTri],
+    verts: &VertStore,
+    keep_colors: bool,
+) -> Result<CpuMesh, GenError> {
+    let mut emitted: Vec<OutTri> = Vec::with_capacity(selected.len());
+    for &(mut vids, is_b, parent_idx, flip) in selected {
+        if flip {
+            vids.swap(1, 2);
+        }
+        let pos = vids.map(|id| verts.f32s[id]);
+        let wkeys = pos.map(weld_key);
+        // Drop triangles that collapsed to two identical f32 vertices under rounding.
+        if wkeys[0] == wkeys[1] || wkeys[1] == wkeys[2] || wkeys[0] == wkeys[2] {
+            continue;
+        }
+        let parent = if is_b {
+            &tris_b[parent_idx]
+        } else {
+            &tris_a[parent_idx]
+        };
+        let mut nrm = [[0.0f32; 3]; 3];
+        let mut uv = [[0.0f32; 2]; 3];
+        let mut col = [[1.0f32; 4]; 3];
+        for k in 0..3 {
+            let (mut n, u, c) = interpolate_on_parent(parent, verts.f64s[vids[k]]);
+            if flip {
+                n = [-n[0], -n[1], -n[2]];
+            }
+            nrm[k] = n;
+            uv[k] = u;
+            col[k] = c;
+        }
+        emitted.push(OutTri {
+            pos,
+            nrm,
+            uv,
+            col,
+            wkeys,
+        });
+    }
+
+    // Cancel any opposite-wound duplicate triangle pairs produced by sub-ULP f32 vertex collapse.
+    let mut active = vec![true; emitted.len()];
+    let mut by_rot: BTreeMap<[[u32; 3]; 3], Vec<usize>> = BTreeMap::new();
+    let canonical_rot = |w: [[u32; 3]; 3]| -> [[u32; 3]; 3] {
+        let first = (0..3).min_by_key(|&r| w[r]).unwrap_or(0);
+        [w[first], w[(first + 1) % 3], w[(first + 2) % 3]]
+    };
+    for (idx, t) in emitted.iter().enumerate() {
+        let rev = canonical_rot([t.wkeys[0], t.wkeys[2], t.wkeys[1]]);
+        if let Some(list) = by_rot.get_mut(&rev)
+            && let Some(other) = list.pop()
+        {
+            active[other] = false;
+            active[idx] = false;
+            continue;
+        }
+        by_rot.entry(canonical_rot(t.wkeys)).or_default().push(idx);
+    }
+
+    let kept_count = active.iter().filter(|&&a| a).count();
+    check_vertices(kept_count.saturating_mul(3))?;
+
     let mut mesh = CpuMesh::default();
-    for t in &tris {
+    mesh.positions.reserve(kept_count * 3);
+    mesh.normals.reserve(kept_count * 3);
+    mesh.uvs.reserve(kept_count * 3);
+    mesh.indices.reserve(kept_count * 3);
+    if keep_colors {
+        mesh.colors.reserve(kept_count * 3);
+    }
+    for (t, &keep) in emitted.iter().zip(&active) {
+        if !keep {
+            continue;
+        }
         let base = mesh.positions.len() as u32;
-        for c in t {
-            mesh.positions.push(reps[c.id].map(|v| v as f32));
-            let len = dot3(c.n, c.n).sqrt();
-            let n = if len > 0.0 {
-                [c.n[0] / len, c.n[1] / len, c.n[2] / len]
-            } else {
-                // A source without normals: this triangle's own face normal.
-                let nn = cross3(
-                    sub3(reps[t[1].id], reps[t[0].id]),
-                    sub3(reps[t[2].id], reps[t[0].id]),
-                );
-                let l = dot3(nn, nn).sqrt();
-                if l > 0.0 {
-                    [nn[0] / l, nn[1] / l, nn[2] / l]
-                } else {
-                    [0.0; 3]
-                }
-            };
-            mesh.normals.push(n.map(|v| v as f32));
-            mesh.uvs.push(c.uv.map(|v| v as f32));
+        for k in 0..3 {
+            mesh.positions.push(t.pos[k]);
+            mesh.normals.push(t.nrm[k]);
+            mesh.uvs.push(t.uv[k]);
+            if keep_colors {
+                mesh.colors.push(t.col[k]);
+            }
         }
         mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
     }
     Ok(mesh)
-}
-
-/// Removes triangles whose three corners lie within `tol` of a line (no area worth keeping). The
-/// neighbors across the sliver's long edge are split at its middle corner by the repair that
-/// follows; a sliver left in would be split again and again into overlapping copies.
-fn drop_slivers(tris: &mut Vec<[Tc; 3]>, reps: &[V3], tol: f64) {
-    tris.retain(|t| {
-        let (a, b, c) = (reps[t[0].id], reps[t[1].id], reps[t[2].id]);
-        let edges = [sub3(b, a), sub3(c, b), sub3(a, c)];
-        let longest2 = edges.iter().map(|e| dot3(*e, *e)).fold(0.0f64, f64::max);
-        let n = cross3(edges[0], sub3(c, a));
-        // The height over the longest edge: twice the area over that edge's length.
-        dot3(n, n) > tol * tol * longest2 * 4.0
-    });
-}
-
-/// Splits every triangle edge that a welded corner of another triangle lies on (inside the edge,
-/// farther than `tol` from its end points and not farther than `tol` from the segment), until
-/// none is left or [`REPAIR_PASSES`] passes are done. The new corner takes the edge's interpolated
-/// normal and UV.
-fn repair_t_junctions(tris: &mut Vec<[Tc; 3]>, reps: &[V3], tol: f64) {
-    for _ in 0..REPAIR_PASSES {
-        // Corners that touch an edge used by one triangle only (an edge with no partner).
-        let mut count: BTreeMap<(usize, usize), u32> = BTreeMap::new();
-        for t in tris.iter() {
-            for k in 0..3 {
-                *count.entry((t[k].id, t[(k + 1) % 3].id)).or_insert(0) += 1;
-            }
-        }
-        let open: Vec<(usize, usize)> = count
-            .keys()
-            .copied()
-            .filter(|&(a, b)| !count.contains_key(&(b, a)))
-            .collect();
-        if open.is_empty() {
-            return;
-        }
-        // Vertices on open edges, binned for the nearest-edge search.
-        let mut ends: Vec<usize> = open.iter().flat_map(|&(a, b)| [a, b]).collect();
-        ends.sort_unstable();
-        ends.dedup();
-        let bin = (tol * 64.0).max(f64::MIN_POSITIVE);
-        let key = |p: V3| -> [i64; 3] { p.map(|c| (c / bin).floor() as i64) };
-        let mut by_bin: BTreeMap<[i64; 3], Vec<usize>> = BTreeMap::new();
-        for &v in &ends {
-            by_bin.entry(key(reps[v])).or_default().push(v);
-        }
-        let mut changed = false;
-        let mut next: Vec<[Tc; 3]> = Vec::with_capacity(tris.len());
-        for t in tris.iter() {
-            let mut pending = vec![*t];
-            // Split the first open edge of each triangle at the nearest corner on it; the pieces
-            // are tested again.
-            let mut done: Vec<[Tc; 3]> = Vec::new();
-            let mut guard = 0;
-            while let Some(tri) = pending.pop() {
-                guard += 1;
-                if guard > 64 {
-                    done.push(tri);
-                    continue;
-                }
-                let mut split_at: Option<(usize, usize, f64)> = None;
-                for k in 0..3 {
-                    let (u, v) = (tri[k].id, tri[(k + 1) % 3].id);
-                    if count.contains_key(&(v, u)) {
-                        continue;
-                    }
-                    let (pu, pv) = (reps[u], reps[v]);
-                    let d = sub3(pv, pu);
-                    let len2 = dot3(d, d);
-                    if len2 <= tol * tol {
-                        continue;
-                    }
-                    let edge = Edge { u, v, pu, d, len2, k };
-                    // Candidate corners: the bins the segment's box touches.
-                    let lo = key([
-                        pu[0].min(pv[0]) - tol,
-                        pu[1].min(pv[1]) - tol,
-                        pu[2].min(pv[2]) - tol,
-                    ]);
-                    let hi = key([
-                        pu[0].max(pv[0]) + tol,
-                        pu[1].max(pv[1]) + tol,
-                        pu[2].max(pv[2]) + tol,
-                    ]);
-                    if (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1) > 4096 {
-                        // A long edge in a fine grid: scan every open-edge corner instead.
-                        for &w in &ends {
-                            consider(w, &edge, tol, reps, &mut split_at);
-                        }
-                    } else {
-                        for z in lo[2]..=hi[2] {
-                            for y in lo[1]..=hi[1] {
-                                for x in lo[0]..=hi[0] {
-                                    if let Some(list) = by_bin.get(&[x, y, z]) {
-                                        for &w in list {
-                                            consider(w, &edge, tol, reps, &mut split_at);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if split_at.is_some() {
-                        break;
-                    }
-                }
-                match split_at {
-                    None => done.push(tri),
-                    Some((k, w, t_along)) => {
-                        changed = true;
-                        let (a, b, c) = (tri[k], tri[(k + 1) % 3], tri[(k + 2) % 3]);
-                        let mid = Tc {
-                            id: w,
-                            n: [
-                                a.n[0] + (b.n[0] - a.n[0]) * t_along,
-                                a.n[1] + (b.n[1] - a.n[1]) * t_along,
-                                a.n[2] + (b.n[2] - a.n[2]) * t_along,
-                            ],
-                            uv: [
-                                a.uv[0] + (b.uv[0] - a.uv[0]) * t_along,
-                                a.uv[1] + (b.uv[1] - a.uv[1]) * t_along,
-                            ],
-                        };
-                        // Winding a b c becomes a mid c and mid b c.
-                        for piece in [[a, mid, c], [mid, b, c]] {
-                            if piece[0].id != piece[1].id
-                                && piece[1].id != piece[2].id
-                                && piece[0].id != piece[2].id
-                            {
-                                pending.push(piece);
-                            }
-                        }
-                    }
-                }
-            }
-            // Keep the pieces in a fixed order (the stack popped them last-in first-out).
-            next.extend(done);
-        }
-        *tris = next;
-        if !changed {
-            return;
-        }
-    }
-}
-
-/// An open triangle edge `u -> v` (the `k`th of its triangle) being tested for a corner on it.
-struct Edge {
-    u: usize,
-    v: usize,
-    pu: V3,
-    d: V3,
-    len2: f64,
-    k: usize,
-}
-
-/// Records corner `w` as the split of `edge` when it lies strictly inside the edge within `tol`;
-/// keeps the one nearest the edge's start.
-fn consider(w: usize, edge: &Edge, tol: f64, reps: &[V3], best: &mut Option<(usize, usize, f64)>) {
-    if w == edge.u || w == edge.v {
-        return;
-    }
-    let pw = reps[w];
-    let t = dot3(sub3(pw, edge.pu), edge.d) / edge.len2;
-    let len = edge.len2.sqrt();
-    // Strictly inside: more than `tol` from both end points along the edge.
-    if t * len <= tol || (1.0 - t) * len <= tol {
-        return;
-    }
-    let on = [
-        edge.pu[0] + edge.d[0] * t,
-        edge.pu[1] + edge.d[1] * t,
-        edge.pu[2] + edge.d[2] * t,
-    ];
-    let off = sub3(pw, on);
-    if dot3(off, off) > tol * tol {
-        return;
-    }
-    if best.is_none_or(|(_, _, b)| t < b) {
-        *best = Some((edge.k, w, t));
-    }
 }

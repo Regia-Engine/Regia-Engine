@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `render.get_weather` / `render.set_weather`: the [`Weather`] resource that drives the
-//! volumetric cloud layer (ADR-429, book `agents/weather.md`, guide topic `weather`).
+//! volumetric cloud layer (ADR-429, book `agents/weather.md`, guide topic `weather`), and
+//! `render.weather_strike`: a lightning strike (ADR-16458).
 //!
 //! `set` creates the resource from the cloud layer the renderer uses when there is none (so
 //! nothing moves until a field changes), starts a transition to the requested weather (or
@@ -9,7 +10,10 @@
 
 use regia_ecs::prelude::*;
 use regia_render::CloudSettings;
-use regia_vfx::weather::WeatherConfigStatus;
+use regia_scene::weather::SkyFlash;
+use regia_vfx::weather::{
+    MAX_BOLT_DETAIL, MAX_BRANCHES, MAX_STROKES, Strike, WeatherConfigStatus, bolt_geometry_hash, bolt_mesh,
+};
 use regia_vfx::{PrecipitationKind, Weather, WeatherConfig, WeatherState, level_clouds};
 use serde_json::{Value, json};
 
@@ -93,7 +97,7 @@ fn state_json(state: &WeatherState) -> Value {
         "precipitation": state.precipitation,
         "genus": state.genus.map(|g| g.name()),
         "temperature_c": state.temperature_c,
-        "precipitation_kind": state.precipitation_kind.name(),
+        "precipitation_kind": state.precipitation_kind.label(),
         "gustiness": state.gustiness,
     })
 }
@@ -165,7 +169,164 @@ pub(crate) fn get(world: &mut World) -> Result<Value, RpcError> {
         .get_resource::<Weather>()
         .map_or(0.0, |weather| weather.rates(&config).extinction_per_m());
     out["aerial_tables"] = aerial_tables_json(world, extinction);
+    out["lightning"] = lightning_json(world);
     Ok(out)
+}
+
+/// `lightning`: the live strikes (id, age, duration, envelope, seed, geometry hash) and the sky
+/// flash the renderer was last handed (null without a `SkyFlash` resource).
+fn lightning_json(world: &World) -> Value {
+    let strikes: Vec<Value> = world
+        .get_resource::<Weather>()
+        .map(|weather| {
+            weather
+                .strikes()
+                .map(|(id, strike, age)| {
+                    json!({
+                        "id": id,
+                        "seed": strike.seed,
+                        "age_s": age,
+                        "duration_s": strike.duration_s,
+                        "envelope": strike.envelope(age),
+                        "geometry_hash": format!("{:016x}", bolt_geometry_hash(strike)),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let flash = world.get_resource::<SkyFlash>().map_or(
+        Value::Null,
+        |f| json!({ "radiance": f.radiance, "source": f.source, "lit": f.is_lit() }),
+    );
+    json!({ "strikes": strikes, "sky_flash": flash })
+}
+
+fn vec3(params: &Value, name: &str) -> Result<Option<[f32; 3]>, RpcError> {
+    let bad = || RpcError::invalid_params(format!("`{name}` must be [x, y, z], three finite numbers"));
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) if items.len() == 3 => {
+            let mut out = [0.0_f32; 3];
+            for (slot, item) in out.iter_mut().zip(items) {
+                *slot = item.as_f64().filter(|f| f.is_finite()).ok_or_else(bad)? as f32;
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(bad()),
+    }
+}
+
+fn count(params: &Value, name: &str) -> Result<Option<u32>, RpcError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be a non-negative integer"))),
+    }
+}
+
+/// Reads a [`Strike`] from agent parameters. `position` is required.
+fn parse_strike(params: &Value) -> Result<Strike, RpcError> {
+    let position = vec3(params, "position")?
+        .ok_or_else(|| RpcError::invalid_params("`position` [x, y, z] is required"))?;
+    let mut strike = Strike {
+        position,
+        ..Strike::default()
+    };
+    if let Some(seed) = params.get("seed").filter(|v| !v.is_null()) {
+        strike.seed = seed
+            .as_u64()
+            .ok_or_else(|| RpcError::invalid_params("`seed` must be a non-negative integer"))?;
+    }
+    let numbers: [(&str, &mut f32); 8] = [
+        ("intensity", &mut strike.intensity),
+        ("duration_s", &mut strike.duration_s),
+        ("cloud_base_m", &mut strike.cloud_base_m),
+        ("bolt_radius_m", &mut strike.bolt_radius_m),
+        ("bolt_radiance", &mut strike.bolt_radiance),
+        ("jaggedness", &mut strike.jaggedness),
+        ("light_lumens", &mut strike.light_lumens),
+        ("light_radius_m", &mut strike.light_radius_m),
+    ];
+    for (name, slot) in numbers {
+        if let Some(v) = number(params, name)? {
+            if v < 0.0 {
+                return Err(RpcError::invalid_params(format!("`{name}` must be at least 0")));
+            }
+            *slot = v;
+        }
+    }
+    if let Some(color) = vec3(params, "color")? {
+        if color.iter().any(|c| *c < 0.0) {
+            return Err(RpcError::invalid_params("`color` must not be negative"));
+        }
+        strike.color = color;
+    }
+    if let Some(v) = count(params, "detail")? {
+        strike.detail = v;
+    }
+    if let Some(v) = count(params, "branches")? {
+        strike.branches = v;
+    }
+    if let Some(v) = count(params, "strokes")? {
+        strike.strokes = v;
+    }
+    if strike.duration() <= 0.0 {
+        return Err(RpcError::invalid_params("`duration_s` must be above 0"));
+    }
+    Ok(strike)
+}
+
+fn strike_json(strike: &Strike, id: u64) -> Value {
+    let mesh = bolt_mesh(strike);
+    json!({
+        "id": id,
+        "strike": {
+            "position": strike.position,
+            "intensity": strike.intensity,
+            "seed": strike.seed,
+            "duration_s": strike.duration_s,
+            "color": strike.color,
+            "cloud_base_m": strike.cloud_base_m,
+            "bolt_radius_m": strike.bolt_radius_m,
+            "bolt_radiance": strike.bolt_radiance,
+            "detail": strike.detail.clamp(1, MAX_BOLT_DETAIL),
+            "jaggedness": strike.jaggedness,
+            "branches": strike.branches.min(MAX_BRANCHES),
+            "strokes": strike.strokes.clamp(1, MAX_STROKES),
+            "light_lumens": strike.light_lumens,
+            "light_radius_m": strike.light_radius_m,
+        },
+        "channel_top": strike.channel_top(),
+        "light_position": strike.light_position(),
+        "peak_sky_radiance": strike.sky_radiance(0.0),
+        "vertices": mesh.vertices.len(),
+        "triangles": mesh.indices.len() / 3,
+        "geometry_hash": format!("{:016x}", bolt_geometry_hash(strike)),
+    })
+}
+
+/// Starts `strike` on the [`Weather`] already in `world`.
+fn commit_strike(world: &mut World, strike: Strike) -> Result<Value, RpcError> {
+    let id = world
+        .get_resource_mut::<Weather>()
+        .and_then(|mut weather| weather.strike(strike))
+        .ok_or_else(|| RpcError::invalid_params("the strike has no duration"))?;
+    Ok(strike_json(&strike, id))
+}
+
+/// `render.weather_strike`: starts a lightning strike at `position` on the next frame drawn
+/// ([`Weather::strike`]), every other field of [`Strike`] optional (its default). Creates the
+/// [`Weather`] resource from the current cloud layer when there is none.
+pub(crate) fn strike(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let strike = parse_strike(params)?;
+    if world.get_resource::<Weather>().is_none() {
+        let clouds = layer(world);
+        world.insert_resource(Weather::from_clouds(&clouds));
+    }
+    commit_strike(world, strike)
 }
 
 /// Weather transition predicates omit the aerial-table diagnostic calculation.
@@ -233,9 +394,19 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     let precipitation_kind = match params.get("precipitation_kind") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_str().and_then(PrecipitationKind::from_name).ok_or_else(|| {
-            RpcError::invalid_params("`precipitation_kind` must be \"auto\", \"rain\", \"snow\" or \"sleet\"")
+            RpcError::invalid_params(
+                "`precipitation_kind` must be \"auto\", \"rain\", \"snow\", \"sleet\", \"dust\", \"ash\" or \"custom:N\"",
+            )
         })?),
     };
+    if let Some(PrecipitationKind::Custom(regia_vfx::VfxHandle(n))) = precipitation_kind
+        && n as usize >= config.particulates.custom.len()
+    {
+        return Err(RpcError::invalid_params(format!(
+            "`precipitation_kind` custom:{n} is past the custom list ({})",
+            config.particulates.custom.len()
+        )));
+    }
     let wind = wind(params)?;
     let transition_s = number(params, "transition_s")?.unwrap_or(0.0);
     if transition_s < 0.0 {
@@ -254,6 +425,11 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
             v.as_bool()
                 .ok_or_else(|| RpcError::invalid_params("`aerial_from_tables` must be true or false"))?,
         ),
+    };
+    let pending_strike = match params.get("strike") {
+        None | Some(Value::Null) => None,
+        Some(value) if value.is_object() => Some(parse_strike(value)?),
+        Some(_) => return Err(RpcError::invalid_params("`strike` must be an object")),
     };
     if tables.is_some() && world.get_resource::<regia_render::RenderSettings>().is_none() {
         return Err(RpcError::not_found(
@@ -320,6 +496,9 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         }
         out["aerial_from_tables"] = json!(on);
     }
+    if let Some(strike) = pending_strike {
+        out["strike"] = commit_strike(world, strike)?;
+    }
     Ok(out)
 }
 
@@ -369,6 +548,35 @@ mod tests {
         );
         let err = set(&mut world, &json!({ "precipitation_kind": "hail" })).expect_err("rejected");
         assert!(err.message.contains("precipitation_kind"));
+    }
+
+    /// Dust, ash and `custom:N` are kinds. A handle past the list is `invalid_params` and changes
+    /// nothing.
+    #[test]
+    fn set_takes_the_particulate_kinds() {
+        let mut world = World::new();
+        let out = set(
+            &mut world,
+            &json!({ "preset": "storm", "precipitation": 1.0, "precipitation_kind": "dust" }),
+        )
+        .expect("dust");
+        assert_eq!(out["after"]["current"]["precipitation_kind"], "dust");
+        assert_eq!(out["after"]["rates"]["rain_mm_per_h"], 0.0);
+        assert_eq!(out["after"]["rates"]["snow_we_mm_per_h"], 0.0);
+        assert_eq!(out["after"]["rates"]["particulate"], 1.0);
+        let before = world.get_resource::<Weather>().cloned();
+        let err = set(&mut world, &json!({ "precipitation_kind": "custom:0" })).expect_err("past");
+        assert_eq!(err.code, crate::protocol::INVALID_PARAMS);
+        assert!(err.message.contains("custom:0"));
+        assert_eq!(world.get_resource::<Weather>().cloned(), before);
+
+        let mut config = WeatherConfig::default();
+        config.particulates.custom.push(regia_vfx::ParticulateLook::ASH);
+        world.insert_resource(config);
+        let out = set(&mut world, &json!({ "precipitation_kind": "custom:0" })).expect("custom");
+        assert_eq!(out["after"]["current"]["precipitation_kind"], "custom:0");
+        let ash = set(&mut world, &json!({ "precipitation_kind": "ash" })).expect("ash");
+        assert_eq!(ash["after"]["current"]["precipitation_kind"], "ash");
     }
 
     /// Spec 99 § 8: a config preset resolves, and a config error shows.
@@ -514,5 +722,65 @@ mod tests {
         set(&mut world, &json!({ "aerial_from_tables": false })).expect("off");
         let settings = world.get_resource::<RenderSettings>().expect("settings");
         assert!(!settings.profile.aerial_from_tables);
+    }
+
+    /// A strike creates the weather, answers its id, values and geometry hash, and shows in
+    /// `render.get_weather`'s `lightning`. The same seed and position answer the same hash.
+    /// A different ground point is a different bolt.
+    #[test]
+    fn strike_reports_the_bolt_and_shows_in_get() {
+        let mut world = World::new();
+        let out = strike(&mut world, &json!({ "position": [10.0, 0.0, -20.0], "seed": 99 })).expect("strike");
+        assert_eq!(out["id"], 0);
+        assert_eq!(out["strike"]["seed"], 99);
+        assert!(out["triangles"].as_u64().is_some_and(|t| t > 0));
+        let hash = out["geometry_hash"].as_str().expect("hash").to_owned();
+        assert_eq!(hash.len(), 16);
+        let again =
+            strike(&mut world, &json!({ "position": [10.0, 0.0, -20.0], "seed": 99 })).expect("again");
+        assert_eq!(again["id"], 1);
+        assert_eq!(again["geometry_hash"], hash.as_str());
+        let other = strike(
+            &mut world,
+            &json!({ "position": [10.0, 0.0, -20.0], "seed": 100 }),
+        )
+        .expect("other");
+        assert_ne!(other["geometry_hash"], hash.as_str());
+        let got = get(&mut world).expect("get");
+        let strikes = got["lightning"]["strikes"].as_array().expect("strikes");
+        assert_eq!(strikes.len(), 3);
+        assert_eq!(strikes[0]["envelope"], 1.0);
+        assert_eq!(strikes[0]["geometry_hash"], hash.as_str());
+        assert!(got["lightning"]["sky_flash"].is_null());
+        let via_set = set(
+            &mut world,
+            &json!({ "strike": { "position": [1.0, 0.0, 2.0], "seed": 99 } }),
+        )
+        .expect("set strike");
+        assert_eq!(via_set["strike"]["strike"]["position"], json!([1.0, 0.0, 2.0]));
+        assert_ne!(via_set["strike"]["geometry_hash"], hash.as_str());
+        assert_eq!(via_set["strike"]["id"], 3);
+    }
+
+    /// Bad strike parameters answer F0002 and start nothing.
+    #[test]
+    fn bad_strike_params_are_rejected() {
+        let mut world = World::new();
+        for params in [
+            json!({}),
+            json!({ "position": [0.0, 0.0] }),
+            json!({ "position": [0.0, "a", 0.0] }),
+            json!({ "position": [0.0, 0.0, 0.0], "seed": -1 }),
+            json!({ "position": [0.0, 0.0, 0.0], "duration_s": 0.0 }),
+            json!({ "position": [0.0, 0.0, 0.0], "intensity": -1.0 }),
+            json!({ "position": [0.0, 0.0, 0.0], "color": [1.0, -1.0, 1.0] }),
+            json!({ "position": [0.0, 0.0, 0.0], "branches": 1.5 }),
+        ] {
+            let err = strike(&mut world, &params).expect_err("rejected");
+            assert_eq!(err.code, crate::protocol::INVALID_PARAMS, "{params}");
+        }
+        let err = set(&mut world, &json!({ "strike": { "duration_s": 0.0 } })).expect_err("set");
+        assert_eq!(err.code, crate::protocol::INVALID_PARAMS);
+        assert!(world.get_resource::<Weather>().is_none());
     }
 }

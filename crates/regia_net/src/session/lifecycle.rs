@@ -21,6 +21,11 @@ use crate::retry_tokens::UnconfirmedTokens;
 use crate::session::bans::{BanStore, BanSubject};
 use crate::session::manifest::ContentManifest;
 use crate::session::proto::{DisconnectReason, Hello, RECONNECT_TOKEN_BYTES, SessionMsg, Welcome};
+use crate::session::rules_transfer::{
+    DEFAULT_RULES_TRANSFER_MAX_BYTES, MAX_RULES_CHUNK_BYTES, MAX_RULES_TRANSFER_CAP_BYTES,
+    PendingRulesActivation, RULES_TRANSFER_WIRE_VERSION, RulesApplyResult, RulesPayload, RulesSyncState,
+    RulesTransferError, RulesTransferStatus, rules_payload_digest,
+};
 use crate::session::streams::{StreamEvent, StreamId, StreamLink, StreamRefusal};
 use crate::ticket::{JoinTicketCheck, TicketRefused, TicketVerdict};
 use crate::version_probe::{MismatchSide, VersionStamp};
@@ -114,6 +119,23 @@ pub struct SessionSettings {
     pub max_stream_buffer_bytes: u64,
     /// Dev builds only: a content mismatch is a warning, not a refusal.
     pub dev_allow_content_mismatch: bool,
+    /// Whether client-side own-entity prediction stays on when local and host gameplay rules or
+    /// content-layer hashes differ (ADR-17195). Defaults to `true`: the client predicts with its
+    /// local rules, logs the mismatch once with both hashes, exposes it on `PredictionStatus` and
+    /// the agent protocol, and relies on server reconciliation and visual smoothing to correct any
+    /// divergence. Set to `false` to disable client prediction on a rules/data mismatch (still
+    /// logged once, never silent). Structurally unsafe mismatches always disable prediction.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub predict_on_rules_mismatch: bool,
+    /// Maximum size, in bytes, of a host-to-client resolved rules payload transferred during the
+    /// join handshake or on mid-match rule changes (ADR-17231). Defaults to 1 MiB
+    /// (`1_048_576`); clamped on use to [`MAX_RULES_TRANSFER_CAP_BYTES`] (16 MiB). Payloads larger
+    /// than this cap are rejected on both host and client before allocation.
+    #[serde(
+        default = "default_rules_transfer_max_bytes",
+        skip_serializing_if = "is_default_rules_transfer_max_bytes"
+    )]
+    pub rules_transfer_max_bytes: u32,
     /// When the datagram transport is encrypted (ADR-1901). The default requires it for every
     /// non-loopback peer.
     pub encryption: crate::crypto::CryptoMode,
@@ -142,6 +164,8 @@ impl Default for SessionSettings {
             stream_idle_timeout_s: 30.0,
             max_stream_buffer_bytes: 512 * 1024 * 1024,
             dev_allow_content_mismatch: false,
+            predict_on_rules_mismatch: true,
+            rules_transfer_max_bytes: DEFAULT_RULES_TRANSFER_MAX_BYTES,
             encryption: crate::crypto::CryptoMode::default(),
             rate_control: crate::cc::RateSettings::default(),
         }
@@ -174,10 +198,33 @@ impl SessionSettings {
             self.timeout_ms = ms(self.timeout_s);
         }
     }
+
+    /// Effective rules-transfer size cap in bytes, bounded above by
+    /// [`MAX_RULES_TRANSFER_CAP_BYTES`].
+    #[must_use]
+    pub fn effective_rules_transfer_max_bytes(&self) -> u32 {
+        self.rules_transfer_max_bytes.min(MAX_RULES_TRANSFER_CAP_BYTES)
+    }
 }
 
 fn ms(seconds: f64) -> u64 {
     (seconds.max(0.0) * 1000.0).round() as u64
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn default_rules_transfer_max_bytes() -> u32 {
+    DEFAULT_RULES_TRANSFER_MAX_BYTES
+}
+
+fn is_default_rules_transfer_max_bytes(v: &u32) -> bool {
+    *v == DEFAULT_RULES_TRANSFER_MAX_BYTES
 }
 
 /// A transport link (one connection as the transport knows it).
@@ -310,6 +357,37 @@ pub type JoinRule = Box<dyn FnMut(&Hello) -> JoinDecision + Send + Sync>;
 /// The join snapshot provider.
 pub type JoinSource = Box<dyn FnMut(PeerId) -> JoinSnapshot + Send + Sync>;
 
+/// Server work for the last completed update. Delays use fixed server ticks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinWaveStats {
+    /// Peers still waiting for their snapshot at the end of the update.
+    pub joiners_pending: usize,
+    /// Full snapshots started during the update, including failed provider output.
+    pub full_snapshots_encoded: usize,
+    /// Longest wait of a peer served or still queued this update. Zero when idle.
+    pub pacing_delay_ticks: u64,
+}
+
+/// Bound both small callbacks and large transfers. A snapshot is indivisible because the
+/// provider can change on every update and the marker must describe one capture.
+#[derive(Default)]
+struct JoinQueue {
+    ready: VecDeque<(PeerId, u64)>,
+    framed: usize,
+    current: JoinWaveStats,
+    last: JoinWaveStats,
+}
+
+impl JoinQueue {
+    fn available(&self) -> bool {
+        self.current.full_snapshots_encoded < 8 && self.framed < 256 * 1024
+    }
+
+    fn cancel(&mut self, peer: PeerId) {
+        self.ready.retain(|&(id, _)| id != peer);
+    }
+}
+
 /// Something that happened on the server (spec 77 § 9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerSessionEvent {
@@ -408,6 +486,30 @@ pub enum ServerSessionEvent {
         /// Payload.
         bytes: Vec<u8>,
     },
+    /// A peer acknowledged (or refused/rejected) a host-to-client rules transfer (ADR-17231).
+    PeerRulesAck {
+        /// The peer.
+        peer: PeerId,
+        /// Transfer identifier acknowledged.
+        transfer_id: u32,
+        /// Recomputed rules hash reported by the peer.
+        applied_hash: u64,
+        /// True when the peer applied the rules and its hash matched the host's.
+        accepted: bool,
+        /// Empty when accepted; stable lowercase reason code otherwise.
+        reason: String,
+    },
+    /// A scheduled mid-match rules update activated on the host at `apply_tick` (ADR-17231).
+    RulesActivated {
+        /// Transfer identifier broadcast to peers.
+        transfer_id: u32,
+        /// 64-bit rules hash now active on the host.
+        rules_hash: u64,
+        /// Simulation tick at which the new rules took effect.
+        apply_tick: u64,
+        /// Canonical payload now active on the host.
+        payload: RulesPayload,
+    },
 }
 
 /// One outgoing transport message.
@@ -474,6 +576,7 @@ struct PendingLink {
     since_ms: u64,
     auth: Option<(AuthRequestId, Box<Hello>, u64)>,
     plain_wire: bool,
+    rules_transfer_version: u8,
 }
 
 /// One session peer on the server.
@@ -515,6 +618,10 @@ struct ServerPeer {
     /// The driver reported the link's reliable window as backed up: streams pause and
     /// [`SessionServer::try_send_game`] refuses until it drains (spec 120 § 10.3).
     backpressured: bool,
+    /// Rules-transfer wire version advertised in the client's `Hello` (`0` = legacy client).
+    rules_transfer_version: u8,
+    /// Last rules hash this peer acknowledged as synced.
+    rules_synced_hash: Option<u64>,
 }
 
 /// A public row about one session peer.
@@ -534,6 +641,35 @@ pub struct SessionPeerRow {
     pub addr: String,
     /// May use reserved slots.
     pub reserved: bool,
+}
+
+/// Row counts of a [`SessionServer`]'s per-connection tables ([`SessionServer::table_sizes`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTables {
+    /// Peers holding a slot (grace included).
+    pub peers: usize,
+    /// Links that connected and have not been admitted or refused yet.
+    pub pending_links: usize,
+    /// Admitted link to peer index.
+    pub links: usize,
+    /// Peers detached by a transport takeover, waiting for their link's hello.
+    pub replaced_links: usize,
+    /// Join tickets of links not admitted yet.
+    pub link_tickets: usize,
+    /// Join tickets of admitted peers.
+    pub peer_tickets: usize,
+    /// Messages queued for the transport.
+    pub outgoing: usize,
+    /// Links queued to close with a goodbye.
+    pub closing: usize,
+    /// Links queued to close without a goodbye.
+    pub quiet_closes: usize,
+    /// Session events not taken yet.
+    pub events: usize,
+    /// Admin commands not taken yet.
+    pub admin_queue: usize,
+    /// Address blocks with wrong-password or admin-token strikes (bounded by a cap and a window).
+    pub auth_strike_blocks: usize,
 }
 
 /// The server's session core.
@@ -571,6 +707,7 @@ pub struct SessionServer {
     rules_join: Option<JoinRule>,
     next_auth: u64,
     join_source: Option<JoinSource>,
+    joins: JoinQueue,
     /// Dev builds: this process's registered protocol types, named in `protocol_mismatch`.
     protocol_types: Vec<(String, u64)>,
     /// The raw `replication.android_listen_max_clients` when this is an Android listen server
@@ -590,6 +727,14 @@ pub struct SessionServer {
     admin_queue: Vec<(PeerId, String)>,
     /// Wrong passwords and admin tokens per address block.
     auth_strikes: BTreeMap<AddrBlock, AuthStrikes>,
+    /// Active resolved gameplay rules payload transferred to joining peers (ADR-17231).
+    rules_payload: Option<RulesPayload>,
+    /// Mid-match rules update scheduled to activate at a future `apply_tick` (ADR-17231).
+    pending_rules: Option<PendingRulesActivation>,
+    /// Monotonic identifier for rules transfers in this session (starts at 1).
+    next_rules_transfer_id: u32,
+    /// Authoritative simulation tick used to activate scheduled mid-match rule changes.
+    sim_tick: u64,
 }
 
 impl std::fmt::Debug for SessionServer {
@@ -655,6 +800,7 @@ impl SessionServer {
             rules_join: None,
             next_auth: 1,
             join_source: None,
+            joins: JoinQueue::default(),
             protocol_types: Vec::new(),
             android_listen_max_clients: None,
             out: Vec::new(),
@@ -665,6 +811,10 @@ impl SessionServer {
             events: VecDeque::new(),
             admin_queue: Vec::new(),
             auth_strikes: BTreeMap::new(),
+            rules_payload: None,
+            pending_rules: None,
+            next_rules_transfer_id: 1,
+            sim_tick: 0,
         }
     }
 
@@ -759,6 +909,211 @@ impl SessionServer {
     /// This server's content manifest.
     pub fn manifest(&self) -> &ContentManifest {
         &self.manifest
+    }
+
+    /// Installs or clears the resolved gameplay rules payload transferred to joining clients
+    /// (ADR-17231). Does not broadcast to already-connected peers; use [`Self::broadcast_rules`]
+    /// for mid-match rule changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RulesTransferError::Oversize`] when `payload` exceeds
+    /// `SessionSettings::effective_rules_transfer_max_bytes`.
+    pub fn set_rules_payload(&mut self, payload: Option<RulesPayload>) -> Result<(), RulesTransferError> {
+        let cap = self.settings.effective_rules_transfer_max_bytes();
+        if let Some(ref p) = payload
+            && p.bytes.len() > cap as usize
+        {
+            return Err(RulesTransferError::Oversize {
+                len: p.bytes.len(),
+                max: cap,
+            });
+        }
+        self.rules_payload = payload;
+        Ok(())
+    }
+
+    /// The active resolved gameplay rules payload sent to joining peers.
+    #[must_use]
+    pub fn rules_payload(&self) -> Option<&RulesPayload> {
+        self.rules_payload.as_ref()
+    }
+
+    /// Any mid-match rules update staged for a future simulation tick.
+    #[must_use]
+    pub fn pending_rules(&self) -> Option<&PendingRulesActivation> {
+        self.pending_rules.as_ref()
+    }
+
+    /// Rules-transfer wire version advertised by `peer` (`Some(0)` = legacy client).
+    #[must_use]
+    pub fn peer_rules_transfer_version(&self, peer: PeerId) -> Option<u8> {
+        self.peers.get(&peer).map(|p| p.rules_transfer_version)
+    }
+
+    /// Last rules hash `peer` acknowledged as applied and matching.
+    #[must_use]
+    pub fn peer_rules_synced_hash(&self, peer: PeerId) -> Option<u64> {
+        self.peers.get(&peer).and_then(|p| p.rules_synced_hash)
+    }
+
+    fn alloc_rules_transfer_id(&mut self) -> u32 {
+        let id = self.next_rules_transfer_id.max(1);
+        self.next_rules_transfer_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn send_rules_to_link(
+        &mut self,
+        link: LinkId,
+        transfer_id: u32,
+        payload: &RulesPayload,
+        apply_tick: u64,
+    ) -> bool {
+        let _span =
+            tracing::trace_span!("regia_net::session_rules_transfer", bytes = payload.len()).entered();
+        let cap = self.settings.effective_rules_transfer_max_bytes() as usize;
+        if payload.bytes.len() > cap {
+            tracing::warn!(
+                link = link.0,
+                len = payload.bytes.len(),
+                cap,
+                "net session: rules payload exceeds rules_transfer_max_bytes; skipping transfer"
+            );
+            return false;
+        }
+        let Ok(total_bytes) = u32::try_from(payload.bytes.len()) else {
+            return false;
+        };
+        let mut sent = self.send(
+            link,
+            Channel::GAME_RPC,
+            &SessionMsg::RulesBegin {
+                version: RULES_TRANSFER_WIRE_VERSION,
+                transfer_id,
+                rules_hash: payload.rules_hash,
+                payload_digest: payload.digest(),
+                total_bytes,
+                apply_tick,
+            },
+        );
+        if !sent {
+            return false;
+        }
+        let mut offset: usize = 0;
+        for chunk in payload.bytes.chunks(MAX_RULES_CHUNK_BYTES) {
+            let Ok(off_u32) = u32::try_from(offset) else {
+                return false;
+            };
+            sent &= self.send(
+                link,
+                Channel::GAME_RPC,
+                &SessionMsg::RulesChunk {
+                    version: RULES_TRANSFER_WIRE_VERSION,
+                    transfer_id,
+                    offset: off_u32,
+                    bytes: chunk.to_vec(),
+                },
+            );
+            offset += chunk.len();
+        }
+        sent
+    }
+
+    /// Broadcasts a mid-match rules update reliably in chunks to every connected peer that
+    /// supports rules transfer, taking effect on `apply_tick` on both host and clients
+    /// (ADR-17231). Passing `apply_tick == 0` (or `apply_tick == current_sim_tick`) activates
+    /// immediately on the host; a future `apply_tick` stages the update until
+    /// [`Self::advance_sim_tick`] reaches `apply_tick`, emitting
+    /// [`ServerSessionEvent::RulesActivated`]. Returns the allocated `transfer_id`.
+    ///
+    /// Legacy peers that did not advertise rules-transfer support never receive `RulesBegin` or
+    /// `RulesChunk`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RulesTransferError::Oversize`] if `payload` exceeds the configured cap, or
+    /// [`RulesTransferError::ApplyTickInPast`] if `apply_tick` is non-zero and behind the host's
+    /// current simulation tick.
+    pub fn broadcast_rules(
+        &mut self,
+        payload: RulesPayload,
+        apply_tick: u64,
+    ) -> Result<u32, RulesTransferError> {
+        let cap = self.settings.effective_rules_transfer_max_bytes();
+        if payload.bytes.len() > cap as usize {
+            return Err(RulesTransferError::Oversize {
+                len: payload.bytes.len(),
+                max: cap,
+            });
+        }
+        if apply_tick > 0 && apply_tick < self.sim_tick {
+            return Err(RulesTransferError::ApplyTickInPast {
+                apply_tick,
+                current_tick: self.sim_tick,
+            });
+        }
+        let transfer_id = self.alloc_rules_transfer_id();
+        let targets: Vec<LinkId> = self
+            .peers
+            .values()
+            .filter(|p| {
+                p.rules_transfer_version == RULES_TRANSFER_WIRE_VERSION
+                    && matches!(
+                        p.state,
+                        PeerState::Loading | PeerState::Joining | PeerState::InGame
+                    )
+            })
+            .filter_map(|p| p.link)
+            .collect();
+        for link in targets {
+            let _ = self.send_rules_to_link(link, transfer_id, &payload, apply_tick);
+        }
+        if apply_tick == 0 || apply_tick <= self.sim_tick {
+            self.activate_rules(transfer_id, apply_tick, payload);
+        } else {
+            self.pending_rules = Some(PendingRulesActivation {
+                transfer_id,
+                apply_tick,
+                payload,
+            });
+        }
+        Ok(transfer_id)
+    }
+
+    /// Advances the host's authoritative simulation tick and activates any staged mid-match rules
+    /// update whose `apply_tick` has been reached (ADR-17231).
+    pub fn advance_sim_tick(&mut self, sim_tick: u64) {
+        if sim_tick > self.sim_tick {
+            self.sim_tick = sim_tick;
+        }
+        if self
+            .pending_rules
+            .as_ref()
+            .is_some_and(|p| p.apply_tick <= self.sim_tick)
+            && let Some(pending) = self.pending_rules.take()
+        {
+            self.activate_rules(pending.transfer_id, pending.apply_tick, pending.payload);
+        }
+    }
+
+    fn activate_rules(&mut self, transfer_id: u32, apply_tick: u64, payload: RulesPayload) {
+        let rules_hash = payload.rules_hash;
+        if self
+            .manifest
+            .packs
+            .iter()
+            .any(|(name, _)| name == crate::session::manifest::RULES_PACK)
+        {
+            self.manifest = self.manifest.clone().with_rules(rules_hash);
+        }
+        self.rules_payload = Some(payload.clone());
+        self.events.push_back(ServerSessionEvent::RulesActivated {
+            transfer_id,
+            rules_hash,
+            apply_tick,
+            payload,
+        });
     }
 
     /// Treats the build as a dev build (`dev_allow_content_mismatch` applies) or not.
@@ -1029,6 +1384,25 @@ impl SessionServer {
         self.peers.values().map(|p| p.locals.len() as u32).sum()
     }
 
+    /// Row counts of the session core's per-connection tables (`net.stats` `tables`): each
+    /// follows the live, pending and grace-held peers, never the total of joins.
+    pub fn table_sizes(&self) -> SessionTables {
+        SessionTables {
+            peers: self.peers.len(),
+            pending_links: self.pending.len(),
+            links: self.links.len(),
+            replaced_links: self.replaced.len(),
+            link_tickets: self.link_tickets.len(),
+            peer_tickets: self.peer_tickets.len(),
+            outgoing: self.out.len(),
+            closing: self.closing.len(),
+            quiet_closes: self.quiet_closes.len(),
+            events: self.events.len(),
+            admin_queue: self.admin_queue.len(),
+            auth_strike_blocks: self.auth_strikes.len(),
+        }
+    }
+
     /// Every live peer id, ascending.
     pub fn peer_ids(&self) -> Vec<PeerId> {
         self.peers.keys().copied().collect()
@@ -1173,6 +1547,9 @@ impl SessionServer {
             && p.state != to
         {
             let from = p.state;
+            if from == PeerState::Loading && to != PeerState::Joining {
+                self.joins.cancel(peer);
+            }
             p.state = to;
             p.since_ms = self.now_ms;
             self.events
@@ -1208,6 +1585,7 @@ impl SessionServer {
                 since_ms: now_ms,
                 auth: None,
                 plain_wire: false,
+                rules_transfer_version: 0,
             },
         );
     }
@@ -1228,6 +1606,7 @@ impl SessionServer {
         let Some(peer) = self.links.remove(&link) else {
             return;
         };
+        self.joins.cancel(peer);
         let mut events = Vec::new();
         if let Some(p) = self.peers.get_mut(&peer) {
             p.link = None;
@@ -1372,7 +1751,10 @@ impl SessionServer {
         // presented is spent for good (ADR-8535). Keepalives and hello copies prove nothing.
         if matches!(
             msg,
-            SessionMsg::LevelReady { .. } | SessionMsg::InGame { .. } | SessionMsg::Game { .. }
+            SessionMsg::LevelReady { .. }
+                | SessionMsg::InGame { .. }
+                | SessionMsg::Game { .. }
+                | SessionMsg::RulesAck { .. }
         ) && let Some(p) = self.peers.get_mut(&peer)
         {
             p.retry_tokens.confirm();
@@ -1381,7 +1763,15 @@ impl SessionServer {
             SessionMsg::LevelReady { travel_id } => {
                 let state = self.peers.get(&peer).map(|p| p.state);
                 if state == Some(PeerState::Loading) && travel_id == self.travel_id {
-                    self.begin_join(peer);
+                    if self.joins.ready.is_empty() && self.joins.available() {
+                        self.start_snapshot(peer, self.tick);
+                    } else if !self.joins.ready.iter().any(|&(id, _)| id == peer) {
+                        self.joins.ready.push_back((peer, self.tick));
+                        // A peer that finished loading near its deadline must survive the queue.
+                        if let Some(p) = self.peers.get_mut(&peer) {
+                            p.since_ms = self.now_ms;
+                        }
+                    }
                 }
                 // A stale travel id is ignored (spec 77 § 6.2).
             }
@@ -1440,8 +1830,29 @@ impl SessionServer {
                 }
             }
             SessionMsg::Game { bytes } => self.events.push_back(ServerSessionEvent::Game { peer, bytes }),
+            SessionMsg::RulesAck {
+                version,
+                transfer_id,
+                applied_hash,
+                accepted,
+                reason,
+            } => {
+                if version == RULES_TRANSFER_WIRE_VERSION {
+                    if let Some(p) = self.peers.get_mut(&peer) {
+                        p.rules_synced_hash = accepted.then_some(applied_hash);
+                    }
+                    self.events.push_back(ServerSessionEvent::PeerRulesAck {
+                        peer,
+                        transfer_id,
+                        applied_hash,
+                        accepted,
+                        reason,
+                    });
+                }
+            }
             SessionMsg::Hello(_) => {}
-            // Server-to-client messages from a client are a protocol error.
+            // Server-to-client messages (including RulesBegin and RulesChunk) from a client are a
+            // protocol error: clients cannot push rules to the server.
             _ => self.disconnect_peer(peer, DisconnectReason::MalformedPacket),
         }
     }
@@ -1568,13 +1979,16 @@ impl SessionServer {
             self.refuse(link, DisconnectReason::ProtocolMismatch(detail));
             return;
         }
-        let hello = match Hello::decode(bytes) {
-            Ok(h) => h,
+        let (hello, client_rules_ver) = match Hello::decode_with_rules_transfer(bytes) {
+            Ok(decoded) => decoded,
             Err(_) => {
                 self.refuse(link, DisconnectReason::MalformedPacket);
                 return;
             }
         };
+        if let Some(pending) = self.pending.get_mut(&link) {
+            pending.rules_transfer_version = client_rules_ver;
+        }
         if self.draining {
             self.refuse(link, DisconnectReason::ServerShuttingDown);
             return;
@@ -1588,9 +2002,17 @@ impl SessionServer {
         };
         let mut hello = hello;
         hello.player_names = names;
-        // 3: content.
+        // 3: content. When the only difference is `pack:@rules`, the host has a resolved rules
+        // payload to transfer, and the client supports rules transfer, allow the join through so
+        // the rules-transfer step reconciles the rules before the client enters `InGame`
+        // (ADR-17231). Legacy clients without rules-transfer support keep the existing check.
         let diff = hello.manifest.diff(&self.manifest);
-        if !diff.is_empty() {
+        let rules_pack_item = format!("pack:{}", crate::session::manifest::RULES_PACK);
+        let resolved_by_rules_transfer = !diff.is_empty()
+            && diff.iter().all(|d| d.item == rules_pack_item)
+            && self.rules_payload.is_some()
+            && client_rules_ver == RULES_TRANSFER_WIRE_VERSION;
+        if !diff.is_empty() && !resolved_by_rules_transfer {
             let mut detail = diff
                 .iter()
                 .map(ToString::to_string)
@@ -1606,7 +2028,27 @@ impl SessionServer {
                 && self.settings.dev_allow_content_mismatch
                 && diff[0].item != "manifest_version"
             {
-                tracing::warn!(%detail, "net session: content mismatch allowed (dev_allow_content_mismatch)");
+                let local_rules_hash = self
+                    .manifest
+                    .packs
+                    .iter()
+                    .find(|(n, _)| n == crate::session::manifest::RULES_PACK)
+                    .map(|(_, h)| crate::play_feel::format_hash_hex(*h));
+                let remote_rules_hash = hello
+                    .manifest
+                    .packs
+                    .iter()
+                    .find(|(n, _)| n == crate::session::manifest::RULES_PACK)
+                    .map(|(_, h)| crate::play_feel::format_hash_hex(*h));
+                tracing::warn!(
+                    %detail,
+                    local_content_hash = %crate::play_feel::format_hash_hex(self.manifest.content_hash),
+                    remote_content_hash = %crate::play_feel::format_hash_hex(hello.manifest.content_hash),
+                    ?local_rules_hash,
+                    ?remote_rules_hash,
+                    predict_on_rules_mismatch = self.settings.predict_on_rules_mismatch,
+                    "net session: content mismatch allowed (dev_allow_content_mismatch)"
+                );
             } else {
                 self.refuse(link, DisconnectReason::ContentMismatch(detail));
                 return;
@@ -1737,7 +2179,10 @@ impl SessionServer {
             self.refuse(link, DisconnectReason::Kicked(text));
             return;
         }
-        let plain_wire = self.pending.remove(&link).is_some_and(|p| p.plain_wire);
+        let (plain_wire, rules_transfer_version) = self
+            .pending
+            .remove(&link)
+            .map_or((false, 0), |p| (p.plain_wire, p.rules_transfer_version));
         // A new player on a link whose old connection was replaced: the old peer lost its link.
         self.settle_replaced(link, None);
         let Some(peer) = self.alloc_peer() else {
@@ -1778,6 +2223,8 @@ impl SessionServer {
                 welcomed_travel: 0,
                 plain_wire,
                 backpressured: false,
+                rules_transfer_version,
+                rules_synced_hash: None,
             },
         );
         self.links.insert(link, peer);
@@ -1801,6 +2248,7 @@ impl SessionServer {
     }
 
     fn welcome(&mut self, peer: PeerId) {
+        self.joins.cancel(peer);
         let Some(p) = self.peers.get_mut(&peer) else {
             return;
         };
@@ -1860,7 +2308,11 @@ impl SessionServer {
     }
 
     fn resume(&mut self, link: LinkId, peer: PeerId, hello: &Hello) {
-        let Some((addr, plain_wire)) = self.pending.remove(&link).map(|p| (p.addr, p.plain_wire)) else {
+        let Some((addr, plain_wire, rules_transfer_version)) = self
+            .pending
+            .remove(&link)
+            .map(|p| (p.addr, p.plain_wire, p.rules_transfer_version))
+        else {
             return;
         };
         self.settle_replaced(link, Some(peer));
@@ -1889,6 +2341,7 @@ impl SessionServer {
             p.addr = addr;
             // The new link decides: a slot resumed over a plain link is a plain peer.
             p.plain_wire = plain_wire;
+            p.rules_transfer_version = rules_transfer_version;
             p.last_recv_ms = now;
             p.last_sent_ms = now;
             p.names.clone_from(&hello.player_names);
@@ -1904,7 +2357,37 @@ impl SessionServer {
         self.welcome(peer);
     }
 
+    /// Snapshot work and queue depth as of the last call to [`Self::update`].
+    pub fn join_wave(&self) -> JoinWaveStats {
+        self.joins.last
+    }
+
+    fn start_snapshot(&mut self, peer: PeerId, ready: u64) {
+        let start = self.out.len();
+        self.joins.current.full_snapshots_encoded += 1;
+        self.joins.current.pacing_delay_ticks = self.joins.current.pacing_delay_ticks.max(self.tick - ready);
+        self.begin_join(peer);
+        self.joins.framed += self.out[start..].iter().map(|msg| msg.bytes.len()).sum::<usize>();
+    }
+
+    fn finish_joins(&mut self) {
+        while self.joins.available() {
+            let Some((peer, ready)) = self.joins.ready.pop_front() else {
+                break;
+            };
+            self.start_snapshot(peer, ready);
+        }
+        let mut stats = std::mem::take(&mut self.joins.current);
+        if let Some(&(_, oldest)) = self.joins.ready.front() {
+            stats.pacing_delay_ticks = stats.pacing_delay_ticks.max(self.tick - oldest + 1);
+        }
+        stats.joiners_pending = self.joins.ready.len();
+        self.joins.last = stats;
+        self.joins.framed = 0;
+    }
+
     fn begin_join(&mut self, peer: PeerId) {
+        let _span = tracing::trace_span!("regia_net::session_join_snapshot").entered();
         self.set_state(peer, PeerState::Joining);
         let snapshot = match self.join_source.as_mut() {
             Some(source) => source(peer),
@@ -1945,6 +2428,20 @@ impl SessionServer {
                 ),
             );
             return;
+        }
+        // Transfer resolved gameplay rules on the control stream before `InGame` when the peer
+        // advertises rules-transfer support (ADR-17231). Legacy peers (`version == 0`) receive no
+        // rules-transfer messages and finish joining with today's fallback.
+        let peer_rules_ver = self.peers.get(&peer).map_or(0, |p| p.rules_transfer_version);
+        if peer_rules_ver == RULES_TRANSFER_WIRE_VERSION {
+            if let Some(payload) = self.rules_payload.clone() {
+                let transfer_id = self.alloc_rules_transfer_id();
+                let _ = self.send_rules_to_link(link, transfer_id, &payload, 0);
+            }
+            if let Some(pending) = self.pending_rules.clone() {
+                let transfer_id = self.alloc_rules_transfer_id();
+                let _ = self.send_rules_to_link(link, transfer_id, &pending.payload, pending.apply_tick);
+            }
         }
         self.send(
             link,
@@ -2015,6 +2512,7 @@ impl SessionServer {
     /// Starts a travel to `level` (spec 77 § 6.2). The server's level counts as loaded at once (the
     /// driver loads it before the next update); every peer goes to `Loading`.
     pub fn travel(&mut self, level: &str) -> u32 {
+        self.joins.ready.clear();
         self.travel_id = self.travel_id.wrapping_add(1).max(1);
         self.level = level.to_owned();
         let travel_id = self.travel_id;
@@ -2142,6 +2640,7 @@ impl SessionServer {
     pub fn update(&mut self, now_ms: u64) {
         let _span = tracing::trace_span!("net_session").entered();
         self.now_ms = now_ms;
+        self.finish_joins();
         self.tick += 1;
         let interrupt_ms = self.settings.timeout_policy().interrupt_ms;
         let silent: Vec<_> = self
@@ -2372,6 +2871,68 @@ pub enum ClientSessionEvent {
     AdminOutput(Vec<String>),
     /// A game session message.
     Game(Vec<u8>),
+    /// Verified plain-data gameplay rules arrived from the joined host and are ready for the
+    /// game's apply hook (ADR-17231). Call [`SessionClient::complete_rules_apply`] with the
+    /// [`RulesApplyResult`] once applied (or refused).
+    RulesReceived {
+        /// Transfer identifier to pass back to [`SessionClient::complete_rules_apply`].
+        transfer_id: u32,
+        /// Host's 64-bit rules hash.
+        rules_hash: u64,
+        /// Simulation tick on which these rules take effect (`0` on initial join).
+        apply_tick: u64,
+        /// Integrity-verified canonical plain-data bytes (no executable code).
+        bytes: Vec<u8>,
+    },
+    /// The game applied transferred rules and its recomputed hash matched the host's (ADR-17231).
+    RulesApplied {
+        /// Transfer identifier.
+        transfer_id: u32,
+        /// Agreed 64-bit rules hash.
+        rules_hash: u64,
+        /// Simulation tick on which the rules took effect (`0` on initial join).
+        apply_tick: u64,
+    },
+    /// Emitted once per distinct mismatch when rules transfer failed integrity/size/version
+    /// validation, was refused by the game, or left local and host hashes different (ADR-17231).
+    RulesMismatch {
+        /// Transfer identifier (`0` when no transfer completed).
+        transfer_id: u32,
+        /// Client's local rules hash.
+        local_hash: u64,
+        /// Host's rules hash.
+        remote_hash: u64,
+        /// Simulation tick targeted by the transfer (`0` on initial join).
+        apply_tick: u64,
+        /// Stable lowercase reason code.
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct InFlightRulesTransfer {
+    transfer_id: u32,
+    rules_hash: u64,
+    payload_digest: [u8; 32],
+    total_bytes: u32,
+    apply_tick: u64,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct StagedRulesTransfer {
+    transfer_id: u32,
+    rules_hash: u64,
+    apply_tick: u64,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AwaitingRulesApply {
+    transfer_id: u32,
+    rules_hash: u64,
+    apply_tick: u64,
+    is_join: bool,
 }
 
 /// The client's session core.
@@ -2399,6 +2960,26 @@ pub struct SessionClient {
     backpressured: bool,
     /// Dev builds: this process's registered protocol types, compared with a server's list.
     protocol_types: Vec<(String, u64)>,
+    /// Rules-transfer wire version advertised in `Hello` (`0` simulates a legacy client).
+    rules_transfer_version: u8,
+    /// Client's current local rules hash (updated on apply).
+    local_rules_hash: Option<u64>,
+    /// In-flight chunked rules transfer being assembled from the joined host.
+    rules_in_flight: Option<InFlightRulesTransfer>,
+    /// Integrity-verified mid-match rules staged until `sim_tick >= apply_tick`.
+    staged_rules: Option<StagedRulesTransfer>,
+    /// Verified transfers handed to the game's apply hook, awaiting `complete_rules_apply`.
+    awaiting_apply: VecDeque<AwaitingRulesApply>,
+    /// Server `InGame { tick }` held until join-time rules transfer finishes applying.
+    pending_join_in_game: Option<u64>,
+    /// Highest accepted `transfer_id` in the current session (enforces monotonicity).
+    last_transfer_id: u32,
+    /// Client's current simulation tick for activating staged mid-match rule changes.
+    sim_tick: u64,
+    /// Live rules-transfer status for HUDs and agent telemetry.
+    rules_status: RulesTransferStatus,
+    /// Dedup latch so each mismatch fires one event and one warning log, never per tick.
+    mismatch_emitted_key: Option<(u32, u64, u64, String)>,
 }
 
 /// Marks the server's type list in a dev `protocol_mismatch` detail (spec 77 § 4 item 2).
@@ -2506,6 +3087,291 @@ impl SessionClient {
             events: VecDeque::new(),
             protocol_types: Vec::new(),
             backpressured: false,
+            rules_transfer_version: RULES_TRANSFER_WIRE_VERSION,
+            local_rules_hash: None,
+            rules_in_flight: None,
+            staged_rules: None,
+            awaiting_apply: VecDeque::new(),
+            pending_join_in_game: None,
+            last_transfer_id: 0,
+            sim_tick: 0,
+            rules_status: RulesTransferStatus::default(),
+            mismatch_emitted_key: None,
+        }
+    }
+
+    /// Sets the rules-transfer wire version this client advertises in `Hello` (`0` simulates a
+    /// legacy client that does not understand rules-transfer messages; ADR-17231).
+    pub fn set_rules_transfer_version(&mut self, version: u8) {
+        self.rules_transfer_version = version;
+        self.rules_status.wire_version = version;
+    }
+
+    /// Rules-transfer wire version advertised by this client.
+    #[must_use]
+    pub fn rules_transfer_version(&self) -> u8 {
+        self.rules_transfer_version
+    }
+
+    /// Sets the client's local rules hash reported in mismatches and `RulesAck` messages.
+    pub fn set_local_rules_hash(&mut self, hash: Option<u64>) {
+        self.local_rules_hash = hash;
+        self.rules_status.local_rules_hash = hash;
+    }
+
+    /// The client's local rules hash, if known.
+    #[must_use]
+    pub fn local_rules_hash(&self) -> Option<u64> {
+        self.local_rules_hash
+    }
+
+    /// Live rules-transfer synchronization status.
+    #[must_use]
+    pub fn rules_transfer_status(&self) -> &RulesTransferStatus {
+        &self.rules_status
+    }
+
+    /// Advances the client's simulation tick and delivers any staged mid-match rules whose
+    /// `apply_tick` has been reached (ADR-17231). If an in-flight mid-match transfer did not
+    /// finish before its `apply_tick`, rejects it as truncated without invoking the apply hook.
+    pub fn advance_sim_tick(&mut self, sim_tick: u64) {
+        if sim_tick > self.sim_tick {
+            self.sim_tick = sim_tick;
+        }
+        if self
+            .rules_in_flight
+            .as_ref()
+            .is_some_and(|t| t.apply_tick > 0 && t.apply_tick <= self.sim_tick)
+            && let Some(truncated) = self.rules_in_flight.take()
+        {
+            self.reject_rules_transfer(
+                truncated.transfer_id,
+                truncated.rules_hash,
+                truncated.apply_tick,
+                "truncated_transfer",
+            );
+        }
+        if self
+            .staged_rules
+            .as_ref()
+            .is_some_and(|s| s.apply_tick <= self.sim_tick)
+            && let Some(staged) = self.staged_rules.take()
+        {
+            self.hand_rules_to_apply(
+                staged.transfer_id,
+                staged.rules_hash,
+                staged.apply_tick,
+                staged.bytes,
+                false,
+            );
+        }
+    }
+
+    /// Reports the outcome of the game's apply hook for a [`ClientSessionEvent::RulesReceived`]
+    /// event (ADR-17231). Sends `RulesAck` to the host, updates [`RulesTransferStatus`], emits
+    /// either [`ClientSessionEvent::RulesApplied`] or a single
+    /// [`ClientSessionEvent::RulesMismatch`], and finishes joining if `InGame` was held waiting
+    /// for the join rules transfer.
+    pub fn complete_rules_apply(&mut self, transfer_id: u32, result: RulesApplyResult) {
+        let Some(pos) = self
+            .awaiting_apply
+            .iter()
+            .position(|a| a.transfer_id == transfer_id)
+        else {
+            return;
+        };
+        let Some(expected) = self.awaiting_apply.remove(pos) else {
+            return;
+        };
+        match result {
+            RulesApplyResult::Applied { local_hash } => {
+                self.local_rules_hash = Some(local_hash);
+                if local_hash == expected.rules_hash {
+                    self.rules_status.state = RulesSyncState::Synced;
+                    self.rules_status.reason = "ok".to_owned();
+                    self.rules_status.local_rules_hash = Some(local_hash);
+                    self.rules_status.remote_rules_hash = Some(expected.rules_hash);
+                    self.rules_status.transfer_id = transfer_id;
+                    self.rules_status.apply_tick = expected.apply_tick;
+                    self.rules_status.transfers_completed =
+                        self.rules_status.transfers_completed.saturating_add(1);
+                    self.mismatch_emitted_key = None;
+                    self.send(
+                        Channel::GAME_RPC,
+                        &SessionMsg::RulesAck {
+                            version: RULES_TRANSFER_WIRE_VERSION,
+                            transfer_id,
+                            applied_hash: local_hash,
+                            accepted: true,
+                            reason: String::new(),
+                        },
+                    );
+                    self.events.push_back(ClientSessionEvent::RulesApplied {
+                        transfer_id,
+                        rules_hash: local_hash,
+                        apply_tick: expected.apply_tick,
+                    });
+                } else {
+                    self.reject_rules_transfer(
+                        transfer_id,
+                        expected.rules_hash,
+                        expected.apply_tick,
+                        "rules_hash_mismatch",
+                    );
+                }
+            }
+            RulesApplyResult::Refused { local_hash, reason } => {
+                self.local_rules_hash = Some(local_hash);
+                let reason = if reason.trim().is_empty() {
+                    "rules_apply_refused".to_owned()
+                } else {
+                    reason
+                };
+                self.reject_rules_transfer(transfer_id, expected.rules_hash, expected.apply_tick, &reason);
+            }
+        }
+        self.try_finish_join_in_game();
+    }
+
+    fn hand_rules_to_apply(
+        &mut self,
+        transfer_id: u32,
+        rules_hash: u64,
+        apply_tick: u64,
+        bytes: Vec<u8>,
+        is_join: bool,
+    ) {
+        self.awaiting_apply.push_back(AwaitingRulesApply {
+            transfer_id,
+            rules_hash,
+            apply_tick,
+            is_join,
+        });
+        self.events.push_back(ClientSessionEvent::RulesReceived {
+            transfer_id,
+            rules_hash,
+            apply_tick,
+            bytes,
+        });
+    }
+
+    fn reject_rules_transfer(&mut self, transfer_id: u32, remote_hash: u64, apply_tick: u64, reason: &str) {
+        let local_hash = self.local_rules_hash.unwrap_or(0);
+        self.rules_status.transfers_rejected = self.rules_status.transfers_rejected.saturating_add(1);
+        if transfer_id > 0 && self.rules_transfer_version == RULES_TRANSFER_WIRE_VERSION {
+            self.send(
+                Channel::GAME_RPC,
+                &SessionMsg::RulesAck {
+                    version: RULES_TRANSFER_WIRE_VERSION,
+                    transfer_id,
+                    applied_hash: local_hash,
+                    accepted: false,
+                    reason: reason.to_owned(),
+                },
+            );
+        }
+        self.record_rules_mismatch(
+            transfer_id,
+            local_hash,
+            remote_hash,
+            apply_tick,
+            reason.to_owned(),
+        );
+    }
+
+    fn record_rules_mismatch(
+        &mut self,
+        transfer_id: u32,
+        local_hash: u64,
+        remote_hash: u64,
+        apply_tick: u64,
+        reason: String,
+    ) {
+        self.rules_status.state = RulesSyncState::RulesMismatch;
+        self.rules_status.reason.clone_from(&reason);
+        self.rules_status.local_rules_hash = Some(local_hash);
+        self.rules_status.remote_rules_hash = Some(remote_hash);
+        self.rules_status.transfer_id = transfer_id;
+        self.rules_status.apply_tick = apply_tick;
+        let key = (transfer_id, local_hash, remote_hash, reason.clone());
+        if self.mismatch_emitted_key.as_ref() != Some(&key) {
+            self.mismatch_emitted_key = Some(key);
+            tracing::warn!(
+                target: "net",
+                transfer_id,
+                apply_tick,
+                local_rules_hash = %crate::play_feel::format_hash_hex(local_hash),
+                remote_rules_hash = %crate::play_feel::format_hash_hex(remote_hash),
+                reason = %reason,
+                "net.rules_mismatch"
+            );
+            self.events.push_back(ClientSessionEvent::RulesMismatch {
+                transfer_id,
+                local_hash,
+                remote_hash,
+                apply_tick,
+                reason,
+            });
+        }
+    }
+
+    fn finish_rules_receive(&mut self, transfer: InFlightRulesTransfer) {
+        let actual_digest = rules_payload_digest(&transfer.bytes);
+        if !constant_time_eq(&actual_digest, &transfer.payload_digest) {
+            self.reject_rules_transfer(
+                transfer.transfer_id,
+                transfer.rules_hash,
+                transfer.apply_tick,
+                "corrupt_transfer",
+            );
+            self.try_finish_join_in_game();
+            return;
+        }
+        if transfer.apply_tick == 0 || transfer.apply_tick <= self.sim_tick {
+            let is_join = transfer.apply_tick == 0 && self.state == ClientSessionState::Joining;
+            self.hand_rules_to_apply(
+                transfer.transfer_id,
+                transfer.rules_hash,
+                transfer.apply_tick,
+                transfer.bytes,
+                is_join,
+            );
+        } else {
+            self.rules_status.state = RulesSyncState::Pending;
+            self.rules_status.reason = "staged_for_apply_tick".to_owned();
+            self.rules_status.remote_rules_hash = Some(transfer.rules_hash);
+            self.rules_status.transfer_id = transfer.transfer_id;
+            self.rules_status.apply_tick = transfer.apply_tick;
+            self.staged_rules = Some(StagedRulesTransfer {
+                transfer_id: transfer.transfer_id,
+                rules_hash: transfer.rules_hash,
+                apply_tick: transfer.apply_tick,
+                bytes: transfer.bytes,
+            });
+        }
+    }
+
+    fn has_pending_join_rules(&self) -> bool {
+        self.rules_in_flight.as_ref().is_some_and(|t| t.apply_tick == 0)
+            || self.awaiting_apply.iter().any(|a| a.is_join)
+    }
+
+    fn try_finish_join_in_game(&mut self) {
+        if self.state != ClientSessionState::Joining || self.has_pending_join_rules() {
+            return;
+        }
+        if let Some(tick) = self.pending_join_in_game.take() {
+            self.enter_in_game(tick);
+        }
+    }
+
+    fn enter_in_game(&mut self, tick: u64) {
+        self.send(Channel::GAME_RPC, &SessionMsg::InGame { tick });
+        self.set_state(ClientSessionState::InGame);
+        if self.traveled {
+            self.events.push_back(ClientSessionEvent::TravelFinished {
+                level: self.level.clone(),
+            });
         }
     }
 
@@ -2619,6 +3485,10 @@ impl SessionClient {
         }
         self.goodbye = None;
         self.close = true;
+        self.rules_in_flight = None;
+        self.staged_rules = None;
+        self.awaiting_apply.clear();
+        self.pending_join_in_game = None;
         self.set_state(ClientSessionState::Disconnected(Some(reason.clone())));
         self.events.push_back(ClientSessionEvent::Disconnected { reason });
     }
@@ -2634,6 +3504,25 @@ impl SessionClient {
         if hello.client_rate_bytes > 0 {
             self.rate_bytes = hello.client_rate_bytes;
         }
+        if self.local_rules_hash.is_none() {
+            self.local_rules_hash = hello
+                .manifest
+                .packs
+                .iter()
+                .find(|(name, _)| name == crate::session::manifest::RULES_PACK)
+                .map(|(_, hash)| *hash);
+        }
+        self.rules_in_flight = None;
+        self.staged_rules = None;
+        self.awaiting_apply.clear();
+        self.pending_join_in_game = None;
+        self.last_transfer_id = 0;
+        self.mismatch_emitted_key = None;
+        self.rules_status = RulesTransferStatus {
+            local_rules_hash: self.local_rules_hash,
+            wire_version: self.rules_transfer_version,
+            ..RulesTransferStatus::default()
+        };
         self.hello = Some(hello);
         self.close = false;
         self.traveled = false;
@@ -2649,7 +3538,13 @@ impl SessionClient {
         }
         self.last_recv_ms = now_ms;
         if let Some(hello) = self.hello.clone() {
-            self.send(Channel::GAME_RPC, &SessionMsg::Hello(Box::new(hello)));
+            match hello.encode_with_rules_transfer(self.rules_transfer_version) {
+                Ok(bytes) => {
+                    self.out.push((Channel::GAME_RPC, bytes));
+                    self.last_sent_ms = self.now_ms;
+                }
+                Err(e) => tracing::warn!(error = %e, "net session: hello too large to send"),
+            }
         }
         self.set_state(ClientSessionState::Handshaking);
     }
@@ -2773,6 +3668,9 @@ impl SessionClient {
                     self.state,
                     ClientSessionState::Loading | ClientSessionState::Joining | ClientSessionState::InGame
                 ) {
+                    self.rules_in_flight = None;
+                    self.awaiting_apply.clear();
+                    self.pending_join_in_game = None;
                     self.level = level.clone();
                     self.travel_id = travel_id;
                     self.traveled = true;
@@ -2791,13 +3689,134 @@ impl SessionClient {
             SessionMsg::JoinRecords { bytes } if self.state == ClientSessionState::Joining => {
                 self.events.push_back(ClientSessionEvent::JoinRecords(bytes));
             }
+            SessionMsg::RulesBegin {
+                version,
+                transfer_id,
+                rules_hash,
+                payload_digest,
+                total_bytes,
+                apply_tick,
+            } if self.welcome.is_some()
+                && matches!(
+                    self.state,
+                    ClientSessionState::Loading | ClientSessionState::Joining | ClientSessionState::InGame
+                ) =>
+            {
+                if version != RULES_TRANSFER_WIRE_VERSION {
+                    self.rules_status.transfers_rejected =
+                        self.rules_status.transfers_rejected.saturating_add(1);
+                    let local_hash = self.local_rules_hash.unwrap_or(0);
+                    self.record_rules_mismatch(
+                        0,
+                        local_hash,
+                        rules_hash,
+                        apply_tick,
+                        "unsupported_version".to_owned(),
+                    );
+                } else {
+                    if let Some(truncated) = self.rules_in_flight.take() {
+                        self.reject_rules_transfer(
+                            truncated.transfer_id,
+                            truncated.rules_hash,
+                            truncated.apply_tick,
+                            "truncated_transfer",
+                        );
+                    }
+                    let cap = self.settings.effective_rules_transfer_max_bytes();
+                    if transfer_id == 0 || transfer_id <= self.last_transfer_id {
+                        self.reject_rules_transfer(
+                            transfer_id,
+                            rules_hash,
+                            apply_tick,
+                            "invalid_transfer_id",
+                        );
+                    } else if total_bytes > cap {
+                        self.last_transfer_id = transfer_id;
+                        self.rules_status.total_bytes = total_bytes;
+                        self.rules_status.bytes_received = 0;
+                        self.reject_rules_transfer(transfer_id, rules_hash, apply_tick, "oversize_transfer");
+                    } else {
+                        self.last_transfer_id = transfer_id;
+                        self.rules_status.state = RulesSyncState::Pending;
+                        self.rules_status.reason = "transfer_in_progress".to_owned();
+                        self.rules_status.remote_rules_hash = Some(rules_hash);
+                        self.rules_status.transfer_id = transfer_id;
+                        self.rules_status.bytes_received = 0;
+                        self.rules_status.total_bytes = total_bytes;
+                        self.rules_status.apply_tick = apply_tick;
+                        let initial_cap = (total_bytes as usize).min(MAX_RULES_CHUNK_BYTES);
+                        let transfer = InFlightRulesTransfer {
+                            transfer_id,
+                            rules_hash,
+                            payload_digest,
+                            total_bytes,
+                            apply_tick,
+                            bytes: Vec::with_capacity(initial_cap),
+                        };
+                        if total_bytes == 0 {
+                            self.finish_rules_receive(transfer);
+                        } else {
+                            self.rules_in_flight = Some(transfer);
+                        }
+                    }
+                }
+            }
+            SessionMsg::RulesChunk {
+                version,
+                transfer_id,
+                offset,
+                bytes,
+            } if self.welcome.is_some()
+                && matches!(
+                    self.state,
+                    ClientSessionState::Loading | ClientSessionState::Joining | ClientSessionState::InGame
+                ) =>
+            {
+                if version != RULES_TRANSFER_WIRE_VERSION {
+                    // Already reported on RulesBegin; ignore gracefully without disconnecting.
+                } else if let Some(mut transfer) = self.rules_in_flight.take() {
+                    if transfer.transfer_id != transfer_id {
+                        self.rules_in_flight = Some(transfer);
+                    } else {
+                        let expected_offset = transfer.bytes.len();
+                        let next_len = expected_offset.saturating_add(bytes.len());
+                        if offset as usize != expected_offset || next_len > transfer.total_bytes as usize {
+                            self.reject_rules_transfer(
+                                transfer.transfer_id,
+                                transfer.rules_hash,
+                                transfer.apply_tick,
+                                "corrupt_transfer",
+                            );
+                            self.try_finish_join_in_game();
+                        } else {
+                            transfer.bytes.extend_from_slice(&bytes);
+                            self.rules_status.bytes_received = transfer.bytes.len() as u32;
+                            if transfer.bytes.len() == transfer.total_bytes as usize {
+                                self.finish_rules_receive(transfer);
+                            } else {
+                                self.rules_in_flight = Some(transfer);
+                            }
+                        }
+                    }
+                }
+            }
             SessionMsg::InGame { tick } if self.state == ClientSessionState::Joining => {
-                self.send(Channel::GAME_RPC, &SessionMsg::InGame { tick });
-                self.set_state(ClientSessionState::InGame);
-                if self.traveled {
-                    self.events.push_back(ClientSessionEvent::TravelFinished {
-                        level: self.level.clone(),
-                    });
+                // `RulesBegin`/`RulesChunk` and `InGame` share `StreamId::CONTROL` in FIFO order:
+                // an incomplete join transfer when `InGame` arrives was truncated.
+                if self.rules_in_flight.as_ref().is_some_and(|t| t.apply_tick == 0)
+                    && let Some(truncated) = self.rules_in_flight.take()
+                {
+                    self.reject_rules_transfer(
+                        truncated.transfer_id,
+                        truncated.rules_hash,
+                        truncated.apply_tick,
+                        "truncated_transfer",
+                    );
+                }
+                if self.has_pending_join_rules() {
+                    self.pending_join_in_game = Some(tick);
+                } else {
+                    self.enter_in_game(tick);
                 }
             }
             SessionMsg::PlayerRemoved { local, reason } => {
@@ -2954,6 +3973,45 @@ mod clock_tests {
         SessionMsg::Hello(Box::new(hello))
             .encode()
             .expect("hello encodes")
+    }
+
+    #[test]
+    fn queued_readiness_belongs_to_one_live_link_and_travel() {
+        let (mut server, manifest) = server_core();
+        server.opts.max_players = 16;
+        let hello = hello_bytes(&manifest);
+        let ready = SessionMsg::LevelReady {
+            travel_id: server.travel_id(),
+        }
+        .encode()
+        .expect("ready");
+        for id in 1..=12 {
+            let link = LinkId(id);
+            server.link_up(link, SocketAddr::from(([10, 0, 0, id as u8], 4000)), 0);
+            server.receive(link, &hello, 0);
+            server.receive(link, &ready, 0);
+            server.receive(link, &ready, 0);
+        }
+        server.update(1);
+        assert_eq!(
+            server.join_wave(),
+            JoinWaveStats {
+                full_snapshots_encoded: 8,
+                joiners_pending: 4,
+                pacing_delay_ticks: 1,
+            }
+        );
+        server.link_down(LinkId(9), DisconnectReason::ClientQuit, 2);
+        server.link_up(LinkId(10), SocketAddr::from(([10, 0, 0, 10], 4010)), 2);
+        assert_eq!(server.joins.ready.len(), 2);
+        let travel_id = server.travel("next");
+        server.receive(LinkId(11), &ready, 2);
+        server.update(2);
+        assert_eq!(server.join_wave(), JoinWaveStats::default());
+        let next = SessionMsg::LevelReady { travel_id }.encode().expect("next level");
+        server.receive(LinkId(11), &next, 3);
+        server.update(3);
+        assert_eq!(server.join_wave().full_snapshots_encoded, 1);
     }
 
     /// Drives one join attempt from a fixed address at `now_unix_s` and returns the first

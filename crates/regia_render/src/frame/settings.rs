@@ -118,6 +118,43 @@ impl FrameRenderer {
         self.outdoor.aerial_interiors()
     }
 
+    /// Configures the far-field canopy density clipmap (ADR-16450, Addendum B of ADR-16382):
+    /// Beer–Lambert sun transmittance, sky visibility, and one-bounce canopy-tinted indirect
+    /// light past the cascades and irradiance probes. Off by default; mobile devices keep it off.
+    pub fn set_canopy_medium(&mut self, settings: crate::CanopyMediumSettings) {
+        self.installed_since.canopy_medium = true;
+        if self.canopy_medium.set_settings(settings) {
+            self.screen_cache_key = None;
+            self.screen_hold = 0;
+            self.taau_ready = false;
+            self.taau_pass.invalidate();
+            self.tsr_pass.invalidate();
+            self.fsr3_pass.invalidate();
+        }
+    }
+
+    /// Current far-field canopy density clipmap settings.
+    #[must_use]
+    pub fn canopy_medium_settings(&self) -> crate::CanopyMediumSettings {
+        self.canopy_medium.settings()
+    }
+
+    /// Current observable state of the far-field canopy density clipmap (active levels, GPU
+    /// bytes, slabs filled on the last frame, last rebuild trigger, and GPU pass timings).
+    #[must_use]
+    pub fn canopy_medium_state(&self) -> crate::CanopyMediumState {
+        self.canopy_medium.state()
+    }
+
+    /// Replaces the resident canopy proxy instances splatted into the canopy density clipmap
+    /// (HLOD scatter voxel proxies, per-asset voxel far proxies, or synthetic test canopies).
+    pub fn set_canopy_proxies(&mut self, proxies: Vec<crate::CanopyProxyInstance>) {
+        self.installed_since.canopy_medium = true;
+        self.canopy_medium.set_proxies(proxies);
+        self.screen_cache_key = None;
+        self.screen_hold = 0;
+    }
+
     /// Caps how far the sun cascades reach, metres (ADR-2486); `None` keeps the tier's reach (the view's shadow
     /// range, or [`crate::forward_lite::LOW_SUN_RANGE_M`] on the lite Low path). On the lite forward path,
     /// shadows fade out over the last 15 % of that range. On the desktop full-forward shader the fade to
@@ -830,6 +867,15 @@ impl FrameRenderer {
         }
     }
 
+    /// The part of [`CacheStats::mesh_uploads`] that replaced a mesh of another size drawn
+    /// under the same key in the same frame, since the renderer was created. A count that
+    /// climbs every frame means a host gives one [`FrameMesh::mesh_key`] to several meshes:
+    /// each of them uploads again on every draw.
+    #[must_use]
+    pub fn mesh_key_conflicts(&self) -> u64 {
+        self.mesh_key_conflicts
+    }
+
     /// Occupancy of the mesh cache's vertex and index arenas: `(vertices, indices)`. Cached
     /// meshes are ranges in shared chunk buffers; an eviction frees a range and a later mesh
     /// reuses it without creating a buffer. Meshes over half a chunk keep their own buffers
@@ -1475,6 +1521,17 @@ impl FrameRenderer {
         self.alpha_tested_shadows
     }
 
+    /// Shadow kinds (sun cascades, the local-light atlas) the last frame recorded on their own
+    /// command encoders on the compute pool ([`crate::RenderProfile::parallel_encode`],
+    /// ADR-16074): 0 when the switch is off, fewer than two kinds draw, the kinds hold too few
+    /// casters to pay for it, a pass budget is active (Android) or a capture logs the frame's
+    /// draws. The kinds' command buffers are submitted in kind order after everything recorded
+    /// before them, so the image is the same either way.
+    #[must_use]
+    pub fn parallel_encode_kinds(&self) -> u32 {
+        self.parallel_encode_kinds
+    }
+
     /// Largest foliage shadow softness ([`Self::set_foliage_shadow_softness`]).
     pub const MAX_FOLIAGE_SHADOW_SOFTNESS: f32 = 0.5;
 
@@ -1879,6 +1936,20 @@ impl FrameRenderer {
         self.material_shading.len()
     }
 
+    /// Skin scatter path the next blur uploads (ADR-15479). [`crate::SkinScatterPath::PreIntegrated`]
+    /// is the default and keeps the Gaussian skin row. [`crate::SkinScatterPath::Screen`] uploads
+    /// the Christensen-Burley skin row. The blur still runs only when the frame's
+    /// `subsurface_scattering` is on and a material carries the factors.
+    pub fn set_skin_scatter(&mut self, path: crate::SkinScatterPath) {
+        self.skin_scatter = path;
+    }
+
+    /// The path from [`Self::set_skin_scatter`].
+    #[must_use]
+    pub fn skin_scatter(&self) -> crate::SkinScatterPath {
+        self.skin_scatter
+    }
+
     /// The material sampler's anisotropy clamp.
     pub(crate) fn material_anisotropy(&self) -> u16 {
         // A test's override, else the process's A/B override (ADR-10866), else the default.
@@ -2004,10 +2075,14 @@ impl FrameRenderer {
         self.last_shadow_casters
     }
 
-    /// Number of cached mesh/material/object entries (diagnostics).
+    /// Number of cached mesh/material/object entries, including idle object slots.
     #[must_use]
     pub fn cache_sizes(&self) -> (usize, usize, usize) {
-        (self.meshes.len(), self.materials.len(), self.objects.len())
+        (
+            self.meshes.len(),
+            self.materials.len(),
+            self.objects.len() + self.object_pool.free.len(),
+        )
     }
 
     /// Mesh data of `frame` this renderer has not uploaded yet: `(bytes, meshes)`, each
@@ -2123,6 +2198,21 @@ pub(crate) struct CompleteSaved {
 #[cfg(test)]
 mod complete_frames_tests {
     use super::*;
+
+    #[test]
+    fn idle_sweep_trims_override_tables_after_a_burst() {
+        let mut renderer = FrameRenderer::new();
+        let ghost = crate::RenderOverride::ghost(0.5);
+        renderer.set_render_overrides((1..8193).map(|id| (id, ghost)));
+        renderer.set_unlit_fog(1..8193);
+        renderer.set_render_overrides([(7, ghost)]);
+        renderer.set_unlit_fog([7]);
+        renderer.evict(256, false);
+        assert_eq!(renderer.render_overrides.get(&7), Some(&ghost));
+        assert!(renderer.unlit_fog.contains(&7));
+        assert!(renderer.render_overrides.capacity() <= 256);
+        assert!(renderer.unlit_fog.capacity() <= 256);
+    }
 
     #[test]
     fn aerial_toggle_survives_a_warm_worker_and_stand_in_changes() {

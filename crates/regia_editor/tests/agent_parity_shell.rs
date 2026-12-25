@@ -1697,7 +1697,7 @@ fn every_shell_action_runs_headless() {
             "launch_profiles.open" => {
                 assert_eq!(action.path, ActionPath::Method("editor.launch_profiles"));
                 let out = agent.call("editor.launch_profiles", json!({ "open": true }));
-                assert_eq!(out["format_version"], 1, "{out}");
+                assert_eq!(out["format_version"], 2, "{out}");
                 assert!(out["profiles"].is_array(), "{out}");
                 assert!(
                     agent
@@ -4833,6 +4833,50 @@ fn every_panel_action_runs_headless() {
                         }
                     }
                     _ => {}
+                }
+                let _ = agent.world().despawn(terrain);
+            }
+            // Terrain ▸ Erosion: Erode and Cancel start and stop the `terrain_erosion:<n>` job, Save
+            // masks writes the maps of a finished run.
+            "terrain.erode" | "terrain.erode_cancel" | "terrain.erosion_save" => {
+                use regia_editor::terrain_erosion_job as erosion;
+                let method = match action.id {
+                    "terrain.erode" => "editor.terrain_erode",
+                    "terrain.erode_cancel" => "editor.cancel_job",
+                    _ => "editor.terrain_erosion_save",
+                };
+                assert_eq!(action.path, ActionPath::Method(method));
+                allow_heavy(&mut agent);
+                let terrain = agent.world().spawn(small_terrain()).id();
+                let bits = terrain.to_bits();
+                let (open, gate) = std::sync::mpsc::channel();
+                agent
+                    .world()
+                    .insert_resource(erosion::TerrainErosionStartGate(std::sync::Mutex::new(Some(
+                        gate,
+                    ))));
+                let started = agent.call(
+                    "editor.terrain_erode",
+                    json!({ "entity": bits, "preset": "sand_settle", "settings": { "iterations": 4 } }),
+                );
+                if action.id == "terrain.erode_cancel" {
+                    agent.call("editor.cancel_job", json!({ "id": started["job"] }));
+                }
+                open.send(()).expect("the worker waits at the gate");
+                erosion::finish_now(agent.world());
+                let status = agent.call("editor.terrain_erosion_status", json!({}));
+                let want = match action.id {
+                    "terrain.erode_cancel" => "cancelled",
+                    _ => "done",
+                };
+                assert_eq!(status["state"], want, "{status}");
+                if action.id == "terrain.erosion_save" {
+                    let saved = agent.call(
+                        "editor.terrain_erosion_save",
+                        json!({ "entity": bits, "dir": "assets/erosion", "maps": ["wetness"] }),
+                    );
+                    assert_eq!(saved["files"][0]["id"], "wetness", "{saved}");
+                    assert!(dir.join("assets/erosion/wetness.png").is_file());
                 }
                 let _ = agent.world().despawn(terrain);
             }

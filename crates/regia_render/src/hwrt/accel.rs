@@ -370,6 +370,22 @@ impl AccelPlanner {
     }
 }
 
+/// One indexed triangle geometry inside a [`GpuAccelMesh`].
+///
+/// A cutout split emits an opaque geometry and a non-opaque remainder (ADR-16426). An empty
+/// [`GpuAccelMesh::geometries`] keeps the single geometry the other fields describe.
+#[derive(Debug, Clone, Copy)]
+pub struct BlasGeometry<'a> {
+    /// `u32` indices. The buffer needs `wgpu::BufferUsages::BLAS_INPUT`.
+    pub index_buffer: &'a wgpu::Buffer,
+    /// First index in `index_buffer`.
+    pub first_index: u32,
+    /// Indices in this geometry, a non-zero multiple of 3.
+    pub index_count: u32,
+    /// `true` builds this geometry opaque: a hit commits without an any-hit call.
+    pub opaque: bool,
+}
+
 /// The GPU buffers of one mesh for a BLAS build. Both buffers need
 /// `wgpu::BufferUsages::BLAS_INPUT`.
 #[derive(Debug, Clone, Copy)]
@@ -383,12 +399,19 @@ pub struct GpuAccelMesh<'a> {
     /// Bytes between consecutive positions.
     pub vertex_stride: u64,
     /// `u32` indices; `None` for a non-indexed mesh (then [`AccelMesh::index_count`] is 0).
+    /// When [`Self::geometries`] is non-empty this is the first geometry's buffer, so a mesh
+    /// with indices still has an index buffer.
     pub index_buffer: Option<&'a wgpu::Buffer>,
-    /// First index in `index_buffer`.
+    /// First index in `index_buffer`. Ignored when [`Self::geometries`] is non-empty.
     pub first_index: u32,
-    /// Build the structure opaque (every hit commits at once). `false` makes its triangles
-    /// candidates a ray query must confirm: the alpha-masked caster proxy (ADR-2310).
+    /// Build the single geometry opaque (every hit commits at once). `false` makes its
+    /// triangles candidates a ray query must confirm: the alpha-masked caster proxy (ADR-2310).
+    /// Ignored when [`Self::geometries`] is non-empty; each [`BlasGeometry::opaque`] decides.
     pub opaque: bool,
+    /// Triangle geometries of this bottom-level structure, in emission order. Empty builds the
+    /// one geometry `index_buffer` / `opaque` describe. When non-empty, [`AccelMesh::index_count`]
+    /// is the sum of these counts.
+    pub geometries: &'a [BlasGeometry<'a>],
 }
 
 /// Why [`GpuAccel`] refused.
@@ -465,6 +488,96 @@ pub struct AccelBuildStats {
     pub instances_moved: usize,
 }
 
+fn geometry_flags(opaque: bool) -> wgpu::AccelerationStructureGeometryFlags {
+    if opaque {
+        wgpu::AccelerationStructureGeometryFlags::OPAQUE
+    } else {
+        wgpu::AccelerationStructureGeometryFlags::empty()
+    }
+}
+
+/// Size descriptors for one mesh. An empty [`GpuAccelMesh::geometries`] is the single geometry
+/// the mesh fields describe. A non-empty list is one descriptor per geometry, in emission order,
+/// and the index counts must add up to [`BlasPlan::index_count`].
+fn triangle_geometry_sizes(
+    mesh: &BlasPlan,
+    source: &GpuAccelMesh<'_>,
+) -> Result<Vec<wgpu::BlasTriangleGeometrySizeDescriptor>, AccelError> {
+    if source.geometries.is_empty() {
+        if source.index_buffer.is_some() != (mesh.index_count > 0) {
+            return Err(AccelError::MeshBuffers { mesh: mesh.key });
+        }
+        let indexed = mesh.index_count > 0;
+        return Ok(vec![wgpu::BlasTriangleGeometrySizeDescriptor {
+            vertex_format: wgpu::VertexFormat::Float32x3,
+            vertex_count: mesh.vertex_count,
+            index_format: indexed.then_some(wgpu::IndexFormat::Uint32),
+            index_count: indexed.then_some(mesh.index_count),
+            flags: geometry_flags(source.opaque),
+        }]);
+    }
+    if source.index_buffer.is_none() {
+        return Err(AccelError::MeshBuffers { mesh: mesh.key });
+    }
+    let mut sum = 0u32;
+    let mut sizes = Vec::with_capacity(source.geometries.len());
+    for geom in source.geometries {
+        if geom.index_count == 0 || !geom.index_count.is_multiple_of(3) {
+            return Err(AccelError::MeshBuffers { mesh: mesh.key });
+        }
+        sum = sum.saturating_add(geom.index_count);
+        sizes.push(wgpu::BlasTriangleGeometrySizeDescriptor {
+            vertex_format: wgpu::VertexFormat::Float32x3,
+            vertex_count: mesh.vertex_count,
+            index_format: Some(wgpu::IndexFormat::Uint32),
+            index_count: Some(geom.index_count),
+            flags: geometry_flags(geom.opaque),
+        });
+    }
+    if sum != mesh.index_count {
+        return Err(AccelError::MeshBuffers { mesh: mesh.key });
+    }
+    Ok(sizes)
+}
+
+/// Triangle geometries for a build entry. `sizes` is the list [`triangle_geometry_sizes`] returned
+/// for `source`.
+fn triangle_geometries<'a>(
+    source: &GpuAccelMesh<'a>,
+    sizes: &'a [wgpu::BlasTriangleGeometrySizeDescriptor],
+) -> Vec<wgpu::BlasTriangleGeometry<'a>> {
+    if source.geometries.is_empty() {
+        let Some(size) = sizes.first() else {
+            return Vec::new();
+        };
+        return vec![wgpu::BlasTriangleGeometry {
+            size,
+            vertex_buffer: source.vertex_buffer,
+            first_vertex: source.first_vertex,
+            vertex_stride: source.vertex_stride,
+            index_buffer: source.index_buffer,
+            first_index: source.index_buffer.map(|_| source.first_index),
+            transform_buffer: None,
+            transform_buffer_offset: None,
+        }];
+    }
+    source
+        .geometries
+        .iter()
+        .zip(sizes)
+        .map(|(geom, size)| wgpu::BlasTriangleGeometry {
+            size,
+            vertex_buffer: source.vertex_buffer,
+            first_vertex: source.first_vertex,
+            vertex_stride: source.vertex_stride,
+            index_buffer: Some(geom.index_buffer),
+            first_index: Some(geom.first_index),
+            transform_buffer: None,
+            transform_buffer_offset: None,
+        })
+        .collect()
+}
+
 /// Acceleration structures on a ray-query device: the BLAS per mesh and one TLAS.
 #[derive(Debug)]
 pub struct GpuAccel {
@@ -511,37 +624,24 @@ impl GpuAccel {
         let _span = tracing::info_span!("hwrt_accel_build").entered();
         let plan = self.planner.plan(meshes, instances, &self.limits)?;
         // Every mesh to build needs matching buffers before anything is created.
-        let mut sources: Vec<(usize, GpuAccelMesh<'_>)> = Vec::with_capacity(plan.builds());
+        let mut prepared: Vec<(
+            usize,
+            GpuAccelMesh<'_>,
+            Vec<wgpu::BlasTriangleGeometrySizeDescriptor>,
+        )> = Vec::with_capacity(plan.builds());
         for (i, b) in plan.blas.iter().enumerate().filter(|(_, b)| b.build) {
             let source = buffers
                 .iter()
                 .find(|m| m.key == b.key)
-                .filter(|m| m.index_buffer.is_some() == (b.index_count > 0))
+                .copied()
                 .ok_or(AccelError::MeshBuffers { mesh: b.key })?;
-            sources.push((i, *source));
+            let sizes = triangle_geometry_sizes(b, &source)?;
+            prepared.push((i, source, sizes));
         }
         for key in &plan.evict {
             self.blas.remove(key);
         }
-        let sizes: Vec<wgpu::BlasTriangleGeometrySizeDescriptor> = sources
-            .iter()
-            .map(|(i, source)| {
-                let b = &plan.blas[*i];
-                let indexed = b.index_count > 0;
-                wgpu::BlasTriangleGeometrySizeDescriptor {
-                    vertex_format: wgpu::VertexFormat::Float32x3,
-                    vertex_count: b.vertex_count,
-                    index_format: indexed.then_some(wgpu::IndexFormat::Uint32),
-                    index_count: indexed.then_some(b.index_count),
-                    flags: if source.opaque {
-                        wgpu::AccelerationStructureGeometryFlags::OPAQUE
-                    } else {
-                        wgpu::AccelerationStructureGeometryFlags::empty()
-                    },
-                }
-            })
-            .collect();
-        for ((i, _), size) in sources.iter().zip(&sizes) {
+        for (i, _, sizes) in &prepared {
             let blas = device.create_blas(
                 &wgpu::CreateBlasDescriptor {
                     label: Some("hwrt blas"),
@@ -549,7 +649,7 @@ impl GpuAccel {
                     update_mode: wgpu::AccelerationStructureUpdateMode::Build,
                 },
                 wgpu::BlasGeometrySizeDescriptors::Triangles {
-                    descriptors: vec![size.clone()],
+                    descriptors: sizes.clone(),
                 },
             );
             self.blas.insert(plan.blas[*i].key, blas);
@@ -580,23 +680,14 @@ impl GpuAccel {
                 *slot = None;
             }
         }
-        let entries: Vec<wgpu::BlasBuildEntry<'_>> = sources
+        let entries: Vec<wgpu::BlasBuildEntry<'_>> = prepared
             .iter()
-            .zip(&sizes)
-            .filter_map(|((i, source), size)| {
+            .filter_map(|(i, source, sizes)| {
                 let blas = self.blas.get(&plan.blas[*i].key)?;
+                let geometries = triangle_geometries(source, sizes);
                 Some(wgpu::BlasBuildEntry {
                     blas,
-                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
-                        size,
-                        vertex_buffer: source.vertex_buffer,
-                        first_vertex: source.first_vertex,
-                        vertex_stride: source.vertex_stride,
-                        index_buffer: source.index_buffer,
-                        first_index: source.index_buffer.map(|_| source.first_index),
-                        transform_buffer: None,
-                        transform_buffer_offset: None,
-                    }]),
+                    geometry: wgpu::BlasGeometries::TriangleGeometries(geometries),
                 })
             })
             .collect();
@@ -606,7 +697,7 @@ impl GpuAccel {
         self.slots
             .extend(plan.instances.iter().map(|i| (plan.blas[i.blas].key, *i)));
         Ok(AccelBuildStats {
-            blas_built: sources.len(),
+            blas_built: prepared.len(),
             blas_evicted: plan.evict.len(),
             blas_resident: self.blas.len(),
             instances: plan.instances.len(),

@@ -20,7 +20,7 @@
 //! milliseconds and moves the datagrams (`server_host::RelayRegistrar` does it on the game socket).
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +66,10 @@ pub enum Reachability {
     Checking,
     /// The probe arrived through the mapping.
     Reachable,
+    /// The probe arrived, but from the relay's own control IP rather than a distinct secondary IP
+    /// (RFC 5780 § 4.4): behind an address-dependent-filtering NAT this cannot distinguish a port
+    /// forward from address-only filtering.
+    ReachableSameIp,
     /// The relay sent the probe and it never arrived.
     Unreachable,
     /// The relay has no probe port, so it cannot check.
@@ -83,6 +87,7 @@ impl Reachability {
             Self::NoMapping => "no_mapping",
             Self::Checking => "checking",
             Self::Reachable => "reachable",
+            Self::ReachableSameIp => "reachable_same_ip",
             Self::Unreachable => "unreachable",
             Self::RelayCannotProbe => "relay_cannot_probe",
             Self::RelayNoAnswer => "relay_no_answer",
@@ -104,6 +109,9 @@ pub struct PortForwardCheck {
     sent: u32,
     next_send_ms: u64,
     last_ack_ms: Option<u64>,
+    relay_ip: Option<IpAddr>,
+    require_distinct_ip: bool,
+    probe_from: Option<SocketAddr>,
     state: Reachability,
 }
 
@@ -119,13 +127,44 @@ impl PortForwardCheck {
             sent: 0,
             next_send_ms: now_ms,
             last_ack_ms: None,
+            relay_ip: None,
+            require_distinct_ip: false,
+            probe_from: None,
             state: Reachability::Checking,
         }
+    }
+
+    /// A check of `target` against a relay whose control IP is `relay_ip` (RFC 5780 § 4.4).
+    /// When `require_distinct_ip` is `true`, a probe arriving from `relay_ip` settles as
+    /// [`Reachability::ReachableSameIp`] rather than [`Reachability::Reachable`], flagging the
+    /// single-IP ambiguity behind address-dependent-filtering NATs.
+    pub fn new_for_relay(
+        target: SocketAddr,
+        relay_ip: IpAddr,
+        require_distinct_ip: bool,
+        now_ms: u64,
+    ) -> Self {
+        let mut check = Self::new(target, now_ms);
+        check.relay_ip = Some(relay_ip);
+        check.require_distinct_ip = require_distinct_ip;
+        check
     }
 
     /// The address being checked.
     pub fn target(&self) -> SocketAddr {
         self.target
+    }
+
+    /// The source address of the accepted `ProbeHello`, once one has arrived.
+    pub fn probe_source(&self) -> Option<SocketAddr> {
+        self.probe_from
+    }
+
+    /// Whether the accepted `ProbeHello` came from an IP distinct from the relay's control IP
+    /// (RFC 5780 § 4.4); `None` until a probe arrives on a check created with
+    /// [`Self::new_for_relay`].
+    pub fn probe_from_distinct_ip(&self) -> Option<bool> {
+        Some(self.probe_from?.ip() != self.relay_ip?)
     }
 
     /// Where the check stands.
@@ -188,6 +227,22 @@ impl PortForwardCheck {
     pub fn on_probe(&mut self, nonce: &[u8; RELAY_PROBE_NONCE_BYTES]) {
         if self.state == Reachability::Checking && crate::wire::constant_time_eq(nonce, &self.nonce) {
             self.state = Reachability::Reachable;
+        }
+    }
+
+    /// A probe that arrived on the game socket from `from`. Records the source address and, when
+    /// created via [`Self::new_for_relay`] with `require_distinct_ip`, distinguishes a secondary
+    /// probe IP ([`Reachability::Reachable`]) from the relay's own control IP
+    /// ([`Reachability::ReachableSameIp`]).
+    pub fn on_probe_from(&mut self, nonce: &[u8; RELAY_PROBE_NONCE_BYTES], from: SocketAddr) {
+        if self.state == Reachability::Checking && crate::wire::constant_time_eq(nonce, &self.nonce) {
+            self.probe_from = Some(from);
+            let same_ip = self.relay_ip.is_some_and(|ip| ip == from.ip());
+            self.state = if self.require_distinct_ip && same_ip {
+                Reachability::ReachableSameIp
+            } else {
+                Reachability::Reachable
+            };
         }
     }
 }

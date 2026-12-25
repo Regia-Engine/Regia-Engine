@@ -558,6 +558,8 @@ pub struct Telemetry {
     /// telemetry frame, else 0.
     frame_wait_ms: f32,
     frame_wait_seq: u64,
+    /// Fresh acquire time after this update's First, inside the next First-to-First interval.
+    next_interval_acquire_ms: f32,
     /// Hitches waiting one frame for their update's phases (cause and `interval_ms`).
     pending_causes: [Option<cause::PendingCause>; cause::PENDING_CAUSES],
     /// This frame's and the previous frame's window events.
@@ -696,6 +698,7 @@ impl Telemetry {
             refresh_hz: None,
             frame_wait_ms: 0.0,
             frame_wait_seq: 0,
+            next_interval_acquire_ms: 0.0,
             pending_causes: [None; cause::PENDING_CAUSES],
             window_events: cause::WindowEvents::default(),
             window_events_prev: cause::WindowEvents::default(),
@@ -1976,6 +1979,7 @@ fn frame_step(
     resolve_causes(t);
     t.window_events_prev = t.window_events;
     t.window_events = inputs.window;
+    let interval_acquire_ms = std::mem::take(&mut t.next_interval_acquire_ms);
     if let Some(s) = sample {
         let waits = inputs.waits.unwrap_or_else(regia_render::frame_waits);
         live_frame(t, &s, renderer, &waits, inputs);
@@ -1983,7 +1987,7 @@ fn frame_step(
             Some(h) => held_frame(t, &s, h),
             None => aggregate(t, &s, renderer),
         }
-        detect_hitch(t, &s, renderer, spans, inputs.held.as_ref());
+        detect_hitch(t, &s, renderer, spans, inputs.held.as_ref(), interval_acquire_ms);
         if s.pipelines > 0 && t.warm() {
             pipelines_after_warmup(t, &s);
         }
@@ -2070,10 +2074,10 @@ fn live_frame(
     } else {
         0.0
     };
+    t.next_interval_acquire_ms = if fresh_waits { waits.acquire_ms } else { 0.0 };
     t.frame_wait_seq = waits.seq;
-    let scale = renderer
-        .and_then(FrameRenderer::last_extent)
-        .map(|e| render_scale_permille(&e));
+    let extent = renderer.and_then(FrameRenderer::last_extent);
+    let scale = extent.as_ref().map(render_scale_permille);
     let hidden = inputs
         .runner
         .is_some_and(|r| r.occluded || r.stalled || r.surface_refused);
@@ -2151,6 +2155,10 @@ fn live_frame(
         bound,
         bound_reason,
         render_scale_permille: scale,
+        internal_width: extent.map(|e| e.internal.0),
+        internal_height: extent.map(|e| e.internal.1),
+        resolution_reason: extent.map(|e| e.resolution_reason),
+        last_acquire_ms: waits.last_acquire_ms,
         wait_acquire_ms: waits.acquire_ms,
         wait_present_ms: waits.present_ms,
         wait_readback_ms: waits.readback_ms,
@@ -2312,6 +2320,7 @@ fn detect_hitch(
     renderer: Option<&FrameRenderer>,
     spans: Option<&FrameProfiler>,
     held: Option<&regia_render::SceneHoldFrame>,
+    interval_acquire_ms: f32,
 ) {
     let median = t.median_ms();
     // Held frames (ADR-7890) never feed the median: a cheap paused frame would lower it and turn
@@ -2342,6 +2351,7 @@ fn detect_hitch(
             frame: t.frame,
             sample: *s,
             median_ms: median,
+            interval_acquire_ms,
             frame_top: cause::frame_top_span(&frame_spans),
         };
         if let Some(free) = t.pending_causes.iter().position(Option::is_none) {
@@ -2401,6 +2411,9 @@ fn detect_hitch(
         "cpu_ms": r2(s.cpu_ms),
         "bound": t.live.bound.name(),
         "render_scale_permille": t.live.render_scale_permille,
+        "internal_width": t.live.internal_width,
+        "internal_height": t.live.internal_height,
+        "resolution_reason": t.live.resolution_reason,
         "wait_ms": {
             "acquire": r2(t.live.wait_acquire_ms),
             "present": r2(t.live.wait_present_ms),
@@ -2431,6 +2444,9 @@ fn detect_hitch(
         );
     }
     // v0.5.1 (ADR-7898), outside the `json!` above to keep it short.
+    record["runner"] = json!(t.live.runner);
+    record["interval_acquire_ms"] = json!(r2(interval_acquire_ms));
+    record["last_acquire_ms"] = json!(t.live.last_acquire_ms);
     record["background_spans"] = Value::Array(background);
     record["cause"] = if gap { json!("gap") } else { Value::Null };
     record["hitch_floor_ms"] = json!(r2(floor));
@@ -2482,7 +2498,13 @@ fn resolve_cause_now(t: &mut Telemetry, slot: usize) {
         return;
     };
     let interval = interval_of(t, p.frame, p.sample.frame_ms);
-    let cause = cause::hitch_cause(&p.sample, p.median_ms, p.frame_top, interval.as_ref());
+    let cause = cause::hitch_cause(
+        &p.sample,
+        p.median_ms,
+        p.interval_acquire_ms,
+        p.frame_top,
+        interval.as_ref(),
+    );
     t.agg.hitch_cause(&cause);
     if let Some(pending) = t.pending_hitch.as_mut()
         && pending.record["frame"].as_u64() == Some(p.frame)
@@ -2706,35 +2728,80 @@ fn attach_hitch_gpu(
     record["top_gpu_passes"] = Value::Array(top_gpu_passes(&pass_values(&timings)));
 }
 
+/// Pipelines created after warm-up, split by thread (ADR-16325). A creation on a frame thread
+/// (or one the create ring no longer names) is a compile the frame waited for: the
+/// `pipeline_after_warmup` warning. Creations on a pipeline-warm worker or background builder
+/// only (a warm-copy renderer's first forward set, `new_axes` `first_set`; a deferred blend or
+/// transmission variant; a material-graph set) are async completions the frame never waited
+/// for: the `pipeline_async_completed` info event, so a soak's warning count is what play hit.
 fn pipelines_after_warmup(t: &mut Telemetry, s: &FrameSample) {
+    let worker = t.created[..t.created_len]
+        .iter()
+        .filter(|c| c.kind == regia_render::FramePathKind::Pipeline && c.detail.warm_worker)
+        .count();
+    let worker = u32::try_from(worker).unwrap_or(u32::MAX).min(s.pipelines);
+    let frame_thread = s.pipelines - worker;
+    if frame_thread == 0 {
+        pipelines_async_completed(t, worker);
+        return;
+    }
     let Some(repeated) = t
         .repeats
         .check(rate::key(&[b"pipeline_after_warmup"]), Instant::now())
     else {
         return;
     };
+    let on_frame =
+        |c: &&CreateRecord| c.kind == regia_render::FramePathKind::Pipeline && !c.detail.warm_worker;
     let labels: Vec<&str> = t.created[..t.created_len]
         .iter()
-        .filter(|c| c.kind == regia_render::FramePathKind::Pipeline)
+        .filter(on_frame)
         .map(CreateRecord::label)
         .collect();
     // What each pipeline drew into, on which thread and where (ADR-7885): the labels alone
     // could not tell a second renderer or target from a missing variant.
     let creates: Vec<Value> = t.created[..t.created_len]
         .iter()
-        .filter(|c| c.kind == regia_render::FramePathKind::Pipeline)
+        .filter(on_frame)
         .map(create_json)
         .collect();
     let data = json!({
-        "kind": "pipeline_after_warmup", "frame": t.frame, "pipelines": s.pipelines,
-        "labels": labels, "creates": creates, "repeated": repeated,
+        "kind": "pipeline_after_warmup", "frame": t.frame, "pipelines": frame_thread,
+        "warm_worker": worker, "labels": labels, "creates": creates, "repeated": repeated,
     })
     .to_string();
     stream_event(
         t,
         "pipeline_after_warmup",
         &data,
-        &format!("{} pipeline(s) created after warm-up", s.pipelines),
+        &format!("{frame_thread} pipeline(s) created on the frame thread after warm-up"),
+    );
+}
+
+/// The `pipeline_async_completed` info event: `pipelines` built after warm-up, all on warm
+/// workers or background builders ([`pipelines_after_warmup`]). Rate-limited like the warning.
+fn pipelines_async_completed(t: &mut Telemetry, pipelines: u32) {
+    let Some(repeated) = t
+        .repeats
+        .check(rate::key(&[b"pipeline_async_completed"]), Instant::now())
+    else {
+        return;
+    };
+    let creates: Vec<Value> = t.created[..t.created_len]
+        .iter()
+        .filter(|c| c.kind == regia_render::FramePathKind::Pipeline)
+        .map(create_json)
+        .collect();
+    let data = json!({
+        "kind": "pipeline_async_completed", "frame": t.frame, "pipelines": pipelines,
+        "creates": creates, "repeated": repeated,
+    })
+    .to_string();
+    tracing::info!(
+        target: target::STREAM,
+        kind = "pipeline_async_completed",
+        data = %data,
+        "{pipelines} pipeline(s) finished building on warm workers after warm-up"
     );
 }
 

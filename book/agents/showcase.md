@@ -716,3 +716,38 @@ Probe GI and the temporal upscaler stay the preset's. Desktop High keeps `gi_pro
 `TemporalUpscaler::Taau`. The host does not set a lighting option, and it does not switch the upscaler.
 If the engine turns the path off after startup, the host leaves that status; it does not write the switch
 back on. `tests/dense_scenes.rs` checks the settings and a few headless updates of the example scene.
+
+## Offscreen measurement (ADR-16446)
+
+`REGIA_MEASURE_OFFSCREEN=WxH` draws the loaded scene at that physical size and does not open a window.
+The device is headless. Each frame is the window's offscreen view draw
+(`RuntimeRenderer::render_window_views_offscreen`, the same `render_into` a window records) followed by
+`RenderDevice::wait_idle`, so the time includes the GPU work that draw submitted. The image is not read back.
+`FrameRenderer::render_offscreen` is the capture path (deterministic capture, full readback) and is not
+what this timer uses.
+
+The camera starts at the scene camera and walks one horizontal circle over the warm-up plus the measured
+frames (`showcase::measure::orbit_eye`). The same warm-up and frame count is the same path. Mesh LOD uses
+that pixel size.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `REGIA_MEASURE_OFFSCREEN` | unset | `WxH` physical pixels, each side 1..=8192. Unset keeps the window or the headless app. |
+| `REGIA_MEASURE_WARMUP` | 60 | Frames drawn and dropped before samples. `0..=10000`. |
+| `REGIA_MEASURE_FRAMES` | 300 | Frames in the report. `1..=100000`. |
+
+`REGIA_MEASURE_RENDER_SCALE`, `REGIA_MEASURE_SHADOW_STEP` and `REGIA_MEASURE_GI` still change the profile.
+`REGIA_MEASURE_NO_VSYNC` and `REGIA_MEASURE_LOGICAL` do nothing on this path, because there is no surface.
+A bad value prints `showcase: ...` and exits 2, before a device is opened. No GPU exits 4.
+
+There is no new agent method. The line `showcase-offscreen {json}` is the report: `bound_mean_ms`,
+`bound_p50_ms`, `bound_p95_ms` and `fps` (1000 / mean). `encode_mean_ms` is until the draw returns,
+`wait_*_ms` is `RenderDevice::wait_idle`, `timer_mean_ms` is the renderer's GPU timer (0 when timestamps are off, ADR-10943).
+`fallbacks` lists the device fallback codes.
+
+```sh
+REGIA_MEASURE_OFFSCREEN=2560x1440 REGIA_MEASURE_NO_VSYNC=1 \
+  cargo run -p showcase --release -- samples/showcase/example_scene
+```
+
+`cargo test -p showcase --lib measure` checks the parsers, the orbit and the percentile rank. It needs no GPU.

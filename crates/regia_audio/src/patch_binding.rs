@@ -227,6 +227,12 @@ pub fn patch_binding_sync(world: &mut World) {
     if !world.contains_resource::<Audio>() {
         return;
     }
+    // No `AudioPatchSource`: nothing to bind. Return before the scratch is cleared. A run
+    // condition here would put every `PostUpdate` system on one thread.
+    let mut sources = world.query::<&AudioPatchSource>();
+    if sources.iter(world).next().is_none() {
+        return;
+    }
     let Some(registry) = world.get_resource::<AppTypeRegistry>().cloned() else {
         return;
     };

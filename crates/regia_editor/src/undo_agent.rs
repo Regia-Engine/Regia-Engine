@@ -117,12 +117,12 @@ struct TransactionOwner(Option<regia_agent::server::ConnectionLease>);
 pub(crate) fn request_idle(world: &mut World) {
     // The last request's (or this frame's) panel edits join the shared history first (P-322).
     crate::shared_panel_history::flush(world);
-    if world
-        .get_resource::<UndoStack>()
-        .is_some_and(UndoStack::agent_request)
-        && let Some(mut stack) = world.get_resource_mut::<UndoStack>()
-    {
-        stack.set_agent_request(false);
+    crate::agent_turns::note_request_entry(world);
+    if let Some(mut stack) = world.get_resource_mut::<UndoStack>() {
+        if stack.agent_request() {
+            stack.set_agent_request(false);
+        }
+        stack.set_active_author(None);
     }
     commit_abandoned(world);
 }
@@ -163,10 +163,14 @@ pub(crate) fn transaction_guard(
     // Panel edits recorded since the last boundary join the shared history before this request
     // reads or steps it; a panel's own undo route runs here (P-322, `shared_panel_history`).
     crate::shared_panel_history::before_request(world, method, params)?;
-    // An agent request runs until the next drain boundary: its pushes join an agent transaction.
-    if let Some(mut stack) = world.get_resource_mut::<UndoStack>() {
+    // An agent request runs until the next drain boundary: its pushes join an agent transaction
+    // and carry the resolved agent/tool author (spec 146 § 2.4).
+    let author = crate::agent_turns::resolve_request_author(world);
+    {
+        let mut stack = world.get_resource_or_insert_with(UndoStack::new);
         stack.clear_audit_entry();
         stack.set_agent_request(true);
+        stack.set_active_author(Some(author));
     }
     if !world
         .get_resource::<UndoStack>()
@@ -184,8 +188,11 @@ pub(crate) fn transaction_guard(
             .get("path")
             .and_then(Value::as_str)
             .is_some_and(|path| path.starts_with("File/Recent/"));
+    let marker_restores_world =
+        method == "editor.history_markers" && params.get("action").and_then(Value::as_str) == Some("restore");
     if command_replaces_world
         || menu_replaces_world
+        || marker_restores_world
         || matches!(
             method,
             "editor.undo"
@@ -1006,7 +1013,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     and whether the level has unsaved edits.",
                 params: &[],
                 result: "{ undo: [description], redo: [description], undo_depth, redo_depth, dirty, cap, \
-                    remapped, entries: [{ index, description, applied, documents, touched }], index, transaction }",
+                    remapped, entries: [{ entry, index, description, applied, documents, touched, author, utc_unix_ms }], index, transaction }",
                 mutating: false,
                 permission: Permission::Read,
             },

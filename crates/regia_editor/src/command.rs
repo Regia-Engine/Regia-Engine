@@ -403,6 +403,33 @@ pub trait EditorCommand: Any + Send + Sync {
     fn activity_targets(&self) -> (Vec<u64>, Vec<String>) {
         (Vec::new(), Vec::new())
     }
+    /// File text or byte lengths this command rewrote, for `editor.activity_diff`.
+    /// `None` when the command did not rewrite a file.
+    fn asset_rewrite(&self) -> Option<AssetRewrite> {
+        None
+    }
+    /// Optional explicit author for this command (for example a remote co-editing commit).
+    /// When `None`, the [`UndoStack`] uses its active request author or defaults to the local user.
+    fn history_author(&self) -> Option<crate::history_author::HistoryAuthor> {
+        None
+    }
+}
+
+/// A file rewrite captured with an undo command, for the activity diff.
+///
+/// Text sides are `Some` when the command stored the file text. Both `None` means a binary
+/// rewrite: only the byte lengths are reported.
+pub struct AssetRewrite {
+    /// Project-relative path.
+    pub path: String,
+    /// Text before the edit, when the command stored it.
+    pub before_text: Option<String>,
+    /// Text after the edit, when the command stored it.
+    pub after_text: Option<String>,
+    /// Byte length before the edit.
+    pub bytes_before: u64,
+    /// Byte length after the edit.
+    pub bytes_after: u64,
 }
 
 /// One document, entity or asset property affected by an undo command.
@@ -462,6 +489,10 @@ pub struct HistoryEntry {
     pub documents: Vec<String>,
     /// Optional entity, asset and property details.
     pub touched: Vec<CommandTouch>,
+    /// Who created this entry (local user, hosted/external agent, collaborator, or tool).
+    pub author: crate::history_author::HistoryAuthor,
+    /// When the entry was recorded, UTC Unix milliseconds.
+    pub utc_unix_ms: u64,
 }
 
 /// A refused history or transaction operation.
@@ -512,6 +543,8 @@ struct Transaction {
     /// runs ([`UndoStack::set_agent_request`]) join it; any other push (a gizmo drag, a panel
     /// edit) is its own entry.
     agent: bool,
+    author: crate::history_author::HistoryAuthor,
+    utc_unix_ms: u64,
 }
 
 /// Errors from building or applying editor commands.
@@ -1641,6 +1674,10 @@ struct Entry {
     /// The open documents (levels and layer files, ADR-7792) this entry changed; empty when no
     /// document feed tagged it ([`UndoStack::tag_top`]).
     documents: Vec<u128>,
+    /// Who created this entry.
+    author: crate::history_author::HistoryAuthor,
+    /// When this entry was recorded, UTC Unix milliseconds.
+    utc_unix_ms: u64,
 }
 
 /// The editor's undo/redo history (`specs/19` § 1): capped, coalescing, dirty-tracking.
@@ -1678,6 +1715,9 @@ pub struct UndoStack {
     /// An agent request is running (set by the editor's request hook, cleared at each dispatcher
     /// drain boundary): its pushes join an agent transaction.
     agent_request: bool,
+    /// Author applied to new entries while an agent, tool, or host-driven operation is running.
+    /// `None` attributes entries to the local user unless the command overrides `history_author`.
+    active_author: Option<crate::history_author::HistoryAuthor>,
     /// Changes whenever the retained history can read differently (ADR-10865): see
     /// [`revision`](Self::revision).
     revision: u64,
@@ -1686,6 +1726,13 @@ pub struct UndoStack {
 /// Hands out [`UndoStack::revision`] values, unique across every stack in the process, so a new
 /// stack never repeats an old stack's revision.
 static NEXT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Audit mark and coalescing seal saved around a preview that opens a transaction and aborts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UndoScratch {
+    audit_entry: Option<u64>,
+    sealed: bool,
+}
 
 impl Default for UndoStack {
     fn default() -> Self {
@@ -1703,6 +1750,7 @@ impl Default for UndoStack {
             fed_state: 0,
             transaction: None,
             agent_request: false,
+            active_author: None,
             revision: 0,
         }
     }
@@ -1741,6 +1789,21 @@ impl UndoStack {
         self.audit_entry = None;
     }
 
+    /// Copies the audit mark and coalescing seal. Aborting a transaction clears the mark
+    /// and seals even when the transaction committed nothing.
+    pub(crate) fn preview_scratch(&self) -> UndoScratch {
+        UndoScratch {
+            audit_entry: self.audit_entry,
+            sealed: self.sealed,
+        }
+    }
+
+    /// Puts back a mark and seal saved by `preview_scratch`.
+    pub(crate) fn restore_preview_scratch(&mut self, scratch: UndoScratch) {
+        self.audit_entry = scratch.audit_entry;
+        self.sealed = scratch.sealed;
+    }
+
     /// Entry touched by this request, including a pending transaction's reserved entry.
     pub(crate) fn audit_entry_id(&self) -> Option<u64> {
         self.audit_entry
@@ -1750,6 +1813,24 @@ impl UndoStack {
     #[must_use]
     pub fn top_entry_id(&self) -> Option<u64> {
         self.undo.last().map(|entry| entry.id)
+    }
+
+    /// The command of undo entry `id`, on the undo side or the redo side.
+    pub(crate) fn command(&self, id: u64) -> Option<&dyn EditorCommand> {
+        self.undo
+            .iter()
+            .chain(self.redo.iter())
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.command.as_ref())
+    }
+
+    /// How many applied entries sit after `id`.
+    ///
+    /// `None` when `id` is not on the undo side (it was undone, or it is unknown).
+    /// Zero means `editor.undo_to` of this id undoes this entry only.
+    pub(crate) fn later_applied(&self, id: u64) -> Option<u64> {
+        let pos = self.undo.iter().position(|entry| entry.id == id)?;
+        u64::try_from(self.undo.len() - pos - 1).ok()
     }
 
     /// The id of the current world state.
@@ -1809,25 +1890,62 @@ impl UndoStack {
         self.agent_request
     }
 
+    /// Sets the author stamped on subsequent entries pushed onto this stack. Pass `None` to
+    /// attribute entries to the local editor user.
+    pub fn set_active_author(&mut self, author: Option<crate::history_author::HistoryAuthor>) {
+        self.active_author = author;
+    }
+
+    /// The currently active author override, if any.
+    #[must_use]
+    pub fn active_author(&self) -> Option<&crate::history_author::HistoryAuthor> {
+        self.active_author.as_ref()
+    }
+
+    /// Author recorded on a retained undo or redo entry, if still present.
+    #[must_use]
+    pub fn entry_author(&self, entry_id: u64) -> Option<&crate::history_author::HistoryAuthor> {
+        self.undo
+            .iter()
+            .chain(self.redo.iter())
+            .find(|entry| entry.id == entry_id)
+            .map(|entry| &entry.author)
+    }
+
     /// Pushes `command` as an entry of the undo list (no transaction involved).
     fn push_entry(&mut self, command: Box<dyn EditorCommand>) {
         self.activity.record(command.as_ref(), "edit");
         self.redo.clear();
         self.touch_history();
+        let author = command
+            .history_author()
+            .or_else(|| self.active_author.clone())
+            .unwrap_or_else(crate::history_author::HistoryAuthor::user);
+        let now = crate::history_author::now_unix_ms();
         let sealed = std::mem::take(&mut self.sealed);
-        if !sealed
-            && let Some(top) = self.undo.last_mut()
-            && top.command.merge(command.as_ref())
-        {
-            self.audit_entry = Some(top.id);
-            // A file-only command (a material-graph drag, an input-map rewrite) reuses the
-            // current state id, the same way a non-merging push does, so coalescing it never
-            // marks a saved level dirty.
-            if command.changes_level_state() {
-                let state = self.fresh_state();
-                if let Some(top) = self.undo.last_mut() {
-                    top.state = state;
+        let merged = !sealed
+            && self.undo.last_mut().is_some_and(|top| {
+                if top.author == author && top.command.merge(command.as_ref()) {
+                    top.utc_unix_ms = now;
+                    true
+                } else {
+                    false
                 }
+            });
+        if merged {
+            let id = self.undo.last().map(|top| top.id);
+            if let Some(id) = id {
+                self.audit_entry = Some(id);
+                // A file-only command (a material-graph drag, an input-map rewrite) reuses the
+                // current state id, the same way a non-merging push does, so coalescing it never
+                // marks a saved level dirty.
+                if command.changes_level_state() {
+                    let state = self.fresh_state();
+                    if let Some(top) = self.undo.last_mut() {
+                        top.state = state;
+                    }
+                }
+                self.activity.stamp_undo(id);
             }
             return;
         }
@@ -1851,8 +1969,11 @@ impl UndoStack {
             command,
             state,
             documents: Vec::new(),
+            author,
+            utc_unix_ms: now,
         });
         self.audit_entry = Some(id);
+        self.activity.stamp_undo(id);
     }
 
     /// Ends coalescing: the next [`push`](Self::push) becomes its own entry even when it would
@@ -1877,11 +1998,17 @@ impl UndoStack {
             return Err(HistoryError::Nested);
         }
         self.seal();
+        let author = self
+            .active_author
+            .clone()
+            .unwrap_or_else(crate::history_author::HistoryAuthor::user);
         self.transaction = Some(Transaction {
             id: NEXT_UNDO_ENTRY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             group: CommandGroup::new(label),
             state: self.current_state(),
             agent: false,
+            author,
+            utc_unix_ms: crate::history_author::now_unix_ms(),
         });
         Ok(())
     }
@@ -1925,6 +2052,8 @@ impl UndoStack {
             command: Box::new(transaction.group),
             state: transaction.state,
             documents: Vec::new(),
+            author: transaction.author,
+            utc_unix_ms: transaction.utc_unix_ms,
         });
         self.audit_entry = Some(id);
         self.seal();
@@ -1992,6 +2121,8 @@ impl UndoStack {
                     applied: index < self.undo.len(),
                     documents,
                     touched,
+                    author: entry.author.clone(),
+                    utc_unix_ms: entry.utc_unix_ms,
                 }
             })
             .collect()
@@ -2082,13 +2213,17 @@ impl UndoStack {
         } else {
             top.state
         };
-        self.audit_entry = Some(top.id);
+        let id = top.id;
+        self.audit_entry = Some(id);
         self.undo.push(Entry {
-            id: top.id,
+            id,
             command: Box::new(group),
             state,
             documents: top.documents,
+            author: top.author,
+            utc_unix_ms: top.utc_unix_ms,
         });
+        self.activity.stamp_undo(id);
         self.sealed = true;
     }
 

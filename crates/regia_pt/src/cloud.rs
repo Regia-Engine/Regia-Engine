@@ -355,6 +355,7 @@ pub fn measure_ground_ratio(
         rr_start: 8,
         jitter: true,
         samples_per_submit: 8,
+        pick_light: Default::default(),
     };
     let mean = |scene: &PtScene| -> Result<f64, PtError> {
         let img = tracer.render(scene, &settings)?;

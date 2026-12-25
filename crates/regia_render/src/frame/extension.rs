@@ -58,7 +58,10 @@ pub trait FramePass: Send + Sync + 'static {
     /// writing passes a per-frame copy of the HDR image, because the image the post stack reads
     /// may be a temporal history or the held-screen cache that the next frame reads again
     /// (ADR-1863); a pass that returns `false` records against the image itself and saves the
-    /// copy, so it must not write it. The default is `true` when [`Self::writes`] lists anything.
+    /// copy, so it must not write it. At `before_blended`, a multisampled frame expands a
+    /// writing pass's resolved output back into its color samples before transparency; a
+    /// read-only pass keeps the original samples. The default is `true` when [`Self::writes`]
+    /// lists anything.
     fn writes_color(&self, post: Option<&crate::PostSettings>) -> bool {
         let _ = post;
         !self.writes().is_empty()
@@ -410,6 +413,9 @@ pub const FRAME_STEPS: &[FrameStep] = &[
         ),
         &["forward_sun_rt", "forward_studio"],
     ),
+    // Records inside `forward`, between its opaque draws (with the sky background) and its blended
+    // run (ADR-16538): the frame graph folds it into the forward record site.
+    FrameStep::Slot(GraphSlot::BeforeBlended),
     // Translucent draws of a profile that asks (ADR-2065). They record in the middle of `forward`,
     // ahead of its blended run: glass draws over the composite and refraction sees it. Nothing is
     // recorded when no such material is visible.
@@ -553,22 +559,25 @@ pub const FRAME_STEPS: &[FrameStep] = &[
 ];
 
 /// What the colour target of each slot holds; `None` for a slot [`FrameRenderer::render_into`]
-/// does not record registered passes at (every slot is wired today). The three scene-referred
+/// does not record registered passes at (every slot is wired today). The four scene-referred
 /// slots run only on frames with a linear HDR target.
 #[must_use]
 pub fn slot_color_space(slot: GraphSlot) -> Option<SlotColorSpace> {
     match slot {
-        GraphSlot::AfterOpaque | GraphSlot::AfterTransparent | GraphSlot::BeforePost => {
-            Some(SlotColorSpace::SceneLinearHdr)
-        }
+        GraphSlot::BeforeBlended
+        | GraphSlot::AfterOpaque
+        | GraphSlot::AfterTransparent
+        | GraphSlot::BeforePost => Some(SlotColorSpace::SceneLinearHdr),
         GraphSlot::AfterPost | GraphSlot::Overlay => Some(SlotColorSpace::Display),
     }
 }
 
-/// `"after_opaque"`, `"after_transparent"`, `"before_post"`, `"after_post"` or `"overlay"`.
+/// `"before_blended"`, `"after_opaque"`, `"after_transparent"`, `"before_post"`, `"after_post"`
+/// or `"overlay"`.
 #[must_use]
 pub fn slot_name(slot: GraphSlot) -> &'static str {
     match slot {
+        GraphSlot::BeforeBlended => "before_blended",
         GraphSlot::AfterOpaque => "after_opaque",
         GraphSlot::AfterTransparent => "after_transparent",
         GraphSlot::BeforePost => "before_post",
@@ -581,6 +590,7 @@ pub fn slot_name(slot: GraphSlot) -> &'static str {
 #[must_use]
 pub fn slot_from_name(name: &str) -> Option<GraphSlot> {
     [
+        GraphSlot::BeforeBlended,
         GraphSlot::AfterOpaque,
         GraphSlot::AfterTransparent,
         GraphSlot::BeforePost,
@@ -748,6 +758,18 @@ impl ExtensionPasses {
     /// `true` when no pass is registered: the frame skips every slot without touching anything.
     pub(crate) fn is_empty(&self) -> bool {
         self.passes.is_empty()
+    }
+
+    /// `true` when a pass is registered at `slot`.
+    pub(crate) fn has_slot_passes(&self, slot: GraphSlot) -> bool {
+        !self.graph.slot_order(slot).is_empty()
+    }
+
+    /// Whether any pass can change the slot's color this frame.
+    pub(crate) fn slot_writes_color(&self, slot: GraphSlot) -> bool {
+        self.passes
+            .iter()
+            .any(|p| p.pass.slot() == slot && p.pass.writes_color(None))
     }
 
     fn register(&mut self, pass: Box<dyn FramePass>) -> Result<(), PassRegisterError> {
@@ -949,8 +971,8 @@ impl<'a> SlotCamera<'a> {
 }
 
 impl<'a> SlotView<'a> {
-    /// The view of an HDR image (`after_opaque`, `after_transparent`): the whole texture, at its
-    /// format and size.
+    /// The view of an HDR image (`before_blended`, `after_opaque`, `after_transparent`): the whole
+    /// texture, at its format and size.
     pub(crate) fn whole(color: &'a wgpu::TextureView, camera: SlotCamera<'a>) -> Self {
         let size = color.texture().size();
         Self {
@@ -1045,7 +1067,51 @@ pub(crate) struct SlotFrame {
     pub(crate) texture_view: Option<u64>,
 }
 
+impl FrameRenderer {
+    /// Copies the renderer state a slot run needs without holding a borrow on `self`.
+    pub(super) fn slot_frame(&self) -> SlotFrame {
+        SlotFrame {
+            capturing_probe: self.capturing_probe,
+            frame_index: self.frame_index,
+            texture_view: self.view_pass,
+        }
+    }
+}
+
 impl ExtensionPasses {
+    /// The opaque-to-blended handoff, absent for probes, non-HDR frames and empty slots.
+    /// A writing hook expands its resolved result into the MSAA color samples; observers
+    /// leave the original samples intact.
+    pub(crate) fn before_blended_hook<'a>(
+        &'a mut self,
+        blit: &'a mut crate::frame_blit::BlitPipelines,
+        (device, queue): (&'a TrackedDevice, &'a crate::device::TrackedQueue),
+        frame: SlotFrame,
+        (hdr_view, msaa): (Option<&'a wgpu::TextureView>, Option<&'a wgpu::TextureView>),
+        camera: SlotCamera<'a>,
+    ) -> Option<impl FnMut(&mut wgpu::CommandEncoder) -> Result<(), crate::RenderError> + 'a> {
+        let view = SlotView::whole(hdr_view?, camera);
+        let slot = GraphSlot::BeforeBlended;
+        if frame.capturing_probe || !self.has_slot_passes(slot) {
+            return None;
+        }
+        let expand = msaa.is_some() && self.slot_writes_color(slot);
+        Some(move |encoder: &mut wgpu::CommandEncoder| {
+            self.run_slot_view(slot, frame, device, queue, encoder, &view);
+            if expand && let Some(msaa) = msaa {
+                blit.record(
+                    device,
+                    encoder,
+                    view.color,
+                    crate::frame_blit::BlitSource::SameFormat,
+                    msaa,
+                    view.color_format,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// [`FrameRenderer::run_extension_slot`] over the pass list alone.
     pub(crate) fn run_slot_view(
         &mut self,
@@ -1453,6 +1519,7 @@ mod tests {
     #[test]
     fn every_slot_appears_once_in_the_frame_steps_and_round_trips_its_name() {
         for slot in [
+            GraphSlot::BeforeBlended,
             GraphSlot::AfterOpaque,
             GraphSlot::AfterTransparent,
             GraphSlot::BeforePost,
@@ -1623,6 +1690,8 @@ mod tests {
             "subsurface_gpu::record_subsurface(",
             "self.prepare_refraction(",
             "oit_gpu::prepare_oit(",
+            // The `before_blended` passes run through the forward pass's hook (ADR-16538).
+            "self.extension_passes.before_blended_hook(",
             "forward_pass::record_forward(",
             "crate::draw_replay::replay_color_draw(",
             "self.oit.finish(",
@@ -1663,8 +1732,10 @@ mod tests {
                 FrameStep::Slot(GraphSlot::AfterTransparent) => Some("AfterTransparent"),
                 FrameStep::Slot(GraphSlot::AfterPost) => Some("AfterPost"),
                 FrameStep::Slot(GraphSlot::Overlay) => Some("Overlay"),
+                // `before_blended` records inside the forward pass (`forward_pass.rs`) and
                 // `before_post` records inside the post stack (`post_stack.rs`).
-                FrameStep::Slot(GraphSlot::BeforePost) | FrameStep::Builtin { .. } => None,
+                FrameStep::Slot(GraphSlot::BeforeBlended | GraphSlot::BeforePost)
+                | FrameStep::Builtin { .. } => None,
             })
             .collect();
         assert_eq!(slots, listed);
@@ -1699,6 +1770,7 @@ mod tests {
             "self.many_light.record(",
             "visbuffer_resolve::record_visbuffer_resolve(",
             "subsurface_gpu::record_subsurface(",
+            "self.extension_passes.before_blended_hook(",
             "forward_pass::record_forward(",
             "crate::draw_replay::replay_color_draw(",
             "self.oit.finish(",
@@ -1730,6 +1802,7 @@ mod tests {
             "FrameSite::VisbufferResolve =>",
             "FrameSite::Subsurface =>",
             "FrameSite::Forward =>",
+            "FrameSite::Slot(GraphSlot::BeforeBlended) =>",
             "FrameSite::Slot(GraphSlot::AfterOpaque) =>",
             "FrameSite::ScreenSpace =>",
             "FrameSite::Outdoor =>",

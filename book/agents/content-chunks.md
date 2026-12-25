@@ -517,10 +517,13 @@ Assignment itself remains available for analysis of incomplete graphs.
 | `content_registry_invalid` | The registry exists but cannot be read or decoded. `root_path` names the registry file; it is never treated as an empty registry. |
 
 Known optional targets may be deliberately excluded using the existing referring asset's
-`optional_references` tag (comma-separated path globs). An unknown ID has no matching path and
-remains an error, even with `*`. A `field:` token with a matching `reference_fields` entry does
-not change this check either: it marks the edge for the reference checks above, and an ID missing
-from the registry is still `unknown_registry_id` here.
+`optional_references` tag (comma-separated path globs). An unknown ID has no registry path, so a
+path glob, including `*`, does not hide it: it is still `unknown_registry_id`. A `field:` token
+with a matching `reference_fields` entry does. That missing id is optional on this check and is
+not `unknown_registry_id`. A field token whose id is absent from `reference_fields`, or whose
+field does not match (`field:material` matches `material.albedo`, not `materials.0`), stays
+`unknown_registry_id`. A malformed token is `optional_reference_syntax` and does not hide an
+unmarked unknown id. An unknown root is still `unknown_registry_id`.
 
 `agent.package` keeps these diagnostics in `agent.job_status`'s
 `result.report.error.code` and `result.report.error.problems`. Follow the job until it ends,

@@ -835,6 +835,13 @@ pub fn sync_2d_inputs(
 struct CollisionRecorder;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COLLISION_EVENTS_2D: RefCell<Vec<(ColliderHandle, ColliderHandle, bool)>> =
         const { RefCell::new(Vec::new()) };
 }

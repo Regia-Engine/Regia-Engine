@@ -22,6 +22,13 @@ Where the folder is, first match wins:
 3. With no project, the per-user data folder, beside the session logs (`agent/` next to `logs/`;
    on Linux `~/.local/share/RegiaEngine/<app>/agent/`).
 
+A second process that starts its agent server in that same folder, with `REGIA_AGENT_DIR` unset,
+logs a warning naming both process ids and that variable when `endpoint.json` already names a
+live process. `agent.hello` then includes `endpoint_conflict` (`{ "pid": <other> }`). The field
+is absent when this process did not observe a collision. The new process still replaces
+`endpoint.json`. Set `REGIA_AGENT_DIR` so each process has its own folder. A session and
+`regia test fleet` do that for every process they start.
+
 Permissions (`.regia/agent.toml`) come from the project; with no project the defaults apply, also
 when `REGIA_AGENT_DIR` names the folder.
 
@@ -71,6 +78,7 @@ same table. Topic pages (also bundled as `agent.guide`): **[scene](scene.md)** �
 | Gameplay | `players.list` (`players_list`), `players.get` (`players_get`), `scene.possess` (`possess`), `save.save` (`save_game`), `save.load` (`load_game`), `save.list_slots` (`list_save_slots`) | Who is playing, what they possess, save slots and round trips — see [gameplay](gameplay.md) |
 | Terrain | `terrain.scatter` (`terrain_scatter`), `terrain.set_scatter` (`terrain_set_scatter`), `terrain.stroke` (`terrain_stroke`) | Rock / prop scatter counts and toggles — see [terrain scatter](terrain-scatter.md); sculpt and paint brush strokes — see [terrain editing](terrain-editing.md) |
 | Renderer | `render.set_contact_shadows` (`render_set_contact_shadows`), `render.set_reflection_occlusion` (`render_set_reflection_occlusion`), `render.set_near_sun_shadow` (`render_set_near_sun_shadow`) | Screen-space contact shadows on/off — see [contact shadows](contact-shadows.md); reflection occlusion on/off — see [reflection occlusion](reflection-occlusion.md); near sun tile edge — see [near sun shadow](near-sun-shadow.md) |
+| Mesh blend | `render.set_mesh_blend` (`render_set_mesh_blend`) | Screen-space blend across mesh seams — see [mesh blend](mesh-blend.md). `F0002` when `enabled` is missing or not a boolean; `F0003` when the app has no `RenderSettings` |
 
 MCP resources (§ 3.8): `regia://project`, `regia://scene/current` (RON), `regia://types/{path}`,
 `regia://assets/{id}`, `regia://logs/recent`, `regia://guide/{topic}`,

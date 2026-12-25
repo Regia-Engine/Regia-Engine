@@ -130,6 +130,11 @@ pub(crate) struct ResumeRegister {
 }
 
 impl ResumeRegister {
+    /// Tickets with a row (answered resumes not yet confirmed or lapsed).
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     /// A register for a server with `max_peers` peers.
     pub(crate) fn new(max_peers: usize) -> Self {
         Self {
@@ -141,12 +146,13 @@ impl ResumeRegister {
         }
     }
 
-    /// Ticket rows held.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.rows.len()
+    /// Resizes the register for a server with `max_peers` peers. Rows past a smaller capacity
+    /// stay until they expire; only new rows see the new bound.
+    pub(crate) fn set_max_peers(&mut self, max_peers: usize) {
+        self.capacity = max_peers
+            .saturating_mul(TICKET_ROWS_PER_PEER)
+            .max(MIN_TICKET_ROWS);
     }
-
     /// True when no resume is pending (rows may remain).
     #[cfg(test)]
     pub(crate) fn no_pending(&self) -> bool {

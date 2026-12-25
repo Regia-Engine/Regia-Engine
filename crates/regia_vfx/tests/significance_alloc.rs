@@ -25,6 +25,13 @@ use regia_vfx::sim::{LodInput, SpawnJob};
 struct Counting;
 thread_local! {
     /// Whether this thread's allocations count (the test thread, while measuring).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COUNTED: Cell<bool> = const { Cell::new(false) };
 }
 static ALLOCS: AtomicU64 = AtomicU64::new(0);

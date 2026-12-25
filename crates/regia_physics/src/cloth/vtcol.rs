@@ -47,6 +47,13 @@ use std::cell::Cell;
 // would otherwise race on it and inflate `long_link_does_not_gather_every_triangle`).
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static VT_CANDIDATES: Cell<usize> = const { Cell::new(0) };
 }
 

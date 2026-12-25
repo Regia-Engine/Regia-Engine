@@ -117,7 +117,8 @@ mod tests {
                 "far_band",
                 "interior_bake",
                 "mesh_occluders",
-                "pane_trace"
+                "pane_trace",
+                "card_maps"
             ])
         );
         assert_eq!(got["used"], json!([]), "no frame drawn yet");

@@ -1,0 +1,11 @@
+(format_version: 2, profiles: [
+    (name: "Desktop review", target: "standalone", build_profile: "dev", cook: "incremental",
+     package: false, device: None, start_level: Some("levels/review.level.ron"),
+     extra_arguments: ["--review", "two words"],
+     program: None, working_directory: None, environment: []),
+    (name: "External tune", target: "external", build_profile: "dev", cook: "skip",
+     package: false, device: None, start_level: None,
+     extra_arguments: ["--pin-shipped"],
+     program: Some("/opt/regia/game"), working_directory: Some("/opt/regia"),
+     environment: [(key: "GAME_MODE", value: "dev")]),
+])

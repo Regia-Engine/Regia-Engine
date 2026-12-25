@@ -1189,6 +1189,13 @@ pub fn waveform_image(sound: &DecodedSound, width: usize, height: usize) -> egui
 
 thread_local! {
     /// The editor's audio output for previews (opened on first play; offline when no device).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PREVIEW_AUDIO: std::cell::RefCell<Option<regia_audio::Audio>> = const { std::cell::RefCell::new(None) };
 }
 

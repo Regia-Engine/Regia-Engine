@@ -37,6 +37,20 @@ On `acked_deltas`:
   8.5 s at 60 Hz for an entity that changes every tick.
 - Ownership bits, despawns, out-of-scope notices and reliable messages stay on reliable tick frames, which go out only
   when they have something to say. Every send tick still sends one `STATE` frame: it is the client's clock.
+- Removals on a connection whose acknowledgment names protocol 5 or newer (`REMOVAL_RUNS_PROTOCOL`) travel as runs of
+  consecutive net ids in a `TICK_RUNS` frame (tag 11, ADR-16163): ids are never reused, so a burst of items spawned and
+  removed together is one run, a few bytes whatever its size. A tick without removals still goes as a `TICK` frame.
+  `reliable_stream` connections and protocol 4 clients keep one record per removed id.
+- On the same connections (`SPAWN_TEMPLATE_PROTOCOL`, also 5), when the host offers them (on by default, ADR-16214;
+  `ServerReplication::set_offer_spawn_templates(false)` before clients join withdraws the offer), a frame's spawn records after the
+  first one written in full go as references to it (spawn-kind code 3, ADR-16196): the spawn kind, parent, ownership bits and transform mode
+  are the template's, the transform is a delta against the template's, and one bit says the component entries are the
+  template's (or the record carries its own). Each frame stands
+  alone: its first spawn record is in full, so a lost frame loses nothing a later one needs. Protocol 4 clients,
+  clients of a host that does not offer templates, and connections fixed with
+  `ServerReplication::set_spawn_templates(peer, false)` get every spawn record in full. References save 13-15 % of a
+  1,000-item burst's bytes and cost about 0.15 ms more state encode per burst at 400 units with 14 recipients
+  (median of four runs on reserved benchmark cores, ADR-16214).
 
 The negotiation needs no extra message. A protocol 1 server stops reading an `ACK` after the tick, and a protocol 1
 client answers its first frame with an `ACK`, so protocol 2 clients add the extension after the tick and the server
@@ -103,6 +117,10 @@ profile option, off by default: see [net extrapolation gate](net-extrapolation-g
 | `peers[].oversize_records` | records larger than a frame |
 | `peers[].gate_held` | update candidates the [extrapolation gate](net-extrapolation-gate.md) held back (0 unless a profile sets `extrapolation_gate_m`) |
 | `peers[].far_records` | far-tier updates sent as [far records](net-far-record.md) (0 unless a profile sets `rate_tiers`) |
+| `peers[].removal_runs_on` | removals to this peer go as runs of consecutive ids (`TICK_RUNS`, ADR-16163): its acknowledgment named protocol 5 or newer, or the host fixed it with `ServerReplication::set_removal_runs` |
+| `peers[].removal_frames`, `removal_runs`, `removal_ids` | tick frames sent with removal runs, the runs they carried and the ids those runs named; `removal_ids / removal_runs` near 1 means the removed entities were not spawned together |
+| `peers[].spawn_templates_on` | spawn records to this peer may go as template references (ADR-16196): the host offers them and the peer's acknowledgment named protocol 5 or newer, or the host fixed it with `ServerReplication::set_spawn_templates` |
+| `peers[].template_spawns`, `template_bits_saved` | spawn records sent as references to their frame's template, and the bits they saved against the full records |
 | `far_records` | whether far-tier updates may travel as far records (`ServerReplication::set_far_records`, on by default) |
 | `far_settle_seconds` | 2: a far copy whose entity has not changed for this long gets its exact transform ([far records](net-far-record.md), ADR-10199) |
 | `last_send_ms` | the last send tick's wall time: `changes`, `relevance`, `priority_and_packing` (spec 72 § 14's budget is the last two), and where it went: `relevance_shared` is the serial part of `relevance`; `walk_cpu`, `priority_cpu`, `pack_cpu`, `commit_cpu` are CPU time summed over connections, so they can exceed the wall time |
@@ -110,7 +128,8 @@ profile option, off by default: see [net extrapolation gate](net-extrapolation-g
 | `ordered_candidates` | ranking candidates put in order at the last send tick, summed over connections: about what the budgets can reach, not everything that waits. A value near the relevant count times the connections means a budget is not stopping the ranking |
 
 On a client: `on_state_channel`, `packets`, `duplicates`, `records_applied`, `records_stored_only` (arrived late),
-`baselines_missing`, `record_errors`, `records_tombstoned` (for a despawned id), `entities_stored`, `versions_stored`,
+`baselines_missing`, `record_errors`, `records_tombstoned` (for a despawned id), `template_spawns` (spawn records read
+as template references, ADR-16196), `entities_stored`, `versions_stored`,
 the version ring (ADR-10051): `version_ring` (the most versions one entity keeps, 512), `longest_ring` (the most one
 entity has stored now: about one round trip of versions plus those of 8 to 16 ticks), `version_bytes_stored` (bytes of the stored
 versions and their component lists, without the component values they share) and `records_retired_baseline` (deltas of
@@ -143,6 +162,11 @@ What to check:
   entity.
 - `too_large_entities` not empty: those entities are on no client. Split their state (a `NetVec`, a child entity) or
   shrink it under 16 KiB; they come back by themselves when they fit.
+- `removal_runs_on` false on an `acked_deltas` peer: the client is a protocol 4 build and gets the per-id removal list.
+- `removal_frames` lower than the ticks with removals: those ticks removed one id or a few scattered ones, which are
+  shorter as the per-id list, so they kept the `TICK` frame.
+- `template_spawns` near 0 on a peer with `spawn_templates_on` during a burst: the spawned entities differ in spawn kind,
+  parent, ownership or transform mode, so each record is its own template.
 - `in_flight_timeout_ticks` far above `rtt_ticks`: the round trip is jittery; `log_frames` near 4096: frames in flight
   outrun the log (a very fast connection on a very long round trip), so acknowledgments start to miss.
 

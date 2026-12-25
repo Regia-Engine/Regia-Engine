@@ -684,6 +684,13 @@ pub(crate) mod bounded_children {
 
     thread_local! {
         /// `added_children` lists being read on this thread right now (outermost = 1).
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static DEPTH: Cell<u32> = const { Cell::new(0) };
     }
 

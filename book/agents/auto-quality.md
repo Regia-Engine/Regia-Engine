@@ -128,3 +128,25 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 ```json
 renderer.minspec_explain {"profile": "pascal"}
 ```
+
+## RAM ceiling
+
+`quality.get_detected` also returns `ram_mib` and `ceiling`.
+
+- `ram_mib` is the live adapter's total RAM in MiB when the profile carries it, otherwise the
+  machine's figure, or `null` when neither is known.
+- `ceiling` is `ram_ceiling`, `ios_class` or `ios_simulator` when that rule capped the detection
+  just reported, and `null` when nothing capped it. A GPU below A14 records `ios_gpu_unsupported`
+  on the detection `rule`, not in `ceiling`.
+
+On Android and iOS, a total of 4096 MiB or less caps the detected tier at Mobile Low. The
+detection note names the RAM. Desktop adapters are not capped at any total. A game or the player
+can still pick another tier; the ceiling changes only the detected default.
+
+`[render] low_memory_step_down` in `Regia.toml` (default false) lowers the live render profile
+one tier after three `LowMemory` events within 60 seconds, logs that once, and does not save the
+new tier. See [Android](../user-guide/android.md).
+
+```text
+quality.get_detected {}         # ram_mib, ceiling
+```

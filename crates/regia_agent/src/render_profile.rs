@@ -160,7 +160,32 @@ pub(crate) fn get(world: &mut World) -> Result<Value, RpcError> {
         "governor_level": governor.map_or(0, |g| g.level()),
         "base_render_scale": governor.and_then(|g| g.base_scale()),
     });
+    out["resolution"] = resolution_json(world);
+    out["probe_updates_per_frame"] = match world.get_resource::<regia_render::ProbeUpdateBudget>() {
+        Some(budget) => match budget.probes_per_frame {
+            Some(n) => json!(n),
+            None => Value::Null,
+        },
+        None => Value::Null,
+    };
     Ok(out)
+}
+
+fn resolution_json(world: &World) -> Value {
+    let Some(effective) = world.get_resource::<regia_render::EffectiveResolution>() else {
+        return Value::Null;
+    };
+    json!({
+        "output_width": effective.output_width,
+        "output_height": effective.output_height,
+        "internal_width": effective.internal_width,
+        "internal_height": effective.internal_height,
+        "scale": effective.scale,
+        "permille": effective.permille,
+        "backing_scale": effective.backing_scale,
+        "reason": effective.reason.token(),
+        "reconstruct_taau": effective.reconstruct_taau,
+    })
 }
 
 /// An optional positive number parameter.
@@ -200,16 +225,23 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
             ));
         }
     };
+    let agent_render_scale = opt_agent_render_scale(params)?;
+    let probe_budget = opt_probe_budget(params)?;
+    let has_resolution = agent_render_scale.is_some() || probe_budget.is_some();
     let preset = match params.get("preset") {
         None | Some(Value::Null)
-            if distance.is_some() || shadow.is_some() || clouds.any() || lod_at_render_height.is_some() =>
+            if distance.is_some()
+                || shadow.is_some()
+                || clouds.any()
+                || lod_at_render_height.is_some()
+                || has_resolution =>
         {
             None
         }
         value => {
             let name = value.and_then(Value::as_str).ok_or_else(|| {
                 RpcError::invalid_params(
-                    "`preset` (string) is required unless a mesh LOD scale or a cloud override is given",
+                    "`preset` (string) is required unless a mesh LOD scale, a cloud override, render_scale or probe_updates_per_frame is given",
                 )
             })?;
             Some(ProfileName::parse(name).ok_or_else(|| {
@@ -236,41 +268,107 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         .get_resource::<regia_render::quality::TerrainVtPolicy>()
         .copied()
         .unwrap_or_default();
-    let mut settings = world
-        .get_resource_mut::<RenderSettings>()
-        .ok_or_else(no_renderer)?;
-    let before = settings_json(&settings);
-    if let (Some(name), Some((gate, _))) = (preset, &gated) {
-        if gate.honoured() {
-            name.apply_for_gpu_with(&mut settings, adapter.as_ref(), &policy);
-        } else {
-            settings.apply_preset(gate.applied);
+    let mut out = {
+        let mut settings = world
+            .get_resource_mut::<RenderSettings>()
+            .ok_or_else(no_renderer)?;
+        let before = settings_json(&settings);
+        if let (Some(name), Some((gate, _))) = (preset, &gated) {
+            if gate.honoured() {
+                name.apply_for_gpu_with(&mut settings, adapter.as_ref(), &policy);
+            } else {
+                settings.apply_preset(gate.applied);
+            }
         }
-    }
-    if let Some(enabled) = post {
-        settings.post.enabled = enabled;
-    }
-    if let Some(scale) = distance {
-        let (lo, hi) = MESH_LOD_DISTANCE_SCALE_RANGE;
-        settings.profile.mesh_lod_distance_scale = scale.clamp(lo, hi);
-    }
-    if let Some(scale) = shadow {
-        let (lo, hi) = MESH_LOD_SHADOW_SCALE_RANGE;
-        settings.profile.mesh_lod_shadow_scale = scale.clamp(lo, hi);
-    }
-    clouds.apply(&mut settings.profile);
-    // After the preset, like the scales: a tier's own column (Very Low sets it) can be overridden.
-    if let Some(on) = lod_at_render_height {
-        settings.profile.lod_at_render_height = on;
-    }
-    let mut out = json!({ "before": before, "after": settings_json(&settings) });
+        if let Some(enabled) = post {
+            settings.post.enabled = enabled;
+        }
+        if let Some(scale) = distance {
+            let (lo, hi) = MESH_LOD_DISTANCE_SCALE_RANGE;
+            settings.profile.mesh_lod_distance_scale = scale.clamp(lo, hi);
+        }
+        if let Some(scale) = shadow {
+            let (lo, hi) = MESH_LOD_SHADOW_SCALE_RANGE;
+            settings.profile.mesh_lod_shadow_scale = scale.clamp(lo, hi);
+        }
+        clouds.apply(&mut settings.profile);
+        // After the preset, like the scales: a tier's own column (Very Low sets it) can be overridden.
+        if let Some(on) = lod_at_render_height {
+            settings.profile.lod_at_render_height = on;
+        }
+        json!({ "before": before, "after": settings_json(&settings) })
+    };
     if let Some((gate, tier)) = &gated {
         out["gate"] = crate::render_cinematic::gate_json(gate, *tier);
     }
     if let Some(name) = preset {
         out["requested"] = json!(name.name());
     }
+    write_agent_scale(world, agent_render_scale);
+    write_probe_budget(world, probe_budget);
+    if has_resolution {
+        out["resolution_overrides"] = json!({
+            "render_scale": world
+                .get_resource::<regia_render::ResolutionScaleOverrides>()
+                .and_then(|overrides| overrides.agent),
+            "probe_updates_per_frame": world
+                .get_resource::<regia_render::ProbeUpdateBudget>()
+                .and_then(|budget| budget.probes_per_frame),
+        });
+    }
     Ok(out)
+}
+
+/// `None` leaves the agent scale. `Some(None)` clears it. `Some(Some(scale))` sets it.
+fn opt_agent_render_scale(params: &Value) -> Result<Option<Option<f32>>, RpcError> {
+    match params.get("render_scale") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => match value.as_f64() {
+            Some(scale) if scale.is_finite() && (0.05..=1.0).contains(&scale) => Ok(Some(Some(scale as f32))),
+            _ => Err(RpcError::invalid_params(
+                "`render_scale` must be a number from 0.05 to 1, or null",
+            )),
+        },
+    }
+}
+
+/// `None` leaves the budget. `Some(None)` clears it to the Apple hint. `Some(Some(n))` stores `n`
+/// (`0` is the authored cadence on every adapter).
+fn opt_probe_budget(params: &Value) -> Result<Option<Option<u32>>, RpcError> {
+    match params.get("probe_updates_per_frame") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => match value.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) => Ok(Some(Some(n))),
+            None => Err(RpcError::invalid_params(
+                "`probe_updates_per_frame` must be an integer >= 0, or null",
+            )),
+        },
+    }
+}
+
+fn write_agent_scale(world: &mut World, scale: Option<Option<f32>>) {
+    let Some(scale) = scale else { return };
+    if let Some(mut overrides) = world.get_resource_mut::<regia_render::ResolutionScaleOverrides>() {
+        overrides.agent = scale;
+        return;
+    }
+    world.insert_resource(regia_render::ResolutionScaleOverrides {
+        agent: scale,
+        ..Default::default()
+    });
+}
+
+fn write_probe_budget(world: &mut World, budget: Option<Option<u32>>) {
+    let Some(budget) = budget else { return };
+    if let Some(mut stored) = world.get_resource_mut::<regia_render::ProbeUpdateBudget>() {
+        stored.probes_per_frame = budget;
+        return;
+    }
+    world.insert_resource(regia_render::ProbeUpdateBudget {
+        probes_per_frame: budget,
+    });
 }
 
 /// Most thresholds `render.mesh_lod` accepts (a chain longer than this is not a real chain).
@@ -534,6 +632,51 @@ mod tests {
 
         assert!(set(&mut world, &json!({ "preset": "phone" })).is_err());
         assert!(set(&mut world, &json!({ "preset": "MobileHigh", "post": 1 })).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn render_scale_and_probe_budget_do_not_edit_the_profile() -> Result<(), RpcError> {
+        let mut world = World::new();
+        world.insert_resource(RenderSettings::from_profile(RenderProfilePreset::DesktopHigh));
+        assert!(get(&mut world)?["resolution"].is_null());
+        assert!(set(&mut world, &json!({ "render_scale": 2.0 })).is_err());
+        let out = set(
+            &mut world,
+            &json!({ "render_scale": 0.8, "probe_updates_per_frame": 192 }),
+        )?;
+        assert_eq!(out["after"]["profile"]["render_scale"], json!(1.0));
+        assert_eq!(out["resolution_overrides"]["render_scale"], json!(0.8_f32));
+        assert_eq!(
+            world.resource::<regia_render::ResolutionScaleOverrides>().agent,
+            Some(0.8)
+        );
+        assert_eq!(out["resolution_overrides"]["probe_updates_per_frame"], json!(192));
+        world.insert_resource(regia_render::EffectiveResolution {
+            output_width: 2560,
+            output_height: 1440,
+            internal_width: 2048,
+            internal_height: 1152,
+            scale: 0.8,
+            permille: 800,
+            reason: regia_render::ResolutionReason::Agent,
+            backing_scale: 2.0,
+            reconstruct_taau: false,
+        });
+        let got = get(&mut world)?;
+        assert_eq!(got["resolution"]["reason"], "agent");
+        assert_eq!(got["resolution"]["permille"], 800);
+        assert_eq!(got["resolution"]["internal_width"], 2048);
+        assert_eq!(got["probe_updates_per_frame"], 192);
+        let out = set(
+            &mut world,
+            &json!({ "render_scale": Value::Null, "probe_updates_per_frame": 0 }),
+        )?;
+        assert!(out["resolution_overrides"]["render_scale"].is_null());
+        assert_eq!(out["resolution_overrides"]["probe_updates_per_frame"], 0);
+        let out = set(&mut world, &json!({ "probe_updates_per_frame": Value::Null }))?;
+        assert!(out["resolution_overrides"]["probe_updates_per_frame"].is_null());
+        assert_eq!(world.resource::<RenderSettings>().profile.render_scale, 1.0);
         Ok(())
     }
 

@@ -26,8 +26,8 @@ struct VelocityFrame {
 struct MdiObject {
     model: mat4x4<f32>,
     prev_model: mat4x4<f32>,
+    // First joint of this frame's palette and of last frame's, the draw-order key (f32 bits), 0.
     skin: vec4<u32>,
-    pad: vec4<u32>,
 }
 
 struct VertexInput {
@@ -46,7 +46,7 @@ struct VertexInput {
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) motion: vec2<f32>,
-    // The object's draw-order key (`pad.x`, f32 bits), written as fragment depth: the
+    // The object's draw-order key (`skin.z`, f32 bits), written as fragment depth: the
     // pass keeps the latest draw at each pixel, so one mesh's objects draw as a batch.
     @location(1) @interpolate(flat) order: f32,
     // View depth (clip w) of the surface that wrote this motion. TAAU reads only
@@ -141,7 +141,7 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32) -> VertexOut
     var motion = prev_uv - current_uv;
     let _keep = in.normal.x + in.uv.x + in.tangent.x + in.color.x + f32(in.joints.x) + in.weights.x + f32(object.skin.x);
     motion = motion + vec2<f32>(_keep * 0.0);
-    return VertexOutput(clip, motion, bitcast<f32>(object.pad.x), clip.w);
+    return VertexOutput(clip, motion, bitcast<f32>(object.skin.z), clip.w);
 }
 
 #ifndef MATERIAL_GRAPH_VERTEX
@@ -176,7 +176,7 @@ fn vs_skinned(in: VertexInput, @builtin(instance_index) instance: u32) -> Vertex
     var motion = prev_uv - current_uv;
     let _keep = in.normal.x + in.uv.x + in.tangent.x + in.color.x;
     motion = motion + vec2<f32>(_keep * 0.0);
-    return VertexOutput(clip, motion, bitcast<f32>(object.pad.x), clip.w);
+    return VertexOutput(clip, motion, bitcast<f32>(object.skin.z), clip.w);
 }
 
 // A mesh skinned by the compute pass (`skin_compute.wgsl`): this frame's skinned vertices in
@@ -197,7 +197,7 @@ fn vs_preskinned(
     var motion = prev_uv - current_uv;
     let _keep = in.normal.x + in.uv.x + in.tangent.x + in.color.x + f32(in.joints.x) + in.weights.x;
     motion = motion + vec2<f32>(_keep * 0.0);
-    return VertexOutput(clip, motion, bitcast<f32>(object.pad.x), clip.w);
+    return VertexOutput(clip, motion, bitcast<f32>(object.skin.z), clip.w);
 }
 #endif
 

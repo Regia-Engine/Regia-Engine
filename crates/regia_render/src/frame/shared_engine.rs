@@ -13,6 +13,7 @@ use crate::TrackedDevice;
 pub(super) struct SharedEngineFields<'a> {
     pub(super) shared_draw: &'a mut Option<Box<dyn crate::SharedPassDraw + Send + Sync>>,
     pub(super) outdoor: &'a crate::outdoor::OutdoorState,
+    pub(super) canopy_medium: &'a crate::canopy_medium::gpu::CanopyMediumGpu,
     pub(super) ibl: &'a Option<IblGpu>,
     pub(super) frame_buf: &'a Option<wgpu::Buffer>,
     pub(super) lights_buf: &'a Option<wgpu::Buffer>,
@@ -55,14 +56,17 @@ pub(super) struct SharedEngineInputs<'a> {
 
 /// Hands the shared draw this frame's engine views and buffers and runs its per-frame uploads
 /// (counted in `shared_upload_last`). Does nothing without a shared draw or on an MSAA frame.
+#[tracing::instrument(skip_all)]
 pub(super) fn set_shared_engine_inputs(
     fields: SharedEngineFields<'_>,
     d: &TrackedDevice,
     inputs: &SharedEngineInputs<'_>,
 ) {
+    let _span = tracing::info_span!("bind_shared_engine").entered();
     let SharedEngineFields {
         shared_draw,
         outdoor,
+        canopy_medium,
         ibl,
         frame_buf,
         lights_buf,
@@ -102,6 +106,13 @@ pub(super) fn set_shared_engine_inputs(
                 .filter(|_| cloud_params[3] > 0.5)
                 .map(|view| (view, cloud_params)),
         );
+        // The far-field canopy density clipmap (ADR-16450).
+        draw.set_engine_canopy_medium(
+            canopy_medium
+                .is_active()
+                .then(|| canopy_medium.bindings())
+                .flatten(),
+        );
         // The condition under which `SharedFrameInfo::sky_ambient` is the atmosphere bake:
         // meshes take it as IBL this frame.
         let sky_irradiance = if scene.ibl && planet_ibl && regia_core::brand::env_var_os("T_NO_DIR").is_none()
@@ -134,5 +145,50 @@ pub(super) fn set_shared_engine_inputs(
             shared_upload_last.0 += upload.writes();
             shared_upload_last.1 += upload.bytes();
         }
+    }
+}
+
+impl super::FrameRenderer {
+    /// Ensures the canopy medium stand-in exists and, on the main view, plans slab fill/derive work.
+    pub(super) fn prepare_canopy_medium(
+        &mut self,
+        d: &TrackedDevice,
+        q: &crate::device::TrackedQueue,
+        view_pass: bool,
+        directional: &crate::DirectionalLightUniform,
+        eye: [f32; 3],
+    ) {
+        let supported = self.pipes.as_ref().is_some_and(|p| p.canopy_medium_binding);
+        if view_pass {
+            self.canopy_medium.ensure_stand_in(d, q);
+            return;
+        }
+        let dir = directional.direction;
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
+            .sqrt()
+            .max(1e-6);
+        let to_sun = [-dir[0] / len, -dir[1] / len, -dir[2] / len];
+        let camera_cut = self.cut.last.is_some_and(|(f, _)| f == self.frame_index);
+        self.canopy_medium.prepare(
+            d,
+            q,
+            crate::canopy_medium::gpu::CanopyPrepareParams {
+                eye,
+                to_sun,
+                frame_index: self.frame_index,
+                camera_cut,
+                allow_on_device: supported,
+            },
+        );
+    }
+
+    /// Encodes queued canopy medium fill/derive passes inside `FrameSite::Shadows`.
+    pub(super) fn encode_canopy_medium(&mut self, rec: &mut super::steps::recording::PassRecording) {
+        self.canopy_medium
+            .encode(&mut rec.encoder, super::CANOPY_QUERY_BASE, |enc, q| {
+                if let Some((s, _)) = &rec.timer {
+                    s.write(enc, q);
+                }
+            });
     }
 }

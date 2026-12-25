@@ -1751,6 +1751,13 @@ fn the_plugin_plays_in_an_app_and_the_camera_follows_through_a_seek() {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static RESTORES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 

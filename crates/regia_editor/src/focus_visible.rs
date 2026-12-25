@@ -21,7 +21,7 @@ use regia_agent::schema::{MethodSchema, Permission};
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
-use crate::theme::{self, CONTROL_RADIUS, FOCUS_RING_WIDTH};
+use crate::theme;
 
 type Handler = fn(&mut World, &Value) -> Result<Value, RpcError>;
 
@@ -65,7 +65,7 @@ pub struct RingShape {
     pub rect: Rect,
     /// The look's focus color.
     pub color: Color32,
-    /// Stroke width, points ([`FOCUS_RING_WIDTH`]).
+    /// Stroke width, points ([`crate::theme::FOCUS_RING_WIDTH`]).
     pub width: f32,
 }
 
@@ -160,18 +160,17 @@ pub fn paint(ctx: &egui::Context) -> FocusRing {
     if let Some((_, rect, layer)) = widget
         && state.visible
     {
-        let color = theme::focus_ring_color(&theme::ui_tokens(ctx));
+        let tokens = theme::ui_tokens(ctx);
+        let color = theme::focus_ring_color(&tokens);
+        let radius = tokens.metrics.control_radius;
+        let width = tokens.metrics.focus_ring_width;
         ctx.layer_painter(layer).rect_stroke(
             rect,
-            egui::CornerRadius::same(CONTROL_RADIUS),
-            egui::Stroke::new(FOCUS_RING_WIDTH, color),
+            egui::CornerRadius::same(radius),
+            egui::Stroke::new(width, color),
             egui::StrokeKind::Outside,
         );
-        snapshot.ring = Some(RingShape {
-            rect,
-            color,
-            width: FOCUS_RING_WIDTH,
-        });
+        snapshot.ring = Some(RingShape { rect, color, width });
     }
     snapshot
 }
@@ -308,7 +307,7 @@ mod tests {
         assert!(shown.visible);
         assert_eq!(shown.focused.map(|f| f.text_field), Some(true));
         let ring = shown.ring.unwrap_or_else(|| panic!("no ring: {shown:?}"));
-        assert_eq!(ring.width, FOCUS_RING_WIDTH);
+        assert_eq!(ring.width, crate::theme::FOCUS_RING_WIDTH);
         assert_eq!(Some(ring.rect), shown.focused.map(|f| f.rect));
         let pressed = run(
             vec![Event::PointerButton {

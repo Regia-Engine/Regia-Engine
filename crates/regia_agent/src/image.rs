@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! PNG + base64 encoding of captured images.
+//! PNG, JPEG and base64 encoding of captured images, and the area-average downscale of
+//! screenshot replies.
 
 use regia_render::CapturedImage;
 
@@ -217,6 +218,214 @@ pub fn compose_strip(images: &[regia_render::CapturedImage]) -> Result<regia_ren
     Ok(regia_render::CapturedImage { width, height, rgba })
 }
 
+/// Quality of JPEG screenshot replies on the IJG 1..=100 scale. At 85 the 4:2:0 baseline encoder
+/// keeps UI text and hard edges legible to a vision model while a lit frame shrinks to a fraction of
+/// its PNG size (ADR-16282).
+pub const JPEG_QUALITY: u8 = 85;
+
+/// Smallest `max_width` a screenshot accepts: below it UI text is no longer readable.
+pub const MAX_WIDTH_MIN: u32 = 64;
+
+/// Largest `max_width` a screenshot accepts (the largest capture side).
+pub const MAX_WIDTH_MAX: u32 = MAX_INPUT_SIDE;
+
+/// The encoding of an image in a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageFormat {
+    /// Lossless RGBA8 PNG (the default).
+    #[default]
+    Png,
+    /// Baseline JPEG at [`JPEG_QUALITY`], RGB only (alpha dropped).
+    Jpeg,
+}
+
+impl ImageFormat {
+    /// Parses the `format` parameter value (`"png"` or `"jpeg"`; `"jpg"` is accepted for `"jpeg"`).
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "png" => Some(Self::Png),
+            "jpeg" | "jpg" => Some(Self::Jpeg),
+            _ => None,
+        }
+    }
+
+    /// The MIME type of the encoded bytes.
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+
+    /// The reply key that carries the base64 bytes (`png_base64` or `jpeg_base64`).
+    pub fn base64_key(self) -> &'static str {
+        match self {
+            Self::Png => "png_base64",
+            Self::Jpeg => "jpeg_base64",
+        }
+    }
+}
+
+/// How a capture is encoded into a reply: the format and an optional largest width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReplyEncoding {
+    /// The output format.
+    pub format: ImageFormat,
+    /// Images wider than this are downscaled to it (aspect kept); narrower ones are left alone.
+    pub max_width: Option<u32>,
+}
+
+/// An image encoded for a reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedImage {
+    /// Width of the encoded image.
+    pub width: u32,
+    /// Height of the encoded image.
+    pub height: u32,
+    /// The encoded bytes, base64 (standard alphabet, padded).
+    pub base64: String,
+    /// The captured size when the image was downscaled.
+    pub scaled_from: Option<(u32, u32)>,
+}
+
+impl ReplyEncoding {
+    /// Encodes `image`, downscaling it first when it is wider than `max_width`.
+    ///
+    /// # Errors
+    /// An RGBA buffer that does not match its size, or an encoder failure.
+    pub fn encode(&self, image: &CapturedImage) -> Result<EncodedImage, String> {
+        let _span = tracing::debug_span!("reply_encode").entered();
+        let scaled = match self.max_width {
+            Some(max) if image.width > max => Some(downscale_to_width(image, max)?),
+            _ => None,
+        };
+        let shown = scaled.as_ref().unwrap_or(image);
+        let base64 = match self.format {
+            ImageFormat::Png => png_base64(shown)?,
+            ImageFormat::Jpeg => base64(&jpeg_bytes(shown, JPEG_QUALITY)?),
+        };
+        Ok(EncodedImage {
+            width: shown.width,
+            height: shown.height,
+            base64,
+            scaled_from: scaled.as_ref().map(|_| (image.width, image.height)),
+        })
+    }
+}
+
+/// The byte length an RGBA8 image of `image`'s size must have, or an error when it differs.
+fn checked_rgba_len(image: &CapturedImage) -> Result<usize, String> {
+    let len = (image.width as usize)
+        .checked_mul(image.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("the image is too large")?;
+    if image.width == 0 || image.height == 0 || image.rgba.len() != len {
+        return Err(format!(
+            "a {}x{} image needs {len} RGBA bytes, has {}",
+            image.width,
+            image.height,
+            image.rgba.len()
+        ));
+    }
+    Ok(len)
+}
+
+/// Encodes `image` as a baseline JPEG at `quality` (1..=100). Alpha is dropped: captures are
+/// opaque, and JPEG has no alpha channel. The encoder is [`crate::jpeg`], a self-contained
+/// baseline encoder, so the runtime tree stays free of the pipeline-only `image` crate.
+///
+/// # Errors
+/// An RGBA buffer that does not match its size, or an encoder failure.
+pub fn jpeg_bytes(image: &CapturedImage, quality: u8) -> Result<Vec<u8>, String> {
+    let len = checked_rgba_len(image)?;
+    let mut rgb = Vec::with_capacity(len / 4 * 3);
+    for px in image.rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    crate::jpeg::encode_rgb(&rgb, image.width, image.height, quality)
+}
+
+/// The size `width x height` takes when scaled to `new_width` with its aspect kept: the height is
+/// rounded to the nearest pixel and is at least 1.
+pub fn scaled_size(width: u32, height: u32, new_width: u32) -> (u32, u32) {
+    let h = (u64::from(height) * u64::from(new_width) + u64::from(width) / 2) / u64::from(width.max(1));
+    (new_width, u32::try_from(h).unwrap_or(u32::MAX).max(1))
+}
+
+/// For each of `dst` output samples over `src` input samples, the first input index and the
+/// normalized weights of the inputs it covers: an area-average (box) filter, so each output is the
+/// mean of the input span `[i * src / dst, (i + 1) * src / dst)` with partial edge samples weighted
+/// by their covered fraction.
+fn box_taps(src: u32, dst: u32) -> Vec<(usize, Vec<f32>)> {
+    let scale = f64::from(src) / f64::from(dst);
+    (0..dst)
+        .map(|i| {
+            let a = f64::from(i) * scale;
+            let b = (f64::from(i) + 1.0) * scale;
+            let first = a.floor() as usize;
+            let last = (b.ceil() as usize).min(src as usize).max(first + 1);
+            let weights = (first..last)
+                .map(|j| {
+                    let covered = (b.min(j as f64 + 1.0) - a.max(j as f64)).max(0.0);
+                    (covered / scale) as f32
+                })
+                .collect();
+            (first, weights)
+        })
+        .collect()
+}
+
+/// Downscales `image` to `new_width` with its aspect kept ([`scaled_size`]), area-averaging every
+/// channel ([`box_taps`] in both directions). Never upscales: an image no wider than `new_width`
+/// comes back unchanged.
+///
+/// Rows are reduced one output row at a time into a single source-width accumulator, so the
+/// working memory is one row, not a second image.
+///
+/// # Errors
+/// An RGBA buffer that does not match its size, or `new_width` of 0.
+pub fn downscale_to_width(image: &CapturedImage, new_width: u32) -> Result<CapturedImage, String> {
+    checked_rgba_len(image)?;
+    if new_width == 0 {
+        return Err("the target width must be at least 1".into());
+    }
+    if image.width <= new_width {
+        return Ok(image.clone());
+    }
+    let _span = tracing::debug_span!("downscale_to_width").entered();
+    let (w, h) = scaled_size(image.width, image.height, new_width);
+    let columns = box_taps(image.width, w);
+    let rows = box_taps(image.height, h);
+    let src_w = image.width as usize;
+    let mut row = vec![0f32; src_w * 4];
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    for (first_row, row_weights) in &rows {
+        row.fill(0.0);
+        for (k, weight) in row_weights.iter().enumerate() {
+            let start = (first_row + k) * src_w * 4;
+            let src = &image.rgba[start..start + src_w * 4];
+            for (acc, &v) in row.iter_mut().zip(src) {
+                *acc += weight * f32::from(v);
+            }
+        }
+        for (first_col, col_weights) in &columns {
+            let mut px = [0f32; 4];
+            for (k, weight) in col_weights.iter().enumerate() {
+                let at = (first_col + k) * 4;
+                for (c, value) in px.iter_mut().enumerate() {
+                    *value += weight * row[at + c];
+                }
+            }
+            rgba.extend(px.map(|v| (v + 0.5).clamp(0.0, 255.0) as u8));
+        }
+    }
+    Ok(CapturedImage {
+        width: w,
+        height: h,
+        rgba,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,5 +626,196 @@ mod tests {
             let decoded = decode_png_rgba_within(&bytes, MAX_INPUT_SIDE).expect("decodes");
             assert_eq!(decoded.rgba, expected, "{color:?}");
         }
+    }
+
+    /// A `w x h` gradient with structure in both directions (opaque).
+    fn gradient(w: u32, h: u32) -> CapturedImage {
+        let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        for y in 0..h {
+            for x in 0..w {
+                rgba.extend_from_slice(&[
+                    (x * 255 / w.max(1)) as u8,
+                    (y * 255 / h.max(1)) as u8,
+                    ((x + y) * 255 / (w + h)) as u8,
+                    255,
+                ]);
+            }
+        }
+        CapturedImage {
+            width: w,
+            height: h,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn downscale_keeps_the_aspect_and_never_upscales() {
+        for ((w, h), max, expected) in [
+            ((1920, 1080), 1024, (1024, 576)),
+            ((1280, 720), 64, (64, 36)),
+            ((1000, 333), 64, (64, 21)),
+            ((4096, 1), 64, (64, 1)),
+            ((333, 1000), 100, (100, 300)),
+        ] {
+            let out = downscale_to_width(&gradient(w, h), max).expect("scales");
+            assert_eq!((out.width, out.height), expected, "{w}x{h} -> {max}");
+            assert_eq!(out.rgba.len(), expected.0 as usize * expected.1 as usize * 4);
+        }
+        let small = gradient(50, 20);
+        assert_eq!(
+            downscale_to_width(&small, 64).expect("no-op"),
+            small,
+            "narrower images are left alone"
+        );
+        assert_eq!(
+            downscale_to_width(&small, 50).expect("no-op"),
+            small,
+            "equal width is left alone"
+        );
+    }
+
+    #[test]
+    fn box_filter_averages_areas() {
+        // Exact 2:1: each output is the mean of a 2x2 block.
+        let img = CapturedImage {
+            width: 4,
+            height: 2,
+            rgba: [
+                0u8, 100, 200, 255, 50, 150, 250, 255, 10, 10, 10, 255, 30, 30, 30, 255,
+            ]
+            .repeat(2),
+        };
+        let out = downscale_to_width(&img, 2).expect("scales");
+        assert_eq!((out.width, out.height), (2, 1));
+        assert_eq!(out.rgba, vec![25, 125, 225, 255, 20, 20, 20, 255]);
+        // A flat image stays flat at a non-integer ratio (weights sum to one).
+        let flat = CapturedImage {
+            width: 7,
+            height: 5,
+            rgba: [90u8, 40, 220, 255].repeat(35),
+        };
+        let out = downscale_to_width(&flat, 3).expect("scales");
+        assert!(
+            out.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [90, 40, 220, 255]),
+            "{:?}",
+            out.rgba
+        );
+    }
+
+    #[test]
+    fn mismatched_buffers_are_refused_not_indexed() {
+        let bad = CapturedImage {
+            width: 4,
+            height: 4,
+            rgba: vec![0; 10],
+        };
+        assert!(downscale_to_width(&bad, 2).is_err());
+        assert!(jpeg_bytes(&bad, JPEG_QUALITY).is_err());
+        assert!(
+            ReplyEncoding {
+                format: ImageFormat::Jpeg,
+                max_width: None
+            }
+            .encode(&bad)
+            .is_err()
+        );
+        assert!(downscale_to_width(&gradient(8, 8), 0).is_err());
+    }
+
+    #[test]
+    fn jpeg_replies_decode_at_their_reported_size() {
+        let img = gradient(300, 200);
+        let encoding = ReplyEncoding {
+            format: ImageFormat::Jpeg,
+            max_width: Some(128),
+        };
+        let out = encoding.encode(&img).expect("encodes");
+        assert_eq!((out.width, out.height), (128, 85));
+        assert_eq!(out.scaled_from, Some((300, 200)));
+        let bytes = base64_decode(&out.base64).expect("base64");
+        assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF], "JPEG SOI marker");
+        let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).expect("decodes");
+        assert_eq!((decoded.width(), decoded.height()), (128, 85));
+        // Lossy, but close: a smooth gradient stays within a small mean error.
+        let scaled = downscale_to_width(&img, 128).expect("scales");
+        let rgb = decoded.to_rgb8();
+        let error: u64 = rgb
+            .as_raw()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(scaled.rgba.as_chunks::<4>().0)
+            .map(|(a, b)| (0..3).map(|c| u64::from(a[c].abs_diff(b[c]))).sum::<u64>())
+            .sum();
+        let mean = error as f64 / (128.0 * 85.0 * 3.0);
+        assert!(mean < 6.0, "mean abs error {mean}");
+    }
+
+    #[test]
+    fn default_encoding_is_the_plain_png() {
+        let img = gradient(40, 30);
+        let encoding = ReplyEncoding::default();
+        let out = encoding.encode(&img).expect("encodes");
+        assert_eq!(out.base64, png_base64(&img).expect("png"));
+        assert_eq!((out.width, out.height, out.scaled_from), (40, 30, None));
+        // max_width wider than the image: still full size, no `scaled_from`.
+        let wide = ReplyEncoding {
+            format: ImageFormat::Png,
+            max_width: Some(4096),
+        }
+        .encode(&img)
+        .expect("encodes");
+        assert_eq!((wide.width, wide.scaled_from), (40, None));
+        assert_eq!(ImageFormat::parse("jpg"), Some(ImageFormat::Jpeg));
+        assert_eq!(ImageFormat::parse("webp"), None);
+        assert_eq!(ImageFormat::Jpeg.mime(), "image/jpeg");
+        assert_eq!(ImageFormat::Jpeg.base64_key(), "jpeg_base64");
+    }
+
+    /// Reads a committed capture, encodes it both ways at `max_width` 1024 and returns
+    /// `(width, height, png_bytes, jpeg_bytes)` of the replies.
+    fn reply_sizes(relative: &str) -> (u32, u32, usize, usize) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(relative);
+        let file = std::fs::read(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        let img = decode_png_rgba_within(&file, MAX_INPUT_SIDE).expect("committed capture decodes");
+        let size = |format| {
+            let out = ReplyEncoding {
+                format,
+                max_width: Some(1024),
+            }
+            .encode(&img)
+            .expect("encodes");
+            (
+                out.width,
+                out.height,
+                base64_decode(&out.base64).expect("base64").len(),
+            )
+        };
+        let (w, h, png) = size(ImageFormat::Png);
+        let (jw, jh, jpeg) = size(ImageFormat::Jpeg);
+        assert_eq!((w, h), (jw, jh), "both formats answer the same size");
+        eprintln!("{relative}: {w}x{h} png {png} B, jpeg q{JPEG_QUALITY} {jpeg} B");
+        (w, h, png, jpeg)
+    }
+
+    #[test]
+    fn jpeg_shrinks_real_captures_at_1024() {
+        // A lit 1920x1200 frame captured through the agent, and the 800x600 editor shell
+        // (narrower than 1024, so only the format changes).
+        let (w, h, png, jpeg) = reply_sizes("docs/evidence/jw/look-still-v1-rerender.png");
+        assert_eq!((w, h), (1024, 640));
+        assert!(
+            jpeg * 3 < png,
+            "lit frame: jpeg {jpeg} B is not under a third of png {png} B"
+        );
+        let (w, h, png, jpeg) = reply_sizes("docs/evidence/m10-editor-shell.png");
+        assert_eq!((w, h), (800, 600));
+        assert!(jpeg < png, "editor shell: jpeg {jpeg} B is not under png {png} B");
     }
 }

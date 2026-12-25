@@ -631,6 +631,13 @@ fn quantize(v: i32, levels: i32) -> i32 {
 thread_local! {
     /// Candidate evaluations (`fit_half` and `fit_paints` calls) on this thread: the tests'
     /// deterministic work bound.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static EVALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

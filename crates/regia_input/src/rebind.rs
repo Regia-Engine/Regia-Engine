@@ -62,10 +62,12 @@ pub const OVERRIDES_PATH: &str = "user://input_overrides.ron";
 pub const PROFILES_DIR: &str = "user://input_profiles";
 
 /// The current `format_version` of `input_overrides.ron`. Version 1 had no version field and no
-/// `slots`; version 3 added the [`InputSource::GamepadGyro`] binding source. Each version is a subset
-/// of the next, so [`InputOverrides::from_ron`] reads an older file as it stands and the next save
-/// writes the current version.
-pub const OVERRIDES_VERSION: u32 = 3;
+/// `slots`; version 3 added the [`InputSource::GamepadGyro`] binding source; version 4 added the
+/// wheel sources ([`InputSource::MouseWheel`], [`InputSource::MouseWheelAxis`]) and the raw joystick
+/// elements ([`regia_platform::GamepadButton::Raw`], [`regia_platform::GamepadAxis::Raw`]). Each
+/// version is a subset of the next, so [`InputOverrides::from_ron`] reads an older file as it stands
+/// and the next save writes the current version.
+pub const OVERRIDES_VERSION: u32 = 4;
 
 /// The `format_version` of a file that has none.
 fn overrides_v1() -> u32 {
@@ -103,15 +105,17 @@ pub fn input_overrides_schema_fingerprint() -> String {
         variants::<ResponseCurve>(),
         variants::<Trigger>(),
         variants::<crate::GyroSpace>(),
+        variants::<crate::WheelAxis>(),
+        variants::<crate::WheelDirection>(),
     ])
 }
 
 /// The `from` versions of the `input_overrides.ron` migration steps: v1 (no `format_version`, no
-/// `slots`) and v2 (no gyro source) are subsets of v3 and read as they stand
-/// ([`InputOverrides::from_ron`]).
+/// `slots`), v2 (no gyro source) and v3 (no wheel sources, no raw joystick elements) are subsets
+/// of v4 and read as they stand ([`InputOverrides::from_ron`]).
 #[must_use]
 pub fn input_overrides_migration_sources() -> Vec<u32> {
-    vec![1, 2]
+    vec![1, 2, 3]
 }
 
 /// `context → action → slot → replacement bindings`, the shape of [`InputOverrides::slots`].
@@ -551,10 +555,14 @@ impl InputRebinder {
                 }
             }
             RebindMode::Chord => {
-                if !matches!(
+                let button = matches!(
                     input,
                     InputSource::Key(_) | InputSource::MouseButton(_) | InputSource::GamepadButton(_)
-                ) {
+                );
+                // A notch cannot be held, so the wheel can only be the chord's last step.
+                let last_wheel = matches!(input, InputSource::MouseWheel { .. })
+                    && self.captured.len() + 1 == self.mode.steps().len();
+                if !button && !last_wheel {
                     return None;
                 }
             }
@@ -728,9 +736,13 @@ pub fn source_label(source: &InputSource) -> String {
         }
         InputSource::MouseDelta => "Mouse Move".to_string(),
         InputSource::MouseButton(button) => format!("Mouse {}", mouse_button_label(*button)),
+        InputSource::GamepadButton(regia_platform::GamepadButton::Raw(code)) => {
+            format!("Button {code:#x}")
+        }
         InputSource::GamepadButton(button) => split_camel(&format!("{button:?}")),
         InputSource::GamepadStick(crate::Stick::Left) => "Left Stick".to_string(),
         InputSource::GamepadStick(crate::Stick::Right) => "Right Stick".to_string(),
+        InputSource::GamepadAxis(regia_platform::GamepadAxis::Raw(code)) => format!("Axis {code:#x}"),
         InputSource::GamepadAxis(axis) => split_camel(&format!("{axis:?}")),
         InputSource::GamepadGyro {
             space: crate::GyroSpace::Local,
@@ -738,7 +750,24 @@ pub fn source_label(source: &InputSource) -> String {
         InputSource::GamepadGyro {
             space: crate::GyroSpace::World,
         } => "Gyro (World)".to_string(),
+        InputSource::MouseWheel { axis, direction } => wheel_label(*axis, Some(*direction)),
+        InputSource::MouseWheelAxis(axis) => wheel_label(*axis, None),
     }
+}
+
+/// "Mouse Wheel Up" / "Mouse Wheel Down" for the vertical wheel's directions, "Mouse Wheel X+" /
+/// "Mouse Wheel X-" for the horizontal one, and "Mouse Wheel" / "Mouse Wheel X" for a whole axis.
+fn wheel_label(axis: crate::WheelAxis, direction: Option<crate::WheelDirection>) -> String {
+    use crate::{WheelAxis as Axis, WheelDirection as Direction};
+    match (axis, direction) {
+        (Axis::Y, Some(Direction::Positive)) => "Mouse Wheel Up",
+        (Axis::Y, Some(Direction::Negative)) => "Mouse Wheel Down",
+        (Axis::Y, None) => "Mouse Wheel",
+        (Axis::X, Some(Direction::Positive)) => "Mouse Wheel X+",
+        (Axis::X, Some(Direction::Negative)) => "Mouse Wheel X-",
+        (Axis::X, None) => "Mouse Wheel X",
+    }
+    .to_string()
 }
 
 fn mouse_button_label(button: regia_platform::MouseButton) -> String {
@@ -824,7 +853,8 @@ pub fn binding_label_in(
 }
 
 /// Detects the first candidate source of this frame, in a fixed device order: keys, then mouse
-/// buttons, then gamepad buttons, then gamepad stick axes. Gamepad axes only count past the
+/// buttons, then wheel notches (vertical before horizontal, the direction of the first whole
+/// notch), then gamepad buttons, then gamepad stick axes. Gamepad axes only count past the
 /// threshold so resting stick drift cannot be captured. Buttons and keys count only on their
 /// press edge, so an input that was already down when the capture began (the click on a
 /// "Rebind" button) is not captured. Within one device the choice is sorted
@@ -848,6 +878,13 @@ fn capture_source(
     buttons.sort_by_key(|b| button_order(*b));
     if let Some(&button) = buttons.first() {
         return Some(InputSource::MouseButton(button));
+    }
+    for axis in [crate::WheelAxis::Y, crate::WheelAxis::X] {
+        for direction in [crate::WheelDirection::Positive, crate::WheelDirection::Negative] {
+            if mouse.wheel_notches(axis, direction) > 0 {
+                return Some(InputSource::MouseWheel { axis, direction });
+            }
+        }
     }
     let mut pad_buttons = gamepads
         .pads()
@@ -1310,6 +1347,9 @@ fn press_alive(input: &InputSource, keyboard: &Keyboard, mouse: &Mouse, gamepads
     match input {
         InputSource::Key(key) => keyboard.pressed(key.as_str()) || keyboard.just_released.contains(key),
         InputSource::MouseButton(button) => mouse.pressed(*button) || mouse.just_released.contains(button),
+        InputSource::MouseWheel { axis, direction } => {
+            mouse.wheel_pulse(*axis, *direction) || mouse.pending_wheel_notches(*axis, *direction) > 0
+        }
         InputSource::GamepadButton(button) => gamepads.pads().any(|(_, pad)| {
             pad.buttons
                 .get(button)
@@ -1333,8 +1373,18 @@ impl InputRebinder {
 }
 
 /// A stick deflection captured for an action that reads one value: the single axis that moved,
-/// so a push up binds the stick's Y axis instead of a stick whose X the action would read.
+/// so a push up binds the stick's Y axis instead of a stick whose X the action would read. A wheel
+/// notch captured for an analog action binds the wheel axis (a zoom reads the wheel's motion).
+/// For a button action it stays one direction's notches.
 fn refine_analog(input: InputSource, kind: Option<ActionKind>, gamepads: &Gamepads) -> InputSource {
+    if let InputSource::MouseWheel { axis, .. } = input {
+        return match kind {
+            Some(ActionKind::Axis1D | ActionKind::Axis2D | ActionKind::Axis3D) => {
+                InputSource::MouseWheelAxis(axis)
+            }
+            _ => input,
+        };
+    }
     let InputSource::GamepadStick(stick) = &input else {
         return input;
     };
@@ -1374,11 +1424,12 @@ enum SourceShape {
 
 fn shape(source: &InputSource) -> SourceShape {
     match source {
-        InputSource::Key(_) | InputSource::MouseButton(_) | InputSource::GamepadButton(_) => {
-            SourceShape::Digital
-        }
+        InputSource::Key(_)
+        | InputSource::MouseButton(_)
+        | InputSource::MouseWheel { .. }
+        | InputSource::GamepadButton(_) => SourceShape::Digital,
         InputSource::Keys2D { .. } => SourceShape::KeyGroup,
-        InputSource::MouseDelta => SourceShape::Mouse,
+        InputSource::MouseDelta | InputSource::MouseWheelAxis(_) => SourceShape::Mouse,
         InputSource::GamepadStick(_) => SourceShape::Stick,
         InputSource::GamepadAxis(_) => SourceShape::Axis,
         InputSource::GamepadGyro { .. } => SourceShape::Gyro,

@@ -252,7 +252,10 @@ pub fn budget_of(settings: &DdgiSettings) -> DynamicGiBudget {
     DynamicGiBudget {
         probes,
         rays_per_frame: settled_rays_per_frame(&s),
-        probe_bytes: words_before_screen * 4 + s.ray_rows() * rays * 16 + s.queue_words() * 4,
+        // The moving-caster stamps (ADR-16364) sit after the screen lookup; none while off.
+        probe_bytes: (words_before_screen + s.moving_caster_words()) * 4
+            + s.ray_rows() * rays * 16
+            + s.queue_words() * 4,
         sdf_pool_bytes: s.sdf_pool_values() * 4,
         reach_m: 0.5 * coarsest * s.dims[0].max(s.dims[2]) as f32,
         finest_above_m,
@@ -261,6 +264,65 @@ pub fn budget_of(settings: &DdgiSettings) -> DynamicGiBudget {
         screen_bytes: s.screen_bytes(),
         young_budget: s.young_budget,
         young_settle_frames: s.young_settle_frames(),
+    }
+}
+
+/// Apple's PCI vendor. A Metal backend or this vendor selects the low-bandwidth probe hint
+/// (ADR-16455). An integrated-class adapter does not.
+pub const APPLE_PCI_VENDOR: u32 = 0x106b;
+
+/// Settled probes per frame the Apple hint asks for on a grid whose authored cadence is faster.
+pub const APPLE_PROBE_UPDATES_PER_FRAME: u32 = 192;
+
+/// Young probes per frame the Apple hint traces when the authored young budget is off.
+pub const APPLE_YOUNG_PROBES_PER_FRAME: u32 = 256;
+
+/// True for a Metal backend or Apple's PCI vendor.
+#[must_use]
+pub fn apple_low_bandwidth_gpu(metal_backend: bool, vendor: u32) -> bool {
+    metal_backend || vendor == APPLE_PCI_VENDOR
+}
+
+/// Update divisor that keeps a settled field at or under `budget` probes per frame.
+///
+/// `budget == 0` returns the authored divisor. The result is never below the authored divisor,
+/// so a tier that already updates more slowly stays there.
+#[must_use]
+pub fn settled_divisor_for_budget(settings: &DdgiSettings, budget: u32) -> u32 {
+    let authored = settings
+        .update_divisor
+        .clamp(1, crate::ddgi::DDGI_MAX_UPDATE_DIVISOR);
+    if budget == 0 {
+        return authored;
+    }
+    let s = settings.clone().clamped();
+    let cascades = s.cascades.max(1);
+    let per = s.probe_count() / u64::from(cascades);
+    let slow_shift = (cascades - 1).min(3);
+    let period_at_1 = 1u64 << slow_shift;
+    let weighted: u64 = (0..cascades).map(|c| period_at_1 / (1u64 << c.min(3))).sum();
+    let denom = period_at_1.saturating_mul(u64::from(budget));
+    let need = per.saturating_mul(weighted).div_ceil(denom.max(1));
+    let need = u32::try_from(need).unwrap_or(crate::ddgi::DDGI_MAX_UPDATE_DIVISOR);
+    authored.max(need).clamp(1, crate::ddgi::DDGI_MAX_UPDATE_DIVISOR)
+}
+
+/// `(settled probes per frame, young-probe cap)`.
+///
+/// `Some(0)` is the authored cadence on every adapter. `Some(n)` caps settled probes at `n`
+/// and leaves the young path as authored. `None` on an Apple adapter uses
+/// [`APPLE_PROBE_UPDATES_PER_FRAME`], and also [`APPLE_YOUNG_PROBES_PER_FRAME`] when the
+/// authored young budget is off. `None` elsewhere is the authored cadence.
+#[must_use]
+pub fn effective_probe_budgets(set: Option<u32>, apple: bool, authored_young: u32) -> (Option<u32>, u32) {
+    match set {
+        Some(0) => (None, 0),
+        Some(n) => (Some(n), 0),
+        None if apple && authored_young == 0 => {
+            (Some(APPLE_PROBE_UPDATES_PER_FRAME), APPLE_YOUNG_PROBES_PER_FRAME)
+        }
+        None if apple => (Some(APPLE_PROBE_UPDATES_PER_FRAME), 0),
+        None => (None, 0),
     }
 }
 
@@ -921,6 +983,54 @@ mod tests {
         assert!(
             wrong.is_empty(),
             "these charge Medium Low's 140 740 queue saving; Medium saves {medium}: {wrong:?}"
+        );
+    }
+
+    fn settled_probes_at(settings: &DdgiSettings, divisor: u32) -> u64 {
+        let s = settings.clone().clamped();
+        let cascades = s.cascades.max(1);
+        let per = s.probe_count() / u64::from(cascades);
+        let divisor = u64::from(divisor.max(1));
+        let period = divisor << (cascades - 1).min(3);
+        let traces: u64 = (0..cascades)
+            .map(|c| per * (period / (divisor << c.min(3))))
+            .sum();
+        traces / period
+    }
+
+    #[test]
+    fn apple_hint_caps_high_and_leaves_a_discrete_gpu_authored() {
+        assert!(apple_low_bandwidth_gpu(true, 0));
+        assert!(apple_low_bandwidth_gpu(false, APPLE_PCI_VENDOR));
+        assert!(!apple_low_bandwidth_gpu(false, 0x10de));
+        assert_eq!(effective_probe_budgets(None, false, 0), (None, 0));
+        assert_eq!(
+            effective_probe_budgets(None, true, 0),
+            (Some(APPLE_PROBE_UPDATES_PER_FRAME), APPLE_YOUNG_PROBES_PER_FRAME)
+        );
+        assert_eq!(effective_probe_budgets(Some(0), true, 0), (None, 0));
+        assert_eq!(effective_probe_budgets(Some(64), false, 0), (Some(64), 0));
+        assert_eq!(
+            effective_probe_budgets(None, true, LOW_YOUNG_BUDGET),
+            (Some(APPLE_PROBE_UPDATES_PER_FRAME), 0)
+        );
+
+        let high = DynamicGiTier::High.settings();
+        assert_eq!(settled_divisor_for_budget(&high, 0), high.update_divisor);
+        let divisor = settled_divisor_for_budget(&high, APPLE_PROBE_UPDATES_PER_FRAME);
+        assert!(settled_probes_at(&high, divisor) <= u64::from(APPLE_PROBE_UPDATES_PER_FRAME));
+        assert!(settled_probes_at(&high, divisor - 1) > u64::from(APPLE_PROBE_UPDATES_PER_FRAME));
+        assert_eq!(divisor, 47);
+
+        let low = DynamicGiTier::Low.settings();
+        assert_eq!(
+            settled_divisor_for_budget(&low, APPLE_PROBE_UPDATES_PER_FRAME),
+            LOW_UPDATE_DIVISOR
+        );
+        let medium = DynamicGiTier::Medium.settings();
+        assert_eq!(
+            settled_divisor_for_budget(&medium, APPLE_PROBE_UPDATES_PER_FRAME),
+            47
         );
     }
 }

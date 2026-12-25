@@ -140,3 +140,6 @@ impl crate::state::DetState for HoverRules {
         }
     }
 }
+
+#[cfg(test)]
+mod height_probe_tests;

@@ -1021,6 +1021,13 @@ pub fn problems(world: &World) -> Vec<regia_scene::layers::LayerProblem> {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static VALIDATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -3248,14 +3255,7 @@ mod levels_tests {
             egui::CentralPanel::default().show(ui, |ui| crate::outliner::outliner_panel(ui, world));
         };
         frame(&keys, size, vec![], &mut draw);
-        tab_to(
-            &keys,
-            size,
-            "\u{25b8} a.level.ron  (active) (1)",
-            false,
-            40,
-            &mut draw,
-        );
+        tab_to(&keys, size, "a.level.ron  (active) (1)", false, 40, &mut draw);
         frame(
             &keys,
             size,

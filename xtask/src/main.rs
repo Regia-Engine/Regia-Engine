@@ -7,6 +7,8 @@
 //!   builds compile (spec 76 § 2, ADR-11115).
 //! - `check-net-core`: the ECS-free core of `regia_net` builds, links no ECS crate and runs the
 //!   two-client headless example without the `ecs` feature (spec 120 § 3.2 and § 15.5, ADR-8501).
+//! - `check-lua-core`: `regia_script_lua` without the `ecs` feature links no ECS crate, builds, and
+//!   runs the game-owned world example's test (ADR-16218).
 //! - `check-features [--list] [--set NAME] [--packages a,b] [--check] [--carry FILE]`: compile and lint every optional
 //!   Cargo feature set the default build never builds, one row at a time (ADR-2322, `docs/04` § 11).
 //! - `check-versions`: one version per coupled crate in runtime crates (`docs/03` § 2).
@@ -46,6 +48,7 @@
 //! - `tree-guard snapshot --out FILE` / `tree-guard check --snapshot FILE`: fail a test pass that added or removed
 //!   a path in the source tree (ADR-12442).
 //! - `llms-txt [--check] [--out DIR]`: `llms.txt` and `llms-full.txt` for AI assistants, into `dist/public-root/` (ADR-10135).
+//! - `book-md`: after `mdbook build book`, write each page's Markdown beside its HTML and copy `llms.txt` into the book output (ADR-16420).
 //! - `onboarding-lint`: the user onboarding files agree with the onboarding contract and the `regia` CLI (ADR-10135, ADR-10230).
 //! - `release-notes --from REV --to REV [--tag TAG] [--out FILE]`, `--check`, `--archive`: one note from the fragments a range adds; lint fragments (ADR-2767).
 //! - `agent-coverage`: every method `regia_agent` dispatches has a schema entry, an `agent.guide` topic,
@@ -102,6 +105,8 @@
 //! - `flaky [--check] [--gate-args lvp|gpu]`: the flaky-test registry (`docs/ci/flaky-tests.toml`).
 //! - `check-ecology`: every `.biome.ron` validated for plausible ecology with its `.ecology.ron` (ADR-2456).
 //! - `binary-size [--target T] [--template ID] [--json] [--check] [--update]`: shipping binary size by crate against `docs/ci/size-budgets.toml` (ADR-3188).
+//! - `launch-to-play [--project P] [--runs 7] [--cold] [--json] [--check]`: median launch-to-play intervals (ADR-16417).
+//! - `dist-size [--target T] [--json] [--check] [--update]`: editor and engine install-archive size (ADR-16417).
 //! - `host-strings [--binary PATH]... [--allow FILE]`: scan built executables' printable strings for private build-machine names and paths, the same gate `regia package` enforces; default target is the release `hello_window` sample, built on demand (ADR-10354).
 //! - `templates-check [--template ID] [--no-run]`: `regia new` for every template, build the project, run its game for 5 frames (ADR-2046).
 //! - `two-tag-upgrade --from TAG --to TAG [--templates all|a,b]`: `regia new` with the old tag's CLI, `upgrade-project` with the new one, `cargo check` (spec 94 § 9, ADR-2610).
@@ -159,9 +164,9 @@ use xtask::{
     android_pass, api_snapshot, bake_check, binary_size, book, build_times, check_ecology, check_formats,
     check_gpu_devices, check_unwraps, ci_registry, coverage, duplicate_deps, exports, feature_matrix,
     fetch_test_assets, flash_check, gi_compare, golden_sheets, gpu_bench, host_strings, layers, manual,
-    mutants, notices, perf_budgets, perf_smoke, plate_floors, player_sweep, preflight, release_notes,
-    replay_soak, repro_check, sbom, showcase_table, shuffle_check, smoke, soak, spdx, stream_bench, sweep,
-    templates_check, two_tag, walkthrough, web_player, windows_pass,
+    mutants, notices, perf_budgets, perf_contract, perf_smoke, plate_floors, player_sweep, preflight,
+    release_notes, replay_soak, repro_check, sbom, showcase_table, shuffle_check, smoke, soak, spdx,
+    stream_bench, sweep, templates_check, two_tag, walkthrough, web_player, windows_pass,
 };
 
 #[derive(Parser)]
@@ -186,6 +191,10 @@ enum Cmd {
     /// with the `net_core_headless` example, and that example's two-client loopback test without
     /// the `ecs` feature.
     CheckNetCore,
+    /// The ECS-free Lua host check (ADR-16218): the no-ECS dependency assertion over
+    /// `cargo tree -p regia_script_lua --no-default-features`, then the library, the
+    /// `game_owned_world` example and its integration test built and run without the `ecs` feature.
+    CheckLuaCore,
     /// Compile and lint every optional Cargo feature set the default workspace build never builds
     /// (the feature matrix, ADR-2322); --carry FILE reuses unchanged passes; lists every failing row.
     CheckFeatures(feature_matrix::Args),
@@ -553,6 +562,10 @@ enum Cmd {
     /// `regia_net`'s server and clients under bad networks (ADR-7899): impairment profiles, a sample
     /// game at N clients, bars; writes `result.json` and `summary.md` and exits 1 when a bar fails.
     NetSoak(net_soak::Args),
+    /// The nine parallel engine service contract benches (ADR-16260): serial reference and
+    /// compute-pool run per service at the 200/400-unit shapes, one table of median/p95 per tick
+    /// and parity. Exit 1 when a parallel output differs from its serial reference.
+    PerfContract(perf_contract::Args),
     /// Scan Android cfg usage in crate sources and check the CLI and templates for Android aarch64.
     AndroidCfg,
     /// Fail when a Fluent message's pseudo-localized length exceeds its character budget (ADR-4564).
@@ -615,15 +628,25 @@ enum Cmd {
     /// the tests, `check --snapshot FILE` walks again after them and names each added or removed path
     /// (ADR-12442).
     TreeGuard(xtask::tree_guard::Args),
+    /// Check WCAG 2.x contrast for every text/background and icon/background semantic pair across
+    /// every mode of every design token theme (4.5:1 normal text, 3:1 large text and icons;
+    /// ADR-15346).
+    ContrastGate(xtask::contrast_gate::Args),
     /// Read a sample level-load stamp and print `level_load_ms` (ADR-10505).
     ///
-    /// The file is the JSON object `showcase --level-load-steps N --level-load-out FILE` writes.
-    /// One number on stdout. A missing `level_load_ms` prints `missing_level_load_ms` on stderr
-    /// and exits non-zero. The tool never prints 0 for a missing field.
-    LevelLoad {
-        /// Path of the stamp JSON.
-        path: PathBuf,
-    },
+    /// With no stamp path, measure `level_load_wall_ms` (ADR-16417). A positional stamp ignores
+    /// the measure flags and still prints one number. A missing `level_load_ms` prints
+    /// `missing_level_load_ms` on stderr and exits non-zero. The tool never prints 0 for a missing field.
+    LevelLoad(xtask::level_load::Args),
+    /// Median launch-to-play intervals from `regia-editor --play-on-start` (ADR-16417).
+    /// `--check` prints `recorded, not enforced (n/3)` until three warm recordings exist.
+    LaunchToPlay(xtask::launch_to_play::Args),
+    /// Archive bytes, unpacked bytes and the 20 largest files of the editor and engine install
+    /// tree (ADR-16417). `--check` does not fail until three recordings exist.
+    DistSize(xtask::dist_size::Args),
+    /// After `mdbook build book`, write each page's Markdown beside its HTML and copy `llms.txt`
+    /// to the book output with published URLs (spec 125 § 17.2, ADR-16420).
+    BookMd(xtask::book_md::Args),
 }
 
 /// Every sub-command name and alias of this binary, for `nightly --check`.
@@ -675,6 +698,11 @@ fn run() -> Result<ExitCode> {
             errors.extend(layers::check_net_core_tree(&Graph::tree_with_args(
                 &root, net, net_args,
             )?));
+            // ADR-16218: Lua mods in a game-owned world link no ECS crate.
+            let (lua, lua_args) = layers::LUA_CORE_TREE;
+            errors.extend(layers::check_lua_core_tree(&Graph::tree_with_args(
+                &root, lua, lua_args,
+            )?));
             // ADR-7972: the player-build pipeline (`default-features = false`) links no TLS stack and
             // no optional importer. Resolved for the crate alone, so the workspace's defaults do not unify in.
             errors.extend(layers::check_pipeline_runtime_tree(&Graph::tree_with_args(
@@ -712,6 +740,21 @@ fn run() -> Result<ExitCode> {
                 }
             }
             report("check-net-core", errors)
+        }
+        Cmd::CheckLuaCore => {
+            let (lua, lua_args) = layers::LUA_CORE_TREE;
+            let mut errors = layers::check_lua_core_tree(&Graph::tree_with_args(&root, lua, lua_args)?);
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            for (args, what) in xtask::lua_core::COMMANDS {
+                let status = std::process::Command::new(&cargo)
+                    .current_dir(&root)
+                    .args(*args)
+                    .status()?;
+                if !status.success() {
+                    errors.push(format!("{what} failed: cargo {}", args.join(" ")));
+                }
+            }
+            report("check-lua-core", errors)
         }
         Cmd::CheckVersions => {
             let mut versions = BTreeMap::new();
@@ -1059,6 +1102,7 @@ fn run() -> Result<ExitCode> {
         Cmd::HostStrings(args) => return host_strings::run(&root, &args),
         Cmd::NetMatch(args) => return net_match::run(&root, &args),
         Cmd::NetSoak(args) => return net_soak::run(&root, &args),
+        Cmd::PerfContract(args) => return perf_contract::run(&root, &args),
         Cmd::CheckProvenance => return xtask::provenance::run(&root).map_err(Into::into),
         Cmd::Walkthrough(args) => return walkthrough::run(&root, &args),
         Cmd::CheckUnwraps => return check_unwraps::run(&root),
@@ -1168,7 +1212,11 @@ fn run() -> Result<ExitCode> {
         Cmd::CheckPartnerNames(args) => return xtask::partner_names::run(&root, &args),
         Cmd::CheckPublicNames(args) => return xtask::partner_names::run_public(&args),
         Cmd::TreeGuard(args) => return xtask::tree_guard::run(&root, &args),
-        Cmd::LevelLoad { path } => xtask::level_load::run(&path),
+        Cmd::ContrastGate(args) => return xtask::contrast_gate::run(&root, &args),
+        Cmd::LevelLoad(args) => xtask::level_load::dispatch(&root, &args),
+        Cmd::LaunchToPlay(args) => xtask::launch_to_play::run(&root, &args),
+        Cmd::DistSize(args) => xtask::dist_size::run(&root, &args),
+        Cmd::BookMd(args) => return xtask::book_md::run(&root, &args),
     })
 }
 

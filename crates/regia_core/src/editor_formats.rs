@@ -94,6 +94,13 @@ pub const EDITOR_FORMATS: &[EditorFormat] = &[
         fingerprint: "format_version,projects,order;monitor,position,size,fullscreen,maximized,level,asset_tabs",
     },
     EditorFormat {
+        name: "history-markers",
+        files: &["/markers.ron"],
+        version: 1,
+        migration_sources: &[],
+        fingerprint: "format_version,version,markers;id,name,note,utc_unix_ms,undo_entry,author,versions;kind,client,session,turn,participant;user,agent,collaborator,tool",
+    },
+    EditorFormat {
         name: "inspector-pins",
         files: &["/inspector_pins.ron"],
         version: 1,

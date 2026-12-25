@@ -31,6 +31,52 @@ fn on_key(mut keys: MessageReader<KeyboardInput>) {
 
 Raw events are platform-shaped; use them for text entry and debug keys, and actions for gameplay.
 
+### Typed text
+
+`KeyboardInput` names the key. The text a press typed arrives as its own `TextTyped` message, right
+after the key, as the OS keyboard layout produced it. Only printable text is sent (Enter, Tab,
+Backspace and Escape type nothing; read the key), auto-repeat types again, and a release types
+nothing. A key the platform marks synthetic types nothing. Text composed by an input method arrives
+as `ImeEvent::Commit`, so a text field reads both:
+
+```rust
+use regia::prelude::*;
+
+fn name_field(
+    mut typed: MessageReader<TextTyped>,
+    mut ime: MessageReader<ImeEvent>,
+    mut name: Local<String>,
+) {
+    for event in typed.read() {
+        name.push_str(&event.text);
+    }
+    for event in ime.read() {
+        if let ImeEvent::Commit(_, text) = event {
+            name.push_str(text);
+        }
+    }
+}
+```
+
+### Keys held across a focus change
+
+When the window gains focus with a key already down, the platform reports that key pressed and
+marks the event with a `KeySynthetic` message. `Keyboard` does not count such a key as pressed and
+gives it no `just_pressed` edge, so a one-shot action cannot fire from a press made in another
+window. `Keyboard::held_before_focus` stays true until a real press or a release. A release of a
+key that was never pressed here is not a release edge. Losing focus releases every key this app is
+holding, and forgets keys that were only held since before focus.
+
+### Apps without OS devices
+
+`InputPlugin::without_devices(config)` is `InputPlugin::new(config).with_devices(false)`. It
+installs keyboard, mouse, touch and text without opening the desktop gamepad backend, the
+SpaceMouse, or the Android and iOS pad polls. `with_devices(true)` opens those backends again.
+Pads written as platform messages still reach `Gamepads`. On a browser build the page listeners stay, because they
+also carry canvas focus into the keyboard guard. `REGIA_GAMEPADS=off` (or `0`) keeps an ordinary
+`InputPlugin` from opening the desktop pads. `os_gamepad_backend_opens` counts desktop backend open
+attempts in this process. `input.state` is the read-only agent query for the same key flags.
+
 ## Defining actions
 
 An action has a name and a kind (`Button`, `Axis1D`, `Axis2D` or `Axis3D`). Bindings map a source
@@ -298,3 +344,57 @@ Both take `--json`. `input lint` prints `{"command": "input lint", "ok", "file",
 `overrides`. Exit 0 means no findings (lint) or the same bindings (diff),
 exit 1 means findings or differences, and exit 2 is a usage error or an unreadable file: `input_lint_usage`,
 `input_lint_read`, `input_lint_parse`, `input_diff_usage`, `input_diff_read`, `input_diff_parse`.
+
+## Mouse wheel
+
+A wheel notch can be a button. `InputSource::wheel_up()` and `InputSource::wheel_down()` each press
+once per whole notch of the vertical wheel, for one fixed step, with a released step between two
+presses of the same direction. Three notches in one event are three presses, at 30 Hz and at 430 Hz
+against the 60 Hz fixed loop. A fraction of a line carries until it makes a whole notch. Turning the
+other way drops that fraction. A flung wheel queues at most 32 presses (`MAX_PENDING_WHEEL_NOTCHES`).
+
+`InputSource::mouse_wheel_axis(WheelAxis::Y)` reads this frame's vertical wheel in lines (positive
+is up). Pixel scrolling is 40 pixels per line. The value is applied once, on the frame's last fixed
+step, the same way mouse motion is. A list that claims the wheel (`PointerClaims::set_wheel_claimed`)
+takes the notches and the axis for that frame, so the game action does not fire.
+
+Rebinding a button while scrolling stores the direction ("Mouse Wheel Up"). Rebinding an axis stores
+"Mouse Wheel". Saved overrides are format version 4, the first version that holds a wheel source.
+Older files load unchanged and the next save writes version 4. See [Input (agents)](../agents/input.md#mouse-wheel).
+
+## Custom cursor image
+
+`Window::cursor_image` replaces the OS arrow on desktop. `CursorImage::new` takes tightly packed
+RGBA8 rows (top row first, straight alpha), a size and a hotspot. Each side must be from 1 to 256
+pixels (`MAX_CURSOR_IMAGE_SIZE`), the byte count must be `width * height * 4`, and the hotspot must
+lie inside the image. A bad image is `cursor_image_bad_size`, `cursor_image_bad_length` or
+`cursor_image_hotspot_outside`. `None` restores the system's default arrow.
+
+The runner uploads each distinct image once and keeps up to 16. An image the OS refuses is not
+cached, and the arrow comes back (`cursor_image_refused` in the log). While `CursorRelease` holds
+the pointer, the OS shows the default arrow; letting go restores the image. Android and iOS have no
+pointer cursor to replace. `window.get` reports `{ width, height, hotspot_x, hotspot_y }` or
+`null`. See [Window and virtual file system](../agents/window-and-vfs.md).
+
+## Joysticks, throttles and wheels
+
+A flight stick, a throttle or a wheel is a gamepad-class device. Elements the standard layout
+does not name (`LeftStickX`, `South`, `RightTrigger`, and the rest) arrive as
+`GamepadAxis::Raw(code)` and `GamepadButton::Raw(code)`. The code is the operating system's own
+element number: on Linux, `(event type << 16) | event code` (`ABS_THROTTLE` is `0x30006`,
+`BTN_TRIGGER` is `0x10120`); on macOS, `(usage page << 16) | usage` (generic-desktop `Z` is
+`0x10032`). It is stable for one device on one platform and differs across platforms, so a
+default binding is either per platform or captured by the player.
+
+Bind one with `InputSource::gamepad_axis(GamepadAxis::Raw(0x30006))` or
+`InputSource::gamepad_button(GamepadButton::Raw(0x10120))`. In RON that is
+`GamepadAxis(Raw(196614))` and `GamepadButton(Raw(65824))`. Rebind capture records the same
+element; the label is `Axis 0x30006` or `Button 0x10120`. A raw axis has no dead zone until a
+binding adds one. `Pad::info` names where the standard-layout names came from (`database`,
+`driver`, `unmapped` or `unreported`) and lists the native code behind each named element.
+`Gamepads::set_raw_for_mapped(true)` also reports each named element a second time under its
+native code. Android, iOS and the web report only the standard layout.
+
+`input.joysticks` lists the connected devices and their raw values. `play.inject_input` names a
+raw element `raw:0x30006` (hex) or `raw:196614` (decimal). Saved overrides that hold a raw source
+are format version 5. See [Joysticks, throttles and wheels](../agents/input-joysticks.md).

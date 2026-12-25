@@ -26,6 +26,8 @@ fn stats_json(
 ) -> Value {
     let vis = renderer.counted_vis_stats();
     let shadow = renderer.shadow_cache_report();
+    let uploads = renderer.upload_cpu_counters();
+    let persist = renderer.persist_report();
     let d = renderer.draw_stats();
     let cache = renderer.cache_stats();
     let budgets = renderer.cache_budgets();
@@ -72,6 +74,8 @@ fn stats_json(
             "mesh_bytes": budgets.mesh_bytes,
             "mesh_budget_bytes": budgets.mesh_budget_bytes,
             "evicted": cache.meshes_evicted,
+            "uploads": cache.mesh_uploads,
+            "key_conflicts": renderer.mesh_key_conflicts(),
             "adopted_meshes": budgets.adopted_meshes,
             "adopted_mesh_bytes": budgets.adopted_mesh_bytes,
             "adopted_skinned_meshes": renderer.adopted_skinned_asset_mesh_count(),
@@ -125,14 +129,26 @@ fn stats_json(
                 })
             }),
         },
+        // Upload CPU time of the last main view (ADR-16440). A texture view does not add to it.
+        "uploads": {
+            "instance": { "bytes": uploads.instance_bytes, "ms": uploads.instance_ms() },
+            "mesh": { "bytes": uploads.mesh_bytes, "ms": uploads.mesh_ms() },
+            "uniform": { "bytes": uploads.uniform_bytes, "ms": uploads.uniform_ms() },
+        },
+        // Prepared-draw reuse of that same view.
+        "persist": {
+            "kept": persist.kept,
+            "reprepared": persist.reprepared,
+            "lists_reused": persist.lists_reused,
+        },
     })
 }
 
 /// `render.stats`: `{ draws: { drawn, culled, instanced, per_object, double_sided_per_object,
 /// graph_instanced, graph_per_object, rigid_skin_folded, zero_key_moving_meshes }, skinned:
 /// { instancing, bounds, draws, instanced, per_object, batches, batches_possible }, mesh_cache:
-/// { meshes, mesh_bytes, mesh_budget_bytes, evicted, adopted_meshes, adopted_mesh_bytes,
-/// adopted_skinned_meshes }, shadows: { sun_casters_per_cascade, sun_sealed_cells,
+/// { meshes, mesh_bytes, mesh_budget_bytes, evicted, uploads, key_conflicts, adopted_meshes,
+/// adopted_mesh_bytes, adopted_skinned_meshes }, shadows: { sun_casters_per_cascade, sun_sealed_cells,
 /// sun_sealed_draws, caster_overlay: { enabled, engaged, casters, demoted, released, static_pages,
 /// overlay_pages, overlay_jobs, static_caster_draws, overlay_caster_draws, static_bytes } }, counted: { texture_rebinds, lod_index_uploads, vis: { meshes, clusters, repacks, forward_fallbacks, kept_meshlet_bytes }, textures: { resident, resident_bytes,
 /// sibling_views, uploads, frees } | null }, interior: { restricted, frusta, mouths, views: [{ view,
@@ -143,6 +159,10 @@ fn stats_json(
 /// of the runtime renderer's last main-view frame (the mesh cache as of its last eviction sweep).
 /// `screen` adds the frame counter, palette content identity, held-frame count and the
 /// screen-pass reuse decisions documented in `book/agents/held-skin-cache.md`.
+/// `uploads` is the last main view's instance, mesh and uniform upload bytes and CPU
+/// milliseconds. `persist` is how many plain rigid draws kept last frame's prepared record
+/// (`kept`), how many were prepared again (`reprepared`), and whether the opaque, blend and
+/// shadow index lists were copied (`lists_reused`). Guide page: `book/agents/render-persist.md`.
 pub(crate) fn get(world: &mut World) -> Result<Value, RpcError> {
     let counted = world.get_resource::<regia_render::CountedAssetUploads>();
     let cells = world.get_resource::<regia_render::VisCellStats>();
@@ -262,6 +282,15 @@ mod tests {
         assert_eq!(overlay["engaged"], false);
         assert_eq!(overlay["static_caster_draws"], json!([0, 0, 0, 0]));
         assert_eq!(overlay["static_bytes"], 0);
+        assert_eq!(got["uploads"]["instance"]["bytes"], 0);
+        assert_eq!(got["uploads"]["mesh"]["bytes"], 0);
+        assert_eq!(got["uploads"]["uniform"]["bytes"], 0);
+        assert!(got["uploads"]["instance"]["ms"].is_f64());
+        assert!(got["uploads"]["mesh"]["ms"].is_f64());
+        assert!(got["uploads"]["uniform"]["ms"].is_f64());
+        assert_eq!(got["persist"]["kept"], 0);
+        assert_eq!(got["persist"]["reprepared"], 0);
+        assert_eq!(got["persist"]["lists_reused"], false);
         let set = set_skinned_instancing(&mut world, &json!({ "enabled": false })).expect("set");
         assert_eq!(set["before"]["skinned"]["instancing"], true);
         assert_eq!(set["after"]["skinned"]["instancing"], false);
@@ -285,6 +314,8 @@ mod tests {
             "mesh_bytes",
             "mesh_budget_bytes",
             "evicted",
+            "uploads",
+            "key_conflicts",
             "adopted_meshes",
             "adopted_mesh_bytes",
         ] {

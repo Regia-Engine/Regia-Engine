@@ -106,3 +106,15 @@ snap, the sea-state table driven by the scene wind and the water draw's GPU time
 (`WaterShape::Outline`, with optional island holes) and the dedicated in-frame water GPU timestamp
 pass (`GpuTimings::water_ms`, `WaterFrameStats::frame_gpu_ms`) are implemented with ADR-11579.
 Still not built: trochoidal swell or FFT ocean waves on an outline lake (planes only).
+
+## 6. Sun glitter defaults (ADR-16468)
+
+`WaterLook::glitter` scales the sub-pixel sun glitter (ADR-16306, ADR-16318) added to the GGX
+glint. It is drawn only on the High and Ultra composite path; the Low tier does not evaluate it.
+`WaterLook::ocean()` and `WaterLook::lake()` start at 0.25. `WaterLook::clear_stream()` and
+`WaterLook::default()` (the stream, and the look a river is built with) stay at 0. A terrain
+shoreline plane's runtime look spreads `..WaterLook::ocean()`, so it takes 0.25 unless a later
+field replaces `glitter`. An explicit value in a saved body, including 0, is what loads:
+`glitter` is always serialized, and a missing field deserializes as the stream default 0.
+`water.set { look: { glitter } }` patches the same field; a patch that omits it leaves the body
+unchanged.

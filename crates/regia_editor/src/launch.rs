@@ -80,7 +80,7 @@ pub const WAIT_BOUND_MS: u64 = 1000;
 pub mod codes {
     /// No project is open.
     pub const NO_PROJECT: &str = "launch_no_project";
-    /// `target` is not `standalone`, `android`, `ios-simulator` or `ios-device`.
+    /// `target` is not `standalone`, `android`, `ios-simulator`, `ios-device` or `external`.
     pub const BAD_TARGET: &str = "launch_bad_target";
     /// A launch is building or running; stop it first.
     pub const BUSY: &str = "launch_busy";
@@ -161,10 +161,12 @@ pub enum LaunchTarget {
     IosSimulator,
     /// The `.app` on a paired iOS device, signed with the user's own team (spec 140 § 5.3).
     IosDevice,
+    /// A program the editor does not cook or build. The profile names the executable.
+    External,
 }
 
 impl LaunchTarget {
-    /// `standalone`, `android`, `ios-simulator` or `ios-device`.
+    /// `standalone`, `android`, `ios-simulator`, `ios-device` or `external`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -172,6 +174,7 @@ impl LaunchTarget {
             Self::Android => "android",
             Self::IosSimulator => "ios-simulator",
             Self::IosDevice => "ios-device",
+            Self::External => "external",
         }
     }
 
@@ -189,6 +192,7 @@ impl LaunchTarget {
             "android" => Some(Self::Android),
             "ios-simulator" => Some(Self::IosSimulator),
             "ios-device" => Some(Self::IosDevice),
+            "external" => Some(Self::External),
             _ => None,
         }
     }
@@ -263,7 +267,9 @@ impl LaunchError {
     pub fn rpc(&self) -> RpcError {
         let hint = match self.code {
             codes::NO_PROJECT => "open a project first",
-            codes::BAD_TARGET => "target is \"standalone\", \"android\", \"ios-simulator\" or \"ios-device\"",
+            codes::BAD_TARGET => {
+                "target is \"standalone\", \"android\", \"ios-simulator\", \"ios-device\" or \"external\""
+            }
             codes::BUSY => "editor.launch_stop first",
             codes::NO_ADB => "install the SDK platform-tools and set ANDROID_HOME (`regia doctor` checks it)",
             codes::NO_DEVICE => "attach and authorize a device (`editor.launch_devices` lists them)",
@@ -1434,6 +1440,64 @@ impl Worker {
         }
     }
 
+    /// Runs the profile's program. No cook and no cargo build. `REGIA_AGENT_DIR` is the launch
+    /// agent directory and replaces a profile value of the same name.
+    fn run_external(&self) -> StepResult<()> {
+        let token = self.start_external()?;
+        // Code reload rebuilds a crate. An external program has none.
+        self.serve(token, "the program", |worker, _| {
+            Err(worker.fail(
+                codes::RELOAD_UNSUPPORTED,
+                "an external program is not built by the editor",
+            ))
+        })
+    }
+
+    /// Starts the external program; returns its child token.
+    fn start_external(&self) -> StepResult<u64> {
+        let profile = self.profile.as_ref().ok_or_else(|| {
+            self.fail(
+                codes::PROFILE_INVALID,
+                "an external launch needs a saved profile with a program path",
+            )
+        })?;
+        let program = profile
+            .program
+            .as_deref()
+            .ok_or_else(|| self.fail(codes::PROFILE_INVALID, "an external launch needs a program path"))?;
+        self.enter(LaunchState::Starting, "run")?;
+        let cwd = profile
+            .working_directory
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.project.clone());
+        let mut cmd = self.tools.command(program);
+        cmd.current_dir(&cwd);
+        cmd.args(self.app_arguments());
+        for pair in &profile.environment {
+            cmd.env(&pair.key, &pair.value);
+        }
+        let agent = self
+            .agent_dir
+            .clone()
+            .unwrap_or_else(|| agent_dir_in(&self.project, self.log.id));
+        cmd.env("REGIA_AGENT_DIR", &agent);
+        let label = program.to_owned();
+        let spawned = self.spawn_publishing("game", cmd, Sink::Log, |inner, pid| {
+            inner.pid = Some(pid);
+            self.log.record(inner, &format!("{label} started, pid {pid}"));
+            Self::running(inner, "program");
+        });
+        match spawned {
+            Ok(Spawned { token, .. }) => Ok(token),
+            Err(Halt::Failed(e)) => Err(Halt::Failed(LaunchError {
+                code: codes::START_FAILED,
+                ..e
+            })),
+            Err(Halt::Stopped) => Err(Halt::Stopped),
+        }
+    }
+
     /// Marks the launch Running at `step`; the caller holds the lock (and has checked Stop).
     fn running(inner: &mut Inner, step: &str) {
         inner.state = LaunchState::Running;
@@ -2256,6 +2320,7 @@ impl Worker {
             LaunchTarget::Android => self.run_android(),
             LaunchTarget::IosSimulator => self.run_ios(true),
             LaunchTarget::IosDevice => self.run_ios(false),
+            LaunchTarget::External => self.run_external(),
         };
         if let (Some(adb), Some(device)) = (&self.adb, &self.device) {
             if matches!(&result, Err(Halt::Failed(_))) {
@@ -2729,6 +2794,14 @@ impl Launcher {
         if let Some(profile) = &profile {
             validate_profile_launch(profile)?;
         }
+        if request.target == LaunchTarget::External
+            && profile.as_ref().and_then(|p| p.program.as_deref()).is_none()
+        {
+            return Err(LaunchError::new(
+                codes::PROFILE_INVALID,
+                "an external launch needs a saved profile with a program path",
+            ));
+        }
         if self.active() {
             return Err(LaunchError::new(
                 codes::BUSY,
@@ -2737,7 +2810,7 @@ impl Launcher {
         }
         self.clear_finished();
         let (adb, device, app_id) = match request.target {
-            LaunchTarget::Standalone => (None, None, None),
+            LaunchTarget::Standalone | LaunchTarget::External => (None, None, None),
             LaunchTarget::Android => {
                 let Some(app_id) = app_id(&request.project) else {
                     return Err(LaunchError::new(
@@ -2777,7 +2850,7 @@ impl Launcher {
         // iOS (ADR-10926): the Simulator app listens on a free port of the Mac's loopback; a device
         // app on its LAN listener, which admits only this Mac's LAN address (ADR-10755).
         let transport = match request.target {
-            LaunchTarget::Standalone => None,
+            LaunchTarget::Standalone | LaunchTarget::External => None,
             LaunchTarget::Android => Some(regia_framework::dev_launch::DevAgent {
                 port: crate::device_transport::device_port(id),
                 token: crate::device_transport::new_launch_token(),
@@ -3185,6 +3258,7 @@ fn reload_refusal(target: LaunchTarget, package: bool) -> Option<&'static str> {
         LaunchTarget::IosSimulator | LaunchTarget::IosDevice => {
             Some("an iOS launch cannot reload code yet; stop it and launch again")
         }
+        LaunchTarget::External => Some("an external program is not built by the editor"),
     }
 }
 
@@ -3404,6 +3478,7 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
                     LaunchTarget::Android => tr!("ed-launch-android-device", "Android device"),
                     LaunchTarget::IosSimulator => tr!("ed-launch-ios-simulator", "iOS Simulator"),
                     LaunchTarget::IosDevice => tr!("ed-launch-ios-device", "iOS device"),
+                    LaunchTarget::External => tr!("ed-launch-external", "External program"),
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
@@ -3415,6 +3490,11 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
                         &mut bar.target,
                         LaunchTarget::Android,
                         tr!("ed-launch-android-device", "Android device"),
+                    );
+                    ui.selectable_value(
+                        &mut bar.target,
+                        LaunchTarget::External,
+                        tr!("ed-launch-external", "External program"),
                     );
                     // iOS builds, signs and installs with Xcode: a Mac only (ADR-10926).
                     let mac = std::env::consts::OS == "macos";
@@ -3517,6 +3597,7 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
         }
         let action = match bar.target {
             LaunchTarget::Standalone => &crate::agent_parity::LAUNCH_STANDALONE,
+            LaunchTarget::External => &crate::agent_parity::LAUNCH_EXTERNAL,
             // "Launch on device" carries every device target (editor.launch with its target).
             LaunchTarget::Android | LaunchTarget::IosSimulator | LaunchTarget::IosDevice => {
                 &crate::agent_parity::LAUNCH_ANDROID
@@ -3891,7 +3972,12 @@ fn editor_launch_devices(world: &mut World, params: &Value) -> Result<Value, Rpc
     let target = match params.get("target") {
         None | Some(Value::Null) => LaunchTarget::Android,
         Some(Value::String(name)) => LaunchTarget::parse(name)
-            .filter(|t| *t != LaunchTarget::Standalone)
+            .filter(|t| {
+                matches!(
+                    t,
+                    LaunchTarget::Android | LaunchTarget::IosSimulator | LaunchTarget::IosDevice
+                )
+            })
             .ok_or_else(|| {
                 LaunchError::new(codes::BAD_TARGET, format!("no devices for target `{name}`")).rpc()
             })?,
@@ -3935,7 +4021,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     launcher with cargo and runs it in the open level; `android` lists devices with adb, packages the \
                     debug APK, installs it, starts the activity and streams logcat; `ios-simulator` and `ios-device` \
                     (a Mac only, else ios_needs_macos) package the .app, install and launch it with \
-                    `regia install-ios` and stream its console. Output goes to the Output Log as \
+                    `regia install-ios` and stream its console; `external` runs a saved profile's program with no \
+                    cook and no build, and sets REGIA_AGENT_DIR to a fresh launch agent directory. Output goes to the Output Log as \
                     `[launch <id>]` lines. Refusals answer at once (launch_no_project, launch_bad_target, launch_busy, \
                     launch_no_adb, launch_no_device, launch_device_ambiguous, launch_no_app_id, launch_bad_app_id). \
                     The answer carries `pending: true` while the launch has neither run nor ended: poll \
@@ -3953,7 +4040,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "target",
                         kind: "string",
                         required: false,
-                        description: "\"standalone\" (default), \"android\", \"ios-simulator\" or \"ios-device\" (iOS on a Mac only).",
+                        description: "\"standalone\" (default), \"android\", \"ios-simulator\", \"ios-device\" (iOS on a Mac only) or \"external\" (a saved profile's program; no cook or build).",
                     },
                     ParamSchema {
                         name: "device",
@@ -4108,7 +4195,8 @@ pub fn launch_agent_dir(world: &World) -> Option<(u32, PathBuf)> {
         .get_resource::<crate::agent_ext::EditorProject>()
         .and_then(|p| p.root.clone())?;
     let status = world.get_resource::<Launcher>()?.status()?;
-    (status.target == LaunchTarget::Standalone && status.state == LaunchState::Running)
+    ((status.target == LaunchTarget::Standalone || status.target == LaunchTarget::External)
+        && status.state == LaunchState::Running)
         .then(|| (status.id, agent_dir_in(&project, status.id)))
 }
 
@@ -4856,6 +4944,10 @@ mod tests {
             Some("standalone")
         );
         assert_eq!(LaunchTarget::parse("ios"), None);
+        assert_eq!(
+            LaunchTarget::parse("external").map(LaunchTarget::as_str),
+            Some("external")
+        );
         assert!(LaunchState::Running.is_active());
         assert!(!LaunchState::Stopped.is_active());
         assert_eq!(LaunchState::Failed.as_str(), "failed");

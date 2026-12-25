@@ -41,6 +41,9 @@ const MODE_FXAA: f32 = 5.0;
 const MODE_TAA: f32 = 6.0;
 /// Nearest 1:1 copy of the source, optionally decoding sRGB for linear targets.
 const MODE_BLIT: f32 = 7.0;
+/// Fused bloom composite, tonemap, grade/LUT/vignette/grain/dither and final output blit
+/// when no post-tonemap AA (FXAA/SMAA) or SGSR upscale runs.
+const MODE_COMPOSITE_TONEMAP_BLIT: f32 = 8.0;
 /// Pass slots in the persistent parameter uniform pool.
 const PARAM_SLOTS: usize = 16;
 
@@ -76,6 +79,11 @@ struct PostParams {
     /// detail strength, 1 when on; then the grid mapping
     /// ([`crate::local_exposure::LocalExposurePass::grid_row`]).
     local: [[f32; 4]; 2],
+    /// Fused composite+tonemap+blit parameters: `[bloom_blend, bloom_texel_x, bloom_texel_y,
+    /// display_headroom]`.
+    fused: [f32; 4],
+    /// Fused viewport and sRGB decode flag: `[vp_x, vp_y, decode_srgb, 0.0]`.
+    fused_vp: [f32; 4],
 }
 
 struct Tex {
@@ -91,6 +99,8 @@ struct QueuedPass {
     add: wgpu::TextureView,
     params: [f32; 4],
     extra: [f32; 4],
+    fused: [f32; 4],
+    fused_vp: [f32; 4],
     format: wgpu::TextureFormat,
     nearest: bool,
     viewport: [f32; 4],
@@ -117,6 +127,14 @@ enum QueuedStep {
         src: wgpu::TextureView,
         dest: wgpu::TextureView,
     },
+    /// Local highlights, shadows and clarity on the exposed image. The pass writes its own
+    /// target; bloom samples that target instead of the exposure output.
+    LocalTone {
+        src: wgpu::TextureView,
+        highlights: f32,
+        shadows: f32,
+        clarity: f32,
+    },
 }
 
 /// Persistent intermediate state, rebuilt only when the size or mip count changes.
@@ -125,6 +143,8 @@ struct PostState {
     height: u32,
     /// Bloom mip count the bloom targets were built for.
     mips: u32,
+    /// Colour format of the bloom pyramid (`Rg11b10Ufloat` when renderable, else `Rgba16Float`).
+    bloom_format: wgpu::TextureFormat,
     /// HDR target shared by the TAA output and the bloom composite: the TAA output is dead
     /// once the exposure pass has read it, before the composite writes (one full-res
     /// `Rgba16Float` less than a target per pass).
@@ -222,6 +242,11 @@ pub(crate) struct PostChain {
     local: [[f32; 4]; 2],
     /// Local exposure's grid passes.
     local_exposure: crate::local_exposure::LocalExposurePass,
+    /// Half-resolution guided filter for local highlights, shadows and clarity.
+    local_tone: crate::local_tone::LocalTonePass,
+    /// Baked photographic grade, keyed by [`crate::grade_lut_key`], so a steady grade is not
+    /// rebuilt every frame. Local amounts are not part of the key.
+    baked_grade: Option<(u64, crate::lut::ColorLut)>,
     /// Meter of the view being recorded; the delayed histogram is averaged with it.
     meter: crate::post::ExposureMeter,
     /// The bound 3D LUT (content key, texture view), or the 2³ identity.
@@ -238,6 +263,28 @@ pub(crate) struct PostChain {
     pre_exposure: f32,
     /// Dither the 8-bit display image (`FrameRenderer::set_output_dither`, ADR-2486).
     output_dither: bool,
+    /// [`PostShared::generation`] at this chain's last [`Self::seed_from`].
+    seen_shared: u64,
+}
+
+/// The device objects every post chain of one renderer can share: shader modules, layouts,
+/// samplers, the per-format pipelines, the histogram pipeline and SMAA's pipelines and tables.
+/// The main view, each texture view and each stereo eye own a [`PostChain`] (its targets,
+/// history and exposure are per view); they all draw with these. Held by the renderer outside
+/// the per-view state, so a view swap never moves it (ADR-16325).
+#[derive(Default)]
+pub(crate) struct PostShared {
+    module: Option<wgpu::ShaderModule>,
+    sgsr_module: Option<wgpu::ShaderModule>,
+    bgl: Option<wgpu::BindGroupLayout>,
+    layout: Option<wgpu::PipelineLayout>,
+    sampler: Option<wgpu::Sampler>,
+    nearest: Option<wgpu::Sampler>,
+    pipelines: HashMap<(Program, wgpu::TextureFormat), wgpu::RenderPipeline>,
+    hist: Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
+    smaa: crate::smaa::SmaaPass,
+    /// Bumped whenever something is added, so a chain re-seeds only after a change.
+    generation: u64,
 }
 
 impl PostChain {
@@ -263,11 +310,30 @@ impl PostChain {
             if !keyed {
                 return false;
             }
-            let before = self.pipelines.len();
+            let before = (
+                self.pipelines.len(),
+                self.smaa.has_base(),
+                self.hist.is_some() || self.adopted_hist.is_some(),
+            );
             for (key, pipeline) in other.pipelines.drain() {
                 self.pipelines.entry(key).or_insert(pipeline);
             }
-            return self.pipelines.len() > before;
+            // SMAA and the histogram carry their own layouts, so a chain that already drew
+            // takes them as well (a warm copy prewarmed them, `Self::prewarm_variants`).
+            self.smaa.adopt_base(&mut other.smaa);
+            if self.hist.is_none() && self.adopted_hist.is_none() {
+                self.adopted_hist = other
+                    .hist
+                    .take()
+                    .map(|hist| (hist.bgl, hist.pipeline))
+                    .or_else(|| other.adopted_hist.take());
+            }
+            let after = (
+                self.pipelines.len(),
+                self.smaa.has_base(),
+                self.hist.is_some() || self.adopted_hist.is_some(),
+            );
+            return after != before;
         }
         self.module = other.module.take();
         // Without it the first SGSR frame (Mobile High/Low, the Deck fallback) panics.
@@ -288,6 +354,143 @@ impl PostChain {
                 .or_else(|| other.adopted_hist.take());
         }
         true
+    }
+
+    /// Takes the renderer's shared post objects ([`PostShared`]) this chain lacks: all of them
+    /// for a chain that has built nothing (a texture view's first frame, the first frame with
+    /// post on), the per-format pipelines another chain built since for one that has. Without it
+    /// every texture view, stereo eye or reflection camera compiled the post pipelines again on
+    /// its first frame, on the frame thread. Cheap when nothing changed (one integer compare).
+    pub(crate) fn seed_from(&mut self, device: &wgpu::Device, shared: &PostShared) {
+        if shared.module.is_none() || self.seen_shared == shared.generation {
+            return;
+        }
+        self.seen_shared = shared.generation;
+        if self.module.is_none() {
+            self.module = shared.module.clone();
+            self.sgsr_module = shared.sgsr_module.clone();
+            self.bgl = shared.bgl.clone();
+            self.layout = shared.layout.clone();
+            self.sampler = shared.sampler.clone();
+            self.nearest = shared.nearest.clone();
+        }
+        for (key, pipeline) in &shared.pipelines {
+            self.pipelines.entry(*key).or_insert_with(|| pipeline.clone());
+        }
+        if self.hist.is_none() && self.adopted_hist.is_none() {
+            self.adopted_hist = shared.hist.clone();
+        }
+        self.smaa.seed_base(device, &shared.smaa);
+    }
+
+    /// Gives the renderer's [`PostShared`] the objects this chain built that it lacks. Cheap when
+    /// the chain built nothing since its last call.
+    pub(crate) fn publish_to(&self, shared: &mut PostShared) {
+        let Some(module) = self.module.as_ref() else {
+            return;
+        };
+        let hist = self
+            .hist
+            .as_ref()
+            .map(|hist| (&hist.bgl, &hist.pipeline))
+            .or(self.adopted_hist.as_ref().map(|(bgl, pipeline)| (bgl, pipeline)));
+        let smaa = self.smaa.has_base();
+        if shared.module.is_some()
+            && shared.pipelines.len() >= self.pipelines.len()
+            && (shared.hist.is_some() || hist.is_none())
+            && (shared.smaa.has_base() || !smaa)
+            && self
+                .pipelines
+                .keys()
+                .all(|key| shared.pipelines.contains_key(key))
+        {
+            return;
+        }
+        let before = (
+            shared.module.is_some(),
+            shared.pipelines.len(),
+            shared.hist.is_some(),
+            shared.smaa.has_base(),
+        );
+        if shared.module.is_none() {
+            shared.module = Some(module.clone());
+            shared.sgsr_module = self.sgsr_module.clone();
+            shared.bgl = self.bgl.clone();
+            shared.layout = self.layout.clone();
+            shared.sampler = self.sampler.clone();
+            shared.nearest = self.nearest.clone();
+        }
+        for (key, pipeline) in &self.pipelines {
+            shared.pipelines.entry(*key).or_insert_with(|| pipeline.clone());
+        }
+        if shared.hist.is_none() {
+            shared.hist = hist.map(|(bgl, pipeline)| (bgl.clone(), pipeline.clone()));
+        }
+        shared.smaa.share_base(&self.smaa);
+        let after = (
+            shared.module.is_some(),
+            shared.pipelines.len(),
+            shared.hist.is_some(),
+            shared.smaa.has_base(),
+        );
+        if after != before {
+            shared.generation += 1;
+        }
+    }
+
+    /// Builds every pipeline a post chain can draw with for an output target of `out_format`,
+    /// whatever the warm frame's settings turned on: the shader modules and layouts, the
+    /// half-float passes (TAA, exposure, bloom; a deep display image), the 8-bit display image
+    /// (tonemap, FXAA), the blit and the SGSR upscale onto `out_format` and onto
+    /// `Rgba8UnormSrgb` (texture views), the exposure histogram and SMAA's passes and tables.
+    /// A level whose post volume, profile or settings switch on bloom, auto exposure, SMAA or
+    /// post itself after a warm without them then compiles nothing on the frame thread.
+    /// Returns the pipelines this call built.
+    pub(crate) fn prewarm_variants(
+        &mut self,
+        device: &wgpu::Device,
+        belt: &mut crate::staging::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
+        out_format: wgpu::TextureFormat,
+    ) -> Result<usize, RenderError> {
+        let _span = tracing::info_span!("post_prewarm_variants", ?out_format).entered();
+        self.ensure_base(device)?;
+        let (Some(module), Some(sgsr), Some(layout)) =
+            (self.module.clone(), self.sgsr_module.clone(), self.layout.clone())
+        else {
+            return Ok(0);
+        };
+        let tracked = &crate::device::TrackedDevice::observe(device);
+        let mut built = 0;
+        let keys = [
+            (Program::Post, wgpu::TextureFormat::Rgba16Float),
+            (Program::Post, wgpu::TextureFormat::Rgba8Unorm),
+            (Program::Post, out_format),
+            (Program::Post, wgpu::TextureFormat::Rgba8UnormSrgb),
+            (Program::Sgsr, out_format),
+            (Program::Sgsr, wgpu::TextureFormat::Rgba8UnormSrgb),
+        ];
+        for (program, format) in keys {
+            if self.pipelines.contains_key(&(program, format)) {
+                continue;
+            }
+            let module = match program {
+                Program::Post => &module,
+                Program::Sgsr => &sgsr,
+            };
+            self.pipelines
+                .insert((program, format), pipeline(tracked, &layout, module, format));
+            built += 1;
+        }
+        if self.hist.is_none() && self.adopted_hist.is_none() {
+            self.adopted_hist = Some(Self::hist_pipeline(device)?);
+            built += 1;
+        }
+        if !self.smaa.has_base() {
+            self.smaa.prepare_base(device, belt, encoder)?;
+            built += 3;
+        }
+        Ok(built)
     }
 
     pub(crate) fn set_pre_exposure(&mut self, scale: f32) {
@@ -438,19 +641,10 @@ impl PostChain {
             [wb[0], wb[1], wb[2], 0.0],
             [g.lift[0], g.lift[1], g.lift[2], 0.0],
             [g.gamma[0], g.gamma[1], g.gamma[2], 0.0],
-            [
-                g.gain[0],
-                g.gain[1],
-                g.gain[2],
-                if g.is_neutral() { 0.0 } else { 1.0 },
-            ],
+            [g.gain[0], g.gain[1], g.gain[2], 0.0],
         ];
         self.meter = settings.meter;
-        self.ensure_lut(device, belt, encoder, settings.lut.as_deref());
-        if let Some(lut) = settings.lut.as_deref() {
-            self.grade[1][3] = 1.0;
-            self.grade[2][3] = lut.size() as f32;
-        }
+        self.bind_grade_lut(device, belt, encoder, settings);
         let inv = [1.0 / width as f32, 1.0 / height as f32];
         let mips = if settings.bloom {
             settings.bloom_mips.clamp(1, 5)
@@ -523,9 +717,30 @@ impl PostChain {
             [0.0; 4],
         );
 
-        // --- Bloom (dual filter down, up, composite) ---
-        let composite_view = if mips > 0 {
-            let mut src = exposed_view.clone();
+        // Local tone reads the exposed image and bloom reads its output. Amounts of zero, a
+        // forced-off switch, and the Android tier skip the pass (the image stays the exposure).
+        let photo = settings.grade.photo;
+        let force_off = photo.local_tone == Some(false)
+            || (photo.local_tone != Some(true) && cfg!(target_os = "android"));
+        let run_local = !force_off && !photo.local_is_identity();
+        let bloom_src = if run_local {
+            let view = self.local_tone.prepare(device, width, height);
+            let san = photo.sanitized();
+            self.queued.push(QueuedStep::LocalTone {
+                src: exposed_view.clone(),
+                highlights: san.local_highlights / 100.0,
+                shadows: san.local_shadows / 100.0,
+                clarity: san.clarity / 100.0,
+            });
+            view
+        } else {
+            exposed_view.clone()
+        };
+
+        // --- Bloom (dual filter down, up) ---
+        let bloom_format = self.state.as_ref().expect("post state").bloom_format;
+        let bloom_result = if mips > 0 {
+            let mut src = bloom_src.clone();
             let mut src_size = (width, height);
             for level in 0..mips as usize {
                 let dest = self.state.as_ref().expect("post state").bloom[level].view.clone();
@@ -539,7 +754,7 @@ impl PostChain {
                     &src,
                     [0.0, MODE_DOWN, 1.0 / dw as f32, 1.0 / dh as f32],
                     [1.0 / src_size.0 as f32, 1.0 / src_size.1 as f32, 0.0, 0.0],
-                    wgpu::TextureFormat::Rgba16Float,
+                    bloom_format,
                     false,
                     [0.0; 4],
                 );
@@ -563,7 +778,7 @@ impl PostChain {
                         &add,
                         [0.0, MODE_UP, 1.0 / dw as f32, 1.0 / dh as f32],
                         [1.0 / src_size.0 as f32, 1.0 / src_size.1 as f32, 0.0, 0.0],
-                        wgpu::TextureFormat::Rgba16Float,
+                        bloom_format,
                         false,
                         [0.0; 4],
                     );
@@ -571,12 +786,80 @@ impl PostChain {
                     src_size = (dw, dh);
                 }
             }
+            Some((src, src_size))
+        } else {
+            None
+        };
+
+        let display_format = crate::deep_readout::display_image_format(out_format, display_headroom);
+        let deep = display_format != wgpu::TextureFormat::Rgba8Unorm;
+        // `wb.w` (otherwise unused) is the output dither in code values; only the tonemap reads it.
+        self.grade[0][3] = if self.output_dither && !deep { 1.0 } else { 0.0 };
+        let tonemap_extra = [
+            match settings.tonemap {
+                crate::post::TonemapOperator::AgX => 0.0,
+                crate::post::TonemapOperator::AcesFitted => 1.0,
+                crate::post::TonemapOperator::Neutral => 2.0,
+                crate::post::TonemapOperator::None => 3.0,
+            },
+            settings.vignette,
+            settings.film_grain,
+            settings.saturation.max(0.0),
+        ];
+        let decode = out_format.is_srgb() || display_headroom.is_some();
+
+        // Fast fused path: when no post-tonemap AA (SMAA/FXAA) and no SGSR upscale run, combine
+        // bloom composite + tonemap + output blit into a single pass directly into `out`,
+        // avoiding two full-resolution intermediate targets and four full-screen DRAM passes.
+        if !aa.smaa && !settings.fxaa && aa.sgsr_output.is_none() {
+            let (bloom_add, bloom_blend_w, bloom_texel) = match bloom_result {
+                Some((ref src, (bw, bh))) => (
+                    src.clone(),
+                    bloom_blend(settings.bloom_intensity),
+                    [1.0 / bw as f32, 1.0 / bh as f32],
+                ),
+                None => (bloom_src.clone(), 0.0, [0.0, 0.0]),
+            };
+            self.queued.push(QueuedStep::Pass(QueuedPass {
+                dest: out.clone(),
+                src: bloom_src,
+                add: bloom_add,
+                params: [
+                    settings.contrast.max(0.05),
+                    MODE_COMPOSITE_TONEMAP_BLIT,
+                    inv[0],
+                    inv[1],
+                ],
+                extra: tonemap_extra,
+                fused: [
+                    bloom_blend_w,
+                    bloom_texel[0],
+                    bloom_texel[1],
+                    display_headroom.unwrap_or(0.0),
+                ],
+                fused_vp: [
+                    if viewport == [0.0; 4] { 0.0 } else { viewport[0] },
+                    if viewport == [0.0; 4] { 0.0 } else { viewport[1] },
+                    if decode { 1.0 } else { 0.0 },
+                    0.0,
+                ],
+                format: out_format,
+                nearest: false,
+                viewport,
+                program: Program::Post,
+            }));
+            self.note_input_readers(hdr);
+            self.record_queued(device, belt, encoder, width, height)?;
+            return Ok(readback_ms);
+        }
+
+        let composite_view = if let Some((src, src_size)) = bloom_result {
             let state = self.state.as_ref().expect("post state");
             // The TAA output in this target was consumed by the exposure pass above.
             let composite = state.taa_composite.view.clone();
             self.queue_pass(
                 &composite,
-                &exposed_view,
+                &bloom_src,
                 &src,
                 [
                     bloom_blend(settings.bloom_intensity),
@@ -591,16 +874,12 @@ impl PostChain {
             );
             composite
         } else {
-            exposed_view
+            bloom_src
         };
 
         // --- Tonemap ---
         // A float output target (a deep readout) keeps the display image in half floats, so
         // nothing is quantized to 8 bits before the blit (ADR-1404).
-        let display_format = crate::deep_readout::display_image_format(out_format, display_headroom);
-        let deep = display_format != wgpu::TextureFormat::Rgba8Unorm;
-        // `wb.w` (otherwise unused) is the output dither in code values; only the tonemap reads it.
-        self.grade[0][3] = if self.output_dither && !deep { 1.0 } else { 0.0 };
         let mut output = if deep {
             let state = self.state.as_mut().expect("post state");
             let (w, h) = (state.width, state.height);
@@ -617,16 +896,7 @@ impl PostChain {
             &composite_view,
             &composite_view,
             [settings.contrast.max(0.05), MODE_TONEMAP, inv[0], inv[1]],
-            [
-                match settings.tonemap {
-                    crate::post::TonemapOperator::AgX => 0.0,
-                    crate::post::TonemapOperator::AcesFitted => 1.0,
-                    crate::post::TonemapOperator::Neutral => 2.0,
-                },
-                settings.vignette,
-                settings.film_grain,
-                settings.saturation.max(0.0),
-            ],
+            tonemap_extra,
             display_format,
             false,
             [0.0; 4],
@@ -674,7 +944,6 @@ impl PostChain {
 
         // --- Blit (or SGSR) to the output target (decode sRGB when the target encodes, or to
         // linear paper-white units with expanded highlights for the HDR display stage) ---
-        let decode = out_format.is_srgb() || display_headroom.is_some();
         let extra = [
             if decode { 1.0 } else { 0.0 },
             if viewport == [0.0; 4] { 0.0 } else { viewport[0] },
@@ -833,6 +1102,8 @@ impl PostChain {
                     extra: pass.extra,
                     grade: self.grade,
                     local: self.local,
+                    fused: pass.fused,
+                    fused_vp: pass.fused_vp,
                 };
                 let buf = param_bufs.get(slot).ok_or_else(|| {
                     RenderError::Shader(format!("post stack has more than {PARAM_SLOTS} passes"))
@@ -860,6 +1131,16 @@ impl PostChain {
                     self.local_exposure
                         .record(device, belt, encoder, &src, width, height, exposure, wb)?;
                 }
+                QueuedStep::LocalTone {
+                    src,
+                    highlights,
+                    shadows,
+                    clarity,
+                } => {
+                    self.local_tone.record(
+                        device, belt, encoder, &src, width, height, highlights, shadows, clarity,
+                    )?;
+                }
             }
         }
         // Keep the allocation for the next frame.
@@ -875,6 +1156,57 @@ impl PostChain {
         if let Some(slot) = self.pending_hist.take() {
             self.map_histogram_slot(slot);
         }
+    }
+
+    /// Analytic lift/gamma/gain stays on only for a legacy grade. A photographic grade bakes
+    /// lift/gamma/gain and the new global ops (and the user LUT, when one is set) into the
+    /// existing 3D LUT, then turns the analytic path off so it is not applied twice. A default
+    /// photographic grade keeps today's LUT path, including no LUT at all.
+    fn bind_grade_lut(
+        &mut self,
+        device: &wgpu::Device,
+        belt: &mut crate::staging::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
+        settings: &PostSettings,
+    ) {
+        let grade = &settings.grade;
+        let photo_on = !grade.photo.global_is_identity();
+        let mut legacy = *grade;
+        legacy.photo = crate::grade::PhotographicGrade::default();
+        self.grade[3][3] = if !photo_on && !legacy.is_neutral() {
+            1.0
+        } else {
+            0.0
+        };
+        if !photo_on {
+            self.ensure_lut(device, belt, encoder, settings.lut.as_deref());
+            if let Some(lut) = settings.lut.as_deref() {
+                self.grade[1][3] = 1.0;
+                self.grade[2][3] = lut.size() as f32;
+            }
+            return;
+        }
+        let user_key = settings.lut.as_ref().map(|lut| lut.key());
+        let key = crate::grade_lut_key(grade, user_key);
+        if self.baked_grade.as_ref().is_none_or(|(cached, _)| *cached != key) {
+            self.baked_grade = Some((key, crate::bake_grade_lut(grade, settings.lut.as_deref())));
+        }
+        let (content_key, size) = match self.baked_grade.as_ref() {
+            Some((_, lut)) => (lut.key(), lut.size()),
+            None => return,
+        };
+        self.grade[1][3] = 1.0;
+        self.grade[2][3] = size as f32;
+        if self
+            .lut
+            .as_ref()
+            .is_some_and(|(uploaded, _)| *uploaded == content_key)
+        {
+            return;
+        }
+        let baked = self.baked_grade.take();
+        self.ensure_lut(device, belt, encoder, baked.as_ref().map(|(_, lut)| lut));
+        self.baked_grade = baked;
     }
 
     /// Uploads `lut` as an `Rgba16Float` 3D texture when its content changed (identity 2³
@@ -1055,13 +1387,21 @@ impl PostChain {
         {
             return;
         }
+        let bloom_format = if device
+            .features()
+            .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+        {
+            wgpu::TextureFormat::Rg11b10Ufloat
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        };
         let mut bloom = Vec::new();
         for (level, (w, h)) in bloom_level_sizes(width, height, mips).into_iter().enumerate() {
             bloom.push(color_target(
                 device,
                 w,
                 h,
-                wgpu::TextureFormat::Rgba16Float,
+                bloom_format,
                 &format!("bloom down {level}"),
             ));
         }
@@ -1071,7 +1411,7 @@ impl PostChain {
                 device,
                 bw,
                 bh,
-                wgpu::TextureFormat::Rgba16Float,
+                bloom_format,
                 &format!("bloom up {index}"),
             ));
         }
@@ -1089,6 +1429,7 @@ impl PostChain {
             width,
             height,
             mips,
+            bloom_format,
             taa_composite: color_target(
                 device,
                 width,
@@ -1132,6 +1473,8 @@ impl PostChain {
             add: add.clone(),
             params,
             extra,
+            fused: [0.0; 4],
+            fused_vp: [0.0; 4],
             format,
             nearest,
             viewport,
@@ -1479,7 +1822,13 @@ impl PostChain {
             });
             compute.counted_set_pipeline(&pipeline);
             compute.counted_set_bind_group(0, &bg, &[]);
-            compute.counted_dispatch(width.div_ceil(16), height.div_ceil(16), 1);
+            // Matches `exposure_hist.wgsl`: 2×2 stride on HD+ targets (1280×720 and larger).
+            let stride = if width >= 1280 && height >= 720 { 2 } else { 1 };
+            compute.counted_dispatch(
+                width.div_ceil(stride).div_ceil(16),
+                height.div_ceil(stride).div_ceil(16),
+                1,
+            );
         }
         encoder.copy_buffer_to_buffer(&slot_bins, 0, &slot_staging, 0, 256);
         drop(bg);

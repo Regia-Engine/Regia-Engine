@@ -373,6 +373,14 @@ fn check_text_value(key: &str, text: &str) -> Result<(), String> {
             "{key} takes a JSON object mapping workspace ids to mode ids (world, terrain, tiles2d, animation, ui_design, modeling), or \"\" for none"
         ));
     }
+    if key == crate::brush_stroke::STROKE_PREFS_KEY {
+        crate::brush_stroke::check_pref(text)?;
+    }
+    if key == "agents.session_budget" && !crate::agent_usage::session_budget_ok(text) {
+        return Err(format!(
+            "{key} takes \"\" or a JSON object of 3-letter currency codes to decimal amount strings, such as {{\"USD\":\"1.00\"}}"
+        ));
+    }
     Ok(())
 }
 
@@ -1322,6 +1330,15 @@ pub const PREFS: &[PrefDef] = &[
         tier: PrefTier::Advanced,
     },
     PrefDef {
+        key: crate::history_markers::PREF_MARK_BEFORE_PLAN,
+        category: "Agents",
+        label: "Mark history before plan approval",
+        description: "Automatically create a project history marker named after the plan's first step when approving a hosted agent plan.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(true),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
         key: "vcs.lock_on_edit",
         category: "Revision control",
         label: "Lock on edit",
@@ -1477,6 +1494,24 @@ pub const PREFS: &[PrefDef] = &[
         default: PrefDefault::Bool(false),
         tier: PrefTier::Basic,
     },
+    PrefDef {
+        key: crate::brush_stroke::STROKE_PREFS_KEY,
+        category: "Brushes",
+        label: "Stroke settings",
+        description: "Per-brush stroke controls (spacing, stabilizer, lazy mouse, jitter, symmetry and pressure) as one JSON object. Empty keeps every brush at its previous dab placement.",
+        kind: PrefKind::Text { max: 8192 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: "agents.session_budget",
+        category: "Agents",
+        label: "Session budget",
+        description: "Per-session reported-cost ceilings, one decimal amount per 3-letter currency. Empty means no ceiling. When a session's reported cost reaches a ceiling, that session's edits stop until Continue. The editor keeps working. This does not stop spending outside the protocol and stores no balance.",
+        kind: PrefKind::Text { max: 1024 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
+    },
 ];
 
 /// Preferences only the owner sets: `editor.prefs_set` refuses them. The code editor command names a
@@ -1491,6 +1526,7 @@ pub const OWNER_ONLY_PREFS: &[&str] = &[
     crate::content_external::TERMINAL_PREF,
     crate::content_external::PROGRAMS_PREF,
     crate::remote_sessions::TRACY_PATH_PREF,
+    "agents.session_budget",
 ];
 
 /// The setting called `key`.
@@ -2029,6 +2065,7 @@ fn migrate_prefs(text: &str) -> Result<PrefsFileV1, PrefsError> {
 /// which `regia setup` resolves too (spec 125 § 6.3, ADR-10187; the rules are documented there).
 ///
 /// - `$REGIA_EDITOR_CONFIG_DIR` (and its pre-rename spelling) always wins.
+/// - In a cargo test process: a temporary directory of the process's own, never the user's.
 /// - On Windows: `%APPDATA%`, then `%USERPROFILE%`, then the temp directory.
 /// - Elsewhere: `$XDG_CONFIG_HOME`, then `$HOME/.config`, then `%APPDATA%`, then
 ///   `%USERPROFILE%`, then the temp directory (ADR-4825).
@@ -2040,7 +2077,9 @@ pub fn user_config_dir() -> PathBuf {
 }
 
 /// Pure resolution of [`user_config_dir`] over an `env` lookup closure
-/// ([`regia_core::user_config::user_config_dir_from`]).
+/// ([`regia_core::user_config::user_config_dir_from`]). Only the resolver tests call it; the
+/// editor itself resolves through [`user_config_dir`].
+#[cfg(test)]
 pub(crate) fn user_config_dir_from(
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
     windows: bool,
@@ -2436,11 +2475,33 @@ pub fn apply_appearance(world: &mut World) {
     world.insert_resource(tokens);
     world.insert_resource(source);
     world.insert_resource(status);
+    if let Some(mode) = crate::design_tokens::brand_mode_for_choice(&choice) {
+        let mut reg = world.get_resource_or_insert_with(crate::design_tokens::DesignTokenRegistry::default);
+        reg.active_theme = crate::design_tokens::BRAND_THEME_NAME.to_owned();
+        reg.active_mode = mode.to_owned();
+    }
 }
 
 /// Id of the unscaled text styles kept in an egui context by [`apply_text_scale`].
 fn text_base_key() -> egui::Id {
     egui::Id::new("regia_editor::editor_prefs::text_base")
+}
+
+/// Id of the last scale passed to [`apply_text_scale`], kept in the egui context.
+fn text_scale_key() -> egui::Id {
+    egui::Id::new("regia_editor::editor_prefs::text_scale")
+}
+
+/// Takes the current text style sizes of `ctx` as the new unscaled sizes and applies the last
+/// [`apply_text_scale`] scale to them again. A theme that sets its own type scale calls this after
+/// writing its sizes, so the text scale preference keeps applying on top of the new sizes instead
+/// of the previous theme's.
+pub fn rebase_text_scale(ctx: &egui::Context) {
+    let scale: Option<f32> = ctx.data(|d| d.get_temp(text_scale_key()));
+    ctx.data_mut(|d| d.remove::<std::sync::Arc<BTreeMap<egui::TextStyle, f32>>>(text_base_key()));
+    if let Some(scale) = scale {
+        apply_text_scale(ctx, scale);
+    }
 }
 
 /// Scales every egui text style of `ctx` to `scale` times its size before the first call (kept in
@@ -2468,6 +2529,7 @@ pub fn apply_text_scale(ctx: &egui::Context, scale: f32) {
     } else {
         1.0
     };
+    ctx.data_mut(|d| d.insert_temp(text_scale_key(), scale));
     ctx.all_styles_mut(|style| {
         for (text_style, font) in &mut style.text_styles {
             if let Some(size) = base.get(text_style) {

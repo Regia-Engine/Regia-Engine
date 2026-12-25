@@ -19,6 +19,13 @@ use regia_scene::transform::Transform;
 
 thread_local! {
     /// Encoder calls of [`Fixed`] on this thread (full and delta: the delta is the full value).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static FIXED_ENCODES: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -182,9 +189,11 @@ fn scenario(hub: &mut LoopbackHub, two_clients: bool) {
 /// First pinned on the tree before the profiler existed; the wire format changes after that
 /// (quantized transforms and protocol 4, ADR-8467; far record revision 4, ADR-10124; the state
 /// ring, ADR-10051; wire-byte pacing; the extrapolation gate, ADR-8522) move both pins with the
-/// profiler on and off alike, so they are re-taken on the current wire.
+/// profiler on and off alike, so they are re-taken on the current wire. The acked pin moved again
+/// with the spawn template references of protocol 5 (ADR-16196, offered by default under
+/// ADR-16214): the scenario's three spawns of one tick go as one full record and two references.
 const BASE_HASH_STREAM: u64 = 0xf4ae_a4fa_899b_18c6;
-const BASE_HASH_ACKED: u64 = 0x444a_f26e_3065_e9d2;
+const BASE_HASH_ACKED: u64 = 0x0203_5aa1_aa85_8a38;
 
 #[test]
 fn packets_match_the_tree_without_the_profiler() {
@@ -208,10 +217,11 @@ fn packets_match_the_tree_without_the_profiler() {
 // ---- with the profiler -------------------------------------------------------------------------
 
 use regia_net::bits::varint_bits;
-use regia_net::replication::ReplicationRegistry;
 use regia_net::replication::byte_profile::{
-    COMPONENT_HEADER, COMPONENT_TRANSFORM, ConnByteProfile, MAX_WINDOW_TICKS, NetByteProfile, StarveReason,
+    ByteKind, COMPONENT_HEADER, COMPONENT_TRANSFORM, ConnByteProfile, MAX_WINDOW_TICKS, NetByteProfile,
+    StarveReason,
 };
+use regia_net::replication::{ReplicationRegistry, ServerReplication};
 use regia_net::session::meter::LinkMeter;
 
 fn profiled(setup: fn(&mut World)) -> LoopbackHub {
@@ -314,6 +324,69 @@ fn attribution_sums_to_the_link_meter_exactly() {
             assert!(s.bits_by_kind[2] > 0, "delta");
             assert!(s.bits_by_kind[3] > 0, "despawn");
             assert!(s.full_ratio() > 0.0 && s.full_ratio() < 1.0);
+        }
+    }
+}
+
+/// The same burst goes to one client as full records and to the other as one full record
+/// and three references. Only one reference shares its component entry with the template.
+#[test]
+fn template_references_charge_only_the_bits_sent() {
+    for with_transform in [false, true] {
+        let mut hub = profiled(setup_acked);
+        let compact = hub.add_client();
+        let full = hub.add_client();
+        hub.run(5);
+        hub.server
+            .world
+            .resource_mut::<ServerReplication>()
+            .set_spawn_templates(hub.clients[full].peer, false);
+        let fixed = index_of(&hub, "Fixed");
+        let entities: Vec<_> = (0..4)
+            .map(|i| {
+                hub.server
+                    .world
+                    .spawn((rep(with_transform), Fixed(i / 2), at(i as f32)))
+                    .id()
+            })
+            .collect();
+
+        // Change every copy before the spawn acknowledgment reaches the server.
+        let mut saved = 0;
+        for (kind, references) in [(ByteKind::Spawn, 3), (ByteKind::Full, 6)] {
+            if kind == ByteKind::Full {
+                touch_all(&mut hub, &entities, 1);
+            }
+            hub.step();
+            let counters = hub
+                .server
+                .world
+                .resource::<ServerReplication>()
+                .state_link(hub.clients[compact].peer)
+                .expect("state channel")
+                .counters;
+            assert_eq!(counters.template_spawns, references);
+            let refs = conn(&hub, compact);
+            let plain = conn(&hub, full);
+            let summary = refs.summary(1);
+            let savings = counters.template_bits_saved - saved;
+            saved = counters.template_bits_saved;
+            assert!(savings > 0);
+            assert_eq!(
+                summary.entity_bits + savings,
+                plain.summary(1).entity_bits,
+                "the profile accounts for the exact savings on this tick"
+            );
+            assert_eq!(summary.bits_by_kind[kind as usize], summary.entity_bits);
+            assert_eq!(refs.component_bits(1, fixed), 3 * fixed_entry_bits(fixed));
+            assert_eq!(plain.component_bits(1, fixed), 4 * fixed_entry_bits(fixed));
+            let transform = refs.component_bits(1, COMPONENT_TRANSFORM);
+            if with_transform {
+                let full_bits = plain.component_bits(1, COMPONENT_TRANSFORM);
+                assert!(transform > full_bits / 4 && transform < full_bits);
+            } else {
+                assert_eq!(transform, 0);
+            }
         }
     }
 }

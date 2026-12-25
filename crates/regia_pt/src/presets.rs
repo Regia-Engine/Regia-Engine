@@ -502,6 +502,7 @@ mod tests {
             rr_start: 2,
             jitter: false,
             samples_per_submit: 3,
+            pick_light: Default::default(),
         };
         assert_eq!(PtPreset::Reference.apply(&base), base);
         assert!(PtPreset::Reference.settings().is_base());

@@ -1301,6 +1301,10 @@ fn split_screen_keeps_one_pyramid_per_view_creates_nothing_when_steady_and_frees
     };
     let (mut world, _) = split_world_with_an_occluder_only_b_sees();
     let mut renderer = FrameRenderer::new();
+    // A level reserves its instance budget at load, so the first frame makes the staging belt's
+    // whole ring and its spill chunk. Without it those chunks appear the first time an upload finds
+    // a chunk still in flight, which on a loaded host can be one of the steady frames below.
+    renderer.reserve_instances(64);
     renderer.set_two_phase_occlusion(true);
     renderer.set_occlusion_feedback(Some(world.handle()));
     for label in ["frame 1", "frame 2", "frame 3", "frame 4"] {

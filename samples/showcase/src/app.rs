@@ -4,7 +4,8 @@
 //!
 //! Frame order (the 60 Hz fixed step): the director samples the track and moves the tracked
 //! entity, applies due weather changes, then fires the spawns due on this frame. The clock is the
-//! step count, so nothing depends on wall time.
+//! step count, so nothing depends on wall time. The optional `level_load_wall_ms` stamp is not
+//! read by that clock or by any determinism hash.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -84,6 +85,10 @@ pub struct Options {
     /// Ambient life (`--ambient-life`, ADR-3024): motes, insects, leaves and birds by the scene's time and
     /// weather, a flock and a soaring bird placed near the camera. Off by default.
     pub ambient_life: bool,
+    /// Run the foliage dynamics (`--foliage-dynamics`, spec 141, ADR-14802): `FoliageDynamicsPlugin` and
+    /// `FoliageContactPlugin` (contacts and grass trample) and a row of dynamic shrubs at the camera's target
+    /// ([`crate::foliage_stand`]). Off by default, so the scene and its frames are unchanged.
+    pub foliage_dynamics: bool,
 }
 
 impl Default for Options {
@@ -102,6 +107,7 @@ impl Default for Options {
             foliage_wind: false,
             ambience: false,
             ambient_life: false,
+            foliage_dynamics: false,
         }
     }
 }
@@ -430,6 +436,9 @@ impl Plugin for ShowcasePlugin {
         if self.options.ambience {
             app.add_systems(Startup, install_ambience);
         }
+        if self.options.foliage_dynamics {
+            crate::foliage_stand::install(app);
+        }
         if self.options.ambient_life {
             app.insert_resource(regia_vfx::AmbientLifeSettings {
                 enabled: true,
@@ -448,6 +457,24 @@ impl Plugin for ShowcasePlugin {
         app.add_plugins(crate::camera_physics::CameraPhysicsPlugin {
             scene: Arc::clone(&self.scene),
         });
+        let measure = crate::measure::current();
+        if measure.render_scale.is_some() || measure.backing_scale.is_some() {
+            app.add_systems(
+                Render,
+                publish_measure_resolution.before(regia_render::sync_resolution_policy),
+            );
+        }
+    }
+}
+
+/// `Render`, before the resolution policy: republish the measurement knobs that are set.
+fn publish_measure_resolution(mut overrides: ResMut<regia_render::ResolutionScaleOverrides>) {
+    let measure = crate::measure::current();
+    if let Some(scale) = measure.render_scale {
+        overrides.user = Some(scale.clamp(0.25, 1.0));
+    }
+    if let Some(scale) = measure.backing_scale {
+        overrides.backing_scale = Some(scale);
     }
 }
 
@@ -514,6 +541,7 @@ pub fn finish_settings(settings: &mut RenderSettings, options: &Options) {
         // exposure band (`look.min_ev100`/`max_ev100`, its centre), its camera EV or `--exposure-ev` still win.
         settings.post.exposure_ev = PLAIN_EXPOSURE_EV;
     }
+    crate::measure::apply(&crate::measure::current(), settings);
 }
 
 fn setup_world(
@@ -1193,6 +1221,9 @@ fn install_terrain(world: &mut World) {
             }
             // Agent `terrain.get_debug_view` / `terrain.set_debug_view` switch it on the running draw (ADR-1447).
             world.insert_resource(regia_terrain::TerrainDebugViewControl(draw.debug_view_handle()));
+            // Agent `terrain.vt` / `terrain.set_vt` read and steer the draw's virtual texture through its
+            // linked handle; the plugin's default handle is unlinked and answers not found.
+            world.insert_resource(draw.vt_handle());
             match grass {
                 Some(Ok(handle)) => {
                     world.insert_resource(handle);
@@ -1566,13 +1597,20 @@ pub fn configure_windowed(
         let _ = replay_roots;
         pin_fixed_step(app);
         app.insert_resource(TimeUpdateStrategy::Automatic);
+        let adjust = crate::measure::window_adjust(&crate::measure::current());
         app.insert_resource(WindowSettings {
             window: Window {
                 title: "Regia Engine - showcase".into(),
+                logical_size: adjust.logical_size.unwrap_or((1280.0, 720.0)),
                 mode: if window.fullscreen {
                     WindowMode::BorderlessFullscreen
                 } else {
                     WindowMode::Windowed
+                },
+                present_mode: if adjust.no_vsync {
+                    PresentMode::Immediate
+                } else {
+                    PresentMode::Vsync
                 },
                 ..Default::default()
             },

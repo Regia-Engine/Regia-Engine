@@ -11,7 +11,8 @@
 use regia_app::prelude::*;
 use regia_platform::{
     CursorGrab, CursorGrabState, CursorRelease, ExtraWindowRefused, MonitorSelector, MountPoint, PresentMode,
-    PrimaryWindow, Vfs, VfsError, VfsPath, Window, WindowHandles, WindowMode, WindowStatus,
+    PrimaryWindow, RenderFramesSkipped, Vfs, VfsError, VfsPath, Window, WindowHandles, WindowMode,
+    WindowOcclusion, WindowStatus,
 };
 use serde_json::{Map, Value, json};
 
@@ -107,11 +108,26 @@ fn monitor_selector_param(params: &Value) -> Result<Option<MonitorSelector>, Rpc
     }
 }
 
+/// Whether the OS last reported `entity` hidden from view; false without a report.
+fn os_occluded(world: &World, entity: Entity) -> bool {
+    world.get::<WindowOcclusion>(entity).is_some_and(|o| o.occluded)
+}
+
+/// Frames this window skipped acquire and present; `0` when the counter component is absent.
+fn frames_skipped(world: &World, entity: Entity) -> u64 {
+    world
+        .get::<RenderFramesSkipped>(entity)
+        .map(|skipped| skipped.frames)
+        .unwrap_or(0)
+}
+
 fn window_json(
     w: &Window,
     status: Option<&WindowStatus>,
     grab: Option<&CursorGrabState>,
     release: Option<&CursorRelease>,
+    occluded: bool,
+    skipped: u64,
 ) -> Value {
     let effective = grab.map(|g| g.effective.name());
     let backend = grab.map(|g| g.backend.name());
@@ -146,11 +162,21 @@ fn window_json(
         "cursor_grab_fallback": fallback,
         "cursor_grab_error": error,
         "cursor_grab_held": held,
+        "cursor_image": w.cursor_image.as_ref().map(|image| {
+            json!({
+                "width": image.size().0,
+                "height": image.size().1,
+                "hotspot_x": image.hotspot().0,
+                "hotspot_y": image.hotspot().1,
+            })
+        }),
         "ime_enabled": w.ime_enabled,
         "app_id": w.app_id,
         "physical_width": w.physical_size.0,
         "physical_height": w.physical_size.1,
         "scale_factor": w.scale_factor,
+        "occluded": occluded,
+        "render_frames_skipped": skipped,
     })
 }
 
@@ -186,12 +212,21 @@ fn with_extra_windows(world: &mut World, primary: Entity, mut body: Value) -> Va
 /// `window.get`: the primary window's settings, effective cursor grab and current surface size.
 pub(crate) fn window_get(world: &mut World) -> Result<Value, RpcError> {
     let entity = primary_window(world)?;
+    let occluded = os_occluded(world, entity);
+    let skipped = frames_skipped(world, entity);
     let window = world
         .get::<Window>(entity)
         .ok_or_else(|| RpcError::internal("the primary window lost its Window component"))?;
     let grab = world.get::<CursorGrabState>(entity);
     let release = world.get_resource::<CursorRelease>();
-    let body = window_json(window, world.get::<WindowStatus>(entity), grab, release);
+    let body = window_json(
+        window,
+        world.get::<WindowStatus>(entity),
+        grab,
+        release,
+        occluded,
+        skipped,
+    );
     Ok(with_extra_windows(world, entity, body))
 }
 
@@ -285,6 +320,8 @@ pub(crate) fn window_set(world: &mut World, params: &Value) -> Result<Value, Rpc
     let decorations = opt_bool(params, "decorations")?;
     let cursor_visible = opt_bool(params, "cursor_visible")?;
     let ime_enabled = opt_bool(params, "ime_enabled")?;
+    let occluded = os_occluded(world, entity);
+    let skipped = frames_skipped(world, entity);
     let mut window = world
         .get_mut::<Window>(entity)
         .ok_or_else(|| RpcError::internal("the primary window lost its Window component"))?;
@@ -326,7 +363,14 @@ pub(crate) fn window_set(world: &mut World, params: &Value) -> Result<Value, Rpc
         .ok_or_else(|| RpcError::internal("the primary window lost its Window component"))?;
     let grab = world.get::<CursorGrabState>(entity);
     let release = world.get_resource::<CursorRelease>();
-    let body = window_json(window, world.get::<WindowStatus>(entity), grab, release);
+    let body = window_json(
+        window,
+        world.get::<WindowStatus>(entity),
+        grab,
+        release,
+        occluded,
+        skipped,
+    );
     Ok(with_extra_windows(world, entity, body))
 }
 
@@ -657,6 +701,17 @@ mod tests {
         assert_eq!(bare["cursor_grab_fallback"], Value::Null);
         assert_eq!(bare["cursor_grab_error"], Value::Null);
         assert_eq!(bare["cursor_grab_held"], false);
+        assert_eq!(bare["cursor_image"], Value::Null, "the default arrow");
+
+        let crosshair = regia_platform::CursorImage::new(vec![255; 32 * 32 * 4], (32, 32), (16, 15))
+            .unwrap_or_else(|e| panic!("{e}"));
+        world.get_mut::<Window>(entity).expect("window").cursor_image = Some(crosshair);
+        let custom = call(&mut world, "window.get", json!({})).expect("custom cursor window.get");
+        assert_eq!(
+            custom["cursor_image"],
+            json!({ "width": 32, "height": 32, "hotspot_x": 16, "hotspot_y": 15 })
+        );
+        world.get_mut::<Window>(entity).expect("window").cursor_image = None;
 
         // With CursorGrabState reflecting an X11 Locked -> Confined fallback.
         let mut state = CursorGrabState::for_backend(CursorGrabBackend::X11);
@@ -754,6 +809,36 @@ mod tests {
         assert_eq!(failed["cursor_grab_effective"], "confined");
         assert_eq!(failed["cursor_grab_error"]["code"], CURSOR_GRAB_OS_ERROR);
         assert_eq!(failed["cursor_grab_fallback"], Value::Null);
+    }
+
+    /// `occluded` is the OS's last occlusion report on the window: false with no report, true
+    /// once the window layer stored one.
+    #[test]
+    fn window_get_reports_the_os_occlusion() {
+        let mut world = World::new();
+        let entity = world.spawn((Window::default(), PrimaryWindow)).id();
+        let got = call(&mut world, "window.get", json!({})).unwrap_or_else(|e| panic!("get: {e:?}"));
+        assert_eq!(got["occluded"], false, "no report: visible");
+        world
+            .entity_mut(entity)
+            .insert(WindowOcclusion { occluded: true });
+        let got = call(&mut world, "window.get", json!({})).unwrap_or_else(|e| panic!("get: {e:?}"));
+        assert_eq!(got["occluded"], true);
+        let set = call(&mut world, "window.set", json!({ "title": "Hidden" }))
+            .unwrap_or_else(|e| panic!("set: {e:?}"));
+        assert_eq!(set["occluded"], true, "window.set answers like window.get");
+        assert_eq!(got["render_frames_skipped"], 0, "no skip yet");
+        world
+            .entity_mut(entity)
+            .insert(RenderFramesSkipped { frames: 12 });
+        let got = call(&mut world, "window.get", json!({})).unwrap_or_else(|e| panic!("get: {e:?}"));
+        assert_eq!(got["render_frames_skipped"], 12);
+        let set = call(&mut world, "window.set", json!({ "title": "Hidden" }))
+            .unwrap_or_else(|e| panic!("set: {e:?}"));
+        assert_eq!(
+            set["render_frames_skipped"], 12,
+            "window.set answers like window.get"
+        );
     }
 
     #[test]

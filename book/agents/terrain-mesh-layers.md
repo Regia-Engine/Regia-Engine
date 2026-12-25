@@ -443,7 +443,10 @@ pass. The § 10 codes are `render_off_collision`, `nav_off_floor`, `mouth_cut_mi
 `welded_vertices` and `trimmed_triangles` are the sums of the cook report's per-layer counts (the
 weld step and the trim step). `ground` is `{ mode, sim_bytes, budget_bytes, tiles_per_side }`, and
 `mode` is `full` or `nested:<max_level>`. Without a cook report on the resource the three are
-`null`.
+`null`. `sim_bytes` is the cook's estimate of the run-time sim-ground bytes (spec 121 § 11): lattice counts,
+overrides, cut bitmaps, canonical triangles, support pages and, in builds with the native query (`stage_b`, on
+in the editor and the CLI), the query index, column directory, segment tables and height pyramid, each at the
+size the load holds (ADR-16111). It stays within 1 % of `resident_bytes` on a loaded map.
 
 `facets` lists floor triangles whose grade is at least 1.5. Grade is `sqrt(nx² + nz²) / abs(ny)`
 from the triangle's cross product. A triangle with `abs(ny)` under 1e-6 is omitted so the reply

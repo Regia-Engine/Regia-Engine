@@ -7,7 +7,7 @@ all three on a desktop, without a phone (ADR-527).
 
 | Method | Permission | What it does |
 |---|---|---|
-| `lifecycle.get` | read | Lifecycle state, the drill queue and the surface audit. |
+| `lifecycle.get` | read | Lifecycle state, the drill queue, the surface audit and the live audio output streams (`audio.live_output_streams`). |
 | `lifecycle.drill` | play | Queue synthetic suspend → resume cycles. |
 | `thermal.get` | read | The thermal reading in effect, the override and the quality governor. |
 | `thermal.set_override` | play | Force a thermal reading, or clear the override. |
@@ -73,15 +73,21 @@ Android and iOS, where the window is the whole screen.
     "drill": { "pending": 0, "completed": 20 },
     "audit": { "clean": true, "suspends": 20, "resumes": 21, "live": 1, "windows": 1,
                "created_total": 21, "dropped_total": 20, "violation_count": 0, "violations": [] },
-    "surfaces": { "live": 1, "created_total": 21, "dropped_total": 20, "lost_streak": 0 } }
+    "surfaces": { "live": 1, "created_total": 21, "dropped_total": 20, "lost_streak": 0 },
+    "audio": { "live_output_streams": 1 } }
 ```
 
-`surfaces` is `null` without the renderer. The audit keeps the first 32 violations; each has
+`surfaces` is `null` without the renderer. `audio.live_output_streams` counts the device audio
+output streams still alive in the process: every suspend closes the output stream (with its OS
+audio unit and mixer buffers) before it returns, and every resume opens one, so after a drill it is
+1 with an output device and 0 without. A higher value means closed streams outlive their owner and
+the footprint grows with every cycle (ADR-16176). The audit keeps the first 32 violations; each has
 `code`, `event`, `resumes` (resumes seen before it) and the counts it saw. `violation_count` keeps
 counting after 32.
 
 A full check: `lifecycle.drill { "cycles": 50 }`, then `play.wait_until` on `lifecycle.get`'s
-`drill.pending == 0`. Then expect `audit.clean` to be true and `audit.resumes` to have grown by 50.
+`drill.pending == 0`. Then expect `audit.clean` to be true, `audit.resumes` to have grown by 50 and
+`audio.live_output_streams` to be at most 1.
 Take a `seeing.screenshot` to confirm the frame came back.
 
 On a phone, the platform layer logs one `regia surface audit: suspends=… resumes=… created=…

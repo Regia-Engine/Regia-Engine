@@ -27,6 +27,13 @@ static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     /// The epoch of the frame being recorded on this thread (0 outside any [`EpochScope`]).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CURRENT_EPOCH: Cell<u64> = const { Cell::new(0) };
 }
 

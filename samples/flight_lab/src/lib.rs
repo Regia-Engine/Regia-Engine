@@ -299,16 +299,21 @@ pub fn run_headless(steps: usize) -> Result<FlightReport, String> {
     trace_headless(steps, 0)
 }
 
-/// [`run_headless`] that also prints the plane's state every `every` steps (0: never), for tuning.
-///
-/// # Errors
-/// As [`run_headless`].
-pub fn trace_headless(steps: usize, every: usize) -> Result<FlightReport, String> {
+fn flight_base() -> App {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, FlightLabPlugin))
         .insert_resource(TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_secs_f64(1.0 / 60.0),
         ));
+    app
+}
+
+/// [`run_headless`] that also prints the plane's state every `every` steps (0: never), for tuning.
+///
+/// # Errors
+/// As [`run_headless`].
+pub fn trace_headless(steps: usize, every: usize) -> Result<FlightReport, String> {
+    let mut app = flight_base();
     for _ in 0..120 {
         app.update();
     }
@@ -438,4 +443,58 @@ fn merged_boxes(boxes: &[(Vec3, Vec3)]) -> Arc<CpuMesh> {
         }
     }
     Arc::new(CpuMesh { vertices, indices })
+}
+
+#[cfg(test)]
+mod det_thread_hash {
+    use super::*;
+    use regia::app::{ScheduleExecutor, ScheduleExecutorSetting};
+
+    const TICKS: usize = 32;
+
+    fn digests(threads: Option<usize>) -> (Vec<u64>, String) {
+        let mut app = flight_base();
+        match threads {
+            None => {
+                app.set_schedule_executor(ScheduleExecutor::SingleThreaded);
+            }
+            Some(n) => {
+                app.set_schedule_executor(ScheduleExecutor::DeterministicParallel);
+                app.world_mut()
+                    .resource_mut::<ScheduleExecutorSetting>()
+                    .deterministic_threads = n;
+            }
+        }
+        let mut out = Vec::with_capacity(TICKS);
+        for _ in 0..TICKS {
+            app.update();
+            let digest = app
+                .world()
+                .get_resource::<PhysicsWorld>()
+                .map(PhysicsWorld::state_digest)
+                .unwrap_or(0);
+            out.push(digest);
+        }
+        let rejected = app
+            .world()
+            .resource::<ScheduleExecutorSetting>()
+            .deterministic_rejections();
+        (out, format!("{rejected:?}"))
+    }
+
+    #[test]
+    fn sim_hash_matches_at_thread_counts() {
+        let (reference, _) = digests(None);
+        assert!(
+            reference.iter().any(|d| *d != 0),
+            "the flight lab spawned no physics"
+        );
+        for threads in [1usize, 2, 4, 8] {
+            let (hashes, rejected) = digests(Some(threads));
+            assert_eq!(
+                hashes, reference,
+                "flight_lab at {threads} threads diverged; rejections: {rejected}"
+            );
+        }
+    }
 }

@@ -82,6 +82,7 @@
 use std::collections::BTreeMap;
 
 use regia_app::prelude::*;
+use regia_core::math::det::{quat_mul, quat_rotate};
 use regia_core::math::{Isometry, Vec3, det_atan2};
 use regia_ecs::spawn_order::SpawnKey;
 use thiserror::Error;
@@ -1812,12 +1813,12 @@ impl ClothSolver {
             && let (Some(r0), Some(r1)) = (self.pose.root_at(t0), self.pose.root_at(t1))
         {
             let keep = 1.0 - self.tuning.inertia_scale;
-            let rotate = r1.rotation * r0.rotation.inverse();
+            let rotate = quat_mul(r1.rotation, r0.rotation.inverse());
             for p in &mut self.particles {
                 if p.inv_mass > 0.0 {
-                    let moved = rotate * (p.position - r0.translation) + r1.translation;
+                    let moved = quat_rotate(rotate, p.position - r0.translation) + r1.translation;
                     p.position += (moved - p.position) * keep;
-                    p.velocity = p.velocity + (rotate * p.velocity - p.velocity) * keep;
+                    p.velocity = p.velocity + (quat_rotate(rotate, p.velocity) - p.velocity) * keep;
                 }
             }
         }

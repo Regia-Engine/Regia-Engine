@@ -860,7 +860,7 @@ enabled = true
 bind = "0.0.0.0"
 port = 7812
 allocation_cap = 256
-per_address_per_sec = 30
+per_address_per_sec = 128
 
 [bans]
 path = "hub-bans.txt"

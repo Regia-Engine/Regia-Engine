@@ -61,6 +61,15 @@ impl FrameRenderer {
         studio_off_of(&self.studio, self.ibl.as_ref())
     }
 
+    /// Sets the culler's forward keys for this frame: the sun's trace bit `sun_rt` (ADR-2035)
+    /// and the studio axis ([`Self::forward_studio_off`]). Returns the studio axis.
+    pub(super) fn begin_forward_axes(&mut self, sun_rt: bool) -> bool {
+        let studio_off = self.forward_studio_off();
+        self.culler.set_forward_sun_rt(sun_rt);
+        self.culler.set_forward_studio_off(studio_off);
+        studio_off
+    }
+
     /// How frames pick the forward shader's studio axis ([`ForwardStudioMode`], ADR-2308).
     /// [`ForwardStudioMode::Auto`] (the default) drops the studio image-light extras from the
     /// forward module of a frame that uses none of them; [`ForwardStudioMode::Full`] keeps the

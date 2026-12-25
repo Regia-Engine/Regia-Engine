@@ -49,6 +49,7 @@ use rapier3d::dynamics::{MassProperties, RigidBodyBuilder};
 use rapier3d::geometry::{ColliderBuilder, Ray};
 use rapier3d::pipeline::QueryFilter;
 use regia_app::prelude::*;
+use regia_core::math::det::quat_rotate;
 use regia_core::math::{Quat, Vec3};
 use regia_detsim::math as det_math;
 use regia_scene::Transform;
@@ -1116,7 +1117,7 @@ fn air_data(kin: &Kinematics, env: &AeroEnvironment) -> AirData {
         dynamic_pressure: 0.5 * density * airspeed * airspeed,
     };
     if airspeed > STILL_AIR && airspeed.is_finite() {
-        let body = kin.rotation.inverse() * air;
+        let body = quat_rotate(kin.rotation.inverse(), air);
         // Forward speed u along −Z, downward-relative speed w along −Y (air from below = +α).
         data.alpha = det_math::atan2(-body.y, -body.z);
         data.beta = det_math::asin((body.x / airspeed).clamp(-1.0, 1.0));
@@ -1145,8 +1146,12 @@ pub fn evaluate_loads(
     let mut stalled = false;
     for (surface, out) in config.surfaces.iter().zip(surfaces.iter_mut()) {
         let (chord, normal, span) = surface.axes();
-        let (chord, normal, span) = (rotation * chord, rotation * normal, rotation * span);
-        let arm = rotation * (surface.position - com_local);
+        let (chord, normal, span) = (
+            quat_rotate(rotation, chord),
+            quat_rotate(rotation, normal),
+            quat_rotate(rotation, span),
+        );
+        let arm = quat_rotate(rotation, surface.position - com_local);
         let velocity = kin.linear_velocity + kin.angular_velocity.cross(arm) - env.wind;
         let vc = velocity.dot(chord);
         let vn = velocity.dot(normal);
@@ -1191,8 +1196,8 @@ pub fn evaluate_loads(
         aero_force += -air_velocity / air.airspeed * (air.dynamic_pressure * config.parasite_drag_area);
     }
     for (engine, out) in config.engines.iter().zip(thrusts.iter_mut()) {
-        let direction = rotation * engine.direction.normalize_or_zero();
-        let arm = rotation * (engine.position - com_local);
+        let direction = quat_rotate(rotation, engine.direction.normalize_or_zero());
+        let arm = quat_rotate(rotation, engine.position - com_local);
         let at = kin.linear_velocity + kin.angular_velocity.cross(arm) - env.wind;
         let thrust = engine.thrust(input.throttle, at.dot(direction), air.density);
         *out = thrust;
@@ -1204,8 +1209,8 @@ pub fn evaluate_loads(
     let qs = air.dynamic_pressure * config.reference_area();
     if air.airspeed > STILL_AIR && qs > 0.0 && qs.is_finite() {
         let flow = air_velocity / air.airspeed;
-        let right = rotation * RIGHT;
-        let lift_dir = right.cross(flow).normalize_or(rotation * UP);
+        let right = quat_rotate(rotation, RIGHT);
+        let lift_dir = right.cross(flow).normalize_or(quat_rotate(rotation, UP));
         cl = aero_force.dot(lift_dir) / qs;
         cd = -aero_force.dot(flow) / qs;
     }
@@ -1280,8 +1285,8 @@ pub struct AircraftState {
 /// Heading, pitch and bank of a rotation in the engine's axes.
 #[must_use]
 pub fn attitude(rotation: Quat) -> (f32, f32, f32) {
-    let forward = rotation * FORWARD;
-    let right = rotation * RIGHT;
+    let forward = quat_rotate(rotation, FORWARD);
+    let right = quat_rotate(rotation, RIGHT);
     let heading = det_math::atan2(forward.x, -forward.z);
     let pitch = det_math::asin(forward.y.clamp(-1.0, 1.0));
     // Bank: the right wing's drop below the horizon, measured in the plane across the nose.
@@ -1508,7 +1513,7 @@ impl Aircraft {
         };
         let input = input.sanitized();
         let (centre, rotation) = from_rapier_pose(&pose);
-        let com = centre + rotation * self.config.center_of_mass;
+        let com = centre + quat_rotate(rotation, self.config.center_of_mass);
         let kin = Kinematics {
             center_of_mass: com,
             rotation,
@@ -1577,10 +1582,10 @@ impl Aircraft {
         }
         let pipeline = physics.query_pipeline(filter);
         let rotation = kin.rotation;
-        let up = rotation * UP;
-        let centre = kin.center_of_mass - rotation * self.config.center_of_mass;
+        let up = quat_rotate(rotation, UP);
+        let centre = kin.center_of_mass - quat_rotate(rotation, self.config.center_of_mass);
         for (config, state) in self.config.gear.iter().zip(self.gear.iter_mut()) {
-            let origin = centre + rotation * config.position;
+            let origin = centre + quat_rotate(rotation, config.position);
             let reach = config.rest_length + config.wheel_radius;
             let steer_angle = if config.steerable {
                 input.yaw * config.max_steer_deg.to_radians()
@@ -1635,7 +1640,7 @@ impl Aircraft {
         };
         let inertia = self.config.inertia;
         let rotation = kin.rotation;
-        let up = rotation * UP;
+        let up = quat_rotate(rotation, UP);
         for (config, state) in self.config.gear.iter().zip(self.gear.iter_mut()) {
             let Some(contact) = state.contact_point else {
                 continue;
@@ -1646,7 +1651,10 @@ impl Aircraft {
             let normal = state.normal;
             // The wheel's rolling direction: the body's forward turned by the steering angle about the
             // body's up, laid on the ground plane.
-            let heading = quat_from_axis_angle(up, -state.steer_angle) * (rotation * FORWARD);
+            let heading = quat_rotate(
+                quat_from_axis_angle(up, -state.steer_angle),
+                quat_rotate(rotation, FORWARD),
+            );
             let roll_dir = (heading - normal * heading.dot(normal)).normalize_or_zero();
             if roll_dir == Vec3::ZERO {
                 continue;
@@ -1666,7 +1674,7 @@ impl Aircraft {
             // mass, and the rotation they add moves the contacts too).
             let arm = contact - kin.center_of_mass;
             let stop = |direction: Vec3| {
-                let local = rotation.inverse() * arm.cross(direction);
+                let local = quat_rotate(rotation.inverse(), arm.cross(direction));
                 let angular = local.x * local.x / inertia.x
                     + local.y * local.y / inertia.y
                     + local.z * local.z / inertia.z;
@@ -1696,7 +1704,7 @@ impl Aircraft {
         let (translation, rotation) = from_rapier_pose(body.position());
         let linear_velocity = from_rapier_vec3(body.linvel());
         let angular_velocity = from_rapier_vec3(body.angvel());
-        let body_rates = rotation.inverse() * angular_velocity;
+        let body_rates = quat_rotate(rotation.inverse(), angular_velocity);
         let (heading, pitch, bank) = attitude(rotation);
         Ok(AircraftState {
             translation,

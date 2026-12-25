@@ -81,19 +81,16 @@ fn required_distance_param(params: &Value, field: &str) -> Result<f32, RpcError>
 
 /// Builds the [`regia_physics::WorldQueries`] over the app's physics world, or the
 /// `NOT_FOUND` error naming the plugin when there is none.
-fn queries(world: &mut World) -> Result<regia_physics::WorldQueries<'_>, RpcError> {
+pub(crate) fn queries(world: &mut World) -> Result<regia_physics::WorldQueries<'_>, RpcError> {
     if world.get_resource::<regia_physics::PhysicsWorld>().is_none() {
         return Err(RpcError::not_found(
             "no PhysicsWorld in this app",
             "add regia_physics::PhysicsPlugin so physics queries have a world to run against",
         ));
     }
-    let has_layers = world.get_resource::<regia_physics::PhysicsLayers>().is_some();
     Ok(regia_physics::WorldQueries {
-        // Both resources exist (checked above); the borrows are disjoint from the &mut
-        // World because the values are read through raw borrows taken in order.
         world: world.resource::<regia_physics::PhysicsWorld>(),
-        layers: has_layers.then_some(world.resource::<regia_physics::PhysicsLayers>()),
+        layers: world.get_resource::<regia_physics::PhysicsLayers>(),
     })
 }
 
@@ -173,7 +170,7 @@ pub fn raycast(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 }
 
 /// Builds a [`regia_physics::ColliderShape`] from `{kind: "box"|"sphere"|"capsule", ...}`.
-fn shape_from_params(value: &Value) -> Result<regia_physics::ColliderShape, RpcError> {
+pub(crate) fn shape_from_params(value: &Value) -> Result<regia_physics::ColliderShape, RpcError> {
     use regia_core::math::Vec3;
     use regia_physics::ColliderShape;
     let kind = value
@@ -333,9 +330,10 @@ pub fn teleport(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 }
 
 /// `physics.stats`: body/collider/joint counts, sleep state, contacts, the last step's
-/// cost, the solver settings, non-finite inputs dropped at the rapier seam (ADR-1507) and
-/// a 64-bit state digest (16 hex digits), plus whether a capture observer is attached through
-/// `regia_physics::capture::PhysicsCapture` and the channels it captures.
+/// cost and its split (`step_times_ms`), the solver settings, non-finite inputs dropped at the
+/// rapier seam (ADR-1507) and a 64-bit state digest (16 hex digits), plus whether a capture
+/// observer is attached through `regia_physics::capture::PhysicsCapture` and the channels it
+/// captures.
 ///
 /// Two runs with the same inputs have the same `digest` at the same `steps`; a different
 /// digest means the simulations diverged (ADR-870).
@@ -347,6 +345,7 @@ pub fn stats(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
         ));
     };
     let s = physics.stats();
+    let queries = physics.query_stats();
     let digest = format!("{:016x}", physics.state_digest());
     let (solver_iterations, ccd_substeps) = world
         .get_resource::<regia_physics::PhysicsSettings>()
@@ -387,8 +386,20 @@ pub fn stats(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
         "contact_pairs": s.contact_pairs,
         "steps": s.steps,
         "last_step_ms": s.last_step_ms,
+        "step_times_ms": {
+            "sync": s.step_times.sync_ms,
+            "broadphase": s.step_times.broadphase_ms,
+            "narrowphase": s.step_times.narrowphase_ms,
+            "solver": s.step_times.solver_ms,
+            "finalize": s.step_times.finalize_ms,
+            "events": s.step_times.events_ms,
+            "write_back": s.step_times.write_back_ms,
+        },
         "non_finite_inputs": s.non_finite_inputs,
         "events_last_frame": s.events_last_frame,
+        "queries_last_frame": queries.queries,
+        "query_batches_last_frame": queries.batches,
+        "query_ms_last_frame": queries.ms,
         "solver_iterations": solver_iterations,
         "ccd_substeps": ccd_substeps,
         "digest": digest,
@@ -437,10 +448,74 @@ fn step_policy_param(value: &Value) -> Result<regia_app::StepPolicy, RpcError> {
     })
 }
 
-/// `physics.settings`: reads, and optionally sets, how frames become fixed steps (ADR-14717):
-/// `step_policy` (`"fixed"` or `{ "even_split": { "max_step_ms" } }`) and `max_substeps`, the
-/// most steps one frame runs. Lockstep builds refuse `even_split` (`UNSUPPORTED`, reason
-/// `lockstep_requires_fixed`). Returns the settings in force after the call.
+/// An `UNSUPPORTED` (`F0011`) error with a machine-readable `data.reason`.
+fn lockstep_refusal(message: &str, hint: &str, reason: &str) -> RpcError {
+    let mut error = RpcError::new(crate::protocol::UNSUPPORTED, "F0011", message, hint);
+    if let Some(Value::Object(data)) = error.data.as_mut() {
+        data.insert("reason".into(), json!(reason));
+    }
+    error
+}
+
+/// Parses the execution parameters of `physics.settings` over `current`; `None` when the call sets
+/// none of them.
+fn execution_params(
+    params: &Value,
+    current: regia_physics::PhysicsExecution,
+) -> Result<Option<regia_physics::PhysicsExecution>, RpcError> {
+    let mut next = current;
+    let mut set = false;
+    if let Some(value) = params.get("mode").filter(|value| !value.is_null()) {
+        next.mode = value
+            .as_str()
+            .and_then(regia_physics::PhysicsMode::from_name)
+            .ok_or_else(|| RpcError::wrong_type("mode", "\"strict\" or \"fast\""))?;
+        set = true;
+    }
+    let limits = [
+        ("workers", regia_physics::execution::MAX_STEP_WORKERS),
+        ("min_parallel_collisions", MAX_PARALLEL_THRESHOLD),
+        ("min_parallel_contacts", MAX_PARALLEL_THRESHOLD),
+    ];
+    let fields = [
+        &mut next.workers,
+        &mut next.min_parallel_collisions,
+        &mut next.min_parallel_contacts,
+    ];
+    for ((name, limit), field) in limits.into_iter().zip(fields) {
+        let Some(n) = crate::params::opt_u64(params, name)? else {
+            continue;
+        };
+        *field = usize::try_from(n)
+            .ok()
+            .filter(|n| *n <= limit)
+            .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be at most {limit}, got {n}")))?;
+        set = true;
+    }
+    if regia_physics::execution::LOCKSTEP_REFUSES_FAST_MODE && next.mode == regia_physics::PhysicsMode::Fast {
+        return Err(lockstep_refusal(
+            "fast mode is refused in lockstep builds",
+            "lockstep peers must step in strict mode on one thread; keep mode \"strict\"",
+            "lockstep_requires_strict",
+        ));
+    }
+    Ok(set.then_some(next))
+}
+
+/// Largest `min_parallel_*` value `physics.settings` takes: more contacts than any step has, so it
+/// keeps that part of the step inline.
+const MAX_PARALLEL_THRESHOLD: usize = 1_000_000_000;
+
+/// `physics.settings`: reads, and optionally sets, how frames become fixed steps (ADR-14717) and
+/// how a step executes (ADR-16071).
+///
+/// `step_policy` is `"fixed"` or `{ "even_split": { "max_step_ms" } }`; `max_substeps` is the most
+/// steps one frame runs. `mode` (`"strict"` or `"fast"`), `workers` (0 = automatic),
+/// `min_parallel_collisions` and `min_parallel_contacts` set
+/// [`PhysicsExecution`](regia_physics::PhysicsExecution). Lockstep builds refuse `even_split`
+/// (`UNSUPPORTED`, reason `lockstep_requires_fixed`) and `fast` (reason
+/// `lockstep_requires_strict`). A refused call changes nothing. Returns the settings in force after
+/// the call.
 pub fn settings(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     if world.get_resource::<regia_physics::PhysicsWorld>().is_none() {
         return Err(RpcError::not_found(
@@ -470,19 +545,19 @@ pub fn settings(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             Some(n)
         }
     };
+    let execution = world
+        .get_resource::<regia_physics::PhysicsSettings>()
+        .map(|settings| settings.execution)
+        .unwrap_or_default();
+    let new_execution = execution_params(params, execution)?;
     if let Some(requested) = policy {
         let (resolved, refused) = regia_physics::world::resolve_step_policy(requested);
         if refused {
-            let mut error = RpcError::new(
-                crate::protocol::UNSUPPORTED,
-                "F0011",
+            return Err(lockstep_refusal(
                 "even_split is refused in lockstep builds",
                 "lockstep peers must cut every frame into the same fixed steps; keep step_policy \"fixed\"",
-            );
-            if let Some(Value::Object(data)) = error.data.as_mut() {
-                data.insert("reason".into(), json!("lockstep_requires_fixed"));
-            }
-            return Err(error);
+                "lockstep_requires_fixed",
+            ));
         }
         if let Some(mut settings) = world.get_resource_mut::<regia_physics::PhysicsSettings>() {
             settings.step_policy = Some(resolved);
@@ -496,6 +571,13 @@ pub fn settings(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             .get_resource_or_insert_with(regia_app::FixedTime::default)
             .max_substeps = n;
     }
+    if let Some(new) = new_execution {
+        world
+            .get_resource_or_insert_with(regia_physics::PhysicsSettings::default)
+            .execution = new;
+    }
+    let execution = new_execution.unwrap_or(execution);
+    let resolved = execution.resolved();
     let (policy, max_substeps, hz) = world
         .get_resource::<regia_app::FixedTime>()
         .map_or((regia_app::StepPolicy::Fixed, 0, 0.0), |fixed| {
@@ -506,6 +588,11 @@ pub fn settings(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "max_substeps": max_substeps,
         "fixed_hz": hz,
         "lockstep": regia_physics::world::LOCKSTEP_REFUSES_EVEN_SPLIT,
+        "mode": resolved.mode.name(),
+        "workers": execution.workers,
+        "resolved_workers": resolved.workers,
+        "min_parallel_collisions": execution.min_parallel_collisions,
+        "min_parallel_contacts": execution.min_parallel_contacts,
     }))
 }
 
@@ -1248,6 +1335,17 @@ mod tests {
             "a healthy world drops nothing: {stats}"
         );
         let digest = stats["digest"].as_str().expect("digest string");
+        for part in [
+            "sync",
+            "broadphase",
+            "narrowphase",
+            "solver",
+            "finalize",
+            "events",
+            "write_back",
+        ] {
+            assert!(stats["step_times_ms"][part].is_f64(), "{part}: {stats}");
+        }
         assert_eq!(digest.len(), 16, "{stats}");
         assert!(digest.chars().all(|c| c.is_ascii_hexdigit()), "{stats}");
 
@@ -1255,6 +1353,59 @@ mod tests {
         app.update();
         let again = stats_digest(&mut app);
         assert_eq!(again, digest);
+    }
+
+    #[test]
+    fn settings_read_and_set_execution() {
+        let mut app = app_with_ground();
+        let read = settings(app.world_mut(), &json!({})).expect("settings");
+        assert_eq!(read["mode"], "strict", "{read}");
+        assert_eq!(read["workers"], 0, "{read}");
+        assert_eq!(read["resolved_workers"], 1, "strict is single-threaded: {read}");
+
+        let set = settings(
+            app.world_mut(),
+            &json!({ "workers": 2, "min_parallel_collisions": 64, "min_parallel_contacts": 128 }),
+        )
+        .expect("thresholds");
+        assert_eq!(set["workers"], 2, "{set}");
+        assert_eq!(set["min_parallel_collisions"], 64, "{set}");
+        assert_eq!(set["min_parallel_contacts"], 128, "{set}");
+        let stored = app.world().resource::<regia_physics::PhysicsSettings>().execution;
+        assert_eq!(stored.workers, 2);
+        assert_eq!(stored.min_parallel_contacts, 128);
+
+        let fast = settings(app.world_mut(), &json!({ "mode": "fast" }));
+        if regia_physics::execution::LOCKSTEP_REFUSES_FAST_MODE {
+            let error = fast.expect_err("lockstep refuses fast mode");
+            assert!(
+                format!("{error:?}").contains("lockstep_requires_strict"),
+                "{error:?}"
+            );
+        } else {
+            let fast = fast.expect("fast mode");
+            assert_eq!(fast["mode"], "fast", "{fast}");
+            assert_eq!(fast["resolved_workers"], 2, "{fast}");
+            app.update();
+            let physics = app.world().resource::<regia_physics::PhysicsWorld>();
+            assert_eq!(
+                physics.execution().workers,
+                2,
+                "the scheduled step takes the settings"
+            );
+        }
+
+        // A call with one bad value changes nothing.
+        let before = settings(app.world_mut(), &json!({})).expect("settings");
+        for bad in [
+            json!({ "max_substeps": 3, "mode": "quick" }),
+            json!({ "max_substeps": 3, "workers": 65 }),
+            json!({ "max_substeps": 3, "min_parallel_contacts": -1 }),
+        ] {
+            settings(app.world_mut(), &bad).expect_err("bad value");
+            let after = settings(app.world_mut(), &json!({})).expect("settings");
+            assert_eq!(after, before, "{bad}");
+        }
     }
 
     #[test]
@@ -1324,6 +1475,34 @@ mod tests {
 
         let stats = stats(app.world_mut(), &json!({})).expect("stats");
         assert!(stats["events_last_frame"].is_u64(), "{stats}");
+    }
+
+    #[test]
+    fn stats_report_the_last_frames_queries() {
+        let mut app = app_with_ground();
+        app.update();
+        {
+            let queries = regia_physics::WorldQueries {
+                world: app.world().resource::<regia_physics::PhysicsWorld>(),
+                layers: None,
+            };
+            let ray = regia_physics::RayQuery::new(Vec3::Y, Vec3::NEG_Y, 5.0);
+            let hits = queries.raycast_batch(&[ray; 20], &regia_physics::BatchOptions::new());
+            assert!(hits.iter().all(Option::is_some), "the ground is below");
+            let _ = queries.raycast(Vec3::Y, Vec3::Y, 5.0, regia_physics::QueryFilter::new());
+        }
+        app.update();
+        let after = stats(app.world_mut(), &json!({})).expect("stats");
+        assert_eq!(after["queries_last_frame"], 21, "{after}");
+        assert_eq!(after["query_batches_last_frame"], 1, "{after}");
+        assert!(
+            after["query_ms_last_frame"].as_f64().is_some_and(|ms| ms > 0.0),
+            "{after}"
+        );
+        app.update();
+        let idle = stats(app.world_mut(), &json!({})).expect("stats");
+        assert_eq!(idle["queries_last_frame"], 0, "{idle}");
+        assert_eq!(idle["query_ms_last_frame"], 0.0, "{idle}");
     }
 
     #[test]

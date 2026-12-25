@@ -2325,6 +2325,13 @@ mod tests {
 
     thread_local! {
         /// `Arc::strong_count` seen by each `publish_strong_gain` on this thread.
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static STRONG_GAINS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     }
 

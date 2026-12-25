@@ -20,6 +20,9 @@ fn info(target: IosTarget, devices: IosDevices) -> BundleInfo {
         devices,
         local_network_usage: None,
         microphone_usage: None,
+        camera_usage: None,
+        handoff_bonjour: false,
+        agent_bonjour: true,
     }
 }
 
@@ -164,10 +167,74 @@ fn info_plist_has_every_spec_140_key_for_the_simulator_and_the_device() {
             "NSMicrophoneUsageDescription",
             "NSLocalNetworkUsageDescription",
             "NSBonjourServices",
+            "NSCameraUsageDescription",
         ] {
             assert!(!k.contains_key(absent), "{absent} present for {target:?}");
         }
+        // Every Regia game exports org.regiaengine.bundle (.regiabundle) and opens a copy, not in place.
+        assert_eq!(
+            k.get("LSSupportsOpeningDocumentsInPlace"),
+            Some(&PlistValue::Bool(false))
+        );
+        let ut_types = match k.get("UTExportedTypeDeclarations") {
+            Some(PlistValue::Array(items)) => items,
+            other => panic!("UTExportedTypeDeclarations missing: {other:?}"),
+        };
+        assert_eq!(ut_types.len(), 1);
+        let ut_dict = ut_types[0].as_dict().expect("ut dict");
+        assert_eq!(
+            ut_dict.get("UTTypeIdentifier").and_then(PlistValue::as_str),
+            Some(BUNDLE_UTTYPE)
+        );
+        assert_eq!(string_list(ut_dict.get("UTTypeConformsTo")), ["public.data"]);
+        let tag_spec = ut_dict
+            .get("UTTypeTagSpecification")
+            .and_then(PlistValue::as_dict)
+            .expect("tag spec");
+        assert_eq!(
+            string_list(tag_spec.get("public.filename-extension")),
+            [BUNDLE_EXTENSION]
+        );
+        let doc_types = match k.get("CFBundleDocumentTypes") {
+            Some(PlistValue::Array(items)) => items,
+            other => panic!("CFBundleDocumentTypes missing: {other:?}"),
+        };
+        assert_eq!(doc_types.len(), 1);
+        let doc_dict = doc_types[0].as_dict().expect("doc dict");
+        assert_eq!(
+            doc_dict.get("LSHandlerRank").and_then(PlistValue::as_str),
+            Some("Owner")
+        );
+        assert_eq!(string_list(doc_dict.get("LSItemContentTypes")), [BUNDLE_UTTYPE]);
     }
+}
+
+#[test]
+fn handoff_keys_emit_camera_usage_and_bonjour_service() {
+    let mut with_handoff = info(IosTarget::Device, IosDevices::All);
+    with_handoff.camera_usage = Some(DEFAULT_CAMERA_USAGE.into());
+    with_handoff.local_network_usage = Some(DEFAULT_HANDOFF_LOCAL_NETWORK_USAGE.into());
+    with_handoff.handoff_bonjour = true;
+    with_handoff.agent_bonjour = false;
+    let k = keys(&info_plist(&with_handoff).expect("plist"));
+    assert_eq!(
+        k.get("NSCameraUsageDescription").and_then(PlistValue::as_str),
+        Some(DEFAULT_CAMERA_USAGE)
+    );
+    assert_eq!(
+        k.get("NSLocalNetworkUsageDescription")
+            .and_then(PlistValue::as_str),
+        Some(DEFAULT_HANDOFF_LOCAL_NETWORK_USAGE)
+    );
+    assert_eq!(string_list(k.get("NSBonjourServices")), [HANDOFF_BONJOUR_SERVICE]);
+
+    // When both agent and handoff are enabled, both Bonjour service types appear.
+    with_handoff.agent_bonjour = true;
+    let k_both = keys(&info_plist(&with_handoff).expect("plist"));
+    assert_eq!(
+        string_list(k_both.get("NSBonjourServices")),
+        [BONJOUR_SERVICE, HANDOFF_BONJOUR_SERVICE]
+    );
 }
 
 #[test]

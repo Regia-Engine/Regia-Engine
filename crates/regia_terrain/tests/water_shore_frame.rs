@@ -46,6 +46,7 @@ fn beach() -> Arc<ShoreField> {
             min: [-60.0, -60.0],
             max: [60.0, 60.0],
             cell: 0.5,
+            period: 8.0,
         },
         |x, _| LEVEL + (x - SHORELINE_X) / 8.0,
     )
@@ -127,7 +128,8 @@ fn shoaled_ring_vertices_match_the_cpu_on_the_gpu() {
             origin: probe.origin,
         };
         for ((_, local), gpu) in points.iter().zip(&probe.positions) {
-            let cpu = ring_vertex_snapped(&sea, Some(&field), &ring, seconds, 32, *local).expect("swell");
+            let cpu =
+                ring_vertex_snapped(&sea, Some(&field), &ring, seconds, 32, *local, false).expect("swell");
             for (c, g) in cpu.iter().zip(gpu) {
                 worst_mirror = worst_mirror.max((c - g).abs());
             }
@@ -143,7 +145,7 @@ fn shoaled_ring_vertices_match_the_cpu_on_the_gpu() {
                 assert!((gpu[1] - LEVEL).abs() < 1.0e-4, "a dry vertex moved: {gpu:?}");
                 continue;
             }
-            let flat = ring_vertex_snapped(&sea, None, &ring, seconds, 32, *local).expect("swell");
+            let flat = ring_vertex_snapped(&sea, None, &ring, seconds, 32, *local, false).expect("swell");
             if (flat[1] - cpu[1]).abs() > 1.0e-3 {
                 shoaled += 1;
             }
@@ -281,6 +283,7 @@ fn small_beach(x: f32) -> Arc<ShoreField> {
             min: [x - 10.0, -10.0],
             max: [x + 10.0, 10.0],
             cell: 0.5,
+            period: 8.0,
         },
         move |px, _| LEVEL + (px - x - 4.0) / 8.0,
     )

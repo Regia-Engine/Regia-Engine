@@ -300,6 +300,21 @@ pub trait SharedPassDraw: Send + Sync {
     /// (`CloudSettings::shadow_map` off, no clouds, a low sun). The default ignores it.
     fn set_engine_cloud_shadow(&mut self, _map: Option<(&wgpu::TextureView, [f32; 4])>) {}
 
+    /// Binds the frame's far-field canopy density clipmap (ADR-16450): `(uniform_buf, tv_3d_view,
+    /// column_2d_array_view, repeat_linear_sampler)`. Called every single-sample frame before
+    /// [`Self::finish_prepare`]; `None` when the canopy medium is disabled or unsupported.
+    /// The default ignores it.
+    fn set_engine_canopy_medium(
+        &mut self,
+        _medium: Option<(
+            &wgpu::Buffer,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            &wgpu::Sampler,
+        )>,
+    ) {
+    }
+
     /// Binds the sky light meshes are lit with this frame, exactly when
     /// [`SharedFrameInfo::sky_ambient`] carries the atmosphere bake (`None` otherwise, including a
     /// frame whose `sky_ambient` is the tinted flat ambient): `.0` the irradiance map
@@ -540,6 +555,12 @@ pub trait SharedPassDraw: Send + Sync {
     fn capture_snapshot(&self) -> Option<Box<dyn SharedPassDraw + Send + Sync>> {
         None
     }
+
+    /// Draws the far-field panorama after the sky and before translucency (ADR-16492).
+    ///
+    /// The default draws nothing. A draw that has a strip binds its own group 0.
+    /// The caller restores the view group afterwards. Single-sample frames only.
+    fn draw_horizon<'a>(&'a self, _pass: &mut wgpu::RenderPass<'a>) {}
 }
 
 /// Buffer uploads from [`SharedPassDraw::prepare`] into the frame's staging belt.

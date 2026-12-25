@@ -67,6 +67,7 @@ fn quality_state(world: &World) -> Result<Value, RpcError> {
         },
         "level_changes": stats.level_changes,
         "pipelines_since_level_change": stats.pipelines_since_level_change,
+        "view_material_swaps": regia_render::with_texture_view_stats(|views| views.material_swaps),
         "prewarm": {
             "pending": pending,
             "levels": prewarm.levels.iter().map(|level| level.name()).collect::<Vec<_>>(),

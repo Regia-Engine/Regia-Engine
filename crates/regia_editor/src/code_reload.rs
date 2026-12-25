@@ -25,6 +25,21 @@ use serde_json::{Value, json};
 
 use crate::hot_reload::{CompileState, HotReloadHost};
 
+/// The last hot-reload diagnostics, published each time the editor services the host.
+///
+/// Separate from [`CodeReloadStatus`] so the toolbar status literals stay unchanged.
+#[derive(Resource, Debug, Clone, PartialEq)]
+pub struct HotReloadDiagnostics {
+    /// A JSON array of `{ level, message, code, file, line, column, suggestion }`.
+    pub items: Value,
+}
+
+impl Default for HotReloadDiagnostics {
+    fn default() -> Self {
+        Self { items: json!([]) }
+    }
+}
+
 /// The game-code state the toolbar shows.
 #[derive(Resource, Debug, Clone, PartialEq, Default)]
 pub struct CodeReloadStatus {
@@ -163,6 +178,11 @@ pub fn agent_hot_reload(world: &mut World, dry_run: bool) -> Result<Value, regia
 /// stops the build the editor started for it ([`HotReloadHost::cancel_compile`]: cargo is killed,
 /// nothing partial reaches the hot dir). Without a host the job fails with `hot_reload_no_game`.
 pub fn service_hot_reload_job(world: &mut World, host: Option<&HotReloadHost>) {
+    if let Some(host) = host {
+        world.insert_resource(HotReloadDiagnostics {
+            items: host.diagnostics_json(),
+        });
+    }
     // `editor.cancel_job { id: "build" }`: a build with no job of its own (toolbar, source change).
     if world
         .remove_resource::<crate::editor_jobs::CancelBuildRequest>()
@@ -242,6 +262,7 @@ pub fn service_hot_reload_job(world: &mut World, host: Option<&HotReloadHost>) {
         "instances": report.instances,
         "scripts_rebuilt": report.scripts_rebuilt,
         "scripts_dropped": report.scripts_dropped,
+        "diagnostics": host.diagnostics_json(),
     }));
 }
 
@@ -258,9 +279,10 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             tool: "code_status",
             description: "The game-code state the toolbar shows: the hosted game crate (null without --game), \
                     state idle | compiling | error | reloaded, the compile seconds so far, the compiler error or \
-                    refusal text, the reload toast, and whether a requested build has not started yet.",
+                    refusal text, the reload toast, whether a requested build has not started yet, and \
+                    diagnostics from the last hot reload (the agent.build_game array; empty until a report).",
             params: &[],
-            result: "{ game, state, label, compiling_s, error, toast, requested }",
+            result: "{ game, state, label, compiling_s, error, toast, requested, diagnostics: [{ level, message, code?, file?, line?, column?, suggestion? }] }",
             mutating: false,
             permission: Permission::Read,
         },
@@ -280,6 +302,11 @@ fn state_fields(status: Option<&CodeReloadStatus>) -> (&'static str, Value, Valu
 fn code_status(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     let status = world.get_resource::<CodeReloadStatus>();
     let (state, compiling_s, error, toast) = state_fields(status);
+    let diagnostics = world
+        .get_resource::<HotReloadDiagnostics>()
+        .map(|diagnostics| diagnostics.items.clone())
+        .filter(|items| items.is_array())
+        .unwrap_or_else(|| json!([]));
     Ok(json!({
         "game": status.and_then(|status| status.game.clone()),
         "state": state,
@@ -288,6 +315,7 @@ fn code_status(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
         "error": error,
         "toast": toast,
         "requested": world.get_resource::<CompileRequest>().is_some_and(|request| request.0),
+        "diagnostics": diagnostics,
     }))
 }
 
@@ -429,6 +457,10 @@ mod tests {
         assert!(
             listed["result"]["detail"].as_str().is_some_and(|d| !d.is_empty()),
             "{listed}"
+        );
+        assert!(
+            listed["result"]["diagnostics"].is_array(),
+            "hot reload result carries diagnostics: {listed}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

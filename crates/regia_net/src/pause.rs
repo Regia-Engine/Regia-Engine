@@ -17,8 +17,10 @@
 //!   Every decoder takes untrusted bytes: each count is checked against its cap before anything is
 //!   allocated, and nothing panics (fuzz target `net.pause_frames`).
 //!
-//! The ECS half (feature `ecs`) is [`NetPause`], the resource both ends keep, and the paused pump
-//! ([`net_pause_paused_pump`]) that runs in place of the fixed step while the match is frozen.
+//! The ECS half (feature `ecs`) is `NetPause`, the resource both ends keep, and the paused pump
+//! (`net_pause_paused_pump`) that runs in place of the fixed step while the match is frozen.
+//! Those two items exist only under the `ecs` feature, so they are named in plain code spans (a
+//! cross-referenced link to them would not resolve in a `--no-default-features` rustdoc build).
 
 use std::collections::BTreeMap;
 

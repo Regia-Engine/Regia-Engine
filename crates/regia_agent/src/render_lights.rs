@@ -31,11 +31,10 @@ pub(crate) fn lights(world: &mut World) -> Result<Value, RpcError> {
     });
     // Shadows of the extra lights (ADR-10214): `shadows` = the component casts, `shadowed` = the
     // active profile's tier cap gives it a cascade set.
-    let cap = world
+    let quality = world
         .get_resource::<regia_render::RenderSettings>()
-        .map(|settings| {
-            regia_render::FrameQuality::from_profile(&settings.profile).extra_directional_shadows
-        });
+        .map(|settings| regia_render::FrameQuality::from_profile(&settings.profile));
+    let cap = quality.as_ref().map(|q| q.extra_directional_shadows);
     let shadowed = regia_render::extra_dir_shadows::shadowed_extra_slots(
         &views.extra_shadows,
         views.extra_directional.len(),
@@ -85,7 +84,44 @@ pub(crate) fn lights(world: &mut World) -> Result<Value, RpcError> {
         "debug_view_code": regia_render::lights_views::shading_view_code(views.shading_view),
         "extra_directional_paths": extra_paths,
         "sun_only_paths": sun_only_paths,
+        "night_light": night_light(
+            &frame.outdoor,
+            frame.directional.as_ref(),
+            quality.is_some_and(|q| q.physical_atmosphere),
+        ),
     }))
+}
+
+/// The sky body's night light (ADR-14787): `fill_lux` = the illuminance it throws on a surface
+/// facing it (lux), `night_air_cd_m2` = the horizon luminance of the air it lights (cd/m²), the
+/// glow the physical sky draws; 0 on tiers without the physical atmosphere or without a body.
+/// The sun direction comes from the clock when one is set, else from the directional light.
+fn night_light(
+    outdoor: &regia_render::OutdoorParams,
+    sun: Option<&regia_render::DirectionalLightUniform>,
+    physical: bool,
+) -> Value {
+    let to_sun = match (outdoor.time.as_ref(), sun) {
+        (Some(time), _) => regia_render::sun_position(time).direction,
+        (None, Some(l)) => [-l.direction[0], -l.direction[1], -l.direction[2]],
+        (None, None) => [0.0, 1.0, 0.0],
+    };
+    let fill_lux = outdoor
+        .sky_body
+        .map(|body| body.fill_illuminance(outdoor.planet.sun_illuminance, to_sun))
+        .filter(|lux| lux.is_finite() && *lux > 0.0)
+        .unwrap_or(0.0);
+    let night_air = if physical {
+        regia_render::night_air_luminance(outdoor.sky_body, &outdoor.planet, to_sun)
+    } else {
+        0.0
+    };
+    json!({
+        "body": outdoor.sky_body.is_some(),
+        "fill_lux": fill_lux,
+        "night_air_cd_m2": night_air,
+        "physical_atmosphere": physical,
+    })
 }
 
 #[cfg(test)]
@@ -275,5 +311,47 @@ mod tests {
                 assert_eq!(row["shadowed"], json!(shadowed), "{preset:?} slot {slot}");
             }
         }
+    }
+
+    #[test]
+    fn night_light_follows_the_sky_body_and_the_tier() {
+        let night = regia_render::TimeOfDay {
+            hour: 23.0,
+            day_of_year: 80,
+            latitude_deg: 46.0,
+        };
+        let mut outdoor = regia_render::OutdoorParams {
+            time: Some(night),
+            ..regia_render::OutdoorParams::default()
+        };
+        let got = night_light(&outdoor, None, true);
+        assert_eq!(got["body"], json!(false));
+        assert_eq!(got["fill_lux"], json!(0.0));
+        assert_eq!(got["night_air_cd_m2"], json!(0.0));
+        // Opposite the sun: a full moon, up while the sun is down.
+        let to_sun = regia_render::sun_position(&night).direction;
+        assert!(to_sun[1] < 0.0, "23:00 is night");
+        outdoor.sky_body = Some(regia_render::SkyBody {
+            direction: [-to_sun[0], -to_sun[1], -to_sun[2]],
+            angular_diameter_deg: 0.52,
+            tint: [0.12; 3],
+            bands: 0.0,
+            fill_lux: None,
+        });
+        let lit = night_light(&outdoor, None, true);
+        let fill = lit["fill_lux"].as_f64().expect("fill");
+        let air = lit["night_air_cd_m2"].as_f64().expect("air");
+        assert!(
+            fill > 0.01 && fill < 2.0,
+            "a full moon throws under a lux: {fill}"
+        );
+        let want = f64::from(regia_render::NIGHT_AIR_HORIZON) * fill / std::f64::consts::PI;
+        assert!((air - want).abs() < 1e-4 * want.max(1.0), "{air} vs {want}");
+        let plain = night_light(&outdoor, None, false);
+        assert_eq!(
+            plain["fill_lux"], lit["fill_lux"],
+            "the body lights both tiers' air term"
+        );
+        assert_eq!(plain["night_air_cd_m2"], json!(0.0), "no LUT sky, no night air");
     }
 }

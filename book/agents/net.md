@@ -7,8 +7,8 @@ types.
 
 | Method | Params | Result |
 |---|---|---|
-| `net.status` | — | `{ bridge, endpoints: [{ label, role, state, local_addr, remote_addr, peer_id, tick, tick_rate_hz, peer_count, max_peers, password_backoff?, tick_timeline?, interrupted, conditioner, conditioner_stats, totals, link, crypto, version_mismatch?, input_timing, streams, quality, resume_refusals?, spectators?: { connected, max_spectators, delay_ticks, refused_full, held_messages, held_bytes, released, shed, refused } }], rejections?: { total, dropped, recent: [{ peer, kind, detail, tick }] } }` (`rejections` on a server only: what the replication runtime refused and from whom, spec 120 § 11.2) |
-| `net.peers` | `endpoint?` | `{ endpoints: [{ label, role, peers: [{ id, name, role, addr, rtt_ms, jitter_ms, loss_fraction, silent_ms, flagged, missed_input_ticks, grade, interrupted, quality, link, sealed, rebinds, rebinds_refused, path_probes, path_mirrored, path_candidate }] }] }` |
+| `net.status` | — | `{ bridge, endpoints: [{ label, role, state, local_addr, remote_addr, peer_id, tick, tick_rate_hz, peer_count, max_peers, password_backoff?, tick_timeline?, tables?, interrupted, conditioner, conditioner_stats, totals, link, crypto, version_mismatch?, refusal?, input_timing, streams, quality, resume_refusals?, spectators?: { connected, max_spectators, delay_ticks, refused_full, held_messages, held_bytes, released, shed, refused }, local_seat?: { peer, inbox, inbox_capacity, delivered, refused, inputs, messages_in } }], rejections?: { total, dropped, recent: [{ peer, kind, detail, tick }] } }` (`rejections` on a server only: what the replication runtime refused and from whom, spec 120 § 11.2; `tables` on a server only: the row count of each table that grows with joins and leaves, such as `connections`, `dormant`, `address_holds`, `admitted_nonces` and `deferred_key_inits`, all back at their earlier sizes once the holds of the players who left have ended) |
+| `net.peers` | `endpoint?` | `{ endpoints: [{ label, role, peers: [{ id, name, role, addr, rtt_ms, jitter_ms, loss_fraction, silent_ms, flagged, missed_input_ticks, grade, interrupted, quality, link, sealed, rebinds, rebinds_refused, path_probes, path_mirrored, path_candidate, inbound, compression?: { compressed, raw_fallback, bytes_in, bytes_out } }] }] }` |
 | `net.quality` | `endpoint?`, `peer?` | `{ limits, endpoints: [{ label, role, grade, interrupted, quality, peers: [{ id, name, grade, interrupted, quality }] }] }`, see [Net quality](net-quality.md) |
 | `net.conditioner_set` | `endpoint?`, `profile?` or `spec?`, `config?` | `{ queued_for, conditioner, conditions }` |
 
@@ -21,6 +21,12 @@ types.
   `game_version`, `protocol`, `content_hash`; `server` is `null` for a server that predates the version probe) and the
   player-facing `message`. A client shows its own refusal, a server the last client it refused; see
   [Net link (agents)](net-link.md#version-and-content-refusals).
+- `refusal` is the typed reason a client was refused at the version or build check (ADR-16185): `old_client` (update
+  the game), `new_client` (the server is older), `schema_mismatch` (same version, other replicated components or
+  messages) or `build_mismatch` (another build id that `compatible_builds` does not list). A client shows its own
+  refusal; a server shows the last one it sent. It is absent when nothing was refused. Through a relay, the reason
+  is the same. See
+  [Networking: shipping hotfixes during a live test](../user-guide/networking.md#shipping-hotfixes-during-a-live-test).
 - With the net runtime (`NetPlugin`), `net.status` also answers `mode`, `local_peer`, `tick`, `peers` and `players`;
   see [Net model (agents)](net-model.md). Replication methods are on [Net replication (agents)](net-replication.md).
 - `state` is `listening` or `closed` for a server and `connecting`, `connected` or `disconnected:<reason>` for a
@@ -59,9 +65,12 @@ types.
   refused, handshakes included; not in `datagrams_out`).
 - `socket` (endpoints on a real UDP socket; absent on in-memory, relay and Steam transports) is what the operating
   system gave the socket (spec 120 § 4.4, ADR-8407): `recv_buffer_requested` / `recv_buffer_bytes` (2 MiB asked;
-  Linux reports twice what it stores), `send_buffer_requested` / `send_buffer_bytes` (512 KiB asked), `dscp` (46 when
+  Linux reports twice what it stores), `send_buffer_requested` / `send_buffer_bytes` (a client asks for 512 KiB, a
+  server for 128 KiB per peer it can hold, from 2 MiB to 8 MiB), `dscp` (46 when
   the Expedited Forwarding mark was taken, `null` when refused) and `undersized` (either buffer under half of what was
-  asked: the host's limits are low and bursts may drop; the process also logs one warning).
+  asked: the host's limits are low and bursts may drop; the process also logs one warning). `send_buffer_warning`,
+  next to `socket`, is a sentence that says what to raise when the send buffer is the small one. It, `flush_budget` and
+  `payload_compression` are described in [Large matches (agents)](net-large-matches.md).
 - `streams` (clients, and each row of `net.peers`) lists the link's reliable streams in id order: `stream` (0
   control, 1 inputs, 2 game RPC, 3 replication, 4 lockstep, 5 chat, 6 bulk, 7 unordered RPC, 8-31 the game's),
   `spec` (`ordered`, `priority`, `window_bytes`), `queued_fragments` (sent and not yet acknowledged, the admission
@@ -346,6 +355,31 @@ signals behind it); a client's `net.status` endpoint carries `quality` for its l
 client's own reconnect the grade is reported back from `interrupted` (ADR-8889).
 `net.quality` answers the same per endpoint and peer, with the grade limits; [Net quality](net-quality.md) explains each
 signal and how to tell an upload problem from a download problem.
+
+## Per-peer silence timeout (ADR-16453)
+
+A server sets one live peer's silence policy with `NetServer::set_peer_timeout` or `NetLink::set_peer_timeout`.
+A client sets its own link with `NetClient::set_server_timeout` or `NetLink::set_server_timeout`. The override is
+`default` (the endpoint's `TimeoutPolicy`), `ms` (that timeout, sanitized, startup grace unchanged) or `never`
+(silence does not interrupt or remove the link). Other peers keep the endpoint default. A goodbye, a kick, a ban
+or a protocol failure still ends a `never` link. The override is forgotten when the peer leaves, including a
+dormant hold, so a later peer with the same id starts at `default`. A client link keeps its override across a
+reconnect or a resume; the server side does not, so call `NetLink::mark_local_client` again after a resume.
+
+`never` is for the in-process player of a listen server: a long host frame stalls both ends of that link at once.
+Do not set it for a remote player. UDP cannot report that the other process died.
+
+`net.status` lists `silence_timeouts` on each endpoint: `{ peer, timeout: { mode, timeout_ms? }, effective }`.
+`effective` is the sanitized policy, or `null` when the mode is `never`. An empty list means the endpoint has no
+live link. Codes are unchanged: a timeout still ends as `timeout`.
+
+```json
+net.status
+→ { "endpoints": [{ "label": "server", "silence_timeouts": [
+    { "peer": 1, "timeout": { "mode": "never" }, "effective": null },
+    { "peer": 2, "timeout": { "mode": "default" }, "effective": { "timeout_ms": 20000, "interrupt_ms": 1500, "start_grace_ms": 30000 } }
+  ] }] }
+```
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

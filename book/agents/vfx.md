@@ -78,10 +78,11 @@ These work on any `.vfx.ron` system, whatever its effect.
 - `vfx.describe` reads one system: a line per emitter (`spawn_mode`, `lifetime`, `wind_response`,
   `wind_drag`, `drag`, `events`, `event_tail_s`, and since `.vfx.ron` v7 `shape`, `kill` and
   `render`) and the whole `definition`. `shape.kind` is `point`, `sphere`, `box`, `cone`,
-  `mesh_surface` or `skinned_mesh`; a mesh shape adds `mesh` and `mesh_status` (`ok` with
+  `ring`, `mesh_surface` or `skinned_mesh`; a mesh shape adds `mesh` and `mesh_status` (`ok` with
   `triangles`, `area` and `skinned`, or `missing_mesh` / `bad_mesh` with `error`). `kill` holds
   `below` (the `kill_below` plane), `volume` (`shape`, `half_extents` or `radius`, `center`, `kill`:
-  `inside` or `outside`) and `depth_collision`. `render.mode` is `billboard`, `stretched`, `mesh`
+  `inside` or `outside`), `depth_collision` and `ground_follow` (`reach` and `height`, meters at scale
+  1; `null` when off). `render.mode` is `billboard`, `stretched`, `mesh`
   or `ribbon`; a ribbon adds `link`, `max_points` and `texture`. A mesh particle (`.vfx.ron` v8)
   adds `mesh` and `mesh_status`: `cube` (no `mesh`, the built-in cube, `indices` 36), `ok` (the
   registered mesh it draws, with `triangles` and `indices`), or `missing_mesh` / `bad_mesh` with
@@ -96,7 +97,12 @@ These work on any `.vfx.ron` system, whatever its effect.
   it is `null` without a GPU context and empty with no registered mesh. `cube_draw` is the
   built-in cube's draw of the last frame: `bucketed` (`true` while a render mesh is registered:
   the cube draws only its own instances; `false`: the cube pass walks the whole mesh list),
-  `vertices` (36) and `instances`; `null` without a GPU context.
+  `vertices` (36) and `instances`; `null` without a GPU context. An emitter with a texture or a
+  particle material (`.vfx.ron` v10) adds `render.art`: `texture`, `texture_status` (`none`, `ok`,
+  `missing_texture`, `bad_texture` or `art_full`), `blend`, `flipbook`, `uv_rects`, `material`
+  and `normal_map` (see Art inputs below). An emitter drawn by a particle material graph adds
+  `render.graph`, `render.graph_status` (`ok`, `missing_graph` or `graph_full`) and
+  `render.graph_error` (see Particle material graphs below).
 - `vfx.spawn_probe` plays a loaded `system` for `frames` frames (1..=600, default 1) with `seed`
   at `origin` along `forward` on a scratch instance and returns, per emitter, `spawned`, `refused`
   (spawns a mesh shape refused), `mesh_error` and the first `max` (1..=4096, default 256)
@@ -212,6 +218,81 @@ Examples are `samples/vfx_lab/effects/mesh_sparks.vfx.ron`, `skinned_aura.vfx.ro
 {"method": "vfx.describe", "params": {"system": "sample_mesh_sparks"}}
 {"method": "vfx.spawn_probe", "params": {"system": "sample_mesh_sparks", "seed": 7, "frames": 2, "max": 16}}
 ```
+
+## Art inputs: textures, flipbooks and particle materials (`.vfx.ron` v10)
+
+`render.texture: Some((name: "fx/smoke_sheet"))` draws a GPU particle with the host texture
+registered under that name (`VfxLibrary::add_texture` with an `ArtImage` or an array of them,
+`add_cooked_image` with a cooked texture) instead of the procedural sprite. `filter`
+(`Linear`/`Nearest`), `address` (`Clamp`/`Repeat`/`Mirror`) and `mipmaps` set the sampling.
+`render.flipbook` then cuts the texture into `cols × rows` cells (`Fps` or `OverLife`,
+`random_start`, `blend_frames`), and `render.uv_rects` lists explicit frame rectangles instead of a
+grid. `blend: Premultiplied` reads the texture's color as already multiplied by its alpha.
+`render.material: Some((shading: Lit, normal_map: Some("fx/smoke_sheet_n")))` shades the sprite
+(or a mesh particle, through the mesh's own UVs, vertex colors and tangents) with the scene sun and
+ambient. An emitter with none of these fields draws the procedural sprite as before. The format
+rules are in [`.vfx.ron` Art inputs](../../docs/formats/vfx-ron.md).
+
+`vfx.describe` adds `render.art` to each emitter that has a texture or material:
+
+```json
+{"texture": "fx/smoke_sheet", "texture_status": "ok", "blend": "premultiplied",
+ "flipbook": {"cols": 4, "rows": 4, "frames": 16}, "uv_rects": 0,
+ "material": "lit", "normal_map": "fx/smoke_sheet_n"}
+```
+
+A texture that cannot be drawn does not stop the effect: the emitter draws the procedural sprite
+and `texture_status` says why, with the reason in `error`:
+
+| Code | Where | Meaning |
+|---|---|---|
+| `missing_texture` | `render.art.texture_status` | No texture is registered under `render.texture.name` (or the material's `normal_map`). |
+| `bad_texture` | `render.art.texture_status` | The image or array was refused: a side of 0 or over 8192, pixel data of the wrong length, or 0 or more than 64 layers. |
+| `art_full` | `render.art.texture_status` | The shared particle art array (64 layers of 256 × 256) or its UV rect table has no room left. |
+
+Register textures before the first frame that draws the effect; a texture registered or replaced
+later is picked up on the next upload. In the VFX editor (`editor.vfx_edit` `set_param`) the Render module shows `texture`,
+`texture_filter`, `texture_address`, `mipmaps`, `material`, `normal_map` and `graph` rows, and `blend`
+offers `premultiplied`:
+
+```json
+{"method": "editor.vfx_edit", "params": {"op": "set_param", "emitter": 0, "module": "render", "param": "texture", "value": "fx/smoke_sheet"}}
+{"method": "vfx.describe", "params": {"system": "smoke"}}
+```
+
+## Particle material graphs (`.vfx.ron` v10 `render.graph`)
+
+`render.graph: Some("fx/spark_age_ramp")` draws a `Billboard` or `Stretched` emitter's sprites with
+a cooked particle material graph instead of the procedural sprite or a texture. The graph is a
+`.matgraph.ron` with `domain: Particle`: it reads `Input("uv")`, `Input("color")`, `Input("age")`
+(normalized 0..1), `Input("frame")` and `Input("frame_blend")`, `Time` and its own `Param`s, and
+writes `base_color`, `alpha` and optionally `emissive`. Lit-only nodes and outputs are refused when
+the graph is cooked. Register it with `vfx.add_graph` (or `VfxLibrary::add_material_graph` from the
+host) under the name `render.graph` uses:
+
+```json
+{"method": "vfx.add_graph", "params": {"asset": "fx/spark_age_ramp.matgraph.ron"}}
+{"method": "vfx.describe", "params": {"system": "sparks"}}
+```
+
+`vfx.add_graph` returns the library `name`, the graph's own name, its cook `key` (hex), whether it
+reads `Time` and its parameter count. `vfx.describe` adds `render.graph` and
+`render.graph_status` to a graph emitter. An emitter whose graph cannot draw draws nothing (it does
+not fall back to the procedural sprite) and says why in `render.graph_error`:
+
+| Code | Where | Meaning |
+|---|---|---|
+| `missing_graph` | `render.graph_status` | No particle graph is registered under `render.graph`. |
+| `graph_full` | `render.graph_status` | All 16 particle graph slots are in use by other graphs. |
+| `asset_invalid` | `vfx.add_graph` error `data.reason` | The asset is not a readable material graph. |
+| `graph_refused` | `vfx.add_graph` error `data.reason` | The graph does not cook in the particle domain (wrong domain, a lit-only node, a bad output type). |
+| `path_escapes` | `vfx.add_graph` error `data.reason` | The asset path leaves the project. |
+
+A graph's pipelines compile on the first frame that draws it, off the frame path; the emitter draws
+nothing until they are ready. Alpha-blended graph emitters draw after the other alpha emitters of
+the view. A graph emitter cannot also set `texture`, `material`, `heat_haze` or the
+`Premultiplied` blend. In the VFX editor the Render module's `graph` row picks the graph name. The
+format rules are in [`.vfx.ron` Material graphs](../../docs/formats/vfx-ron.md).
 
 ## Atmosphere-aware effects
 
@@ -414,7 +495,7 @@ reactive_upscaler`; the design and the frame-generation follow-up are in ADR-310
 ```
 
 It returns `{ capacity, smoke_budget, sorted, live, live_alpha, live_mesh, headroom,
-smoke_headroom, last_scheduled, pending_jobs, instances }`:
+smoke_headroom, last_scheduled, pending_jobs, live_effects, cpu, instances }`:
 
 - `capacity` is the pool size (the global budget) and `smoke_budget` the cap on live
   alpha-blended particles, both from the quality profile (Desktop High 100 000 and 8 192,
@@ -422,6 +503,11 @@ smoke_headroom, last_scheduled, pending_jobs, instances }`:
 - `live` counts every particle the scheduler has spawned and not yet retired, including the
   `pending_jobs` that wait for the next drawn frame. A spawn counts once. A particle that
   dies this frame frees its budget this frame.
+- `live_effects` counts the live effects. `cpu` is what they cost the CPU in the last frame, in
+  milliseconds: `spawn_ms` (effects spawned since the frame before), `update_ms` (ages, ranking,
+  spawn jobs), `lights_ms`, `upload_ms`, `record_ms` (recording the simulation, one frame behind),
+  their sum `total_ms` and its running average `average_ms`. `spawned` is the number of effects
+  spawned in that frame. The times are wall clock: read `average_ms`, and compare on one machine.
 - `instances` lists each live effect: `{ id, effect, live, budget, active, age }`, where
   `budget` is the system's `system.budget`. `live` never passes `budget`.
 - `sorted` is `true` when the profile sorts. Alpha-blended and mesh particles then draw back
@@ -462,11 +548,11 @@ again from disk) removes the previous effect's steps from the undo stack, so `ed
 spends a step on an effect that is no longer open. An effect step does not mark the level dirty; the
 effect has its own `dirty` flag.
 
-**Modules.** `.vfx.ron` v7 has no module list; an emitter is a fixed spawn, init, update and render
+**Modules.** `.vfx.ron` has no module list; an emitter is a fixed spawn, init, update and render
 block. The editor shows a module wherever a group of fields leaves its default: `spawn`, `init` and
 `render` (always there, `required: true`), `init_color`, `gravity`, `drag`, `curl`, `vortex`,
 `attractor`, `wind`, `size_over_life`, `color_over_life`, `alpha_over_life`, `rotation_over_life`,
-`kill_below`, `kill_volume`, `depth_collision`, `events`, `flipbook`, `soft_particles`, `light` and
+`kill_below`, `kill_volume`, `depth_collision`, `ground_follow`, `events`, `flipbook`, `soft_particles`, `light` and
 `heat_haze`, in that order. `palette` lists what `add_module` can add (everything optional except
 `events`, which needs a child emitter: write the link in the file). Module order inside an emitter is
 fixed by the format; `move_emitter` reorders emitters.
@@ -584,8 +670,8 @@ and requires its existing permission.
 
 Every system has its own `budget` and distance `lod`. The scene-wide budget ranks the live
 instances of the whole scene, so a battle with 300 effects on a phone pays for the ones that
-matter (ADR-3275). It is off until caps are set: without caps the scene schedules exactly as
-before.
+matter (ADR-3275). It is off until caps are set, with one exception: a crowded scene falls back to
+the *crowd caps* below.
 
 Each update scores every active instance: `priority × projected size × visibility × youth`.
 Projected size is the bound of the system's particles over the distance (nearer and bigger
@@ -625,7 +711,27 @@ Tier presets (`regia_vfx::quality::significance_caps`, design values):
 All tiers pause off screen with a 0.25 s warm-up. A host applies them with
 `scene.significance_mut().set_caps(regia_vfx::quality::significance_caps(tier))`.
 
-- `vfx.significance` (`limit`, 1..=1000, default 64) returns `{ enabled, caps, counts: { full,
+### Crowd caps: the default for many effects
+
+When the host sets no caps and more effects are active than the crowd caps allow at full rate, the
+crowd caps rank the scene until the count falls a quarter below that number (ADR-16077). At or below
+it every effect schedules exactly as it would without them. They come from the particle pool of the
+profile (`regia_vfx::quality::crowd_caps`, design values):
+
+| Particle pool | Full rate | Spawn at all | Spawns / update |
+|---|---|---|---|
+| 50 000 and more (Desktop) | 128 | 256 | 8 192 |
+| 20 000 to 49 999 | 64 | 128 | 2 048 |
+| below 20 000 (Mobile) | 24 | 48 | 1 024 |
+
+Of 300 effects on a desktop profile the 128 most significant play as authored, the next 128 at the
+reduced rate (bursts keep their counts) and the last 44 spawn nothing while they rank there. Nothing
+pauses off screen and no spawn is refused. A tier or any cap of the host replaces the crowd caps.
+Turn them off with `{"crowd": false}`, or in the host with
+`VfxCrowdCaps { enabled: false, caps: None }`; `caps: Some(..)` sets other values.
+
+- `vfx.significance` (`limit`, 1..=1000, default 64) returns `{ enabled, caps, crowd: { enabled,
+  engaged, caps }, counts: { full,
   reduced, paused, culled, finishing }, rejected_spawns, rejected_total, stolen_total,
   transitions, transitions_total, spawned, warmup_particles, spawn_cap_reached, system_priority,
   instance_priority, instances, ranked }`. `ranked` lists live instances most significant first:
@@ -634,7 +740,8 @@ All tiers pause off screen with a 0.25 s warm-up. A host applies them with
 - `vfx.significance_set` applies, in this order: `tier` (a quality tier name, or `off` for no
   caps), `caps` (a patch: a null cap is cleared), `system_cap` (`{ system, max_instances,
   steal }`; a null `max_instances` removes it) and `priority` (`{ system | instance, value }`; a
-  null value removes it). Returns `{ before, caps }`.
+  null value removes it). `crowd` (a boolean) turns the crowd caps on or off. Returns `{ before,
+  caps, crowd }`.
 
 ```json
 {"method": "vfx.significance_set", "params": {"tier": "Low", "priority": {"system": "objective_flare", "value": 50}}}
@@ -658,6 +765,46 @@ spawns from them.
 
 All are `F0002`. A priority for a system that is not loaded or an instance that is not live is
 `F0003`; a world without `regia_vfx::VfxPlugin` is `F0016`.
+
+## Many explosions
+
+A battle puts a hundred blasts and shockwaves on screen at once. `regia_vfx::blasts` has two small
+systems for it (ADR-16077), and the host registers them once:
+
+<!-- ignore-reason: fragment of a game's setup: `library` is the game's effect library -->
+```rust,ignore
+for def in regia_vfx::blasts::blast_effects() {
+    library.add(def)?;
+}
+```
+
+- `blast`: a flash, a fireball, sparks, mesh debris and a lit smoke puff. 5 emitters, 59 particles.
+- `ground_ring`: a dust front that runs outward over the ground, and the grit it throws. 2 emitters,
+  88 particles. Spawn it with `forward` on the ground normal, at the point of the blast.
+
+```json
+{"method": "vfx.spawn", "params": {"system": "blast", "origin": [12, 0.5, -30], "forward": [0, 1, 0]}}
+{"method": "vfx.spawn", "params": {"system": "ground_ring", "origin": [12, 0.1, -30], "forward": [0, 1, 0]}}
+{"method": "vfx.stats"}
+{"method": "vfx.significance", "params": {"limit": 10}}
+```
+
+Keep it cheap:
+
+1. Use `showcase::explosion` (7 emitters, heat haze) for the one blast the player looks at, and
+   `blast` for the rest.
+2. Let a ring follow the ground with `update.ground_follow` (`.vfx.ron` v10), not with a ray per
+   particle or one effect per terrain cell. The GPU reads the height from the scene depth.
+3. Prefer `Burst` emitters. Particles are sampled on the CPU when they spawn and cost it nothing
+   after that, so a burst costs one frame and a rate emitter costs every frame.
+4. Give every system a `lod`: the far ones spawn fewer particles.
+5. Spawn through `VfxScene::spawn`, size the instance with `VfxInstance::set_scale` (from
+   `VfxScene::instance_mut`) and let the effect end by itself. Ended instances are
+   pooled: the next spawn takes their buffers.
+
+Check it: spawn 100 blasts, `wait_until` `vfx.stats` shows `live_effects` at 100 or more, then read
+`cpu.average_ms`. Past the crowd count `vfx.significance` shows `crowd.engaged` `true` and
+`counts.full` at `crowd.caps.full_instances`.
 
 ## System overview, emitter timeline and bounds (W12)
 
@@ -778,7 +925,7 @@ Tests: `fx02_duplicate_emitter_is_one_undo_step`, `fx02_duplicate_event_child_li
 With an effect open, the VFX editor's **Shape handles in the viewport** switch (view state, off by
 default) draws the selected emitter's init shape as a wireframe at the selected object in the level
 viewport (in the object's frame: its position, rotation and scale) in the theme's bounds color. A
-sphere shows its outer and inner radius, a box its extents, a cone its apex lines and the discs at its
+sphere or a ring shows its outer and inner radius, a box its extents, a cone its apex lines and the discs at its
 two lengths; a mesh shape shows the mesh name. While they show, the handles replace the transform
 gizmo on that object. The handles:
 
@@ -786,6 +933,7 @@ gizmo on that object. The handles:
 |---|---|---|---|
 | sphere | `radius_max` | local +X at the outer radius | the local X of the point, not below `radius_min` |
 | sphere | `radius_min` | local +Y at the inner radius | the local Y of the point, `0..=radius_max` |
+| ring | `radius_max`, `radius_min` | local +X and +Y, as for the sphere | as for the sphere |
 | box | `half_x`, `half_y`, `half_z` | the +X, +Y and +Z faces | the point's local coordinate on that axis, not below 0 |
 | cone | `length_max` | local +Z at the far length | the local Z of the point, not below `length_min` |
 | cone | `length_min` | local +Z at the near length | the local Z of the point, `0..=length_max` |
@@ -796,7 +944,7 @@ starts and ends, so a drag is one undo step and never merges with an edit before
 
 `editor.vfx_shape_handles { entity?, enabled? }` sets the switch (`enabled`) and returns
 `{ enabled, open, emitter, shape, entity?, handles?: [{ name, position }] }`: `shape` is `point`,
-`sphere`, `box`, `cone`, `mesh_surface` or `skinned_mesh`; with `entity` it lists the handles in world
+`sphere`, `box`, `cone`, `ring`, `mesh_surface` or `skinned_mesh`; with `entity` it lists the handles in world
 space at that entity's transform.
 
 `editor.vfx_shape_handle_drag { entity, handle, to, steps? }` drags handle `handle` from where it is
@@ -937,6 +1085,39 @@ Tests: `cargo test -p regia_editor --lib vfx_editor::input_tests`, `cargo test -
 
 The effect editor draws the same layers. Override and the placed number write the placed layer (one undo step, coalesced by input name, saved on the level, and the level is dirty until save). The preview strip writes the runtime layer and is not an undo step and is not saved. Reset preview inputs clears runtime values. A runtime value locks the placed number. Spawn and init inputs apply to new particles; update and render inputs apply to every live particle.
 
+## CPU and GPU parity
+
+`vfx.parity` reports the effects that run on both the CPU probe and the GPU pool, the bound
+the comparison uses, and why. `{}` returns that catalog and does not need a scene or a GPU.
+`checked` is false until `check` is true.
+
+`check: true` runs each catalog effect with seed 7 for `steps` frames of 1/64 s (default 40,
+at most 120) and compares particle position, velocity, age and life. The bound is 5e-3 m and
+m/s. An emitter that follows the ground may differ in height by 0.06 m, because the GPU reads
+a depth buffer and the CPU probe uses a flat plane. The other axes stay at 5e-3. A miss is a
+mismatch, not a wider bound.
+
+`system` names a loaded system and lists each emitter's draw path (`gpu` for a billboard,
+stretched billboard or mesh; `cpu` for a ribbon). A ribbon is not in the GPU pool, so a system
+that has one is not compared (`note` says so). With `check` and no ribbon, that system is
+compared too and appended to `effects`.
+
+Errors (`data.reason` on `F0002`):
+
+| Code | When |
+|---|---|
+| `value_out_of_range` | `check` is not a boolean, `system` is not a string, or `steps` is not an integer from 1 to 120. |
+| `no_gpu` | `check` is true and no headless device is available. |
+| `parity_failed` | The effect or the device refused the run. |
+
+A missing system is `F0003`. A `system` with no VFX scene is `F0016`.
+
+```json
+{ "method": "vfx.parity", "params": {} }
+{ "method": "vfx.parity", "params": { "system": "blast" } }
+{ "method": "vfx.parity", "params": { "check": true, "steps": 40 } }
+```
+
 <!-- example-calls (ADR-12468) -->
 ## More example calls
 
@@ -951,6 +1132,7 @@ editor.vfx_open {"path": "<path>"}
 editor.vfx_preview {"time": 0.5}
 editor.vfx_state
 vfx.hover_washes
+vfx.parity {}
 vfx.plumes
 editor.vfx_shape_handle_drag {"entity": 1.0, "handle": "<handle>", "to": []}
 editor.vfx_shape_handles

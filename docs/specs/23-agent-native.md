@@ -162,7 +162,8 @@ Every editor button, menu item, toggle and checkbox has an agent path: the actio
 classified row of `crates/regia_editor/agent-parity-allow.ron` (method, `editor.command` id, os_dialog,
 confirm, view_only, or gap for the follow-up list). The `agent_parity_scan` test fails on an unclassified
 control, and on a `gap` row its commented `KNOWN_GAPS` list does not name with a follow-up (ADR-7452; the
-scan also counts the `a11y_audit::glyph_button(`/`bare_checkbox(` call sites); `editor.actions { panel?,
+scan also counts the call sites of `a11y_audit::glyph_button(`/`bare_checkbox(` and of the themed controls in `icons` and
+`controls`); `editor.actions { panel?,
 class? }` lists both. `cargo xtask editor-agent-coverage` (run by
 `book-check`) holds every editor method to § 4's rules from `docs/api-snapshots/editor-agent-methods.txt`.
 As built (ADR-7747): value editors are scanned too (drag values, combo boxes, selectable values, sliders, text
@@ -365,3 +366,113 @@ Provided methods of running out-of-process editor tools (ADR-1523, ADR-1554) app
 `agent.schema` and in `find_tool`/`find_methods` under their qualified `tool.<id>.<name>`, with
 description and declared permission, and drop when the tool stops (`regia_agent::ProvidedMethods`,
 refreshed by the editor's `tick_tools`). Page: `book/agents/agent-tools.md`.
+
+### Terrain cover generators (ADR-16080)
+
+`editor.terrain_cover` exposes the Terrain tools' snow/sand/wetness generation, map previews,
+PNG export and paint baking. Generation uses the existing cancellable `terrain_cover:<n>`
+worker jobs; `agent.job_status` sees publication, failure or cancellation. Unchanged input is
+checked before publication. The method requires EditScene; all generator refusals use the
+lowercase `terrain_cover_invalid` code. See `book/agents/terrain-cover.md`.
+
+Terrain rule tools (ADR-16093): `editor.terrain_rules` and `editor.terrain_scatter_rules` share
+configuration, bounded previews, cancellable background apply, stale-input refusal, persistence
+and undo with the terrain panel. Missing optional signals are explicit successful diagnostics.
+See `book/agents/terrain-rules.md`; tests exercise dispatcher permissions, job events,
+`play.wait_until` and `play.expect`, as well as exact material/scatter undo.
+
+### Oriented lag compensation (ADR-16168)
+
+The external-replication client blends rotations on the short arc and angle fields
+(`ExternalInterpolator::set_angle_fields`) the short way around, and `sample_view` returns the view tick for each
+target. The server bounds each reported tick with `external_replication::bounded_view_time` (ADR-16216), and
+`HitHistory::raycast_targets` rewinds each target to its own tick. These are library APIs that a game drives,
+so no protocol method is added. Agents check them with the tests listed on the page:
+`regia_net` integration test `oriented_lag_comp` (hit rate and false positives against what the shooter saw, at 100, 150
+and 250 ms RTT with 3 % loss) and the `orient`, `external_replication` and `history` unit tests. Page:
+`book/agents/net-external-replication.md#oriented-lag-compensation`.
+
+### ECS-free dedicated hosting (ADR-16167)
+
+A game that builds `regia_net` without `ecs` hosts through `session::driver::SessionHostDriver`,
+`SessionClientDriver` and `server_host::HostRelay`, which are plain structs it polls itself. They add no agent methods:
+the `net.server_*` and `net.relay_status` methods belong to `ServerHost` (ecs), which runs the same code. An agent checks
+an ECS-free host through the game's own surface, or through the values those methods report: `HostRelay::report()` is
+the `net.relay_status` result, and `SessionServer` events and counters back `net.server_players`. Errors are
+`join_relay_invalid` and `join_relay_bind_failed` (`HostRelayError::join_error().code()`). Guide topic:
+`net-dedicated-server`, § ECS-free hosting.
+
+### Agent benchmark v2 (ADR-16385)
+
+Status: proposed, not built. Lane AGBENCH2.
+
+The benchmark of § 8 (`bench/agent_tasks/`, `cargo xtask agent-bench`, `book/agents/agent-benchmark.md`) scores
+single-feature tasks once per milestone. It does not test building a small game end to end, does not judge what is on
+screen, and does not record time, tokens or the tool-list mode, so two records cannot be compared. Version 2 adds those
+and keeps every v1 rule: no task is removed or made easier, the oracle and empty proofs still run for every task, the
+call budget stays the task's own, and failures still become protocol or docs issues.
+
+**Capstone tasks.** A capstone starts from the blank template and asks for a small playable game. Its checks are the
+engine's own: the write check reports no `error` finding (`scene.check`, spec 32 § 14), `play.expect` conditions in play,
+and, once the playtest detectors exist (spec 41 § 14), a recorded key track with no dead control, soft lock, script
+error or silent expected emitter. First set of three:
+
+1. `collect-the-coins`: a player, ten pickups, a score shown in the UI, the level ends when all are collected.
+2. `door-and-key`: a key opens a locked door; a goal trigger in the far room ends the level.
+3. `timed-platforms`: a crossing of moving platforms with a respawn on falling.
+
+Each capstone has an oracle like any task. Capstones are scored on their own line; the 80 % bar of § 8 stays computed
+over the single-feature set only, so records before and after v2 stay comparable.
+
+**Screenshot checks.** A check may judge a screenshot by a pixel-region predicate instead of a golden: the region is a
+normalized rect or a UI node's computed screen rect (from `ui.tree` / `ui.query`; if the result lacks the rect the lane
+adds it under the agent result key checklist), and the predicate is a minimum fraction of pixels that differ from a
+background color by more than a tolerance. At least two tasks use one (for example, "the score text is visible in the
+top-left quarter").
+
+**Recorded cost.** Each task report gains `wall_ms` (from the `--serve` start of the task to its `--check-only` call),
+`calls`, `errors` (protocol errors the model's calls returned), and `tokens_in` / `tokens_out` when the runner passes them
+(`--tokens-in`, `--tokens-out`; absent when the client does not report them, never 0). The score record gains
+`regia_version`, `tool_list` (`full`, `compact`, or `toolsets:<names>`), `client`, `model` and totals. A capstone may carry
+a soft `time_budget_s`: going over it is listed in the report, never a failure. No time or token number is compared with
+another engine.
+
+**Trend.** `cargo xtask agent-bench --trend [--json]` reads every record in `bench/agent_scores/` and prints one row each
+(date, Regia version, model, tool list, single-feature pass rate, capstone pass rate, median calls per task, total wall
+time). It flags a pass-rate drop between two consecutive records with the same model and tool list. v1 records print
+with the new columns empty.
+
+**Fixed conditions.** One recorded run per release candidate, same model, same tool-list mode and same host class (a
+headless editor on the build server CPU leg; the test machine when a task needs a card), each task from a fresh scratch project
+through `--serve`. The record names the host class.
+
+**Formats.** `agent-task` goes to v2: optional `kind = "capstone"`, optional `time_budget_s`, and the screenshot predicate
+on a check (`predicate = { region = ..., background = [r, g, b], tolerance = n, min_fraction = f }`). A v1 file reads
+unchanged; a file uses `format_version = 2` only if it uses a new field. Task files live in the engine repository, not in
+user projects, so `regia upgrade-project` is not involved. The score record goes to `format_version = 2` with the new
+fields; v1 records are still read. The lane updates `docs/formats/agent-task.md`, the `agent-task` entry in
+`cargo xtask check-formats` and its sample hashes, and the score record's entry if it has one.
+
+**Agent-guide page.** `book/agents/agent-benchmark.md` gains "Capstone tasks", "Screenshot checks", "Recorded cost" and
+"Trend" sections; COVERAGE rows for the new xtask flags.
+
+**Tests and acceptance.**
+
+1. `cargo xtask agent-bench --oracle`: every task, the three capstones included, passes; `--oracle --empty`: every task
+   fails, capstones included.
+2. A v1 task file and a v1 score record load unchanged; a v2 file with an unknown field is refused.
+3. The screenshot predicate passes on a fixture frame with text in the region and fails on a blank frame.
+4. `--trend` over the existing record plus two synthetic records prints three rows and flags a planted drop.
+5. One recorded model run of the whole v2 set, kept in `bench/agent_scores/` with every new field filled (tokens if the
+   client reports them), and the release note cites its trend row.
+
+**Effort.** One lane, 5–7 h calendar on one work sessions with the build server CPU or mini-pc builds (format v2 and predicate 2 h,
+capstones and their oracles 2–3 h, trend and tests 1 h, build waits), plus a 2–3 h model run of the full set. The
+detector checks join the capstones when spec 41 § 14 lands, as a 1 h follow-up.
+
+**As built (ADR-16402).** The proposal text above stays. The harness follows the deviations in that ADR. Two capstones
+ship (`collect-the-coins`, `door-and-key`). `timed-platforms` waits on moving platforms, a fall respawn and the playtest
+detectors. The screenshot check is expect kind `pixel_region`, unit-tested on a generated PNG; no live screenshot task
+is in the set. Capstone checks use `scene.query_entities` and `play.expect`. Cost fields and `--trend` ship. The
+checked-in model record stays the v1 15-of-25 score. A real model run of the v2 set is owed. `cargo xtask manual` still
+has to refresh the generated format page.

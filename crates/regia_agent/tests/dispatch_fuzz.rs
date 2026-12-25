@@ -69,6 +69,11 @@ const SKIP: &[(&str, &str)] = &[
          host. The fuzz_targets skip it too (ADR-2084); gi_denoise::tests::errors_carry_their_codes \
          covers its bad parameters",
     ),
+    (
+        "scatter.impostor_check",
+        "an empty params object bakes three full impostor cards; terrain_impostor_check::tests \
+         covers the parameter codes",
+    ),
 ];
 
 /// Random parameter combinations per test run.

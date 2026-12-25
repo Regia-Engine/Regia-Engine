@@ -550,9 +550,11 @@ server (deterministic, replicated); purely visual breaks may be decided on the G
 
 `FoliageSway` (Classic and Natural), its adopters, the `Wind` material-graph node and the dynamic-caster class keep
 working and keep their goldens. A mesh with a `.plantdyn` model and the `FoliageDynamics` component uses dynamics; a
-mesh with only a swaying material sways as before. Both read the new field: `FoliageSway` reads the field's mean at the
-instance origin through graph slot 0 `zw` (the field's value replaces the global wind only when the project turns on
-`foliage.field_drives_sway`, default off for existing projects, on in new templates), so old frames do not move.
+mesh with only a swaying material sways as before. Both read the new field: `FoliageSway` reads the field's mean
+through graph slot 0 `zw` (the field's value replaces the global wind only when the project turns on
+`foliage.field_drives_sway`, default off), so old frames do not move. Slot 0 is per material, so the field is sampled
+once per frame at the view (the mean at the 10 m reference height over the eye's column, with shelter; ADR-14802).
+A mesh that has `FoliageDynamics` loses its sway stage (`FoliageSway::still`), so it never bends twice.
 
 ### 11.2 Formats (new families, batch 4)
 
@@ -572,7 +574,8 @@ instance origin through graph slot 0 `zw` (the field's value replaces the global
 ## 12. Agent-protocol surface
 
 Reads: `foliage.dynamics` → `{ tier, budgets, counts: { t0, t1, t2, pushers, contacts, dropped_pushers,
-dropped_contacts, dropped_ticks, pass_through }, gpu_ms: { wind, pushers, modal, bones, trample, bounds }, shadow: { foliage_moving,
+dropped_contacts, dropped_ticks, pass_through }, gpu_ms: { measured, wind, pushers, modal, bones, trample, bounds }
+(each pass time null while `measured` is false: unmeasured, never a zero cost), shadow: { foliage_moving,
 foliage_still, foliage_pages } }`; `foliage.plant { entity | asset }` → rig, modes (`hz`, `zeta`), mass, preset,
 instance state (`tier`, `q`, `drift`); `foliage.contacts` → current contacts (pusher, plant, bone, depth, force);
 `foliage.trample { center, radius }` → samples; `foliage.disturbances { since_tick }`; `wind.field` → layers, gusts in
@@ -644,7 +647,7 @@ character running through undergrowth, a helicopter landing in a meadow.
 
 | Tier (device) | T1 plants × modes | Bones rebuilt | T2 plants | Pushers | Grass blades | Trample window | Near wind volume | GPU ms (all foliage-dynamics passes) |
 |---|---|---|---|---|---|---|---|---|
-| Desktop High (RTX 5080, 1440p) | 65,536 × 16 | 1 M | 1,024 | 64 | 4 M | 512² × 0.125 m | 128×32×128 @ 2 m | ≤ 0.35; *measured* 0.745 (known issue; pre-fix bounds cell, modal + bones alone 0.573, § 15.3) |
+| Desktop High (RTX 5080, 1440p) | 65,536 × 16 | 1 M | 1,024 | 64 | 4 M | 512² × 0.125 m | 128×32×128 @ 2 m | ≤ 0.35; *measured* 0.601, p99 0.714 (known issue; modal + bones alone 0.410, § 15.3) |
 | Desktop Low (GTX 1080 class) | 16,384 × 8 | 256 k | 256 | 32 | 1 M | 256² × 0.25 m | 64×16×64 @ 4 m | ≤ 0.40; not run: a test machine unreachable (the row on the 5080: 0.154) |
 | macOS (M5) | 16,384 × 8 | 256 k | 256 | 32 | 1 M | 256² × 0.25 m | 64×16×64 @ 4 m | ≤ 0.40; *measured* 1.223, of which modal + bones 1.206 (known issue; the other passes' Metal intervals are suspect, § 15.3) |
 | Steam Deck | 8,192 × 8 | 64 k | 128 | 16 | 512 k | 256² × 0.25 m | 64×16×64 @ 4 m | ≤ 0.50; *measured* 1.41 (known issue, § 15.3) |
@@ -741,9 +744,9 @@ CPU in this build and is not in the total. The grass blades are a vertex-stage c
 
 | Device (tier row) | Wind | Coarse | Modal | Bones | Bounds | Trample | Total | Bar | Result |
 |---|---|---|---|---|---|---|---|---|---|
-| RTX 5080, Vulkan, Gen5 x8 (Desktop High) | 0.068 | 0.001 | 0.175 | 0.398 | 0.094† | 0.009 | **0.745**† | 0.35 | miss: known issue (modal + bones alone 0.573) |
-| RTX 5080 (Desktop Low / macOS row) | 0.018 | 0.001 | 0.040 | 0.074 | 0.017† | 0.004 | 0.154† | 0.40 | met on the 5080; not the row's device |
-| RTX 5080 (Deck row) | 0.009 | 0.001 | 0.011 | 0.024 | 0.008 | 0.004 | 0.057 | 0.50 | met on the 5080; not the row's device |
+| RTX 5080, Vulkan, Gen5 x8 (Desktop High) | 0.072 | 0.002 | 0.146 | 0.264 | 0.109 | 0.009 | **0.601** (p99 0.714) | 0.35 | miss: known issue (modal + bones alone 0.410); 2026-12-10, median of 600 |
+| RTX 5080 (Desktop Low / macOS row) | 0.021 | 0.002 | 0.025 | 0.026 | 0.027 | 0.004 | 0.104 (p99 0.106) | 0.40 | met on the 5080; not the row's device; 2026-12-10 |
+| RTX 5080 (Deck row) | 0.010 | 0.002 | 0.008 | 0.009 | 0.010 | 0.004 | 0.043 (p99 0.045) | 0.50 | met on the 5080; not the row's device; 2026-12-10 |
 | Steam Deck, RADV VANGOGH (Deck) | 0.217 | 0.040 | 0.428 | 0.535 | 0.163 | 0.029 | **1.412** | 0.50 | miss: known issue |
 | Steam Deck (Desktop Low row, for scale) | 0.433 | 0.040 | 1.078 | 2.364 | 1.429† | 0.030 | 5.373† | 0.40 | not the Deck's row |
 | Pixel 9 Pro, Mali-G715, Vulkan (Android) | 0.149 | 0.094 | 0.177 | 0.557 | 0.099 | 0.062 | **1.139** | 0.60 | miss: known issue (before the bone pass fix: 3.713, bones 3.122) |
@@ -753,7 +756,7 @@ CPU in this build and is not in the total. The grass blades are a vertex-stage c
 | Apple M5 (Deck / iOS / Android rows, for scale) | | | 0.094 / 0.023 / 0.018 | 0.180 / 0.065 / 0.032 | | | 0.294 / 0.106 / 0.065 | | not the rows' devices; modal + bones 0.274 / 0.088 / 0.049; the totals include the untrusted marker-timed passes; 2026-11-29 run |
 | iPhone 17 Pro class (iOS) | | | | | | | | 0.50 | not run: signing (the owner's new signing identity does not exist yet) |
 
-† Recorded 2026-11-27 before the bounds harness fix on 16-bone tiers (`foliage_dynamics_bench.rs`): the pre-fix filter duplicated bones 1–7 into two cluster groups (23 bone-slots per plant instead of 16), so `0.094 ms` is not the partitioned bounds cost until that row is re-timed on the 5080. Desktop High still misses without bounds (modal 0.175 + bones 0.398 = 0.573 > 0.35). The 8-bone tiers (Deck, iOS, Android) were unaffected.
+† Recorded 2026-11-27 before the bounds harness fix on 16-bone tiers (`foliage_dynamics_bench.rs`): the pre-fix filter duplicated bones 1–7 into two cluster groups (23 bone-slots per plant instead of 16). The 5080 rows were re-timed on 2026-12-10 after the fix (`FOLIAGE_REPS=600`, all tiers, p99 from the `*_p99_ms` fields; the iOS and Android rows on the 5080 total 0.027 and 0.023 ms). Desktop High still misses without bounds (modal 0.146 + bones 0.264 = 0.410 > 0.35). The 8-bone tiers (Deck, iOS, Android) were unaffected.
 
 The worst-case skeleton, one stem per plant (`FOLIAGE_TOPOLOGY=chain`, depth `B − 1`), costs: on the 5080, Desktop
 High 1.462 ms (bones 1.113), Desktop Low 0.311, Deck row 0.079; on the Deck, the Deck row 1.792 (bones 1.020); on the
@@ -767,11 +770,11 @@ are unchanged.
 
 Known issues (follow-up briefs; the numbers are the bars' gaps):
 
-- **Desktop High misses 0.35 ms (modal + bones alone 0.573 ms on the 5080; 2026-11-27 total 0.745 ms†).** The modal
-  step is 0.175 ms, about 12× the prototype's 0.015 ms at 65,536 × 16. The bone pass is 0.398 ms against the
+- **Desktop High misses 0.35 ms (0.601 ms median, 0.714 ms p99 on the 5080, 2026-12-10; modal + bones alone 0.410).**
+  The modal step is 0.146 ms, about 10× the prototype's 0.015 ms at 65,536 × 16. The bone pass is 0.264 ms against the
   prototype's 0.177 ms, because it recomputes every ancestor's modal sum per bone (`O(depth × K)`; a two-phase pass
-  removes the depth factor). The 2026-11-27 bounds cell (`0.094 ms`†) was measured before the 16-bone cluster partition
-  fix (23 bone-slots per plant instead of 16) and is not quoted as the partitioned cost until re-timed on the 5080.
+  removes the depth factor). The partitioned bounds pass is 0.109 ms (2026-11-27 total before the partition fix: 0.745
+  ms†).
 - **The Deck misses 0.50 ms (1.412 ms).** The modal step is 0.428 ms (prototype 0.065), the bone pass 0.535 ms
   (prototype 0.16), and the wind refresh 0.434 ms (prototype 0.20), counted at half per tick.
 - **macOS misses 0.40 ms (1.223 ms on the M5; modal and bones alone 1.206).** The bone pass is 0.890 ms for 256 k

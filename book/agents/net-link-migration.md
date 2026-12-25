@@ -22,7 +22,7 @@ register_migration_component::<ServerOnlyState>(&mut world);
 register_migration_resource::<MatchRules>(&mut world);
 ```
 
-Every client chooses a reachable, nonzero listen port. An original host configured with port zero reuses its original listen address if it has to return as a client. The original host advertises the IP address it sees and that port. `with_binder` accepts a `MigrationSocketBinder` for custom datagram transports; its closure must open the requested listen port and choose a fresh ephemeral port when asked for port zero. Both the old host connection and a successor's armed endpoint remain open until the handoff core commits or disarms. Migration attempts use the core's 100 ms handshake retry cadence; ordinary reconnect timing stays unchanged.
+Every client chooses a nonzero local listen port; direct migration requires it to be reachable. An original host configured with port zero reuses its original listen address if it has to return as a client. For direct migration, the original host advertises the IP address it sees and that port. `with_binder` accepts a `MigrationSocketBinder` for custom datagram transports; its closure must open the requested listen port and choose a fresh ephemeral port when asked for port zero. Both the old host connection and a successor's armed endpoint remain open until the handoff core commits or disarms. Migration attempts use the core's 100 ms handshake retry cadence; ordinary reconnect timing stays unchanged.
 
 Games with nonempty join data call `NetLinkMigration::set_host_join_data::<Game>(join)` before hosting so an isolated original host can return as a client. Unit join data needs no extra call. No credentials appear in the agent readout.
 
@@ -74,10 +74,35 @@ The existing [journal and handoff codes](net-migration.md) still apply. Adapter 
 | `ecs_migration_tick` | A promotion tick could not be represented or installed. |
 | `ecs_migration_unmapped_reference` | Captured state referred to an entity outside the captured authority. |
 
-The adapter keeps the existing handoff core's limits: it needs a reachable successor endpoint; it does not add NAT traversal, relay setup or agreement between successors holding different rosters. State ahead of the delivered journal rolls back on promotion.
+The default direct route needs a reachable successor endpoint. Configuring `with_relay` uses the existing NAT traversal and relay setup described below. Successors holding different rosters still follow the existing handoff policy. State ahead of the delivered journal rolls back on promotion.
 
 ## Deterministic checks
 
 Run `cargo test -p regia_net --test link_migration` for actual encrypted `NetLink`s with a manually stepped clock, and `cargo test -p regia_net --lib migration_snapshot` for full-state capture, private audiences, forward references, resource state, delta removals, decode refusal and id allocation. These checks require no window, GPU, sleep, filesystem fixture or golden image.
 
 The link suite also runs 16-player handoff and first-successor-dead fallback with the existing `home` and `bad` conditioner presets at seeds 1, 17 and 71. Conditioning covers initial handshakes and journal seeding; the migration deadlines remain 280 fixed ticks (under 5 seconds) and 470 fixed ticks (under 8 seconds). These presets are distinct from the separate net-soak harness's fault models.
+
+## Relay-aware successors
+
+Configure `NetLinkMigration::new(config).with_relay(relay_addr)` on each endpoint
+that can become a successor (ADR-16153). Resume-only clients learn the rendezvous
+from the roster and need no relay configuration. Custom transports use
+`NetLinkMigration::with_binder(config, binder).with_relay(relay_addr)`. The configured
+listen port remains nonzero. The adapter reserves that future server socket, registers
+its promotion key, and announces it only after the relay returns a code. It keeps the
+registration alive while warm, armed and promoted; promotion reuses the game half of
+that socket. A changed code is reannounced through the current host.
+
+Resume attempts use `JoinPath` for ICE punch and relay fallback. The adapter retains
+the route controller after acceptance for nomination and allocation refresh. It pins
+the roster's promotion key and presents the existing per-peer resume ticket. A code
+or copied registration metadata cannot replace the endpoint's private-key proof.
+
+Expect `handoff.successors[rank].route == "relay"` in `net.migration` before loss.
+The row's `addr` is the rendezvous control address, and the route can still nominate
+a direct pair for its traffic. Codes and credentials are absent from the readout.
+Promotion refuses `handoff_route_pending` if the live reservation no longer matches
+the roster; mismatched registration/lookup keys report `handoff_route_identity`.
+See [Successor routes](net-migration.md#successor-routes) for the core API, refusal
+codes and validation. `link_migration::netlink_migration_reserves_relay_routes_and_reuses_the_promoted_game_socket`
+exercises reservation and promotion through the ECS adapter.

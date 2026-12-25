@@ -1513,10 +1513,11 @@ fn motiondb_source_errors_name_the_problem() {
         let text = SOURCE.replace(from, to);
         MotionDatabaseSource::from_ron_str(&text).and_then(|s| s.build(&skeleton(), lookup))
     };
+    let future = MOTIONDB_FORMAT_VERSION + 1;
     assert_eq!(
-        edit("format_version: 1", "format_version: 3").err(),
+        edit("format_version: 1", &format!("format_version: {future}")).err(),
         Some(MotionMatchError::UnsupportedFormatVersion {
-            found: 3,
+            found: future,
             supported: MOTIONDB_FORMAT_VERSION
         })
     );

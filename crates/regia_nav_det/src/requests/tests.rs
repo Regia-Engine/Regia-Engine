@@ -391,3 +391,149 @@ fn request_queue_pinned_on_every_arch() {
 
 /// Recorded on x86-64 Windows (Rust 1.99.1) and checked on x86-64 Linux (Rust 1.99.0).
 const PINNED_QUEUE: u64 = 0xde82_14d8_ac07_fcc3;
+
+#[test]
+fn kib_nav_request_layers_cross_layer_requests_route_and_share_cache() {
+    let (grid, tunnels) = crate::search::tests::tunnel_world();
+    let from = [-250.0, 0.0];
+    let to = [250.0, 0.0];
+    let direct_tunnel = search::plan_layered(
+        &grid,
+        Some(&tunnels),
+        &mut Scratch::default(),
+        Profile::HOVER,
+        from,
+        None,
+        to,
+        None,
+        TUNNEL_COST_PCT,
+    )
+    .expect("direct layered route");
+    assert_eq!(direct_tunnel.kind, PlanKind::Full);
+    assert!(direct_tunnel.layers.iter().any(|u| *u));
+
+    let direct_surface =
+        search::plan(&grid, &mut Scratch::default(), Profile::HOVER, from, to).expect("direct surface route");
+    assert!(!direct_surface.layers.iter().any(|u| *u));
+
+    let mut queue = PathRequests::new(RequestSettings {
+        tick_budget: None,
+        share_routes: true,
+    });
+    let mut scratch = Scratch::default();
+
+    // Mix surface-only, layered hover (fits tunnel), layered large (exceeds size_limit), and
+    // duplicate layered hover (must hit the layered coarse cache).
+    let t_surf = queue.request(1, from, to, Profile::HOVER);
+    let t_layer_1 = queue.request_layered(
+        2,
+        LayeredQuery::new(from, to, Profile::HOVER).with_size_limit(crate::layer::PRESET_TUNNEL_SIZE_LIMIT),
+    );
+    let t_layer_2 = queue.request_layered(
+        3,
+        LayeredQuery::new(from, to, Profile::HOVER).with_size_limit(crate::layer::PRESET_TUNNEL_SIZE_LIMIT),
+    );
+    let t_large = queue.request_layered(
+        4,
+        LayeredQuery::new(from, to, Profile::HOVER_LARGE)
+            .with_size_limit(crate::layer::PRESET_TUNNEL_SIZE_LIMIT),
+    );
+
+    queue.serve_layered(&grid, Some(&tunnels), &mut scratch);
+
+    let Poll::Ready(r_surf) = queue.poll(t_surf) else {
+        panic!("surface result");
+    };
+    let Poll::Ready(r_l1) = queue.poll(t_layer_1) else {
+        panic!("layered 1 result");
+    };
+    let Poll::Ready(r_l2) = queue.poll(t_layer_2) else {
+        panic!("layered 2 result");
+    };
+    let Poll::Ready(r_large) = queue.poll(t_large) else {
+        panic!("large result");
+    };
+
+    assert_eq!(
+        plan_digest(r_surf.plan.as_ref()),
+        plan_digest(Some(&direct_surface)),
+        "surface request stays on surface and matches direct plan"
+    );
+    assert_eq!(
+        plan_digest(r_l1.plan.as_ref()),
+        plan_digest(Some(&direct_tunnel)),
+        "layered request matches direct plan_layered bit for bit"
+    );
+    assert!(!r_l1.shared_route);
+    assert!(
+        r_l2.shared_route,
+        "second identical layered request shares coarse route"
+    );
+    assert_eq!(plan_digest(r_l2.plan.as_ref()), plan_digest(Some(&direct_tunnel)));
+    let large_plan = r_large.plan.as_ref().expect("large hull plan");
+    assert!(
+        !large_plan.layers.iter().any(|u| *u),
+        "size_limit keeps large hull out of tunnels"
+    );
+
+    // Closing a tunnel node invalidates the layered cache on the next serve.
+    let all_nodes: Vec<u32> = (0..tunnels.len() as u32).collect();
+    tunnels.set_closed(all_nodes);
+    let t_closed = queue.request_layered(
+        5,
+        LayeredQuery::new(from, to, Profile::HOVER).with_size_limit(crate::layer::PRESET_TUNNEL_SIZE_LIMIT),
+    );
+    queue.serve_layered(&grid, Some(&tunnels), &mut scratch);
+    let Poll::Ready(r_closed) = queue.poll(t_closed) else {
+        panic!("closed result");
+    };
+    assert!(
+        !r_closed.shared_route,
+        "closing tunnel nodes invalidates layered route cache"
+    );
+    assert!(
+        !r_closed
+            .plan
+            .as_ref()
+            .expect("detour plan")
+            .layers
+            .iter()
+            .any(|u| *u),
+        "closed tunnel forces surface detour"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ADR-16508: test thread verifies layered PathRequests determinism across threads"
+)]
+fn kib_nav_request_layers_queue_determinism_across_threads() {
+    let run = || {
+        let (grid, tunnels) = crate::search::tests::tunnel_world();
+        let mut queue = PathRequests::new(RequestSettings {
+            tick_budget: Some(25_000),
+            share_routes: true,
+        });
+        let mut scratch = Scratch::default();
+        queue.request_layered(10, LayeredQuery::new([-250.0, 0.0], [250.0, 0.0], Profile::HOVER));
+        queue.request_layered(
+            2,
+            LayeredQuery::new([-250.0, 20.0], [250.0, -20.0], Profile::HOVER)
+                .with_tunnel_pct(crate::layer::FLANK_COST_PCT),
+        );
+        queue.request(5, [-250.0, 0.0], [250.0, 0.0], Profile::HOVER);
+        queue.serve_layered(&grid, Some(&tunnels), &mut scratch);
+        let h1 = queue.state_hash();
+        let results: Vec<Vec<u64>> = queue
+            .drain_ready()
+            .into_iter()
+            .map(|r| plan_digest(r.plan.as_ref()))
+            .collect();
+        (h1, results)
+    };
+    let a = run();
+    // det-scan: allow(thread_spawn): test-only thread verifies determinism across threads (ADR-16508)
+    let b = std::thread::spawn(run).join().expect("join");
+    assert_eq!(a, b);
+}

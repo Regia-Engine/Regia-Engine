@@ -38,6 +38,7 @@ const CALLED: &[&str] = &[
     "agent.find_tool",
     "agent.describe_tool",
     "agent.call_tool",
+    "agent.steps",
     "agent.guide",
     "agent.schema",
     "agent.changes",
@@ -95,6 +96,7 @@ const CALLED: &[&str] = &[
     "play.set_time_scale",
     "play.inject_input",
     "input.spacemouse_status",
+    "input.devices",
     "input.spacemouse_inject",
     "input.spacemouse_nav_defaults",
     "input.rebind_state",
@@ -157,8 +159,10 @@ const CALLED: &[&str] = &[
     "render.set_clouds",
     "render.get_valley_mist",
     "render.set_valley_mist",
+    "render.probe_valley_mist",
     "render.get_weather",
     "render.set_weather",
+    "render.weather_strike",
     "render.weather_volumes",
     "render.scene_wind",
     "render.set_scene_wind",
@@ -273,6 +277,8 @@ const CALLED: &[&str] = &[
     "anim.spring_list",
     "anim.spring_set",
     "anim.spring_reset",
+    "anim.spring_limits_get",
+    "anim.spring_limits_set",
     "anim.rig_attach",
     "anim.rig_state",
     "anim.profile_check",
@@ -391,6 +397,8 @@ const CALLED: &[&str] = &[
     "nav.stream_unload_cell",
     "nav.stream_find_path",
     "nav.det_agents",
+    "nav.det_cell_search",
+    "nav.det_tunnel_layer",
     "nav.area_status",
     "nav.set_area_cost",
     "nav.add_area_volume",
@@ -455,6 +463,10 @@ const CALLED: &[&str] = &[
     "material.set_shading",
     "material.vertex_ao",
     "material.set_vertex_ao",
+    "material.detail",
+    "material.set_detail",
+    "terrain.detail",
+    "terrain.set_detail",
     "material.thin_film",
     "material.set_thin_film",
     "material.subsurface",
@@ -468,6 +480,7 @@ const CALLED: &[&str] = &[
     "terrain.scatter",
     "terrain.set_scatter",
     "render.set_contact_shadows",
+    "render.set_mesh_blend",
     "render.set_translucent_shadows",
     "render.set_reflection_occlusion",
     "render.set_bent_normals",
@@ -478,6 +491,7 @@ const CALLED: &[&str] = &[
     "render.set_studio_background",
     "render.get_debug_view",
     "render.set_debug_view",
+    "render.view_mode",
     "render.lights",
     "render.place_local_capture",
     "render.bake_local_capture",
@@ -491,6 +505,12 @@ const CALLED: &[&str] = &[
     "render.set_star_flux",
     "render.get_fog",
     "render.set_fog",
+    "render.get_underwater",
+    "render.set_underwater",
+    "water.underwater_state",
+    "water.underwater_set_preset",
+    "water.underwater_set_lens",
+    "water.underwater_set_medium",
     "terrain.tile_atlas",
     "render.get_sun_shadow_range",
     "render.set_sun_shadow_range",
@@ -587,8 +607,10 @@ const CALLED: &[&str] = &[
     "vfx.systems",
     "vfx.describe",
     "vfx.spawn",
+    "vfx.add_graph",
     "vfx.set_param",
     "vfx.spawn_probe",
+    "vfx.parity",
     "vfx.fire_lights",
     "vfx.spawn_crash_fires",
     "gameplay.explode",
@@ -673,6 +695,8 @@ const CALLED: &[&str] = &[
     "render.set_sun_shadow_trace",
     "render.frame_pipelining",
     "render.set_frame_pipelining",
+    "render.parallel_encode",
+    "render.set_parallel_encode",
     "render.set_visbuffer",
     "render.get_lightmaps",
     "render.set_lightmaps",
@@ -738,6 +762,9 @@ const CALLED: &[&str] = &[
     "water.ocean_cost",
     "water.set_caustics",
     "water.caustics_stats",
+    "water.swash_enable",
+    "water.swash_set_strip",
+    "water.swash_stats",
     "voice_chat.set_channel",
     "voice_chat.mute",
     "voice_chat.loopback",
@@ -775,6 +802,7 @@ const CALLED: &[&str] = &[
     "render.get_physical_camera",
     "render.set_physical_camera",
     "render.set_post_volume_luts",
+    "render.get_curve",
     "render.post_volume_gizmos",
     "render.lens_effects",
     "render.set_lens_effects",
@@ -910,6 +938,7 @@ const CALLED: &[&str] = &[
     "net.replays",
     "net.replay_audit",
     "net.external_stats",
+    "net.shared_base_stats",
     "net.quality",
     "net.conditioner_set",
     "net.password_set",
@@ -1088,6 +1117,7 @@ const CALLED: &[&str] = &[
     "net.input_buffer",
     "net.prediction_history",
     "net.force_correction",
+    "net.set_input_delay",
     "lagcomp.stats",
     "lagcomp.history",
     "lagcomp.raycast",
@@ -1176,6 +1206,7 @@ const CALLED: &[&str] = &[
     "profiler.find",
     "profiler.call_trees",
     "profiler.export",
+    "profiler.advise",
     "world.hlod_proxy",
     "render.set_light_profile",
     "seeing.temporal_chart",
@@ -1282,6 +1313,7 @@ const CALLED: &[&str] = &[
     "audio.mono",
     "render.color_vision",
     "input.haptics",
+    "input.joysticks",
     "render.set_baked_gi_brick_probe",
     "ui.format_preview",
     "content.update",
@@ -1584,6 +1616,7 @@ const CALLED: &[&str] = &[
     "render.device_recovery",
     "render.set_device_recovery",
     "audio.voice_budget",
+    "audio.voice_selection",
     "stage.current",
     "stage.request",
     "material.graph_fallback",
@@ -1611,6 +1644,9 @@ const CALLED: &[&str] = &[
     "render.pipeline_manifest_record",
     "render.pipeline_manifest_stop",
     "render.planar_reflections",
+    "render.planar_reflector_add",
+    "render.planar_reflectors",
+    "render.planar_reflection_debug",
     "render.pipeline_manifest_replay",
     "audio.state",
     "audio.set_focus_policy",
@@ -1627,10 +1663,14 @@ const CALLED: &[&str] = &[
     "physics.det_debris_state",
     "physics.prediction_stats",
     "physics.prediction_inject",
+    "physics.prediction_tiered",
     "ragdoll.spawn_from_skeleton",
     "ragdoll.set_strength",
     "ragdoll.part_poses",
     "physics.v2_vehicle_simulate",
+    "editor.brush_stroke_state",
+    "editor.brush_stroke_set",
+    "editor.brush_stroke",
     "detsim.hover_hull_seam",
     "detsim.hover_spec_step",
     "detsim.seats_step",
@@ -1649,6 +1689,110 @@ const CALLED: &[&str] = &[
     "detsim.hover_tow_attach",
     "detsim.hover_tow_detach",
     "detsim.hover_tow_state",
+    "physics.overlap_contacts",
+    "physics.overlap_contacts_batch",
+    "physics.sweep_contacts",
+    "physics.signed_distance",
+    "physics.report_only",
+    "physics.report_only_set",
+    "terrain.display_displacement",
+    "terrain.set_display_displacement",
+    "terrain.displayed_height",
+    "world_displacement.set_waves",
+    "world_displacement.set_tick",
+    "world_displacement.status",
+    "terrain.erode_grid",
+    "terrain.erode_thermal_aniso",
+    "net.telemetry_start",
+    "net.telemetry_stop",
+    "net.telemetry_flush",
+    "net.telemetry_status",
+    "net.telemetry_summary",
+    "terrain.corridor_preview",
+    "terrain.corridor_apply",
+    "terrain.corridor_volumes",
+    "net.external_bandwidth",
+    "net.external_byte_profile",
+    "project.brief",
+    "input.route_trace",
+    "input.route_query",
+    "input.route_why",
+    "season.state",
+    "playtest.detect",
+    "playtest.findings",
+    "demo.screenshot_at",
+    "net.encode_jobs",
+    "input.state",
+    "playtest.drive",
+    "playtest.drive_status",
+    "playtest.drive_cancel",
+    "scene.check",
+    "tune.list",
+    "tune.get",
+    "tune.set",
+    "tune.reset",
+    "tune.presets",
+    "tune.preset_apply",
+    "tune.preset_save",
+    "tune.diff",
+    "tune.save",
+    "tune.journal",
+    "tune.ab_record",
+    "tune.panel_open",
+    "tune.panel_close",
+    "tune.panel_state",
+    "render.view_model",
+    "render.lens_weather",
+    "render.set_lens_weather",
+    "scatter.impostor_check",
+    "terrain.carve_crater",
+    "terrain.crater_state",
+    "terrain.save_crater_state",
+    "terrain.load_crater_state",
+    "terrain.deform_begin",
+    "terrain.deform_submit",
+    "terrain.deform_commit",
+    "terrain.deform_restore",
+    "terrain.deform_state",
+    "terrain.deform_save",
+    "terrain.deform_load",
+    "render.canopy_medium",
+    "render.set_canopy_medium",
+    "audio.surf_enable",
+    "audio.surf_levels",
+    "audio.surf_voices",
+    "water.hull_floaters",
+    "water.hull_step",
+    "physics.tincal_import",
+    "terrain.sand_wet",
+    "terrain.sand_wet_step",
+    "terrain.sand_wet_write",
+    "terrain.sand_shade",
+    "terrain.sand_footprint",
+    "world.horizon_status",
+    "world.horizon_rebake",
+    "wind.apply_preset",
+    "foliage.leaf_shade",
+    "render.upload_stats",
+    "settings.list_tabs",
+    "settings.apply_preset",
+    "terrain.wave_wet",
+    "terrain.wave_wet_set",
+    "terrain.wave_wet_step",
+    "beach_lab.load",
+    "beach_lab.pebble_cost",
+    "beach_lab.crater_flood",
+    "beach_lab.driftwood",
+    "water.put_ripple",
+    "water.ripples",
+    "terrain.sand_config",
+    "terrain.sand_relax",
+    "terrain.sand_state",
+    "terrain.sand_wetness",
+    "net.set_body_prediction",
+    "net.play_feel",
+    "net.seat_health",
+    "net.rules_transfer",
 ];
 
 /// Parameters that keep a call on the immediate path.
@@ -1667,6 +1811,8 @@ fn params_for(method: &str) -> Value {
         // Never write into the crate folder: an `out` outside the project is refused, and a
         // missing `file` is a parameter error.
         "assets.ids_export" => json!({ "out": "../outside.assetids.ron" }),
+        "terrain.save_crater_state" => json!({ "path": "../outside.crater.bin" }),
+        "terrain.load_crater_state" => json!({ "path": "../outside.crater.bin" }),
         "play.hitch_report" => json!({ "seconds": 0.0 }),
         "seeing.screenshot" => json!({ "target": "nope" }),
         "seeing.reference_trace" => json!({ "width": 0 }),
@@ -1734,6 +1880,26 @@ fn params_for(method: &str) -> Value {
             "detach_what": "tow"
         }),
         "detsim.hover_tow_state" => json!({ "hulls": [{ "pos": [0, 0], "mass_kg": 1000 }], "steps": 1 }),
+        // No published profile: a structured profile_off, not a panic.
+        "net.external_bandwidth" => json!({ "by": "field" }),
+        // No published label: label_unknown in a development build.
+        "net.external_byte_profile" => json!({ "label": "sim" }),
+        "playtest.detect" => json!({ "enable": ["dead_control"] }),
+        "playtest.findings" => json!({ "since_seq": 0 }),
+        "demo.screenshot_at" => json!({ "tick": 0 }),
+        "playtest.drive" => json!({ "goal": { "position": [0.0, 0.0, 0.0] } }),
+        "playtest.drive_status" | "playtest.drive_cancel" => json!({}),
+        "tune.get" => json!({ "id": "weapon.sidearm.speed" }),
+        "tune.set" => json!({ "id": "weapon.sidearm.speed", "value": 400 }),
+        "tune.preset_apply" => json!({ "name": "Shipped baseline" }),
+        "tune.preset_save" => json!({ "name": "arcade", "note": "snappier" }),
+        "tune.save" => json!({ "path": "../outside.tune.ron" }),
+        "tune.journal" => json!({ "limit": 1 }),
+        // An unknown scenario fails before a feel run. A real scenario name would record for seconds.
+        "tune.ab_record" => json!({"scenario": "nope", "seconds": 1}),
+        "tune.panel_open" | "tune.panel_close" | "tune.panel_state" => json!({}),
+        // A full default bakes three grid-8 cards. This grid stays on one small shrub.
+        "scatter.impostor_check" => json!({"tree": "shrub", "grid": 4, "cell": 8, "image": 16}),
         "anim.gait_simulate" | "anim.foot_plant_simulate" => json!({ "steps": 10 }),
         "camera.blend_to" => json!({ "translation": [0.0, 0.0, 0.0], "duration": 0.0 }),
         // The manifest session is process-wide: a wrong-typed parameter is refused before the
@@ -1741,6 +1907,8 @@ fn params_for(method: &str) -> Value {
         "render.pipeline_manifest_stop" => json!({ "entries": "no" }),
         // A wrong-typed path is refused before any GPU work.
         "render.pipeline_manifest_replay" => json!({ "path": 0 }),
+        "terrain.sand_relax" => json!({ "center": [0.0, 0.0], "radius_m": 2.0 }),
+        "terrain.sand_wetness" => json!({ "moisture": 0.0 }),
         _ => json!({}),
     }
 }
@@ -1784,6 +1952,8 @@ fn app() -> App {
     let _ = world.register_component::<Animator>();
     let _ = world.register_component::<CameraRig>();
     let _ = world.register_component::<PrimaryWindow>();
+    let _ = world.register_component::<regia_terrain::water_body::HullFloater>();
+    let _ = world.register_component::<regia_terrain::water_body::HullFloaterState>();
     app
 }
 
@@ -2282,6 +2452,11 @@ const FUZZ_SKIP: &[&str] = &[
     "render.pipeline_manifest_stop",
     // Draws a manifest's frames on the GPU and queues a renderer for the window (ADR-14836).
     "render.pipeline_manifest_replay",
+    // Run an erosion pass and write three mask PNGs under the project root (ADR-15404).
+    "terrain.erode_grid",
+    "terrain.erode_thermal_aniso",
+    // A random grid and cell bake a full impostor atlas.
+    "scatter.impostor_check",
 ];
 
 /// A small deterministic generator (xorshift64*, Vigna 2016), so the fuzz needs no dependency and
@@ -2762,5 +2937,29 @@ fn debris_replay_dispatch_reports_state_and_budget_error() {
         serde_json::to_string(&error)
             .expect("valid replay response")
             .contains("debris_tick_budget")
+    );
+}
+
+#[test]
+fn contact_batch_dispatch_is_read_only_and_ordered() {
+    let mut app = app();
+    app.insert_resource(regia_physics::PhysicsWorld::default());
+    let response = call_nowait(
+        &mut app,
+        "physics.overlap_contacts_batch",
+        json!({"queries": [
+            {"shape": {"kind": "sphere", "radius": 1.0}, "position": [0,0,0]},
+            {"shape": {"kind": "box", "half_extents": [1,1,1]}, "position": [1,0,0], "exclude_sensors": false}
+        ]}),
+    )
+    .expect("immediate contact batch reply");
+    let result = response.result.expect("valid batch reply");
+    assert_eq!(result["count"], 2);
+    assert_eq!(result["results"][0]["contacts"], json!([]));
+    assert_eq!(result["results"][1]["contacts"], json!([]));
+    assert!(
+        !crate::schema::method("physics.overlap_contacts_batch")
+            .expect("registered batch schema")
+            .mutating
     );
 }

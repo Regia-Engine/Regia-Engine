@@ -52,6 +52,8 @@ pub mod set;
 pub mod size_intent;
 // Dense-forest flythrough: clearance queries, corridor carve, canopy gaps, motion LOD, wake sway (ADR-1503).
 pub mod forest;
+// Mesh-to-impostor handoff scores (ADR-16493).
+pub mod impostor_check;
 
 pub use set::{
     COOKED_SCATTER_VERSION, SCATTER_RULE_V1_VERSION, SCATTER_SET_V2_VERSION, SCATTER_SET_VERSION,
@@ -319,7 +321,7 @@ pub struct ScatterInstance {
 /// Seed for one cell: SplitMix64-style avalanche of the rule seed and the cell coordinates
 /// (Steele, Lea & Flood, "Fast Splittable Pseudorandom Number Generators", 2014 — public
 /// domain constants), fed to PCG32.
-fn cell_seed(seed: u64, cx: i32, cz: i32) -> u64 {
+pub(crate) fn cell_seed(seed: u64, cx: i32, cz: i32) -> u64 {
     let cx64 = cx as u32 as u64;
     let cz64 = cz as u32 as u64;
     let mut z = seed
@@ -681,3 +683,6 @@ mod tests {
         ));
     }
 }
+
+/// Offline minimum-spacing placement driven by terrain rule inputs.
+pub mod rules;

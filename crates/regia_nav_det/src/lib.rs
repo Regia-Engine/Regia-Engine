@@ -15,9 +15,13 @@
 //!
 //! - [`grid`]: the navigation grid. One cell per ground sample, a cost per movement class, obstacle
 //!   discs stamped per size class, and per-cluster regions for a coarse search.
+//!   [`grid::NavStatic::build_with`] bakes a host step rule and a per-cell cost once.
+//!   [`grid::NavGrid::set_directed_links`] adds one-way steps and [`grid::NavGrid::set_dynamic_blocked`]
+//!   opens or closes a cell without a rebuild.
 //! - [`search`]: the two-level A* on the grid (regions per 40 m cluster, then cells inside the
 //!   corridor), an expansion budget, `(f, h, index)` ties and string pulling; [`search::plan_layered`]
-//!   adds a tunnel layer.
+//!   adds a tunnel layer. [`search::SearchJob`] stops after N expansions and resumes with the same
+//!   cell path.
 //! - [`layer`]: the tunnel layer, a graph on a map's sampled tunnel centerlines joined to the grid at
 //!   the openings, with a closed set a host replaces whole. It reads the tunnel description of
 //!   `regia_world_geom::compat` (this crate depends on regia_world_geom, never the other way).

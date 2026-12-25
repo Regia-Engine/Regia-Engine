@@ -20,9 +20,11 @@ miri() {
 }
 
 want host && {
-# Host: the allocator, the thread clock's out parameter, and the library-load helpers.
-miri -p regia_core --lib -- memory::tagging
-miri -p regia_core --test unsafe_miri
+# Host: the allocator, the thread clock's out parameter, and the library-load helpers. The allocator
+# rebuilds its header pointer from an address through exposed provenance (ADR-16223), hence permissive
+# provenance for its two groups.
+MIRIFLAGS="${MIRIFLAGS:-} -Zmiri-permissive-provenance" miri -p regia_core --lib -- memory::tagging
+MIRIFLAGS="${MIRIFLAGS:-} -Zmiri-permissive-provenance" miri -p regia_core --test unsafe_miri
 miri -p regia_editor --lib -- \
     hot_reload::load::tests::the_abi_hash_copy \
     hot_reload::load::tests::an_unaligned_export_table \

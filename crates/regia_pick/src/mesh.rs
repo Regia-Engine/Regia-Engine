@@ -13,6 +13,13 @@ use crate::bvh::MeshBvh;
 thread_local! {
     /// Skinned casts evaluate positions into this buffer instead of allocating a `Vec` per
     /// cast. It grows to the largest skinned mesh a thread has cast and stays.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SKIN_SCRATCH: RefCell<Vec<Vec3>> = const { RefCell::new(Vec::new()) };
 }
 

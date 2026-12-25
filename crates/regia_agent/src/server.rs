@@ -674,7 +674,7 @@ pub const HANDLER_DEADLINE_GRACE: Duration = Duration::from_secs(5);
 pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Methods whose schema documents a 60 s answer deadline when `timeout_ms` is absent.
-const LONG_DEFAULT_METHODS: [&str; 2] = ["seeing.capture_sequence", "seeing.contact_sheet"];
+const LONG_DEFAULT_METHODS: [&str; 3] = ["seeing.capture_sequence", "seeing.contact_sheet", "agent.steps"];
 
 pub(crate) fn timeout_for(request: &Request) -> Duration {
     let default = if LONG_DEFAULT_METHODS.contains(&request.method.as_str()) {
@@ -915,6 +915,24 @@ fn serve_with_policy<C>(
                 continue;
             }
         };
+        if request.method == crate::steps::METHOD && request.id.is_some() {
+            // A list of calls runs on this thread, one step at a time, so a step that waits for
+            // later frames blocks this connection and not the app (ADR-16282).
+            match crate::steps::serve(&caller, request, &mut connection, &mut forward) {
+                crate::steps::Served::Answer(response) => {
+                    if send(&mut socket, &response).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                crate::steps::Served::Close(last) => {
+                    if let Some(response) = last {
+                        let _ = send(&mut socket, &response);
+                    }
+                    break;
+                }
+            }
+        }
         let id = request.id.clone();
         let timeout = timeout_for(&request);
         let fast_quit = allow_fast_quit(&caller) && is_fast_quit(&request);

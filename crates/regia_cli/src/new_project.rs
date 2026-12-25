@@ -737,6 +737,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&created.root);
     }
 
+    /// `regia new --template third_person` writes brief.md, and project.brief reads its headings.
+    #[test]
+    fn third_person_template_writes_a_brief() {
+        let parent = temp_parent("third_person_brief");
+        let created = create(&NewProjectRequest {
+            name: "Gate Run".into(),
+            template: "third_person".into(),
+            parent: parent.clone(),
+        })
+        .expect("create");
+        let brief = std::fs::read_to_string(created.root.join("brief.md")).expect("brief.md");
+        for heading in [
+            "## Goal",
+            "## How the player wins",
+            "## How the player loses",
+            "## Controls",
+            "## Look and sound",
+            "## Platforms",
+            "## Limits",
+            "## Not now",
+        ] {
+            assert!(brief.contains(heading), "{heading} missing from {brief}");
+        }
+        let value = regia_agent::project_brief::read_project_brief(&created.root).expect("project.brief");
+        assert_eq!(value["exists"], true);
+        assert_eq!(value["sections"].as_array().map(Vec::len), Some(8));
+        let info = regia_agent::project_brief::info_field(Some(&created.root));
+        assert_eq!(info["exists"], true);
+        let revision = info["revision"].as_str().expect("revision");
+        assert_eq!(revision.len(), 32);
+        assert!(revision.chars().all(|c| c.is_ascii_hexdigit()));
+        let _ = std::fs::remove_dir_all(&created.root);
+    }
+
     /// `regia new --template net-game` writes the dedicated server, the client and the shared game
     /// crate, every placeholder filled (ADR-2039).
     #[test]

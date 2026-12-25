@@ -1,0 +1,16 @@
+(
+    version: 1,
+    seed: 9123,
+    fallback_layer: 0,
+    layers: [
+        (name: "ground", target_layer: 0, weight: 1.0, order: 0, ranges: []),
+        (name: "rock", target_layer: 1, weight: 3.0, order: 1,
+         ranges: [(input: Slope, min: 0.6, max: 1.6, falloff: 0.1)]),
+        (name: "snow", target_layer: 2, weight: 4.0, order: 2,
+         ranges: [(input: SnowCoverage, min: 0.2, max: 1.0, falloff: 0.1)]),
+    ],
+    scatter: [
+        (name: "stones", class: "stones", min_spacing: 2.0, exclusion_radius: 0.5,
+         density: 0.7, order: 0, ranges: [(input: LayerWeight(1), min: 0.2, max: 1.0, falloff: 0.1)]),
+    ],
+)

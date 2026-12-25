@@ -1,0 +1,2 @@
+# Oracle for door-and-key: one batched edit builds the finished level.
+{"method":"scene.apply_edits","params":{"edits":[{"op":"spawn","name":"Door","components":{"Transform":{"translation":[0,3,0]}}},{"op":"spawn","name":"Key","components":{"Transform":{"translation":[20,0,0]}}},{"op":"spawn","name":"Player","components":{"Transform":{"translation":[20,0,0]}}},{"op":"spawn","name":"Goal","components":{"Transform":{"translation":[20,0,0]}}}]}}

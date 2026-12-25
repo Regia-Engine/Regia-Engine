@@ -114,6 +114,7 @@ fn table_sample(slot: u32, uv: vec2<f32>) -> vec4<f32> {
 #else
 @group(2) @binding(1) var albedo_tex: texture_2d<f32>;
 @group(2) @binding(2) var tex_samp: sampler;
+@group(2) @binding(6) var card_strand_tex: texture_2d<f32>;
 #endif
 
 #ifdef GLASS
@@ -201,10 +202,18 @@ fn layer_transmittance(in: VertexOutput) -> vec4<f32> {
         // A hair card casts through its alpha test: the root-to-tip alpha ramp, then the
         // material's cutoff (the forward pass's hashed test is the same threshold on average).
         // A sorted (blended) card keeps its soft coverage.
+        var root = in.uv.y;
+        if (material.wear_tint.w == -15545.0 && (u32(material.wear.x + 0.5) & 1u) != 0u) {
+#ifdef TEXTURE_TABLE
+            root = table_sample(4u, in.uv).r;
+#else
+            root = textureSample(card_strand_tex, tex_samp, in.uv).r;
+#endif
+        }
         let span = material.hair_d.y - material.hair_d.x;
         var ramp_t = 0.0;
         if (abs(span) > 1e-6) {
-            ramp_t = clamp((in.uv.y - material.hair_d.x) / span, 0.0, 1.0);
+            ramp_t = clamp((root - material.hair_d.x) / span, 0.0, 1.0);
         }
         alpha = alpha * mix(material.hair_d.z, material.hair_c.w, ramp_t);
         if (material.alpha.x < 1.5) {

@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use mlua::{AnyUserData, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods, Value};
+use mlua::{
+    AnyUserData, Either, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods, UserDataRef, Value,
+};
 use regia_core::math::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -268,8 +270,29 @@ fn userdata_value(ud: &AnyUserData) -> mlua::Result<ScriptValue> {
     Err(bad("this userdata cannot leave a mod"))
 }
 
-/// `regia.vec3` userdata values [`counted_vec3`] has built in this process.
+/// `regia.vec3` userdata values this process has built, less what a thread has yet to add.
 static VEC3_USERDATA_CREATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// Vectors this thread built since it last added them to the process count. One shared counter
+    /// would move its cache line between the workers of a parallel tick at every vector.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
+    static VEC3_PENDING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Adds this thread's vectors to the process count. Every call into a mod ends with it.
+pub(crate) fn flush_vec3_creates() {
+    let pending = VEC3_PENDING.replace(0);
+    if pending > 0 {
+        VEC3_USERDATA_CREATES.fetch_add(pending, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// How many `regia.vec3` userdata values this process has built.
 ///
@@ -277,17 +300,19 @@ static VEC3_USERDATA_CREATES: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// count is not a pool: recycling one userdata would change every Lua reference that holds it.
 #[must_use]
 pub fn vec3_userdata_creates() -> u64 {
+    flush_vec3_creates();
     VEC3_USERDATA_CREATES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Zeroes [`vec3_userdata_creates`].
 pub fn reset_vec3_userdata_creates() {
+    VEC3_PENDING.set(0);
     VEC3_USERDATA_CREATES.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Builds one immutable `regia.vec3` userdata and counts it.
 pub(crate) fn counted_vec3(lua: &Lua, v: Vec3) -> mlua::Result<Value> {
-    VEC3_USERDATA_CREATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    VEC3_PENDING.set(VEC3_PENDING.get() + 1);
     Ok(Value::UserData(lua.create_userdata(LuaVec3(v))?))
 }
 
@@ -303,6 +328,24 @@ pub(crate) fn vec3_arg(value: &Value) -> mlua::Result<Vec3> {
             .map(|v| v.0)
             .map_err(|_| bad("expected a vec3")),
         other => Err(bad(format!("expected a vec3, got {}", lua_type(other)))),
+    }
+}
+
+/// An operand of vector arithmetic. A vector is borrowed off the Lua stack; anything else arrives as
+/// a value, for the number cases and the error text.
+type Operand = Either<UserDataRef<LuaVec3>, Value>;
+
+fn operand(value: &Operand) -> mlua::Result<Vec3> {
+    match value {
+        Either::Left(v) => Ok(v.0),
+        Either::Right(other) => vec3_arg(other),
+    }
+}
+
+fn operand_number(value: &Operand) -> Option<f32> {
+    match value {
+        Either::Left(_) => None,
+        Either::Right(other) => number_arg(other),
     }
 }
 
@@ -323,31 +366,31 @@ impl UserData for LuaVec3 {
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("length", |_, this, ()| Ok(this.0.length()));
-        methods.add_method("dot", |_, this, other: Value| Ok(this.0.dot(vec3_arg(&other)?)));
-        methods.add_method("cross", |lua, this, other: Value| {
-            counted_vec3(lua, this.0.cross(vec3_arg(&other)?))
+        methods.add_method("dot", |_, this, other: Operand| Ok(this.0.dot(operand(&other)?)));
+        methods.add_method("cross", |lua, this, other: Operand| {
+            counted_vec3(lua, this.0.cross(operand(&other)?))
         });
         methods.add_method("normalized", |lua, this, ()| {
             counted_vec3(lua, this.0.normalize_or_zero())
         });
-        methods.add_meta_function(MetaMethod::Add, |lua, (a, b): (Value, Value)| {
-            counted_vec3(lua, vec3_arg(&a)? + vec3_arg(&b)?)
+        methods.add_meta_function(MetaMethod::Add, |lua, (a, b): (Operand, Operand)| {
+            counted_vec3(lua, operand(&a)? + operand(&b)?)
         });
-        methods.add_meta_function(MetaMethod::Sub, |lua, (a, b): (Value, Value)| {
-            counted_vec3(lua, vec3_arg(&a)? - vec3_arg(&b)?)
+        methods.add_meta_function(MetaMethod::Sub, |lua, (a, b): (Operand, Operand)| {
+            counted_vec3(lua, operand(&a)? - operand(&b)?)
         });
-        methods.add_meta_function(MetaMethod::Mul, |lua, (a, b): (Value, Value)| {
-            let v = match (number_arg(&a), number_arg(&b)) {
-                (Some(s), None) => vec3_arg(&b)? * s,
-                (None, Some(s)) => vec3_arg(&a)? * s,
-                _ => vec3_arg(&a)? * vec3_arg(&b)?,
+        methods.add_meta_function(MetaMethod::Mul, |lua, (a, b): (Operand, Operand)| {
+            let v = match (operand_number(&a), operand_number(&b)) {
+                (Some(s), None) => operand(&b)? * s,
+                (None, Some(s)) => operand(&a)? * s,
+                _ => operand(&a)? * operand(&b)?,
             };
             counted_vec3(lua, v)
         });
-        methods.add_meta_function(MetaMethod::Div, |lua, (a, b): (Value, Value)| {
-            let v = match number_arg(&b) {
-                Some(s) => vec3_arg(&a)? / s,
-                None => vec3_arg(&a)? / vec3_arg(&b)?,
+        methods.add_meta_function(MetaMethod::Div, |lua, (a, b): (Operand, Operand)| {
+            let v = match operand_number(&b) {
+                Some(s) => operand(&a)? / s,
+                None => operand(&a)? / operand(&b)?,
             };
             counted_vec3(lua, v)
         });
@@ -370,35 +413,69 @@ const HANDLES_KEY: &str = "regia.handles";
 /// entity are therefore the same key. The index is the low 32 bits and the generation the
 /// high 32, so neither key needs more precision than a Lua number holds.
 pub(crate) fn entity_value(lua: &Lua, bits: u64) -> mlua::Result<Value> {
-    let index = i64::from((bits & 0xffff_ffff) as u32);
+    entity_value_in(lua, &handle_table(lua)?, bits)
+}
+
+/// The handle cache of this state, made on first use.
+pub(crate) fn handle_table(lua: &Lua) -> mlua::Result<mlua::Table> {
+    if let Value::Table(table) = lua.named_registry_value::<Value>(HANDLES_KEY)? {
+        return Ok(table);
+    }
+    let table = lua.create_table()?;
+    lua.set_named_registry_value(HANDLES_KEY, table.clone())?;
+    Ok(table)
+}
+
+/// [`entity_value`] with the [`handle_table`] at hand.
+pub(crate) fn entity_value_in(lua: &Lua, table: &mlua::Table, bits: u64) -> mlua::Result<Value> {
     let generation = i64::from((bits >> 32) as u32);
-    let table = match lua.named_registry_value::<Value>(HANDLES_KEY)? {
-        Value::Table(table) => table,
-        _ => {
-            let table = lua.create_table()?;
-            lua.set_named_registry_value(HANDLES_KEY, table.clone())?;
-            table
-        }
-    };
-    let bucket = match table.raw_get::<Value>(index)? {
-        Value::Table(bucket) => bucket,
-        _ => {
-            let bucket = lua.create_table()?;
-            // Weak values: the cache keeps a handle only while the script holds it. A strong
-            // bucket kept every handle ever handed out, one per entity generation, for the
-            // state's life, and that memory counts against the mod's limit. The outer table
-            // stays strong: it is bounded by the highest entity index, which the ECS reuses.
-            bucket.set_metatable(Some(weak_values(lua)?))?;
-            table.raw_set(index, bucket.clone())?;
-            bucket
-        }
-    };
+    let bucket = handle_bucket(lua, table, bits)?;
     if let Value::UserData(existing) = bucket.raw_get::<Value>(generation)? {
         return Ok(Value::UserData(existing));
     }
     let userdata = lua.create_userdata(EntityHandle(bits))?;
     bucket.raw_set(generation, userdata.clone())?;
     Ok(Value::UserData(userdata))
+}
+
+/// The bucket of `table`, the handle cache, that holds the handles of `bits`' entity index.
+fn handle_bucket(lua: &Lua, table: &mlua::Table, bits: u64) -> mlua::Result<mlua::Table> {
+    let index = i64::from((bits & 0xffff_ffff) as u32);
+    if let Value::Table(bucket) = table.raw_get::<Value>(index)? {
+        return Ok(bucket);
+    }
+    let bucket = lua.create_table()?;
+    // Weak values: the cache keeps a handle only while the script holds it. A strong bucket kept
+    // every handle ever handed out, one per entity generation, for the state's life, and that memory
+    // counts against the mod's limit. The outer table stays strong: it is bounded by the highest
+    // entity index, which the ECS reuses.
+    bucket.set_metatable(Some(weak_values(lua)?))?;
+    table.raw_set(index, bucket.clone())?;
+    Ok(bucket)
+}
+
+/// Points the handles of entities spawned in a parallel tick at the entities they became: `real[n]`
+/// for the `n`th spawn. A handle the script dropped has left the weak cache and needs nothing.
+pub(crate) fn rebind_pending(lua: &Lua, real: &[u64]) -> mlua::Result<()> {
+    let Value::Table(table) = lua.named_registry_value::<Value>(HANDLES_KEY)? else {
+        return Ok(());
+    };
+    for (n, &bits) in real.iter().enumerate() {
+        let pending = crate::buffered::pending_bits(n);
+        let Value::Table(bucket) = table.raw_get::<Value>(i64::from((pending & 0xffff_ffff) as u32))? else {
+            continue;
+        };
+        let generation = i64::from((pending >> 32) as u32);
+        let Value::UserData(handle) = bucket.raw_get::<Value>(generation)? else {
+            continue;
+        };
+        bucket.raw_set(generation, Value::Nil)?;
+        handle.borrow_mut::<EntityHandle>()?.0 = bits;
+        if bits != crate::buffered::NO_ENTITY {
+            handle_bucket(lua, &table, bits)?.raw_set(i64::from((bits >> 32) as u32), handle)?;
+        }
+    }
+    Ok(())
 }
 
 /// Registry key of the shared `{ __mode = "v" }` metatable of the handle buckets.
@@ -416,7 +493,7 @@ fn weak_values(lua: &Lua) -> mlua::Result<mlua::Table> {
 }
 
 /// An entity handle: the ECS entity bits. Methods go through the call's world dispatcher
-/// (`host::world_call`), so a handle kept past its entity's life answers `nil`/`false`.
+/// (`host::EntityMethod`), so a handle kept past its entity's life answers `nil`/`false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EntityHandle(pub(crate) u64);
 
@@ -446,93 +523,48 @@ pub(crate) fn component_arg(value: &Value) -> mlua::Result<String> {
 }
 
 impl UserData for EntityHandle {
+    /// The world operations: static fields of the method table that hold a Lua closure each.
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        use crate::host::WorldOp;
+        for (name, op) in [
+            ("alive", WorldOp::Alive),
+            ("name", WorldOp::Name),
+            ("position", WorldOp::Position),
+            ("set_position", WorldOp::SetPosition),
+            ("despawn", WorldOp::Despawn),
+            ("metadata", WorldOp::Metadata),
+            ("metadata_keys", WorldOp::MetadataKeys),
+            // Script components (ADR-3356): `e:add("mover")`, `e:has`, `e:remove`, `e:props("mover")`,
+            // `e:set_prop("mover", "speed", 3)`.
+            ("add", WorldOp::Attach),
+            ("has", WorldOp::HasComponent),
+            ("remove", WorldOp::RemoveComponent),
+            ("props", WorldOp::GetProps),
+            ("set_prop", WorldOp::SetProps),
+        ] {
+            fields.add_field(name, crate::host::EntityMethod(op));
+        }
+    }
+
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        use crate::host::{WorldOp, world_call, world_call2};
         methods.add_method("id", |_, this, ()| {
+            // The entity does not exist before the parallel tick's writes are applied, and a name for
+            // the placeholder would be wrong from then on.
+            if crate::buffered::pending_index(this.0).is_some() {
+                return Err(bad(
+                    "an entity spawned in a parallel tick has no id before the tick ends",
+                ));
+            }
             // Index and generation as a string: the bits do not fit a Lua 5.1 number exactly.
             Ok(format!("{}v{}", this.0 & 0xffff_ffff, this.0 >> 32))
         });
-        methods.add_method("alive", |lua, this, ()| {
-            world_call(lua, WorldOp::Alive, this.0, Value::Nil)
-        });
-        methods.add_method("name", |lua, this, ()| {
-            world_call(lua, WorldOp::Name, this.0, Value::Nil)
-        });
-        methods.add_method("position", |lua, this, ()| {
-            world_call(lua, WorldOp::Position, this.0, Value::Nil)
-        });
-        methods.add_method("metadata", |lua, this, key: Value| {
-            world_call(lua, WorldOp::Metadata, this.0, key)
-        });
-        methods.add_method("metadata_keys", |lua, this, ()| {
-            world_call(lua, WorldOp::MetadataKeys, this.0, Value::Nil)
-        });
-        methods.add_method("set_position", |lua, this, v: Value| {
-            vec3_arg(&v)?;
-            world_call(lua, WorldOp::SetPosition, this.0, v)
-        });
-        methods.add_method("despawn", |lua, this, ()| {
-            world_call(lua, WorldOp::Despawn, this.0, Value::Nil)
-        });
-        // Script components (ADR-3356): `e:add("mover")`, `e:has`, `e:remove`, `e:props("mover")`,
-        // `e:set_prop("mover", "speed", 3)`.
-        methods.add_method("add", |lua, this, name: Value| {
-            let name = component_arg(&name)?;
-            world_call(
-                lua,
-                WorldOp::Attach,
-                this.0,
-                Value::String(lua.create_string(&name)?),
-            )
-        });
-        methods.add_method("has", |lua, this, name: Value| {
-            let name = component_arg(&name)?;
-            world_call(
-                lua,
-                WorldOp::HasComponent,
-                this.0,
-                Value::String(lua.create_string(&name)?),
-            )
-        });
-        methods.add_method("remove", |lua, this, name: Value| {
-            let name = component_arg(&name)?;
-            world_call(
-                lua,
-                WorldOp::RemoveComponent,
-                this.0,
-                Value::String(lua.create_string(&name)?),
-            )
-        });
-        methods.add_method("props", |lua, this, name: Value| {
-            let name = component_arg(&name)?;
-            world_call(
-                lua,
-                WorldOp::GetProps,
-                this.0,
-                Value::String(lua.create_string(&name)?),
-            )
-        });
-        methods.add_method(
-            "set_prop",
-            |lua, this, (name, key, value): (Value, Value, Value)| {
-                let name = component_arg(&name)?;
-                let key = component_arg(&key)?;
-                let update = lua.create_table()?;
-                update.raw_set(1, key)?;
-                update.raw_set(2, value)?;
-                world_call2(
-                    lua,
-                    WorldOp::SetProps,
-                    this.0,
-                    Value::String(lua.create_string(&name)?),
-                    Value::Table(update),
-                )
-            },
-        );
         methods.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| {
             Ok(matches!((entity_arg(&a), entity_arg(&b)), (Ok(x), Ok(y)) if x == y))
         });
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            if let Some(n) = crate::buffered::pending_index(this.0) {
+                return Ok(format!("entity(pending {n})"));
+            }
             Ok(format!("entity({}v{})", this.0 & 0xffff_ffff, this.0 >> 32))
         });
     }
@@ -543,7 +575,9 @@ mod tests {
     use super::*;
 
     fn lua() -> Lua {
-        Lua::new()
+        let lua = Lua::new();
+        crate::host::install_stubs(&lua).expect("the entity methods");
+        lua
     }
 
     #[test]

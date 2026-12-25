@@ -1,6 +1,6 @@
 # Sky materials: emission only, unfogged, the sky layer
 
-Three switches for surfaces that nothing lights and the fog must not reach: stars, a moon or planet disc, a sun
+Switches for surfaces that nothing lights and the fog must not reach: stars, a moon or planet disc, a sun
 disc, cloud sprites, a far-off marker (ADR-10908, partner requests R36 and R44). Each one defaults to the behavior
 from before, so an existing scene draws the same frame.
 
@@ -9,6 +9,7 @@ from before, so an existing scene draws the same frame.
 | `ShadingModel::Emissive` | `MaterialShading::emissive()` on the entity (or `FrameRenderer::set_material_shading`) | No light at all: no sun, shadows, clusters, probes or reflections. The colour is the emission (`emissive` × `emissive_intensity` × the emissive map), then the fog, then the exposure, like any surface. |
 | `LabMaterial::fog` | the material, `true` by default | `false`: the view's media leave the surface alone. That covers the distance and height fog, the aerial perspective and the falling rain's extinction. The surface is still exposed and tonemapped. |
 | `LabMaterial::sky_layer` | the material, `false` by default | `true` on a blended material: draw it right after the sky background and before every other blended draw, only where no opaque surface is, in submission order. It never writes depth. |
+| `SkyMesh` (`LabMaterial::sky_mesh`) | the mesh entity, or the material via `LabMaterial::as_sky_mesh()` | A sky dome or backdrop shell, opaque or not: draw it first in the sky layer, under the stars, moon and clouds, only where no opaque surface is, with no fog and no depth write (ADR-16538). |
 
 `unlit` differs from all three. It skips the lighting, the fog and the exposure too, and writes the base colour as
 a display value.
@@ -33,6 +34,42 @@ commands.spawn((Transform::IDENTITY, MeshRenderer::new(quads, Arc::new(star)), M
 
 The sky layer keeps submission order, so spawn the stars before the moon and the moon before the clouds. Sky-layer
 draws are not sorted back to front. The order is yours.
+
+## A sky dome: `SkyMesh`
+
+A host that draws its own sky on a dome mesh marks the dome's entity with `SkyMesh`. The marker does not edit the
+shared material: extraction draws the entity with `material.as_sky_mesh()`, a copy built once per material `Arc` and
+kept while an entity uses it. That copy has:
+
+- Refraction and hair-specific alpha testing are disabled on the derived material, so those
+  settings cannot divert the dome into a glass or masked run. The source remains unchanged.
+- `sky_layer: true` and `sky_mesh: true`. The dome draws first in the sky layer, ahead of every other sky-layer
+  draw, whatever the submission order, so the stars, the moon and the clouds draw over it. Several sky meshes keep
+  their submission order among themselves.
+- `fog: false`. The fog leaves the dome's color alone.
+- `alpha_mode: ALPHA_BLEND` when the material was opaque or masked, because the sky layer draws through the blend
+  pipelines. The base color alpha, times the albedo map's alpha, is the dome's coverage. Keep it at 1 for a solid
+  dome. A blended material keeps its own mode.
+
+<!-- ignore-reason: needs a host's meshes and a running app -->
+```rust,ignore
+commands.spawn((
+    Transform::from_translation(camera_position), // camera-relative, inside the far plane
+    MeshRenderer::new(dome_mesh, Arc::new(dome_material)),
+    MaterialShading::emissive(),                   // optional: the dome's color is its emission
+    SkyMesh,
+));
+// Stars after it, as above: they draw over the dome wherever no terrain covers both.
+```
+
+Without ECS, draw the dome through `FrameScene` with `&material.as_sky_mesh()`, or set `sky_mesh: true` on a
+blended sky-layer material.
+
+The dome draws after the frame's sky background, the physical sky or the image-based sky, and covers it wherever the
+dome has coverage. It sits in the sky layer, not in the opaque pass. A dome that writes no depth would be drawn over
+by the sky background, which fills every pixel that still holds the clear depth after the opaque draws. Like every
+sky-layer draw, the dome casts no shadow, writes no motion vectors, and stays inside the camera's near and far
+planes.
 
 ## How the sky layer works
 
@@ -84,12 +121,13 @@ emissive model as their check.
 Check it worked:
 
 1. `seeing.screenshot` with and without the fog. The `fog: false` sprites read the same in both.
-2. `material.shading {}`: `renderer.sky_layer.drawn` is the number of visible sky sprites, and `ignored` is `0`.
+2. `material.shading {}`: `renderer.sky_layer.drawn` is the number of visible sky sprites (a sky dome counts too),
+   and `ignored` is `0`. `material.shading { entity }` on the dome reports `sky_mesh: true`.
 3. Move the camera so terrain passes in front of a sprite: the terrain covers it.
 
 Errors are those of `material.shading` and `material.set_shading` ([Shading models](shading-models.md)).
 
 ## Known limits
 
-- The reference path tracer (`regia_pt`) ignores `fog`, `sky_layer` and the emissive model.
+- The reference path tracer (`regia_pt`) ignores `fog`, `sky_layer`, `sky_mesh` and the emissive model.
 - `.material.ron` does not store these switches yet (no format change). Set them in code.

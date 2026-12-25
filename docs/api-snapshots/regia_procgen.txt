@@ -976,6 +976,43 @@ biome::water::WaterField	pub use biome::WaterField
 biome::water::WaterLevel	pub use biome::WaterLevel
 biome::water::WaterOutlineLake	pub use biome::WaterOutlineLake
 biome::water::WaterSnap	pub use biome::WaterSnap
+botanic	pub mod botanic
+botanic::CROWN_AO_STRENGTH	pub const CROWN_AO_STRENGTH: f32
+botanic::CROWN_NORMAL_BLEND	pub const CROWN_NORMAL_BLEND: f32
+botanic::CardMesh	pub struct CardMesh { pub positions: Vec<[f32; 3]>, pub normals: Vec<[f32; 3]>, pub uvs: Vec<[f32; 2]>, pub flutter: Vec<f32>, pub indices: Vec<u32> }
+botanic::CardMesh impl Clone	derive(Clone)
+botanic::CardMesh impl Debug	derive(Debug)
+botanic::CardMesh impl PartialEq	derive(PartialEq)
+botanic::CardParams	pub struct CardParams { pub shape: CardShape, pub fold: f32, pub curl: f32, pub twist: f32, pub cross_plane: f32, pub segments: u32 }
+botanic::CardParams impl Clone	derive(Clone)
+botanic::CardParams impl Copy	derive(Copy)
+botanic::CardParams impl Debug	derive(Debug)
+botanic::CardParams impl Default	impl Default for CardParams
+botanic::CardParams impl PartialEq	derive(PartialEq)
+botanic::CardShape	pub enum CardShape { Quad, Bough, Frond, Grass }
+botanic::CardShape impl Clone	derive(Clone)
+botanic::CardShape impl Copy	derive(Copy)
+botanic::CardShape impl Debug	derive(Debug)
+botanic::CardShape impl Eq	derive(Eq)
+botanic::CardShape impl PartialEq	derive(PartialEq)
+botanic::CardShape::parse	pub fn parse(_: &str) -> Self
+botanic::LookPreview	pub struct LookPreview { pub name: &'static str, pub png: Vec<u8>, pub stats: ShadeStats }
+botanic::LookPreview impl Clone	derive(Clone)
+botanic::LookPreview impl Debug	derive(Debug)
+botanic::LookPreview impl PartialEq	derive(PartialEq)
+botanic::ShadeStats	pub struct ShadeStats { pub reflected: f32, pub through: f32, pub sky_min: f32, pub sky_max: f32, pub coverage: u32 }
+botanic::ShadeStats impl Clone	derive(Clone)
+botanic::ShadeStats impl Copy	derive(Copy)
+botanic::ShadeStats impl Debug	derive(Debug)
+botanic::ShadeStats impl PartialEq	derive(PartialEq)
+botanic::bake_crown_light	pub fn bake_crown_light(_: &mut PlantMesh, _: f32, _: f32)
+botanic::build_card	pub fn build_card(_: &CardParams) -> CardMesh
+botanic::foliage_light	pub fn foliage_light(_: f32, _: f32, _: f32) -> [f32; 2]
+botanic::preview_pngs	pub fn preview_pngs() -> Vec<LookPreview>
+botanic::puff	pub fn puff(_: [f32; 3], _: [f32; 3], _: [f32; 3], _: f32) -> [f32; 3]
+botanic::shade_plant	pub fn shade_plant(_: &PlantMesh, _: [f32; 3], _: [f32; 3], _: f32, _: u32, _: u32) -> (ShadeStats, Vec<u8>)
+botanic::through_face	pub fn through_face(_: [f32; 3], _: [f32; 3]) -> f32
+botanic::transmission_tint	pub fn transmission_tint(_: [f32; 3]) -> [f32; 3]
 cook	pub mod cook
 cook::EditorOnlyStrip	pub struct EditorOnlyStrip { pub generators: Vec<Guid>, pub entities: usize }
 cook::EditorOnlyStrip impl Clone	derive(Clone)
@@ -1019,8 +1056,10 @@ data::GroundData	pub struct GroundData { pub rect: [f32; 4], pub map_size: [u32;
 data::GroundData impl Clone	derive(Clone)
 data::GroundData impl Debug	derive(Debug)
 data::GroundData impl PartialEq	derive(PartialEq)
+data::GroundData::aspect_at	pub fn aspect_at(&self, _: f32, _: f32) -> f32
 data::GroundData::capture	pub fn capture(_: &regia_terrain::TerrainMap, _: [f32; 4], _: u32) -> Self
 data::GroundData::capture_layers	pub fn capture_layers(&mut self, _: impl IntoIterator<Item = String>, _: impl Fn(&str, f32, f32, [f32; 2]) -> Option<f32>)
+data::GroundData::curvature_at	pub fn curvature_at(&self, _: f32, _: f32, _: f32) -> f32
 data::GroundData::height	pub fn height(&self, _: f32, _: f32) -> f32
 data::GroundData::layer_weight	pub fn layer_weight(&self, _: &str, _: f32, _: f32) -> Option<f32>
 data::GroundData::normal	pub fn normal(&self, _: f32, _: f32) -> [f32; 3]
@@ -1568,7 +1607,7 @@ plant::ExportJob	pub struct ExportJob { pub node: u32, pub mesh: Arc<PlantMesh>,
 plant::ExportJob impl Clone	derive(Clone)
 plant::ExportJob impl Debug	derive(Debug)
 plant::ExportJob impl PartialEq	derive(PartialEq)
-plant::ExportSettings	pub struct ExportSettings { pub lods: Vec<f32>, pub billboard: bool, pub lod_screen_size: Vec<f32>, pub shadow_lod: u32, pub collision: ExportCollision, pub name: String }
+plant::ExportSettings	pub struct ExportSettings { pub lods: Vec<f32>, pub billboard: bool, pub lod_screen_size: Vec<f32>, pub shadow_lod: u32, pub collision: ExportCollision, pub name: String, pub crown_light: bool }
 plant::ExportSettings impl Clone	derive(Clone)
 plant::ExportSettings impl Debug	derive(Debug)
 plant::ExportSettings impl Default	impl Default for ExportSettings
@@ -1610,7 +1649,7 @@ plant::PlantMesh::hash	pub fn hash(&self) -> [u8; 32]
 plant::PlantMesh::hash_into	pub fn hash_into(&self, _: &mut blake3::Hasher)
 plant::PlantMesh::slot_mut	pub fn slot_mut(&mut self, _: &str, _: SlotKind) -> &mut PlantMeshSlot
 plant::PlantMesh::triangles	pub fn triangles(&self) -> usize
-plant::PlantMeshSlot	pub struct PlantMeshSlot { pub material: String, pub kind: SlotKind, pub positions: Vec<[f32; 3]>, pub normals: Vec<[f32; 3]>, pub uvs: Vec<[f32; 2]>, pub wind: Vec<[f32; 4]>, pub wind_pivot: Vec<[f32; 3]>, pub indices: Vec<u32> }
+plant::PlantMeshSlot	pub struct PlantMeshSlot { pub material: String, pub kind: SlotKind, pub positions: Vec<[f32; 3]>, pub normals: Vec<[f32; 3]>, pub uvs: Vec<[f32; 2]>, pub wind: Vec<[f32; 4]>, pub wind_pivot: Vec<[f32; 3]>, pub indices: Vec<u32>, pub colors: Vec<[f32; 4]>, pub leaf_groups: Vec<u32> }
 plant::PlantMeshSlot impl Clone	derive(Clone)
 plant::PlantMeshSlot impl Debug	derive(Debug)
 plant::PlantMeshSlot impl PartialEq	derive(PartialEq)
@@ -1823,6 +1862,36 @@ road::road_migration_sources	pub fn road_migration_sources() -> Vec<u32>
 road::road_of_migration_sources	pub fn road_of_migration_sources() -> Vec<u32>
 road::road_of_schema_fingerprint	pub fn road_of_schema_fingerprint() -> String
 road::road_schema_fingerprint	pub fn road_schema_fingerprint() -> String
+road_corridor	pub mod road_corridor
+road_corridor::MAX_ROAD_FILE_BYTES	pub const MAX_ROAD_FILE_BYTES: usize
+road_corridor::ResolvedRoadBranch	pub struct ResolvedRoadBranch { pub entity: Entity, pub road_asset: String, pub spline: Spline, pub transform: Option<Affine3A>, pub profile: CorridorProfile, pub junction_margin_m: f64 }
+road_corridor::ResolvedRoadBranch impl Clone	derive(Clone)
+road_corridor::ResolvedRoadBranch impl Debug	derive(Debug)
+road_corridor::ResolvedRoadCorridor	pub struct ResolvedRoadCorridor { pub branches: Vec<ResolvedRoadBranch>, pub road_revision_hash: String }
+road_corridor::ResolvedRoadCorridor impl Clone	derive(Clone)
+road_corridor::ResolvedRoadCorridor impl Debug	derive(Debug)
+road_corridor::RoadCorridorApplyOutcome	pub struct RoadCorridorApplyOutcome { pub resolved: ResolvedRoadCorridor, pub apply: CorridorApplyOutcome }
+road_corridor::RoadCorridorApplyOutcome impl Clone	derive(Clone)
+road_corridor::RoadCorridorApplyOutcome impl Debug	derive(Debug)
+road_corridor::RoadCorridorError	pub enum RoadCorridorError { NoProjectRoot { path: String }, InvalidRoadAssetPath { path: String, reason: String }, RoadAssetMissing { path: String, reason: String }, RoadAssetParse { path: String, reason: String }, RoadEntityNotFound { entity_bits: u64 }, NoMatchingRoadSplines { selector: String }, Corridor(CorridorError) }
+road_corridor::RoadCorridorError impl Clone	derive(Clone)
+road_corridor::RoadCorridorError impl Debug	derive(Debug)
+road_corridor::RoadCorridorError impl Error	derive(Error)
+road_corridor::RoadCorridorError impl PartialEq	derive(PartialEq)
+road_corridor::RoadCorridorError::code	pub fn code(&self) -> &'static str
+road_corridor::RoadCorridorPreviewOutcome	pub struct RoadCorridorPreviewOutcome { pub resolved: ResolvedRoadCorridor, pub evaluation: CorridorEvaluation }
+road_corridor::RoadCorridorPreviewOutcome impl Clone	derive(Clone)
+road_corridor::RoadCorridorPreviewOutcome impl Debug	derive(Debug)
+road_corridor::RoadCorridorRequest	pub struct RoadCorridorRequest { pub profile: CorridorProfile, pub road_asset: Option<String>, pub road_entities: Vec<Entity>, pub road_name: Option<String>, pub station_range_m: Option<[f64; 2]>, pub include_connected_roads: bool }
+road_corridor::RoadCorridorRequest impl Clone	derive(Clone)
+road_corridor::RoadCorridorRequest impl Debug	derive(Debug)
+road_corridor::RoadCorridorRequest impl Default	derive(Default)
+road_corridor::apply_road_corridor_to_world	pub fn apply_road_corridor_to_world(_: &mut World, _: Entity, _: Option<&Path>, _: &RoadCorridorRequest, _: &CorridorApplyOptions) -> Result<RoadCorridorApplyOutcome, RoadCorridorError>
+road_corridor::list_road_entities	pub fn list_road_entities(_: &World) -> Vec<(Entity, String, String)>
+road_corridor::load_road_profile_file	pub fn load_road_profile_file(_: &Path, _: &str) -> Result<(RoadProfile, String), RoadCorridorError>
+road_corridor::preview_road_corridor_in_world	pub fn preview_road_corridor_in_world(_: &World, _: Entity, _: Option<&Path>, _: &RoadCorridorRequest) -> Result<RoadCorridorPreviewOutcome, RoadCorridorError>
+road_corridor::resolve_road_corridor	pub fn resolve_road_corridor(_: &World, _: Option<&Path>, _: &RoadCorridorRequest) -> Result<ResolvedRoadCorridor, RoadCorridorError>
+road_corridor::road_metrics_from_profile	pub fn road_metrics_from_profile(_: &RoadProfile) -> CorridorRoadMetrics
 rot	pub mod rot
 rot::Rot	pub struct Rot(pub[f32; 4]);
 rot::Rot impl Clone	derive(Clone)

@@ -39,12 +39,51 @@ pub const CLOCK_FILTER_SAMPLES: usize = 8;
 /// The fastest the client's tick estimate runs faster or slower than its own clock while it meets
 /// a new offset: 5 %.
 pub const CLOCK_SLEW: f64 = 0.05;
+/// Observed server tick progression rate (relative to nominal `1.0`) below which the clock filter
+/// treats the server as running slow and engages rate-tracking and hold (ADR-16869). Leaves room
+/// above normal tick quantization and clock crystal drift while catching sustained host stalls
+/// that outrun [`CLOCK_SLEW`].
+pub const CLOCK_RATE_SLOW_THRESHOLD: f64 = 0.90;
+/// Observed server tick progression rate at or above which a slowed clock filter returns to
+/// nominal `1.0` tracking (hysteresis above [`CLOCK_RATE_SLOW_THRESHOLD`]).
+const CLOCK_RATE_RECOVER_THRESHOLD: f64 = 1.0 - CLOCK_SLEW;
 /// A tick estimate further behind its target than this many ticks steps forward at once (a
 /// resync, counted) instead of slewing.
 pub const CLOCK_STEP_TICKS: u64 = 8;
+
+/// Rate-tracking state of the client's server-tick estimate (ADR-16869).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockRateState {
+    /// Server ticks at its nominal cadence (standard `1 +- CLOCK_SLEW` progression).
+    #[default]
+    Nominal,
+    /// Server ticks below nominal; the estimate advances at the observed tick rate.
+    Slowed,
+    /// Server ticks below nominal and is behind the estimate; the estimate holds at `0x` without
+    /// stepping backward until the server catches up.
+    Holding,
+}
+
+impl ClockRateState {
+    /// Lowercase snake_case code for logs and the agent protocol.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nominal => "nominal",
+            Self::Slowed => "slowed",
+            Self::Holding => "holding",
+        }
+    }
+}
 /// How much slower than the local clock an estimate runs while it comes back from an anchor on a
 /// queued round trip (ADR-11505): half speed, still never backward.
 pub const CLOCK_FAST_SLEW: f64 = 0.5;
+/// Steady syncs after a server silence that the client's clock filter waits for before it steps
+/// back to the server (ADR-16146): enough that a burst of queued syncs draining faster than real
+/// time shows its climb, few enough that the inputs stamped a silence ahead are back inside the
+/// server's input buffer before it runs out (three syncs at the 250 ms spacing).
+pub const CLOCK_BACK_CONFIRM_SYNCS: usize = 3;
 /// Encoded size of a [`LinkFeedback`] after its lane byte, bytes.
 pub const LINK_FEEDBACK_BYTES: usize = 8 + 8 + 2 + 2 + 8 + 2 + 4 + 4 + 4 + 2 + 2;
 
@@ -405,6 +444,17 @@ impl LossMeter {
     }
 }
 
+/// One tick sync stored in the clock filter's sliding window.
+#[derive(Debug, Clone, Copy)]
+struct SyncSample {
+    /// Server tick time in milliseconds (`tick * tick_ms`).
+    server_ms: f64,
+    /// Local arrival time in milliseconds.
+    arrival_ms: f64,
+    /// Offset `server_ms - arrival_ms`, milliseconds.
+    offset_ms: f64,
+}
+
 /// The client's server-clock estimate (spec 120 § 9.1).
 ///
 /// Offsets are in milliseconds of server time minus local time. Each tick sync gives a sample
@@ -415,27 +465,45 @@ impl LossMeter {
 /// between syncs it never runs backward; a target more than [`CLOCK_STEP_TICKS`] ahead steps
 /// forward at once.
 ///
+/// When consecutive tick syncs show the server itself is ticking slower than nominal (below
+/// [`CLOCK_RATE_SLOW_THRESHOLD`], e.g. a CPU-starved listen host running 130-500 ms frames at
+/// 15-20 Hz instead of 60 Hz; ADR-16869), the filter tracks the server's observed progression
+/// rate (`observed_rate` in `[0.0, 1.0]`, measured from server tick progress over the sync's
+/// server wall stamp when present or over jitter-filtered local arrival spans otherwise). While
+/// slowed and ahead of the server's progress, the estimate holds at `0x` (monotonically
+/// non-decreasing, never backward) until the server catches up, then tracks at `observed_rate`
+/// without coasting more than [`CLOCK_STEP_TICKS`] past the newest confirmed sync. When
+/// consecutive syncs return to nominal rate, stale stall-era samples leave the window and the
+/// filter resumes `1.0x` tracking smoothly.
+///
 /// A target more than [`CLOCK_STEP_TICKS`] behind steps back at once only after a server silence:
 /// a sync gap that persists while the client is polling (sync gap minus local poll gap) longer
 /// than the gap before it plus [`CLOCK_STEP_TICKS`] ticks. A server that stops ticking sends no
 /// syncs and carries on from the tick it stopped at, so its clock fell behind by at most the
 /// silence; at 5 % the estimate took twenty times the silence to come back. The step is allowed
-/// for the [`CLOCK_FILTER_SAMPLES`] syncs from the one that ended the silence (the window needs
-/// that many to forget the syncs from before it), by at most the silence plus the step, only
-/// while the one-way delay has grown by at most half a step since the sync before the silence,
-/// and only while the post-silence syncs hold a steady offset (best minus first post-silence
-/// sample at most one step). Syncs queued during a client poll stall arrive in a burst at the
-/// same local instant and coalesce into one sample (keeping the least delayed sync of that poll
-/// without evicting pre-stall samples or clobbering the remembered sync spacing); queued bursts
-/// draining faster than real time across polls fail the steady-offset check. Syncs that only
-/// arrive later (a queue on the way down) still slew back: a queue that delays the syncs delays
-/// the client's acknowledgments with them, so the round trip grows by the queue, while a server
-/// that stopped ticking leaves the round trip as it was (ADR-14458, ADR-15913).
+/// for the [`CLOCK_FILTER_SAMPLES`] syncs from the one that ended the silence, from the
+/// [`CLOCK_BACK_CONFIRM_SYNCS`]th of them on, and is judged on the post-silence syncs alone (their
+/// best sample plus the one-way delay); the syncs from before the silence leave the window with
+/// the step, so the next sync does not step forward to them again (ADR-16146). Waiting for the
+/// whole window to forget them took eight syncs, two seconds, while every input the client
+/// stamped was a silence ahead and past the server's input buffer. The step is by at most the
+/// silence plus the step, only while the one-way delay, and half the raw round trip (a queue both
+/// ways), have grown by at most half a step since the sync before the silence, and only while the
+/// post-silence syncs hold a steady offset (best minus first post-silence sample at most one
+/// step) and the server is running at nominal rate rather than continuously starved. Syncs queued
+/// during a client poll stall arrive in a burst at the same local instant and coalesce into one
+/// sample (keeping the least delayed sync of that poll without evicting pre-stall samples or
+/// clobbering the remembered sync spacing); queued bursts draining faster than real time across
+/// polls fail the steady-offset check. Syncs that only arrive later (a queue on the way down)
+/// still slew back: a queue that delays the syncs delays the client's acknowledgments with them,
+/// so the round trip grows by the queue, while a server that stopped ticking leaves the round
+/// trip as it was (ADR-14458, ADR-15913).
 #[derive(Debug, Clone)]
 pub(crate) struct ClockFilter {
     tick_ms: f64,
-    samples: VecDeque<f64>,
-    target: Option<f64>,
+    samples: VecDeque<SyncSample>,
+    /// Target server time at `base_at`, milliseconds (`None` before the first sample).
+    target_at_base: Option<f64>,
     base_at: f64,
     base_value: f64,
     resyncs: u64,
@@ -452,15 +520,52 @@ pub(crate) struct ClockFilter {
     /// silence, milliseconds.
     last_one_way: f64,
     silence_one_way: f64,
+    /// Half the raw smoothed round trip, before the client takes its own uplink queue off it
+    /// (`None`: the one-way delay passed with each sync stands in), the latest one passed and the
+    /// one at the sync before the latest silence, milliseconds (ADR-16146). A queue both ways
+    /// shows in the uplink queue reading at once and in the smoothed round trip only later, so the
+    /// corrected one-way delay can stay flat while the syncs arrive later.
+    path_one_way: Option<f64>,
+    last_path_one_way: f64,
+    silence_path_one_way: f64,
     /// First sample (`tick * tick_ms - now`) received after the latest silence, milliseconds
     /// (ADR-15913). A draining burst of queued syncs advances server time faster than local time,
     /// raising `best` past this sample by more than a step.
     silence_first_sample: f64,
+    /// Window slots (the newest ones) filled since the latest silence.
+    post_silence: usize,
+    /// The window has been full since the connect or the latest re-anchor: the warm-up anchoring
+    /// is over.
+    warm: bool,
+    /// Bumped by each re-anchor and step back: the estimate moved backward or jumped, so the
+    /// client's due input ticks restart from it (ADR-16146).
+    epoch: u64,
     /// The one-way delay of the latest anchor or step, milliseconds (ADR-11505).
     anchor_one_way: f64,
     /// The estimate is more than a tick ahead because the one-way delay it was anchored with has
     /// fallen by over [`CLOCK_STEP_TICKS`]: it comes back at [`CLOCK_FAST_SLEW`].
     fast_back: bool,
+    /// Observed server tick progression rate relative to nominal (`1.0` nominal, down to `0.0`
+    /// stalled; ADR-16869).
+    observed_rate: f64,
+    /// Whether the filter is in rate-tracked slow mode.
+    rate_slowed: bool,
+    /// Bumped on every transition into or out of `rate_slowed`, so [`LeadController`] compares
+    /// lead changes directly instead of wall-clock stamp offsets across a slow-rate spell.
+    rate_epoch: u64,
+    /// Consecutive slow sync intervals seen while nominal.
+    slow_confirm: u8,
+    /// Consecutive nominal sync intervals seen while `rate_slowed`.
+    fast_confirm: u8,
+    /// Transitional brake rate after a single slow server-stamped interval (`slow_confirm == 1`),
+    /// preventing overshoot on back-to-back long frames while keeping due ticks flowing if the
+    /// host resumes at 60 Hz on the next sync.
+    pending_slow_rate: Option<f64>,
+    /// Newest server tick received in this epoch.
+    newest_sync_tick: Option<u64>,
+    /// Monotonic `(server_ms, sent_ms)` history for server-clock rate estimation (immune to
+    /// downstream network jitter and bufferbloat).
+    server_clock_samples: VecDeque<(f64, u32)>,
 }
 
 impl ClockFilter {
@@ -468,7 +573,7 @@ impl ClockFilter {
         Self {
             tick_ms: 1000.0 / f64::from(tick_rate_hz.max(1)),
             samples: VecDeque::with_capacity(CLOCK_FILTER_SAMPLES),
-            target: None,
+            target_at_base: None,
             base_at: 0.0,
             base_value: 0.0,
             resyncs: 0,
@@ -479,10 +584,87 @@ impl ClockFilter {
             silence_ms: 0.0,
             last_one_way: 0.0,
             silence_one_way: 0.0,
+            path_one_way: None,
+            last_path_one_way: 0.0,
+            silence_path_one_way: 0.0,
             silence_first_sample: 0.0,
+            post_silence: 0,
+            warm: false,
+            epoch: 0,
             anchor_one_way: 0.0,
             fast_back: false,
+            observed_rate: 1.0,
+            rate_slowed: false,
+            rate_epoch: 0,
+            slow_confirm: 0,
+            fast_confirm: 0,
+            pending_slow_rate: None,
+            newest_sync_tick: None,
+            server_clock_samples: VecDeque::with_capacity(CLOCK_FILTER_SAMPLES),
         }
+    }
+
+    /// Bumped by each re-anchor and step back of the estimate.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Bumped on every transition into or out of rate-tracked slow mode.
+    pub(crate) fn rate_epoch(&self) -> u64 {
+        self.rate_epoch
+    }
+
+    /// Observed server tick rate relative to nominal (`1.0` nominal, `0.0` stalled).
+    pub(crate) fn observed_rate(&self) -> f64 {
+        self.observed_rate
+    }
+
+    /// Whether the filter is currently tracking a slowed server.
+    pub(crate) fn rate_slowed(&self) -> bool {
+        self.rate_slowed
+    }
+
+    /// Newest server tick seen in a tick sync on the current epoch.
+    pub(crate) fn newest_sync_tick(&self) -> Option<u64> {
+        self.newest_sync_tick
+    }
+
+    /// One-way delay passed with the latest tick sync, milliseconds.
+    pub(crate) fn last_one_way_ms(&self) -> f64 {
+        self.last_one_way
+    }
+
+    /// Current rate-tracking state at local `now_ms` (`Nominal`, `Slowed`, or `Holding`).
+    pub(crate) fn rate_state(&self, now_ms: u64) -> ClockRateState {
+        if !self.rate_slowed {
+            return ClockRateState::Nominal;
+        }
+        let Some(target_at_base) = self.target_at_base else {
+            return ClockRateState::Nominal;
+        };
+        let now = (now_ms as f64).max(self.base_at);
+        let elapsed = now - self.base_at;
+        let rate = self.observed_rate.clamp(0.0, 1.0);
+        let mut goal = target_at_base + elapsed * rate;
+        if let Some(newest_tick) = self.newest_sync_tick {
+            let ceiling = newest_tick as f64 * self.tick_ms
+                + rate * self.last_one_way
+                + (2 * CLOCK_STEP_TICKS) as f64 * self.tick_ms;
+            if goal >= ceiling {
+                return ClockRateState::Holding;
+            }
+            goal = goal.min(ceiling);
+        }
+        if self.base_value > goal {
+            ClockRateState::Holding
+        } else {
+            ClockRateState::Slowed
+        }
+    }
+
+    /// Sets half the raw smoothed round trip, milliseconds, for the next syncs' step-back check.
+    pub(crate) fn set_path_one_way(&mut self, ms: f64) {
+        self.path_one_way = Some(ms.max(0.0));
     }
 
     /// Forward steps over [`CLOCK_STEP_TICKS`] after the warm-up.
@@ -498,10 +680,42 @@ impl ClockFilter {
     /// Presented server time, milliseconds, at local `now_ms`; `None` before the first sample.
     /// Non-decreasing in `now_ms`.
     pub(crate) fn server_ms(&self, now_ms: u64) -> Option<f64> {
-        let target = self.target?;
+        let target_at_base = self.target_at_base?;
         let now = (now_ms as f64).max(self.base_at);
         let elapsed = now - self.base_at;
-        let goal = now + target;
+        if self.rate_slowed {
+            let rate = self.observed_rate.clamp(0.0, 1.0);
+            let mut goal = target_at_base + elapsed * rate;
+            if let Some(newest_tick) = self.newest_sync_tick {
+                let ceiling = newest_tick as f64 * self.tick_ms
+                    + rate * self.last_one_way
+                    + (2 * CLOCK_STEP_TICKS) as f64 * self.tick_ms;
+                goal = goal.min(ceiling);
+            }
+            return Some(if self.base_value <= target_at_base {
+                // The server has already progressed past our estimate (e.g. a burst at the end of
+                // a long host frame): catch up to the rate-tracked goal at nominal 1.0x without
+                // exceeding real time or stepping forward.
+                (self.base_value + elapsed).min(goal).max(self.base_value)
+            } else {
+                // Server is behind while running slow: hold at 0x (never backward) until the
+                // server's rate-tracked target catches up to `base_value`.
+                self.base_value.max(goal)
+            });
+        }
+        if let Some(brake) = self.pending_slow_rate {
+            if let Some(newest_tick) = self.newest_sync_tick {
+                let pending_target = newest_tick as f64 * self.tick_ms + brake * self.last_one_way;
+                let goal = pending_target + elapsed * brake;
+                return Some(if self.base_value > pending_target {
+                    self.base_value.max(goal)
+                } else {
+                    (self.base_value + elapsed).min(goal).max(self.base_value)
+                });
+            }
+            return Some(self.base_value + elapsed * brake);
+        }
+        let goal = target_at_base + elapsed;
         let at_rate = self.base_value + elapsed;
         Some(if at_rate <= goal {
             (self.base_value + elapsed * (1.0 + CLOCK_SLEW)).min(goal)
@@ -524,14 +738,27 @@ impl ClockFilter {
         let at = at_ms as f64;
         let value = tick as f64 * self.tick_ms;
         self.samples.clear();
-        self.target = Some(value - at);
+        self.server_clock_samples.clear();
+        self.target_at_base = Some(value);
         self.base_at = at;
         self.base_value = value;
         self.last_sync_ms = None;
         self.last_gap_ms = None;
         self.back_syncs = 0;
         self.silence_first_sample = 0.0;
+        self.post_silence = 0;
+        self.warm = false;
+        self.epoch += 1;
         self.fast_back = false;
+        if self.rate_slowed {
+            self.rate_epoch += 1;
+        }
+        self.observed_rate = 1.0;
+        self.rate_slowed = false;
+        self.slow_confirm = 0;
+        self.fast_confirm = 0;
+        self.pending_slow_rate = None;
+        self.newest_sync_tick = Some(tick);
     }
 
     /// Estimated server tick at `now_ms` (the tick an input sent now arrives in).
@@ -543,17 +770,11 @@ impl ClockFilter {
     /// Takes one tick sync: server tick `tick` arrived at local `now_ms`, with `one_way_ms` the
     /// current one-way delay estimate (assuming continuous polling).
     pub(crate) fn on_sync(&mut self, tick: u64, now_ms: u64, one_way_ms: f64) {
-        self.on_sync_with_poll_gap(tick, now_ms, one_way_ms, 0);
+        self.on_sync_with_stamp(tick, now_ms, one_way_ms, 0, None);
     }
 
     /// Takes one tick sync after a local polling gap of `poll_gap_ms` milliseconds (ADR-15913).
-    ///
-    /// A gap spent without polling the socket (`poll_gap_ms`) belongs to the client, not a silent
-    /// server, so it is subtracted from the sync gap before checking for a server silence and
-    /// preserves the remembered sync spacing. Multiple syncs read at the same `now_ms` (a burst
-    /// drained from an unread socket) coalesce into the latest window slot, keeping the least
-    /// delayed sync of that poll without evicting pre-stall samples or advancing the silence
-    /// countdown.
+    #[cfg(test)]
     pub(crate) fn on_sync_with_poll_gap(
         &mut self,
         tick: u64,
@@ -561,30 +782,65 @@ impl ClockFilter {
         one_way_ms: f64,
         poll_gap_ms: u64,
     ) {
+        self.on_sync_with_stamp(tick, now_ms, one_way_ms, poll_gap_ms, None);
+    }
+
+    /// Takes one tick sync after a local polling gap of `poll_gap_ms` milliseconds with the
+    /// server's optional wall-clock stamp `sent_ms` (ADR-15913, ADR-16869).
+    ///
+    /// A gap spent without polling the socket (`poll_gap_ms`) belongs to the client, not a silent
+    /// server, so it is subtracted from the sync gap before checking for a server silence and
+    /// preserves the remembered sync spacing. Multiple syncs read at the same `now_ms` (a burst
+    /// drained from an unread socket) coalesce into the latest window slot, keeping the least
+    /// delayed sync of that poll without evicting pre-stall samples or advancing the silence
+    /// countdown.
+    pub(crate) fn on_sync_with_stamp(
+        &mut self,
+        tick: u64,
+        now_ms: u64,
+        one_way_ms: f64,
+        poll_gap_ms: u64,
+        sent_ms: Option<u32>,
+    ) {
+        // Evaluate the presented estimate before mutating filter parameters so continuity at
+        // `now_ms` is preserved across rate-mode transitions.
+        let current = self.server_ms(now_ms);
         let now = now_ms as f64;
         let step = CLOCK_STEP_TICKS as f64 * self.tick_ms;
         let one_way = one_way_ms.max(0.0);
-        let sample = tick as f64 * self.tick_ms - now;
-        let warming_up = self.samples.len() < CLOCK_FILTER_SAMPLES;
+        let path_one_way = self.path_one_way.unwrap_or(one_way);
+        let server_ms = tick as f64 * self.tick_ms;
+        let sample = server_ms - now;
+        let entry = SyncSample {
+            server_ms,
+            arrival_ms: now,
+            offset_ms: sample,
+        };
+        let warming_up = !self.warm;
         let same_poll = self.last_sync_ms.is_some_and(|last| now <= last) && !self.samples.is_empty();
         let mut armed = false;
+        let mut client_stalled = false;
         if same_poll {
-            if let Some(back) = self.samples.back_mut() {
-                *back = back.max(sample);
+            if let Some(back) = self.samples.back_mut()
+                && sample > back.offset_ms
+            {
+                *back = entry;
             }
         } else {
             if let Some(last) = self.last_sync_ms {
                 let gap = (now - last).max(0.0);
                 let poll_gap = poll_gap_ms as f64;
                 let server_gap = (gap - poll_gap).max(0.0);
-                let client_stalled = self.last_gap_ms.is_some_and(|before| poll_gap > before + step);
+                client_stalled = self.last_gap_ms.is_some_and(|before| poll_gap > before + step);
                 if let Some(before) = self.last_gap_ms
                     && server_gap > before + step
                 {
                     self.back_syncs = CLOCK_FILTER_SAMPLES;
                     self.silence_ms = server_gap;
                     self.silence_one_way = self.last_one_way;
+                    self.silence_path_one_way = self.last_path_one_way;
                     self.silence_first_sample = sample;
+                    self.post_silence = 0;
                 }
                 if !client_stalled {
                     self.last_gap_ms = Some(gap);
@@ -593,52 +849,335 @@ impl ClockFilter {
             self.last_sync_ms = Some(now);
             armed = self.back_syncs > 0;
             self.back_syncs = self.back_syncs.saturating_sub(1);
-            if !warming_up {
+            if self.samples.len() >= CLOCK_FILTER_SAMPLES {
                 self.samples.pop_front();
             }
-            self.samples.push_back(sample);
+            self.samples.push_back(entry);
+            self.warm |= self.samples.len() >= CLOCK_FILTER_SAMPLES;
+            self.post_silence = (self.post_silence + 1).min(CLOCK_FILTER_SAMPLES);
         }
         self.last_one_way = one_way;
-        let best = self.samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        self.last_path_one_way = path_one_way;
+        self.newest_sync_tick = Some(self.newest_sync_tick.map_or(tick, |prev| prev.max(tick)));
+
+        // Update the server tick-rate estimator (ADR-16869).
+        let was_rate_slowed = self.rate_slowed;
+        self.update_rate(server_ms, sent_ms, same_poll, client_stalled, armed);
+        let exited_slow = was_rate_slowed && !self.rate_slowed;
+        if exited_slow {
+            // An early recovery sync can arrive sooner than the normal sync spacing; clear
+            // `last_gap_ms` so the next regular sync re-learns the normal spacing instead of
+            // looking like a server silence.
+            self.last_gap_ms = None;
+        }
+
+        let best = self
+            .samples
+            .iter()
+            .map(|s| s.offset_ms)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let post = self.post_silence.min(self.samples.len());
+        let best_post = self
+            .samples
+            .iter()
+            .rev()
+            .take(post)
+            .map(|s| s.offset_ms)
+            .fold(f64::NEG_INFINITY, f64::max);
         // A path that slowed (the round trip grew with the syncs' delay) is not a server that
         // fell behind; neither is a draining burst of queued syncs whose offset climbs faster
-        // than real time across the post-silence window.
-        let may_step_back =
-            armed && one_way - self.silence_one_way <= step / 2.0 && best - self.silence_first_sample <= step;
-        let target = best + one_way;
-        let Some(current) = self.server_ms(now_ms) else {
-            self.target = Some(target);
+        // than real time across the post-silence syncs, nor a server continuously ticking slow.
+        let may_step_back = armed
+            && !self.rate_slowed
+            && self.slow_confirm == 0
+            && post >= CLOCK_BACK_CONFIRM_SYNCS
+            && one_way - self.silence_one_way <= step / 2.0
+            && path_one_way - self.silence_path_one_way <= step / 2.0
+            && best_post - self.silence_first_sample <= step;
+        let mut target_now = if self.rate_slowed {
+            let newest_ms = self.newest_sync_tick.unwrap_or(tick) as f64 * self.tick_ms;
+            newest_ms + self.observed_rate * one_way
+        } else {
+            now + best + one_way
+        };
+        let Some(current) = current else {
+            self.target_at_base = Some(target_now);
             self.base_at = now;
-            self.base_value = now + target;
+            self.base_value = target_now;
             self.anchor_one_way = one_way;
             return;
         };
         self.base_at = now;
         self.base_value = current;
-        let ahead = now + target - current;
+        let ahead = target_now - current;
+        let newest_ahead = server_ms + one_way > current;
+        let back_target_now = now + best_post + one_way;
+        let behind = current - back_target_now;
         let mut stepped_back = false;
-        if warming_up && ahead > 0.0 {
+        if warming_up && !self.rate_slowed && ahead > 0.0 {
             // The first samples anchor the clock: the accept carries no delay estimate.
-            self.base_value = now + target;
+            self.base_value = target_now;
             self.anchor_one_way = one_way;
-        } else if ahead > step {
-            self.base_value = now + target;
+        } else if exited_slow && ahead > 0.0 && newest_ahead {
+            // Exiting a slow spell behind the recovered server: catch up monotonically to the
+            // server's live tick instead of trailing behind at +5 % for seconds.
+            self.base_value = target_now;
+            self.anchor_one_way = one_way;
+        } else if ahead > step && newest_ahead {
+            self.base_value = target_now;
             self.anchor_one_way = one_way;
             self.resyncs += 1;
-        } else if !warming_up && may_step_back && -ahead > step && -ahead <= self.silence_ms + step {
-            // The server's clock fell behind while its syncs were silent: meet it at once.
-            self.base_value = now + target;
+        } else if !warming_up && may_step_back && behind > step && behind <= self.silence_ms + step {
+            // The server's clock fell behind while its syncs were silent: meet it at once, on the
+            // syncs since the silence, and forget the ones from before it.
+            let stale = self.samples.len() - post;
+            self.samples.drain(..stale);
+            target_now = back_target_now;
+            self.base_value = target_now;
             self.anchor_one_way = one_way;
             self.steps_back += 1;
+            self.epoch += 1;
             self.back_syncs = 0;
             stepped_back = true;
         }
         // An anchor on a round trip that waited in a queue (a thin uplink's connect) put the
         // estimate ahead by that wait: once the delay has fallen, the estimate comes back at half
         // speed instead of 5 % (ADR-11505). Syncs that only arrive later slew as before.
-        self.fast_back = !stepped_back && -ahead > self.tick_ms && self.anchor_one_way - one_way > step;
-        self.target = Some(target);
+        self.fast_back = !self.rate_slowed
+            && !stepped_back
+            && -ahead > self.tick_ms
+            && self.anchor_one_way - one_way > step;
+        self.target_at_base = Some(target_now);
     }
+
+    /// Updates `observed_rate`, `rate_slowed` and `pending_slow_rate` from the newest tick sync
+    /// (ADR-16869). Uses the server's own wall-clock stamp (`sent_ms`) when available so
+    /// downstream network jitter, bufferbloat and client poll stalls cannot look like a slow
+    /// server; falls back to minimum-delay local arrival spans when no stamp is carried.
+    fn update_rate(
+        &mut self,
+        server_ms: f64,
+        sent_ms: Option<u32>,
+        same_poll: bool,
+        client_stalled: bool,
+        armed: bool,
+    ) {
+        if let Some(s_ms) = sent_ms {
+            let push = match self.server_clock_samples.back_mut() {
+                None => true,
+                Some((prev_srv, prev_s_ms)) => {
+                    let ds = s_ms.wrapping_sub(*prev_s_ms);
+                    if ds == 0 {
+                        *prev_srv = prev_srv.max(server_ms);
+                        false
+                    } else {
+                        ds < (1u32 << 30) && server_ms >= *prev_srv
+                    }
+                }
+            };
+            if push {
+                if self.server_clock_samples.len() >= CLOCK_FILTER_SAMPLES {
+                    self.server_clock_samples.pop_front();
+                }
+                self.server_clock_samples.push_back((server_ms, s_ms));
+                if !same_poll && self.server_clock_samples.len() >= 2 {
+                    let m = self.server_clock_samples.len();
+                    let (t_b, s_b) = self.server_clock_samples[m - 1];
+                    let (t_a, s_a) = self.server_clock_samples[m - 2];
+                    let dt_last = f64::from(s_b.wrapping_sub(s_a));
+                    let d_server_last = (t_b - t_a).max(0.0);
+                    let r_last = (d_server_last / dt_last).clamp(0.0, 1.0);
+                    let r_last_upper = ((d_server_last + self.tick_ms) / dt_last).clamp(0.0, 1.0);
+                    // On initial entry into slow mode, limit span lookback to the confirmed slow
+                    // intervals so pre-stall 1.0x samples do not inflate the initial rate.
+                    let max_back = if self.rate_slowed {
+                        4usize
+                    } else {
+                        usize::from(self.slow_confirm.max(1)).min(4)
+                    };
+                    let mut idx = m - 2;
+                    while idx > 0
+                        && m - 1 - idx < max_back
+                        && s_b.wrapping_sub(self.server_clock_samples[idx].1) < 450
+                    {
+                        idx -= 1;
+                    }
+                    let (t_s, s_s) = self.server_clock_samples[idx];
+                    let dt_span = f64::from(s_b.wrapping_sub(s_s));
+                    let d_server_span = (t_b - t_s).max(0.0);
+                    let r_span = if dt_span > 0.0 {
+                        (d_server_span / dt_span).clamp(0.0, 1.0)
+                    } else {
+                        r_last
+                    };
+                    let interval_slow =
+                        r_last < CLOCK_RATE_SLOW_THRESHOLD && r_last_upper < CLOCK_RATE_RECOVER_THRESHOLD;
+                    let interval_nominal = dt_last >= 2.0 * self.tick_ms
+                        && (r_last >= CLOCK_RATE_RECOVER_THRESHOLD
+                            || r_last_upper >= CLOCK_RATE_RECOVER_THRESHOLD);
+                    // Skip the first-interval 0x hold after a multi-second server silence
+                    // (`armed && dt_last > 1000 ms`), leaving the silence step-back path and its
+                    // input continuity untouched.
+                    let allow_first_brake = !armed || dt_last <= 1_000.0;
+                    // The server's own wall-clock stamp is immune to downstream jitter, so one
+                    // nominal interval confirms recovery to 1.0x; stamp-less links require two.
+                    self.apply_rate_sample(
+                        interval_slow,
+                        interval_nominal,
+                        r_last,
+                        r_span,
+                        allow_first_brake,
+                        1,
+                    );
+                }
+            }
+            return;
+        }
+
+        // Fallback when no server clock stamp is available: require both the minimum-delay 2-vs-2
+        // span and the newest interval to agree that the server is running slow so alternating
+        // jitter spikes and one-time delay jumps (bufferbloat) never trigger rate slowdown.
+        if same_poll || client_stalled || !self.server_clock_samples.is_empty() || self.samples.len() < 4 {
+            return;
+        }
+        let k = self.samples.len();
+        let best_in = |start: usize, end: usize| -> SyncSample {
+            let mut best = self.samples[start];
+            for i in (start + 1)..end {
+                let s = self.samples[i];
+                if s.offset_ms >= best.offset_ms {
+                    best = s;
+                }
+            }
+            best
+        };
+        let a = best_in(k - 4, k - 2);
+        let b = best_in(k - 2, k);
+        let dt_span = b.arrival_ms - a.arrival_ms;
+        let d_server_span = (b.server_ms - a.server_ms).max(0.0);
+        let (r_span, r_span_upper) = if dt_span > 0.0 {
+            (
+                (d_server_span / dt_span).clamp(0.0, 1.0),
+                ((d_server_span + self.tick_ms) / dt_span).clamp(0.0, 1.0),
+            )
+        } else {
+            (1.0, 1.0)
+        };
+        let prev = self.samples[k - 2];
+        let curr = self.samples[k - 1];
+        let dt_last = curr.arrival_ms - prev.arrival_ms;
+        let d_server_last = (curr.server_ms - prev.server_ms).max(0.0);
+        let (r_last, r_last_upper) = if dt_last > 0.0 {
+            (
+                (d_server_last / dt_last).clamp(0.0, 1.0),
+                ((d_server_last + self.tick_ms) / dt_last).clamp(0.0, 1.0),
+            )
+        } else {
+            (1.0, 1.0)
+        };
+        let interval_slow = r_span < CLOCK_RATE_SLOW_THRESHOLD
+            && r_span_upper < CLOCK_RATE_RECOVER_THRESHOLD
+            && r_last < CLOCK_RATE_SLOW_THRESHOLD
+            && r_last_upper < CLOCK_RATE_RECOVER_THRESHOLD;
+        let interval_nominal =
+            r_last >= CLOCK_RATE_RECOVER_THRESHOLD || r_last_upper >= CLOCK_RATE_RECOVER_THRESHOLD;
+        let allow_first_brake = !armed || dt_last <= 1_000.0;
+        self.apply_rate_sample(
+            interval_slow,
+            interval_nominal,
+            r_last,
+            r_span,
+            allow_first_brake,
+            2,
+        );
+    }
+
+    fn apply_rate_sample(
+        &mut self,
+        interval_slow: bool,
+        interval_nominal: bool,
+        r_last: f64,
+        r_span: f64,
+        allow_first_brake: bool,
+        recover_confirms: u8,
+    ) {
+        if !self.rate_slowed {
+            if interval_slow {
+                self.slow_confirm = self.slow_confirm.saturating_add(1);
+                if self.slow_confirm >= 2 {
+                    self.rate_slowed = true;
+                    self.rate_epoch += 1;
+                    self.observed_rate = r_span.clamp(0.0, 1.0);
+                    self.fast_confirm = 0;
+                    self.pending_slow_rate = None;
+                    self.back_syncs = 0;
+                } else if allow_first_brake {
+                    self.pending_slow_rate = Some(r_last.clamp(0.0, 1.0 - CLOCK_FAST_SLEW));
+                }
+            } else {
+                self.slow_confirm = 0;
+                self.pending_slow_rate = None;
+            }
+            return;
+        }
+
+        self.pending_slow_rate = None;
+        self.back_syncs = 0;
+        if interval_nominal {
+            self.fast_confirm = self.fast_confirm.saturating_add(1);
+            if self.fast_confirm >= recover_confirms {
+                self.rate_slowed = false;
+                self.rate_epoch += 1;
+                self.observed_rate = 1.0;
+                self.slow_confirm = 0;
+                self.fast_confirm = 0;
+                // Keep only the samples spanning the confirmed nominal recovery interval(s) so
+                // older stall-era offsets cannot pull 1.0x extrapolation ahead.
+                let keep = (usize::from(recover_confirms) + 1).min(self.samples.len());
+                let stale = self.samples.len() - keep;
+                self.samples.drain(..stale);
+            } else {
+                self.observed_rate = (0.5 * self.observed_rate + 0.5 * r_last).clamp(0.0, 1.0);
+            }
+        } else {
+            self.fast_confirm = 0;
+            self.observed_rate = if r_span == 0.0 {
+                0.0
+            } else {
+                (0.35 * self.observed_rate + 0.65 * r_span).clamp(0.0, 1.0)
+            };
+        }
+    }
+}
+
+/// Rate-tracking context passed from `ClockFilter` to [`LeadController`] (ADR-16869).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RateRegime {
+    pub(crate) slowed: bool,
+    pub(crate) epoch: u64,
+}
+
+/// Per-call parameters for [`LeadController::on_feedback_with_rate`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LeadFeedbackArgs {
+    pub(crate) now_ms: u64,
+    pub(crate) fallback: u32,
+    pub(crate) window_ticks: u64,
+    pub(crate) max_lead: u32,
+    pub(crate) regime: RateRegime,
+}
+
+/// One stamped-tick record kept for [`LeadController`]'s feedback correction.
+#[derive(Debug, Clone, Copy)]
+struct StampRecord {
+    tick: u64,
+    /// `tick - local_ticks` when stamped.
+    offset: f64,
+    /// Input lead active when stamped (used across rate-slowed spells where wall time diverges
+    /// from the server's slowed tick progression; ADR-16869).
+    lead: f64,
+    /// `ClockFilter::rate_epoch` when stamped.
+    rate_epoch: u64,
 }
 
 /// The client's input lead (spec 120 § 9.2), steered from the server's [`LinkFeedback`].
@@ -652,8 +1191,8 @@ impl ClockFilter {
 pub(crate) struct LeadController {
     lead: Option<u32>,
     calm_since: Option<u64>,
-    /// `(tick, stamp offset)` of the first send of each stamped tick, oldest first.
-    stamps: VecDeque<(u64, f64)>,
+    /// First send of each stamped tick, oldest first.
+    stamps: VecDeque<StampRecord>,
     last_late: u64,
     late_reported: bool,
     /// The server's too-far-ahead count in the latest record (ADR-11177).
@@ -672,19 +1211,29 @@ impl LeadController {
     }
 
     /// Remembers the stamp offset of the first send of `tick`.
+    #[cfg(test)]
     pub(crate) fn note_stamp(&mut self, tick: u64, offset: f64) {
-        if self.stamps.back().is_some_and(|(t, _)| *t >= tick) {
+        self.note_stamp_with_lead(tick, offset, offset, 0);
+    }
+
+    /// Remembers the stamp offset, active lead and clock rate epoch of the first send of `tick`.
+    pub(crate) fn note_stamp_with_lead(&mut self, tick: u64, offset: f64, lead: f64, rate_epoch: u64) {
+        if self.stamps.back().is_some_and(|s| s.tick >= tick) {
             return;
         }
         if self.stamps.len() >= MAX_STAMPS {
             self.stamps.pop_front();
         }
-        self.stamps.push_back((tick, offset));
+        self.stamps.push_back(StampRecord {
+            tick,
+            offset,
+            lead,
+            rate_epoch,
+        });
     }
 
-    /// Takes one record. `fallback` is the lead in use before any feedback, `offset_now` the stamp
-    /// offset the current lead gives, `window_ticks` [`FEEDBACK_WINDOW_MS`] in ticks and `max_lead`
-    /// the clamp. Returns the margin to report when the inputs just went late (p5 below zero).
+    /// Takes one record at nominal clock rate (test helper).
+    #[cfg(test)]
     pub(crate) fn on_feedback(
         &mut self,
         fb: &LinkFeedback,
@@ -694,6 +1243,38 @@ impl LeadController {
         window_ticks: u64,
         max_lead: u32,
     ) -> Option<i32> {
+        self.on_feedback_with_rate(
+            fb,
+            offset_now,
+            LeadFeedbackArgs {
+                now_ms,
+                fallback,
+                window_ticks,
+                max_lead,
+                regime: RateRegime::default(),
+            },
+        )
+    }
+
+    /// Takes one record. `args.fallback` is the lead in use before any feedback, `offset_now` the
+    /// stamp offset the current lead gives, `args.window_ticks` [`FEEDBACK_WINDOW_MS`] in ticks,
+    /// `args.max_lead` the clamp, and `args.regime` describes the clock filter's rate regime
+    /// (ADR-16869). Returns the margin to report when the inputs just went late (p5 below zero).
+    pub(crate) fn on_feedback_with_rate(
+        &mut self,
+        fb: &LinkFeedback,
+        offset_now: impl Fn(u32) -> f64,
+        args: LeadFeedbackArgs,
+    ) -> Option<i32> {
+        let LeadFeedbackArgs {
+            now_ms,
+            fallback,
+            window_ticks,
+            max_lead,
+            regime,
+        } = args;
+        let rate_slowed = regime.slowed;
+        let rate_epoch = regime.epoch;
         let late_event = if fb.margin_samples > 0 && fb.margin_p5 < 0 {
             (!std::mem::replace(&mut self.late_reported, true)).then_some(fb.margin_p5)
         } else {
@@ -717,26 +1298,41 @@ impl LeadController {
             return late_event;
         }
         // The stamp of the input that set the p5; without it (a stamp this client no longer
-        // remembers), the lowest stamp offset of the window's ticks.
+        // remembers), the lowest stamp offset of the window's ticks. Across a slow-rate spell,
+        // local wall time diverges from the server's slowed tick progression, so compare lead
+        // deltas directly instead of wall-clock offsets.
         let exact = fb.margin_p5_tick.and_then(|tick| {
             self.stamps
-                .binary_search_by_key(&tick, |(t, _)| *t)
+                .binary_search_by_key(&tick, |s| s.tick)
                 .ok()
-                .map(|i| self.stamps[i].1)
+                .map(|i| self.stamps[i])
         });
-        let worst = exact.unwrap_or_else(|| {
+        let gain = if let Some(witness) = exact {
+            if !rate_slowed && witness.rate_epoch == rate_epoch {
+                offset_now(lead) - witness.offset
+            } else {
+                f64::from(lead) - witness.lead
+            }
+        } else {
             let end = fb.newest_contiguous_tick.unwrap_or(fb.server_tick);
             let start = end.saturating_sub(window_ticks);
-            self.stamps
-                .iter()
-                .filter(|(t, _)| *t > start && *t <= end)
-                .map(|(_, o)| *o)
-                .fold(f64::INFINITY, f64::min)
-        });
-        let gain = if worst.is_finite() {
-            offset_now(lead) - worst
-        } else {
-            0.0
+            let mut worst_offset = f64::INFINITY;
+            let mut worst_lead = f64::INFINITY;
+            let mut same_epoch = !rate_slowed;
+            for s in self.stamps.iter().filter(|s| s.tick > start && s.tick <= end) {
+                worst_offset = worst_offset.min(s.offset);
+                worst_lead = worst_lead.min(s.lead);
+                if s.rate_epoch != rate_epoch {
+                    same_epoch = false;
+                }
+            }
+            if same_epoch && worst_offset.is_finite() {
+                offset_now(lead) - worst_offset
+            } else if worst_lead.is_finite() {
+                f64::from(lead) - worst_lead
+            } else {
+                0.0
+            }
         };
         let measured = f64::from(fb.margin_p5);
         let corrected = measured + gain;
@@ -1092,8 +1688,8 @@ mod tests {
 
     /// A filter fed 60 Hz syncs every 250 ms for four seconds, then a silence of `silence_ms`
     /// after which the server runs `behind_ms` short of where it would have been, with a whole
-    /// filter window of its syncs (the filter keeps the least delayed of the last 8, so the
-    /// estimate can only learn of the shorter clock once the window holds nothing older), passed
+    /// filter window of its syncs (the step back may come on any of them from the
+    /// [`CLOCK_BACK_CONFIRM_SYNCS`]th on), passed
     /// with a one-way delay of `one_way_ms`. Returns the filter, the local time of the last sync
     /// and the server time it reported.
     fn after_silence(silence_ms: u64, behind_ms: u64, one_way_ms: f64) -> (ClockFilter, u64, f64) {
@@ -1152,6 +1748,45 @@ mod tests {
             c.on_sync((t - 1_000) * 60 / 1000, t, 0.0);
         }
         assert_eq!(c.steps_back(), 0);
+    }
+
+    #[test]
+    fn the_clock_steps_back_on_the_confirming_sync_after_a_silence_and_stays() {
+        // A server that stalled 2 s and ran 8 catch-up ticks comes back 1.75 s short.
+        let mut c = ClockFilter::new(60);
+        let mut now = 0;
+        for _ in 0..16 {
+            c.on_sync(now * 60 / 1000, now, 0.0);
+            now += 250;
+        }
+        let epoch = c.epoch();
+        let resume = now + 1_750;
+        let short = 1_750;
+        let confirm = CLOCK_BACK_CONFIRM_SYNCS as u64;
+        for j in 0..confirm {
+            assert_eq!(
+                c.steps_back(),
+                0,
+                "no step before the confirming sync ({j} synced)"
+            );
+            let t = resume + 250 * j;
+            c.on_sync((t - short) * 60 / 1000, t, 0.0);
+        }
+        assert_eq!(c.steps_back(), 1, "steps back on the confirming sync");
+        assert_eq!(c.epoch(), epoch + 1, "a step back starts a new epoch");
+        let t = resume + 250 * (confirm - 1);
+        assert!(
+            c.tick(t).abs_diff((t - short) * 60 / 1000) <= 1,
+            "on the server's tick"
+        );
+        // The syncs from before the silence left with the step: no forward resync to them, no
+        // second step, and the estimate stays on the server's tick.
+        for j in confirm..24 {
+            let t = resume + 250 * j;
+            c.on_sync((t - short) * 60 / 1000, t, 0.0);
+            assert!(c.tick(t).abs_diff((t - short) * 60 / 1000) <= 1, "on tick at {t}");
+        }
+        assert_eq!((c.steps_back(), c.resyncs(), c.epoch()), (1, 0, epoch + 1));
     }
 
     #[test]
@@ -1418,5 +2053,195 @@ mod tests {
         let mut l = LeadController::default();
         l.on_feedback(&fb(50, 10, 0), 0, 0, f64::from, 60, 30);
         assert_eq!(l.lead(), Some(1), "never below one tick");
+    }
+
+    /// ADR-16869: when a starved server ticks at ~18 Hz instead of 60 Hz, the clock filter tracks
+    /// the observed rate, holds monotonically at 0x while the server is behind, and recovers to
+    /// 1.0x when the server resumes 60 Hz — both with server clock stamps and on the stamp-less
+    /// fallback path.
+    #[test]
+    fn clock_filter_tracks_slow_server_rate_holds_monotonically_and_recovers() {
+        for with_stamp in [true, false] {
+            let mut c = ClockFilter::new(60);
+            let mut now = 0u64;
+            let mut srv_tick = 0u64;
+            // Warm up 4 s at 60 Hz (syncs every 250 ms = 15 ticks).
+            for _ in 0..16 {
+                let stamp = with_stamp.then_some(now as u32);
+                c.on_sync_with_stamp(srv_tick, now, 20.0, 16, stamp);
+                now += 250;
+                srv_tick += 15;
+            }
+            assert_eq!(c.rate_state(now), ClockRateState::Nominal);
+            assert!((c.observed_rate() - 1.0).abs() < 1e-6);
+
+            // 15 s of a starved host ticking at 16 Hz (~4 ticks per 250 ms sync = 0.267x).
+            let mut last = c.server_ms(now).expect("anchored");
+            let mut max_lead_ticks = 0u64;
+            let mut saw_holding = false;
+            let mut saw_slowed = false;
+            for _ in 0..60 {
+                let stamp = with_stamp.then_some(now as u32);
+                c.on_sync_with_stamp(srv_tick, now, 20.0, 16, stamp);
+                for dt in 0..250u64 {
+                    let t = now + dt;
+                    let ms = c.server_ms(t).expect("anchored");
+                    assert!(
+                        ms >= last,
+                        "with_stamp={with_stamp}: moved backward at {t}: {ms} < {last}"
+                    );
+                    last = ms;
+                    match c.rate_state(t) {
+                        ClockRateState::Holding => saw_holding = true,
+                        ClockRateState::Slowed => saw_slowed = true,
+                        ClockRateState::Nominal => {}
+                    }
+                    let est_tick = c.tick(t);
+                    max_lead_ticks = max_lead_ticks.max(est_tick.saturating_sub(srv_tick));
+                }
+                now += 250;
+                srv_tick += 4;
+            }
+            assert!(
+                saw_holding,
+                "with_stamp={with_stamp}: must hold at 0x while ahead of slow server"
+            );
+            assert!(
+                saw_slowed,
+                "with_stamp={with_stamp}: must advance at slowed rate once server catches up"
+            );
+            assert!(
+                c.observed_rate() < 0.45,
+                "with_stamp={with_stamp}: tracked slowed rate, got {}",
+                c.observed_rate()
+            );
+            assert!(
+                max_lead_ticks <= 28,
+                "with_stamp={with_stamp}: lead stayed bounded, got {max_lead_ticks}"
+            );
+            assert_eq!(c.steps_back(), 0, "with_stamp={with_stamp}: never stepped back");
+
+            // Recover to 60 Hz for 4 s (15 ticks per 250 ms).
+            for _ in 0..16 {
+                let stamp = with_stamp.then_some(now as u32);
+                c.on_sync_with_stamp(srv_tick, now, 20.0, 16, stamp);
+                for dt in 0..250u64 {
+                    let t = now + dt;
+                    let ms = c.server_ms(t).expect("anchored");
+                    assert!(
+                        ms >= last,
+                        "with_stamp={with_stamp}: backward on recovery at {t}: {ms} < {last}"
+                    );
+                    last = ms;
+                }
+                now += 250;
+                srv_tick += 15;
+            }
+            assert_eq!(
+                c.rate_state(now),
+                ClockRateState::Nominal,
+                "with_stamp={with_stamp}: recovered to nominal"
+            );
+            assert!(
+                (c.observed_rate() - 1.0).abs() < 1e-6,
+                "with_stamp={with_stamp}: rate back to 1.0, got {}",
+                c.observed_rate()
+            );
+            assert!(
+                c.tick(now).abs_diff(srv_tick) <= 2,
+                "with_stamp={with_stamp}: back on server tick: {} vs {srv_tick}",
+                c.tick(now)
+            );
+        }
+    }
+
+    /// ADR-16869: a server that stops advancing ticks completely (0 Hz) while still sending syncs
+    /// holds monotonically at 0x with observed rate 0.0, then recovers smoothly when ticks resume.
+    #[test]
+    fn clock_filter_holds_at_zero_hz_without_stepping_back() {
+        let mut c = ClockFilter::new(60);
+        let mut now = 0u64;
+        for i in 0..12u64 {
+            now = i * 250;
+            c.on_sync_with_stamp(i * 15, now, 10.0, 16, Some(now as u32));
+        }
+        let frozen_tick = 11 * 15;
+        let mut last = c.server_ms(now).expect("anchored");
+        for _ in 0..20 {
+            now += 250;
+            c.on_sync_with_stamp(frozen_tick, now, 10.0, 16, Some(now as u32));
+            let ms = c.server_ms(now).expect("anchored");
+            assert!(ms >= last, "never backward: {ms} < {last}");
+            last = ms;
+        }
+        assert_eq!(c.rate_state(now), ClockRateState::Holding);
+        assert_eq!(c.observed_rate(), 0.0);
+        assert_eq!(c.steps_back(), 0);
+        let held_lead = c.tick(now).saturating_sub(frozen_tick);
+        assert!(
+            held_lead <= 20,
+            "0 Hz hold capped lead instead of running 300 ticks ahead: {held_lead}"
+        );
+        // Reanchor resets cleanly to nominal.
+        c.reanchor(frozen_tick + 1, now + 10);
+        assert_eq!(c.rate_state(now + 10), ClockRateState::Nominal);
+        assert_eq!(c.observed_rate(), 1.0);
+    }
+
+    /// ADR-16869: alternating jitter and a sudden downstream bufferbloat jump on a healthy 60 Hz
+    /// server must not engage rate slowdown.
+    #[test]
+    fn clock_filter_ignores_jitter_and_bufferbloat_for_rate_tracking() {
+        let mut c = ClockFilter::new(60);
+        for i in 0..24u64 {
+            let sent = i * 250;
+            let delay = if i.is_multiple_of(2) { 20 } else { 220 };
+            let arrival = sent + delay;
+            c.on_sync_with_stamp(i * 15, arrival, 20.0, 16, Some(sent as u32));
+            assert_eq!(c.rate_state(arrival), ClockRateState::Nominal);
+            assert_eq!(c.observed_rate(), 1.0);
+        }
+        // Sudden +1000 ms downstream queue onset while server keeps ticking at 60 Hz.
+        for i in 24..40u64 {
+            let sent = i * 250;
+            let arrival = sent + 1_020;
+            c.on_sync_with_stamp(i * 15, arrival, 520.0, 16, Some(sent as u32));
+            assert_eq!(c.rate_state(arrival), ClockRateState::Nominal);
+            assert_eq!(c.observed_rate(), 1.0);
+        }
+    }
+
+    /// ADR-16869: during a slow-rate spell where `estimate - local` drops far behind wall time,
+    /// `LeadController` compares lead changes rather than wall-clock offsets so `lead` stays
+    /// stable instead of spiking to the server input buffer cap.
+    #[test]
+    fn lead_controller_does_not_spike_when_server_rate_slows() {
+        let mut l = LeadController::default();
+        // Pre-stall stamps at lead 4, offset +4.0 in rate_epoch 0.
+        for t in 300..310 {
+            l.note_stamp_with_lead(t, 4.0, 4.0, 0);
+        }
+        // 2 s into a slow host stall (rate_epoch 1, slowed = true): local clock ran 90 ticks
+        // ahead of `estimate`, so `estimate + lead - local = -86`, while the server actually
+        // received tick 305 with a healthy margin of +4.
+        let record = LinkFeedback {
+            margin_p5_tick: Some(305),
+            ..fb(4, 309, 0)
+        };
+        l.on_feedback_with_rate(
+            &record,
+            |lead| f64::from(lead) - 90.0,
+            LeadFeedbackArgs {
+                now_ms: 2_000,
+                fallback: 4,
+                window_ticks: 120,
+                max_lead: 62,
+                regime: RateRegime {
+                    slowed: true,
+                    epoch: 1,
+                },
+            },
+        );
+        assert_eq!(l.lead(), Some(4), "lead must not spike when wall time diverges");
     }
 }

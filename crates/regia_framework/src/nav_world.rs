@@ -414,6 +414,14 @@ pub fn level_triangles_in(world: &World, min: Vec3, max: Vec3, out: &mut Vec<[Ve
     }
     if let Some(mut colliders) = world.try_query::<(Entity, &Collider, &RigidBody)>() {
         for (entity, collider, body) in colliders.iter(world) {
+            // `Terrain` above already emits live heightfield triangles; skip generated mirror chunks.
+            #[cfg(feature = "client")]
+            if world
+                .get::<crate::terrain_collider::TerrainColliderChunk>(entity)
+                .is_some()
+            {
+                continue;
+            }
             if !collider.sensor && body.kind == BodyKind::Static {
                 collider_triangles_at(collider, world_pose(world, entity), min, max, out);
             }

@@ -29,6 +29,7 @@ use std::collections::VecDeque;
 use glam::{Quat, Vec3};
 use regia_app::{App, Plugin, PostUpdate, PreUpdate, RealTime};
 use regia_ecs::prelude::*;
+use regia_ecs::query_cache::with_query;
 use regia_scene::components::Visibility;
 use regia_scene::transform::Transform;
 use serde::{Deserialize, Serialize};
@@ -112,6 +113,34 @@ pub(crate) const GAP_SEND_INTERVALS: f64 = 1.5;
 /// move the delay.
 pub(crate) const GAP_CONFIRM_SEND_INTERVALS: f64 = 2.0;
 
+/// Delivery gaps can exhaust playback even if a catch-up batch or late frames fill every
+/// server-tick hole. Sample the age of the newest state on the last frame before delivery.
+#[derive(Debug, Default, Clone)]
+struct DeliveryGaps {
+    pending_ms: Option<f64>,
+    previous: Option<(u64, f64)>,
+    floor_ms: f64,
+}
+
+impl DeliveryGaps {
+    fn delivered(&mut self, tick: u64, step_ms: f64, send_ms: f64) {
+        // Allow two sends of delivery skew at the edge of the loss window.
+        if self.previous.is_some_and(|(at, _)| {
+            tick.saturating_sub(at) as f64 * step_ms > LOSS_MEMORY_MS + GAP_CONFIRM_SEND_INTERVALS * send_ms
+        }) {
+            self.previous = None;
+            self.floor_ms = 0.0;
+        }
+        // A single batch consumes only one observation, even if it spans many ticks.
+        if let Some(age) = self.pending_ms.take()
+            && let Some((_, prior)) = self.previous.replace((tick, age))
+        {
+            // Both episodes must justify the reserve. Leave half a send of phase margin.
+            self.floor_ms = age.min(prior) + send_ms * 0.5;
+        }
+    }
+}
+
 /// The client's interpolation timeline (spec 74 § 4): estimates the server tick at any local
 /// instant from state arrivals, tracks arrival jitter, and runs `interp_tick` a target delay
 /// behind it by changing its speed, never by jumping (except on a resync).
@@ -140,6 +169,7 @@ pub struct InterpClock {
     newest_tick: Option<u64>,
     /// Measured gaps `(tick before, tick after)` between received state frames (spec 120 § 9.7).
     gaps: VecDeque<(u64, u64)>,
+    delivery: DeliveryGaps,
     /// A multiplayer pause's agreed tick: the clock advances to it and holds (spec 124 § 7.4
     /// item 3, ADR-11890 item 8).
     hold_at: Option<f64>,
@@ -168,6 +198,7 @@ impl InterpClock {
             force_resync: false,
             newest_tick: None,
             gaps: VecDeque::new(),
+            delivery: DeliveryGaps::default(),
             hold_at: None,
         }
     }
@@ -249,6 +280,11 @@ impl InterpClock {
 
     /// Records a state packet for `server_tick` that arrived at local time `arrival_ms`.
     pub fn on_state(&mut self, server_tick: u64, arrival_ms: f64) {
+        if self.newest_tick.is_some_and(|newest| server_tick > newest) {
+            let step = self.ms_per_tick();
+            self.delivery
+                .delivered(server_tick, step, self.send_interval_ticks * step);
+        }
         self.note_gap(server_tick);
         self.newest_tick = Some(self.newest_tick.map_or(server_tick, |n| n.max(server_tick)));
         let o = arrival_ms - server_tick as f64 * self.ms_per_tick();
@@ -348,6 +384,7 @@ impl InterpClock {
         self.samples.clear();
         self.spike = None;
         self.last_arrival_ms = None;
+        self.delivery = DeliveryGaps::default();
     }
 
     /// Takes one arrival offset (spec 74 § 4 with spec 120 § 9.1, ADR-8312). An arrival more than
@@ -407,8 +444,9 @@ impl InterpClock {
     }
 
     /// The delay the clock steers toward, in milliseconds: `delay_send_intervals` send intervals
-    /// plus twice the jitter plus the loss term ([`Self::loss_gap_ms`], spec 120 § 9.7), clamped
-    /// to `min_delay_ms..=max_delay_ms`.
+    /// plus twice the jitter plus the loss term ([`Self::loss_gap_ms`], spec 120 § 9.7).
+    /// Repeated playback underruns set a temporary floor within the existing view allowance.
+    /// The result is clamped to `min_delay_ms..=max_delay_ms`.
     pub fn target_delay_ms(&self) -> f64 {
         if let Some(ms) = self.override_ms {
             return ms;
@@ -416,7 +454,10 @@ impl InterpClock {
         let base = self.send_interval_ticks * self.ms_per_tick() * self.settings.delay_send_intervals;
         let min = self.settings.min_delay_ms;
         let max = self.settings.max_delay_ms.max(min);
-        (base + 2.0 * self.jitter_ms + self.loss_gap_ms()).clamp(min, max)
+        let floor = self.delivery.floor_ms.min(base + crate::lagcomp::VIEW_SLACK_MS);
+        (base + 2.0 * self.jitter_ms + self.loss_gap_ms())
+            .max(floor)
+            .clamp(min, max)
     }
 
     /// The current delay (`server_tick_estimate − interp_tick`) at `now_ms`, in milliseconds.
@@ -448,6 +489,9 @@ impl InterpClock {
 
     /// Fixed delay for `net.set_interp_delay` (`None` = adaptive).
     pub fn set_delay_override(&mut self, ms: Option<f64>) {
+        if ms != self.override_ms {
+            self.delivery = DeliveryGaps::default();
+        }
         self.override_ms = ms;
     }
 
@@ -501,6 +545,7 @@ impl InterpClock {
         let error_ms = target_ms - (est - next) * mspt;
         if self.force_resync || dt > limit || error_ms.abs() > limit {
             self.force_resync = false;
+            self.delivery = DeliveryGaps::default();
             self.resyncs += 1;
             tracing::info!(target: "net", error_ms, frame_gap_ms = dt, "net.interp_resync");
             if want > cur {
@@ -519,6 +564,19 @@ impl InterpClock {
             } else {
                 1.0 - self.settings.lower_rate * f
             };
+            if let Some(newest) = self.newest_tick
+                && self.override_ms.is_none()
+            {
+                // Arm on real playback overruns. Once covered, remember a recurring gap
+                // even when the extra history now keeps playback inside the buffer.
+                let age = (est - newest as f64) * mspt;
+                let base = self.send_interval_ticks * mspt * self.settings.delay_send_intervals;
+                let overrun = (next - newest as f64) * mspt;
+                self.delivery.pending_ms = (age > base + 1.0
+                    && age <= self.settings.max_delay_ms
+                    && (overrun > 1.0 || self.delivery.floor_ms > 0.0))
+                    .then_some(age);
+            }
         }
         let next = next.max(cur);
         self.interp_tick = Some(next);
@@ -694,17 +752,12 @@ impl Default for SnapshotBuffer {
 }
 
 fn nlerp(a: Quat, b: Quat, t: f32) -> Quat {
-    // Scalar dot and normalization (spec 71 § 12): this rotation is written into every proxy's
-    // `Transform`, and glam's SIMD dot4 pairs components differently on SSE2 and NEON, so two
-    // clients would show different proxy bits for identical snapshots.
-    let b = if crate::scalar::quat_dot(a, b) < 0.0 {
-        -b
-    } else {
-        b
-    };
-    let q = a * (1.0 - t) + b * t;
-    // Degenerate input: keep the unnormalized value (see `lagcomp::geom::blend`).
-    crate::scalar::normalize4(q.to_array()).map_or(q, Quat::from_array)
+    // The shared short-arc blend (`crate::orient`), scalar dot and normalization (spec 71 § 12):
+    // this rotation is written into every proxy's `Transform`, and glam's SIMD dot4 pairs
+    // components differently on SSE2 and NEON, so two clients would show different proxy bits
+    // for identical snapshots. Degenerate input: keep the unnormalized value (see
+    // `lagcomp::geom::blend`).
+    crate::orient::short_arc(a, b, t).unwrap_or_else(|| crate::orient::short_arc_raw(a, b, t))
 }
 
 fn pose_of(s: &ProxyState) -> Pose {
@@ -1153,14 +1206,55 @@ pub struct NetHiddenUntilShown {
     pub previous: Option<Visibility>,
 }
 
-/// One deferred step-component value.
-pub type StepApply = Box<dyn FnOnce(&mut World, Entity) + Send + Sync>;
+/// One deferred step-component value: installs the value of its component type queued for the
+/// given tick (held in that type's [`NetStepValues`]).
+pub type StepApply = fn(&mut World, Entity, u64);
 
 /// Client: received step-component values waiting for the interpolation tick to reach their tick
 /// (spec 74 § 3).
 #[derive(Component, Default)]
 pub struct NetStepQueue {
     items: VecDeque<(u64, StepApply)>,
+}
+
+/// Client: the queued values of one step component, oldest first, keyed by server tick. The
+/// [`NetStepQueue`] entry of a value names its tick; the values live here, typed, so queueing one
+/// stores it in place instead of boxing a closure per value.
+#[derive(Component, Debug, Clone)]
+pub struct NetStepValues<C: Send + Sync + 'static> {
+    values: VecDeque<(u64, C)>,
+}
+
+impl<C: Send + Sync + 'static> Default for NetStepValues<C> {
+    fn default() -> Self {
+        Self {
+            values: VecDeque::new(),
+        }
+    }
+}
+
+impl<C: Send + Sync + 'static> NetStepValues<C> {
+    /// Queues `value` for `tick`, in arrival order (the order of the [`NetStepQueue`] entries).
+    fn push(&mut self, tick: u64, value: C) {
+        self.values.push_back((tick, value));
+    }
+
+    /// The value queued for `tick`. The queue runs its entries front first, so every value of
+    /// this type queued before it was already taken; values in front of it were left by a dropped
+    /// queue (`drop_steps`) and go too.
+    fn take(&mut self, tick: u64) -> Option<C> {
+        while let Some((t, v)) = self.values.pop_front() {
+            if t == tick {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// The ticks of the queued values, oldest first.
+    pub fn ticks(&self) -> impl Iterator<Item = u64> + '_ {
+        self.values.iter().map(|(t, _)| *t)
+    }
 }
 
 impl std::fmt::Debug for NetStepQueue {
@@ -1197,8 +1291,10 @@ impl<C: Send + Sync + 'static> Default for NetInterpValues<C> {
     }
 }
 
+/// The blend of one interpolated component type and its per-frame output list
+/// `(entity, value, left tick)`, kept between frames for its capacity.
 #[derive(Resource)]
-struct InterpLerp<C: Send + Sync + 'static>(fn(&C, &C, f32) -> C);
+struct InterpLerp<C: Send + Sync + 'static>(fn(&C, &C, f32) -> C, Vec<(Entity, C, Option<u64>)>);
 
 /// The blend pass of one interpolated component type: `(world, interp_tick)`.
 type BlendFn = fn(&mut World, f64);
@@ -1230,12 +1326,14 @@ impl InterpolatedComponents {
 }
 
 /// Counters of the interpolation layer (agent `net.interpolation`, tests).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct InterpCounters {
     /// Proxy frames shown starved.
     pub frames_starved: u64,
     /// Proxy frames shown extrapolated.
     pub frames_extrapolated: u64,
+    /// Cumulative milliseconds proxies spent extrapolating or starved (ADR-17195).
+    pub extrapolation_ms: f64,
     /// Recoveries from extrapolation.
     pub recoveries: u64,
     /// Snaps (teleports, jumps over the snap distance, offsets over it).
@@ -1258,6 +1356,11 @@ pub struct NetInterpolation {
     snap_times: VecDeque<f64>,
     starved_now: u32,
     extrapolating_now: u32,
+    /// Step values due this frame `(entity, tick, apply)`; kept between frames for its capacity.
+    due_steps: Vec<(Entity, u64, StepApply)>,
+    /// Transform writes of this frame `(entity, pose, mode, starved, starved flipped)`; kept
+    /// between frames for its capacity.
+    pose_writes: Vec<(Entity, Pose, TransformReplication, bool, bool)>,
 }
 
 impl NetInterpolation {
@@ -1273,6 +1376,8 @@ impl NetInterpolation {
             snap_times: VecDeque::new(),
             starved_now: 0,
             extrapolating_now: 0,
+            due_steps: Vec::new(),
+            pose_writes: Vec::new(),
         }
     }
 
@@ -1314,7 +1419,7 @@ pub fn register_interpolated<C: Component + ReplicateCodec + Clone>(
     if !replicated {
         tracing::error!(target: "net", component = std::any::type_name::<C>(), "net.interpolate_not_replicated");
     }
-    world.insert_resource(InterpLerp::<C>(lerp));
+    world.insert_resource(InterpLerp::<C>(lerp, Vec::new()));
     let mut list = world
         .remove_resource::<InterpolatedComponents>()
         .unwrap_or_default();
@@ -1346,34 +1451,41 @@ impl InterpolateAppExt for App {
 }
 
 fn blend_component<C: Component + ReplicateCodec + Clone>(world: &mut World, interp: f64) {
-    let Some(lerp) = world.get_resource::<InterpLerp<C>>().map(|l| l.0) else {
+    let Some((lerp, mut out)) = world
+        .get_resource_mut::<InterpLerp<C>>()
+        .map(|mut l| (l.0, std::mem::take(&mut l.1)))
+    else {
         return;
     };
-    let mut q = world.query_filtered::<(Entity, &NetInterpValues<C>), (
-        Without<NetOwnedLocally>,
-        Without<NetPredicted>,
-        Without<crate::model::NetInterrupted>,
-    )>();
-    let mut out: Vec<(Entity, C, Option<u64>)> = Vec::new();
-    for (e, vals) in q.iter(world) {
-        let ia = vals.values.iter().rposition(|(t, _)| *t as f64 <= interp);
-        let value = match ia {
-            None => vals.values.front().map(|(_, v)| v.clone()),
-            Some(i) => match (vals.values.get(i), vals.values.get(i + 1)) {
-                (Some((ta, a)), Some((tb, b))) => {
-                    let span = (*tb - *ta).max(1) as f64;
-                    let t = ((interp - *ta as f64) / span).clamp(0.0, 1.0) as f32;
-                    Some(lerp(a, b, t))
-                }
-                (Some((_, a)), None) => Some(a.clone()),
-                _ => None,
-            },
-        };
-        if let Some(v) = value {
-            out.push((e, v, ia.and_then(|i| vals.values.get(i)).map(|(t, _)| *t)));
+    with_query::<
+        (Entity, &NetInterpValues<C>),
+        (
+            Without<NetOwnedLocally>,
+            Without<NetPredicted>,
+            Without<crate::model::NetInterrupted>,
+        ),
+        _,
+    >(world, |world, q| {
+        for (e, vals) in q.iter(world) {
+            let ia = vals.values.iter().rposition(|(t, _)| *t as f64 <= interp);
+            let value = match ia {
+                None => vals.values.front().map(|(_, v)| v.clone()),
+                Some(i) => match (vals.values.get(i), vals.values.get(i + 1)) {
+                    (Some((ta, a)), Some((tb, b))) => {
+                        let span = (*tb - *ta).max(1) as f64;
+                        let t = ((interp - *ta as f64) / span).clamp(0.0, 1.0) as f32;
+                        Some(lerp(a, b, t))
+                    }
+                    (Some((_, a)), None) => Some(a.clone()),
+                    _ => None,
+                },
+            };
+            if let Some(v) = value {
+                out.push((e, v, ia.and_then(|i| vals.values.get(i)).map(|(t, _)| *t)));
+            }
         }
-    }
-    for (e, v, left) in out {
+    });
+    for (e, v, left) in out.drain(..) {
         if let Ok(mut ent) = world.get_entity_mut(e) {
             ent.insert(v);
             if let Some(left) = left
@@ -1384,6 +1496,9 @@ fn blend_component<C: Component + ReplicateCodec + Clone>(world: &mut World, int
                 }
             }
         }
+    }
+    if let Some(mut l) = world.get_resource_mut::<InterpLerp<C>>() {
+        l.1 = out;
     }
 }
 
@@ -1483,12 +1598,26 @@ pub(crate) fn hide_until_shown(world: &mut World, e: Entity, tick: NetTick) {
     ent.insert((Visibility::Hidden, NetHiddenUntilShown { tick, previous }));
 }
 
-/// Client apply hook: queues a step value (`apply` runs when the interpolation tick reaches
-/// `tick`).
-pub(crate) fn queue_step(world: &mut World, e: Entity, tick: u64, apply: StepApply) {
+/// Client apply hook: queues a step value of `C` for `tick` (`apply` installs it when the
+/// interpolation tick reaches `tick`).
+pub(crate) fn queue_step<C: Component + Send + Sync + 'static>(
+    world: &mut World,
+    e: Entity,
+    tick: u64,
+    value: C,
+    apply: StepApply,
+) {
     let Ok(mut ent) = world.get_entity_mut(e) else {
         return;
     };
+    match ent.get_mut::<NetStepValues<C>>() {
+        Some(mut v) => v.push(tick, value),
+        None => {
+            let mut v = NetStepValues::<C>::default();
+            v.push(tick, value);
+            ent.insert(v);
+        }
+    }
     match ent.get_mut::<NetStepQueue>() {
         Some(mut q) => q.items.push_back((tick, apply)),
         None => {
@@ -1499,21 +1628,64 @@ pub(crate) fn queue_step(world: &mut World, e: Entity, tick: u64, apply: StepApp
     }
 }
 
+/// The step value of `C` queued on `e` for `tick`, taken out of its [`NetStepValues`].
+pub(crate) fn take_step<C: Component + Send + Sync + 'static>(
+    world: &mut World,
+    e: Entity,
+    tick: u64,
+) -> Option<C> {
+    world.get_mut::<NetStepValues<C>>(e)?.take(tick)
+}
+
 /// Client apply hook: a copy that is no longer an interpolated proxy (it became owned or
-/// predicted) applies its queued step values at once, in order, before newer state lands on it,
-/// so its components hold the newest received values again.
+/// predicted) applies its queued step values and newest buffered transform at once, in order,
+/// before newer state lands on it, so its components hold the newest received values again.
 pub(crate) fn flush_steps(world: &mut World, e: Entity) {
-    let Some(queue) = world
+    if let Some(queue) = world
         .get_mut::<NetStepQueue>(e)
         .map(|mut q| std::mem::take(&mut q.items))
-    else {
-        return;
-    };
-    for (_, f) in queue {
-        f(world, e);
+    {
+        for (tick, f) in queue {
+            f(world, e, tick);
+        }
+        if let Ok(mut ent) = world.get_entity_mut(e) {
+            ent.remove::<NetStepQueue>();
+        }
     }
+    let newest = world
+        .get::<NetSnapshotBuffer>(e)
+        .and_then(|b| b.0.newest().copied());
+    let mode = world
+        .get::<NetTransformMode>(e)
+        .map_or(TransformReplication::Movement, |m| m.0);
+    let hidden_prev = world.get::<NetHiddenUntilShown>(e).map(|h| h.previous);
     if let Ok(mut ent) = world.get_entity_mut(e) {
-        ent.remove::<NetStepQueue>();
+        if let Some(state) = newest {
+            let mut tr = ent.get::<Transform>().copied().unwrap_or_default();
+            tr.translation = state.translation;
+            if matches!(mode, TransformReplication::Movement | TransformReplication::Full) {
+                tr.rotation = state.rotation;
+            }
+            if mode == TransformReplication::Full {
+                tr.scale = state.scale;
+            }
+            ent.insert(tr);
+            if let Some(v) = state.velocity {
+                ent.insert(NetVelocity(v));
+            }
+        }
+        ent.remove::<(NetSnapshotBuffer, NetStarved)>();
+        if let Some(previous) = hidden_prev {
+            ent.remove::<NetHiddenUntilShown>();
+            match previous {
+                Some(v) => {
+                    ent.insert(v);
+                }
+                None => {
+                    ent.insert(Visibility::Inherited);
+                }
+            }
+        }
     }
 }
 
@@ -1623,53 +1795,70 @@ pub fn net_interpolate(world: &mut World, now_ms: f64) {
     )));
     let params = ni.sample_params();
 
-    // Transforms.
-    let mut q = world.query_filtered::<(
-        Entity,
-        &mut NetSnapshotBuffer,
-        Option<&NetInterpProfile>,
-        Option<&NetTransformMode>,
-        Has<NetStarved>,
-    ), (
-        Without<NetOwnedLocally>,
-        Without<NetPredicted>,
-        Without<NetOutOfScope>,
-        Without<crate::model::NetInterrupted>,
-    )>();
-    let mut writes: Vec<(Entity, Pose, TransformReplication, bool, bool)> = Vec::new();
+    // Transforms. The query states are kept in the world's `QueryStateCache` (no per-frame
+    // rebuild) and the write list keeps its capacity.
+    let mut writes = std::mem::take(&mut ni.pose_writes);
     ni.starved_now = 0;
     ni.extrapolating_now = 0;
-    for (e, mut buf, profile, mode, was_starved) in q.iter_mut(world) {
-        let profile = profile.map_or(ni.default_profile, |p| p.0);
-        let Some(s) = buf.0.sample(interp, &profile, &params, frame_ms) else {
-            continue;
-        };
-        let starved = s.state == ProxyTimelineState::Starved;
-        match s.state {
-            ProxyTimelineState::Starved => {
-                ni.counters.frames_starved += 1;
-                ni.starved_now += 1;
+    with_query::<
+        (
+            Entity,
+            &mut NetSnapshotBuffer,
+            Option<&NetInterpProfile>,
+            Option<&NetTransformMode>,
+            Has<NetStarved>,
+            Has<NetPendingDespawn>,
+        ),
+        (
+            Without<NetOwnedLocally>,
+            Without<NetPredicted>,
+            Without<NetOutOfScope>,
+            Without<crate::model::NetInterrupted>,
+        ),
+        _,
+    >(world, |world, q| {
+        for (e, mut buf, profile, mode, was_starved, pending_despawn) in q.iter_mut(world) {
+            let profile = profile.map_or(ni.default_profile, |p| p.0);
+            let Some(s) = buf.0.sample(interp, &profile, &params, frame_ms) else {
+                continue;
+            };
+            // A proxy carrying NetPendingDespawn already received its despawn from the server:
+            // advancing its pose smoothly to its despawn tick is not an interpolation buffer
+            // underrun or starvation (ADR-17195).
+            let starved = !pending_despawn && s.state == ProxyTimelineState::Starved;
+            if !pending_despawn {
+                match s.state {
+                    ProxyTimelineState::Starved => {
+                        ni.counters.frames_starved += 1;
+                        ni.starved_now += 1;
+                    }
+                    ProxyTimelineState::Extrapolating => {
+                        ni.counters.frames_extrapolated += 1;
+                        ni.extrapolating_now += 1;
+                    }
+                    _ => {}
+                }
             }
-            ProxyTimelineState::Extrapolating => {
-                ni.counters.frames_extrapolated += 1;
-                ni.extrapolating_now += 1;
+            if s.recovered {
+                ni.counters.recoveries += 1;
             }
-            _ => {}
+            if s.snapped {
+                ni.counters.snaps += 1;
+                ni.snap_times.push_back(now_ms);
+            }
+            let mode = mode.map_or(TransformReplication::Movement, |m| m.0);
+            writes.push((e, s.pose, mode, starved, starved != was_starved));
         }
-        if s.recovered {
-            ni.counters.recoveries += 1;
-        }
-        if s.snapped {
-            ni.counters.snaps += 1;
-            ni.snap_times.push_back(now_ms);
-        }
-        let mode = mode.map_or(TransformReplication::Movement, |m| m.0);
-        writes.push((e, s.pose, mode, starved, starved != was_starved));
+    });
+    // Wall-clock extrapolation time counts once per render frame when any proxy extrapolates or
+    // starves, rather than multiplying by simultaneous proxy count (ADR-17195).
+    if ni.starved_now > 0 || ni.extrapolating_now > 0 {
+        ni.counters.extrapolation_ms += frame_ms;
     }
     while ni.snap_times.front().is_some_and(|t| now_ms - *t > 1000.0) {
         ni.snap_times.pop_front();
     }
-    for (e, pose, mode, starved, flip) in writes {
+    for (e, pose, mode, starved, flip) in writes.drain(..) {
         let Ok(mut ent) = world.get_entity_mut(e) else {
             continue;
         };
@@ -1698,39 +1887,50 @@ pub fn net_interpolate(world: &mut World, now_ms: f64) {
             }
         }
     }
+    ni.pose_writes = writes;
 
     // Step components whose tick is shown.
-    let mut q = world.query::<(Entity, &mut NetStepQueue)>();
-    let mut due: Vec<(Entity, StepApply)> = Vec::new();
-    for (e, mut queue) in q.iter_mut(world) {
-        while queue.items.front().is_some_and(|(t, _)| *t as f64 <= interp) {
-            if let Some((_, f)) = queue.items.pop_front() {
-                due.push((e, f));
+    let mut due = std::mem::take(&mut ni.due_steps);
+    with_query::<(Entity, &mut NetStepQueue), (), _>(world, |world, q| {
+        for (e, mut queue) in q.iter_mut(world) {
+            while queue.items.front().is_some_and(|(t, _)| *t as f64 <= interp) {
+                if let Some((t, f)) = queue.items.pop_front() {
+                    due.push((e, t, f));
+                }
             }
         }
-    }
-    for (e, f) in due {
+    });
+    for (e, t, f) in due.drain(..) {
         if world.get_entity(e).is_ok() {
-            f(world, e);
+            f(world, e, t);
         }
     }
+    // The buffer is kept for the next frame (no allocation once it has grown).
+    ni.due_steps = due;
 
     // Interpolated components.
+    // By index: the list is not copied each frame, and a blend may not register new types.
     let blends = world
         .get_resource::<InterpolatedComponents>()
-        .map(|l| l.list.iter().map(|(_, _, f)| *f).collect::<Vec<_>>())
-        .unwrap_or_default();
-    for f in blends {
-        f(world, interp);
+        .map_or(0, |l| l.list.len());
+    for i in 0..blends {
+        let f = world
+            .get_resource::<InterpolatedComponents>()
+            .and_then(|l| l.list.get(i).map(|(_, _, f)| *f));
+        if let Some(f) = f {
+            f(world, interp);
+        }
     }
 
     // Spawn reveal and delayed despawn.
-    let mut q = world.query::<(Entity, &NetHiddenUntilShown)>();
-    let reveal: Vec<(Entity, Option<Visibility>)> = q
-        .iter(world)
-        .filter(|(_, h)| h.tick.0 as f64 <= interp)
-        .map(|(e, h)| (e, h.previous))
-        .collect();
+    // An empty collect does not allocate: a frame with nothing to reveal or despawn costs none.
+    let reveal: Vec<(Entity, Option<Visibility>)> =
+        with_query::<(Entity, &NetHiddenUntilShown), (), _>(world, |world, q| {
+            q.iter(world)
+                .filter(|(_, h)| h.tick.0 as f64 <= interp)
+                .map(|(e, h)| (e, h.previous))
+                .collect()
+        });
     for (e, previous) in reveal {
         if let Ok(mut ent) = world.get_entity_mut(e) {
             ent.remove::<NetHiddenUntilShown>();
@@ -1744,12 +1944,12 @@ pub fn net_interpolate(world: &mut World, now_ms: f64) {
             }
         }
     }
-    let mut q = world.query::<(Entity, &NetPendingDespawn)>();
-    let gone: Vec<Entity> = q
-        .iter(world)
-        .filter(|(_, p)| p.tick.0 as f64 <= interp)
-        .map(|(e, _)| e)
-        .collect();
+    let gone: Vec<Entity> = with_query::<(Entity, &NetPendingDespawn), (), _>(world, |world, q| {
+        q.iter(world)
+            .filter(|(_, p)| p.tick.0 as f64 <= interp)
+            .map(|(e, _)| e)
+            .collect()
+    });
     for e in gone {
         // Replicated children have their own records: they outlive the parent's copy and wait
         // for it to come back (as an immediate despawn does).

@@ -20,7 +20,7 @@ fn limit_bytes(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-fn platform_of(params: &Value) -> Result<(PlatformClass, u64, &'static str), RpcError> {
+pub(crate) fn platform_of(params: &Value) -> Result<(PlatformClass, u64, &'static str), RpcError> {
     match crate::params::opt_str(params, "platform")? {
         None => {
             let class = PlatformClass::host();
@@ -50,13 +50,13 @@ fn platform_name(class: PlatformClass) -> &'static str {
     }
 }
 
-fn required_u32(params: &Value, name: &str) -> Result<u32, RpcError> {
+pub(crate) fn required_u32(params: &Value, name: &str) -> Result<u32, RpcError> {
     let value = crate::params::opt_u64(params, name)?
         .ok_or_else(|| RpcError::invalid_params(format!("`{name}` is required")))?;
     u32::try_from(value).map_err(|_| RpcError::invalid_params(format!("`{name}` is out of range")))
 }
 
-fn opt_u32(params: &Value, name: &str) -> Result<Option<u32>, RpcError> {
+pub(crate) fn opt_u32(params: &Value, name: &str) -> Result<Option<u32>, RpcError> {
     match crate::params::opt_u64(params, name)? {
         None => Ok(None),
         Some(value) => u32::try_from(value)
@@ -65,7 +65,7 @@ fn opt_u32(params: &Value, name: &str) -> Result<Option<u32>, RpcError> {
     }
 }
 
-fn opt_f32(params: &Value, name: &str) -> Result<Option<f32>, RpcError> {
+pub(crate) fn opt_f32(params: &Value, name: &str) -> Result<Option<f32>, RpcError> {
     Ok(crate::params::opt_f64(params, name)?.map(|value| value as f32))
 }
 
@@ -99,7 +99,7 @@ fn unknown_step(id: &str) -> RpcError {
     err
 }
 
-fn limit_exceeded(estimate: u64, budget: u64) -> RpcError {
+pub(crate) fn limit_exceeded(estimate: u64, budget: u64) -> RpcError {
     let mut err = RpcError::new(
         crate::protocol::INVALID_PARAMS,
         "limit_exceeded",
@@ -114,7 +114,7 @@ fn limit_exceeded(estimate: u64, budget: u64) -> RpcError {
     err
 }
 
-fn map_bake(error: BakeError) -> RpcError {
+pub(crate) fn map_bake(error: BakeError) -> RpcError {
     match error {
         BakeError::InvalidParams { param, message } => {
             RpcError::invalid_params(format!("`{param}`: {message}"))
@@ -178,7 +178,7 @@ fn step_estimates(plan: &BakePlan) -> Vec<Value> {
     out
 }
 
-fn report_json(report: &BakeReport, platform: &str, budget: u64) -> Value {
+pub(crate) fn report_json(report: &BakeReport, platform: &str, budget: u64) -> Value {
     let steps: Vec<Value> = report
         .steps
         .iter()

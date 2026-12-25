@@ -169,11 +169,60 @@ client `server_shutting_down` and waits up to a grace period (5 seconds by defau
 | 2 | Configuration or command-line error |
 | 3 | A port could not be bound (game or status) |
 | 4 | Content error: pak, manifest or level |
-| 70 | Crash; the crash handler writes its bundle into `logs/` |
+| 70 | Crash (a panic or a native fault); see the crash record below |
 
 On Linux, SIGTERM and SIGINT drain (a second one exits at once with code 0). Restarting is the
 supervisor's job, for example a systemd unit with `Restart=on-failure`. On Windows, Ctrl+C, Ctrl+Break and
 console close drain, and a logoff is ignored so a service wrapper survives an admin leaving.
+
+A client that is told `server_shutting_down` shows it through its normal disconnect reason: the
+`Disconnected` session event, and `reason` in the agent protocol's `session.state`.
+
+**Crash record.** Before a panic ends the server, it writes `logs/server-crash-<unix ms>.txt` and the
+same line on stderr:
+
+```text
+server crash: build=1.4.0+3f2a9c1.shipping (engine 0.9.2) uptime_s=10834 live_connections=12 last_tick=650040 host_started=true at=src/rules.rs:88 exit=70
+```
+
+`build` is the game's version, commit and profile (`regia::build_info!()` and `regia build-env` fill
+them), `live_connections` the players at most a second before the crash, and `at` where the panic
+happened. The panic message stays out of this line, since it may carry player data; the full crash
+report (`logs/crash-<timestamp>.txt`, with the message, backtrace and recent log lines) is written next
+to it. A shipping build aborts on panic, and the record is written before the abort. On Linux and
+Windows a native fault (SIGSEGV in C code or a driver) also exits 70, without a record.
+
+**A systemd unit.** Run the server as its own user, stop it with SIGTERM so it drains, give the drain
+time to finish, and restart it after a crash:
+
+```ini
+# /etc/systemd/system/mygame-server.service
+[Unit]
+Description=mygame dedicated server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mygame
+WorkingDirectory=/opt/mygame-server
+ExecStart=/opt/mygame-server/mygame-server
+# SIGTERM drains: joins stop, clients hear server_shutting_down, the server exits 0.
+KillSignal=SIGTERM
+# Longer than the drain grace (5 s by default) plus the save hooks.
+TimeoutStopSec=30
+# Restart after a crash (70) or a lost port (3); a bad server.toml (2) or content (4) needs a fix first.
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2 4
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`systemctl stop` sends one SIGTERM and waits `TimeoutStopSec`; only then does systemd send SIGKILL.
+`journalctl -u mygame-server` keeps stderr, so the `server crash:` line is there too. On Windows, run
+the server under a service wrapper that sends Ctrl+C (or closes the console) to stop it, and restarts
+it on a non-zero exit code other than 2 and 4.
 
 ### Health endpoint
 

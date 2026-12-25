@@ -157,7 +157,8 @@ fn prefab_rows_show_the_link_icon_and_overridden_ones_the_override_dot() {
     let mut harness = Harness::new();
     let update = harness.settle(world);
     let labels = labels(&update);
-    let link = labels.iter().filter(|l| l.as_str() == "\u{1f517}").count();
+    // The link is a line icon whose spoken name is what it marks.
+    let link = labels.iter().filter(|l| l.as_str() == "Prefab instance").count();
     assert_eq!(link, 2, "one link icon per instance row: {labels:?}");
     // The override dot is a button (it opens the Overrides window, ADR-7790) whose spoken name is
     // "Overrides" (a reader never speaks the "\u{25cf}" glyph), so it is a widget, not a label.

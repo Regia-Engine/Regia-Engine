@@ -133,7 +133,7 @@ fn call_view_mode(params: &Value) -> Result<Option<crate::views::ViewMode>, RpcE
                  image_light, image_light_occlusion, lightmap_density, lightmap_only, lightmap_invalid, \
                  unlit, normals, base_color, roughness, metallic, ambient_occlusion, overdraw, \
                  light_complexity, shadow_cascades, lod_color, motion_vectors, mip_level, cloud_shadow_map, \
-                 lit_wireframe, wireframe_only, lighting_only)"
+                 lit_wireframe, wireframe_only, lighting_only, scatter_lod)"
             ))
         })
 }
@@ -580,6 +580,9 @@ pub(crate) fn set_viewport(world: &mut World, params: &Value) -> Result<Value, R
     .iter()
     .any(|name| flag(name).is_some());
     world.insert_resource(settings);
+    world.insert_resource(regia_terrain::ScatterLodDebug {
+        enabled: layout.display(pane).view_mode == crate::views::ViewMode::ScatterLod,
+    });
     world.insert_resource(layout);
     if ai_touched {
         // `None` forces the layer write. A failed call returned before this insert.
@@ -1881,7 +1884,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "view_mode",
                         kind: "string",
                         required: false,
-                        description: "The pane's view mode: lit, unlit, wireframe_only, lit_wireframe, lighting_only, light_complexity, overdraw, or a renderer buffer view name (base_color, normals, ...).",
+                        description: "The pane's view mode: lit, unlit, wireframe_only, lit_wireframe, lighting_only, light_complexity, overdraw, scatter_lod (colors each scatter instance by mesh LOD, fade, or impostor), or a renderer buffer view name (base_color, normals, ...).",
                     },
                     ParamSchema {
                         name: "icon_filters",

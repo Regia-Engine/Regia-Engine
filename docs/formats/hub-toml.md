@@ -40,7 +40,7 @@ enabled = true
 bind = "0.0.0.0"
 port = 7812
 allocation_cap = 256
-per_address_per_sec = 30
+per_address_per_sec = 128
 
 [bans]
 path = "hub-bans.txt"
@@ -99,7 +99,8 @@ keys and multiline string data; from v1 it also appends the relay tables above.
 
 `relay.port` is not the hub listen port. `allocation_cap` is how many allocation sockets the relay
 opens (`1..=4096`, default 256). `relay.per_address_per_sec` is the relay's own source limit
-(default 30). `0` means no limit. A bad address or a port of 0 is a named field error even when
+(default 128; a file that still says 30 keeps 30, and migrating a version-1 file writes 30, so raise it
+when a full match may join from one address). `0` means no limit. A bad address or a port of 0 is a named field error even when
 the relay is off. Binding the relay port is exit 3.
 
 `bans.path` is one player key per line (64 hex digits). A blank line and a line that starts with

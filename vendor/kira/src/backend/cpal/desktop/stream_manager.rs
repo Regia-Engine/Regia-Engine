@@ -3,9 +3,11 @@ mod send_on_drop;
 use std::{
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicBool, AtomicU64, Ordering},
+		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+		mpsc::{Receiver, Sender, channel},
 	},
-	time::Duration,
+	thread::Thread,
+	time::{Duration, Instant},
 };
 
 use super::renderer_with_cpu_usage::RendererWithCpuUsage;
@@ -19,6 +21,47 @@ use send_on_drop::SendOnDrop;
 use super::super::Error;
 
 const CHECK_STREAM_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Regia patch (ADR-16176): how long [`StreamManagerController::stop`] waits for the stream
+/// thread to drop its stream and renderer. A device teardown that takes longer finishes on that
+/// thread after `stop` returns.
+const STOP_WAIT: Duration = Duration::from_secs(2);
+
+/// Regia patch (ADR-16176): stream manager threads that have started and not yet ended.
+static LIVE_STREAM_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Regia patch (ADR-16176): the number of output stream threads that are still running, each
+/// one holding an OS audio stream and a renderer with its mixer buffers. Every [`CpalBackend`]
+/// that started adds one; dropping the backend ends its thread before the drop returns (unless
+/// the device teardown outlasts a bounded wait), so a caller that drops and recreates its
+/// `AudioManager` can check that the count returns to its baseline.
+///
+/// [`CpalBackend`]: super::CpalBackend
+#[must_use]
+pub fn live_stream_threads() -> usize {
+	LIVE_STREAM_THREADS.load(Ordering::Acquire)
+}
+
+/// Regia patch (ADR-16176): held by a stream manager thread for its whole life. Dropped last on
+/// that thread, after the stream and renderer: it lowers [`LIVE_STREAM_THREADS`] and then, by
+/// dropping its sender, wakes a [`StreamManagerController::stop`] waiting on the thread's end.
+struct LiveStreamThread {
+	_ended: Sender<()>,
+}
+
+impl LiveStreamThread {
+	fn new() -> (Self, Receiver<()>) {
+		let (ended, ended_receiver) = channel();
+		LIVE_STREAM_THREADS.fetch_add(1, Ordering::AcqRel);
+		(Self { _ended: ended }, ended_receiver)
+	}
+}
+
+impl Drop for LiveStreamThread {
+	fn drop(&mut self) {
+		LIVE_STREAM_THREADS.fetch_sub(1, Ordering::AcqRel);
+	}
+}
 
 #[allow(clippy::large_enum_variant)]
 enum State {
@@ -36,11 +79,25 @@ pub(super) struct StreamManagerController {
 	should_drop: Arc<AtomicBool>,
 	num_stream_errors_discarded: Arc<AtomicU64>,
 	handled_stream_error_consumer: Mutex<Consumer<cpal::Error>>,
+	/// Regia patch (ADR-16176): the stream manager thread, unparked by `stop`.
+	thread: Thread,
+	/// Regia patch (ADR-16176): disconnects when the stream manager thread has ended.
+	thread_ended: Mutex<Receiver<()>>,
 }
 
 impl StreamManagerController {
+	/// Regia patch (ADR-16176): wakes the stream manager thread, which drops the stream and
+	/// the renderer and ends, and waits up to [`STOP_WAIT`] for that. Upstream only set the
+	/// flag, which the thread read after its current 500 ms sleep: every backend dropped within
+	/// that window kept its OS stream and its renderer's buffers alive meanwhile, so a fast
+	/// suspend/resume cycle accumulated one live stream per cycle.
 	pub fn stop(&self) {
 		self.should_drop.store(true, Ordering::SeqCst);
+		self.thread.unpark();
+		if let Ok(thread_ended) = self.thread_ended.lock() {
+			// `Err(Disconnected)` is the thread's end; a timeout leaves the teardown to it.
+			let _ = thread_ended.recv_timeout(STOP_WAIT);
+		}
 	}
 
 	#[must_use]
@@ -95,7 +152,10 @@ impl StreamManager {
 
 		let (mut initial_result_producer, mut initial_result_consumer) = RingBuffer::new(1);
 
-		std::thread::spawn(move || {
+		let (live, thread_ended) = LiveStreamThread::new();
+		let thread = std::thread::spawn(move || {
+			// Regia patch (ADR-16176): the first local, so it drops after the stream manager.
+			let _live = live;
 			let mut stream_manager = StreamManager {
 				state: State::Idle { renderer },
 				device_id: device_id(&device),
@@ -118,11 +178,20 @@ impl StreamManager {
 					return;
 				}
 			};
+			let mut next_check = Instant::now() + CHECK_STREAM_INTERVAL;
 			loop {
-				std::thread::sleep(CHECK_STREAM_INTERVAL);
+				// Regia patch (ADR-16176): parked rather than asleep, so `stop` (which unparks)
+				// ends the thread at once instead of after the rest of the interval.
+				std::thread::park_timeout(next_check.saturating_duration_since(Instant::now()));
 				if should_drop.load(Ordering::SeqCst) {
 					break;
 				}
+				let now = Instant::now();
+				if now < next_check {
+					// A spurious wake-up: the check keeps its interval.
+					continue;
+				}
+				next_check = now + CHECK_STREAM_INTERVAL;
 				stream_manager.check_stream(
 					&mut unhandled_stream_error_consumer,
 					&mut handled_stream_error_producer,
@@ -143,6 +212,8 @@ impl StreamManager {
 			should_drop: should_drop_clone,
 			num_stream_errors_discarded: num_stream_errors_discarded_clone,
 			handled_stream_error_consumer: Mutex::new(handled_stream_error_consumer),
+			thread: thread.thread().clone(),
+			thread_ended: Mutex::new(thread_ended),
 		})
 	}
 

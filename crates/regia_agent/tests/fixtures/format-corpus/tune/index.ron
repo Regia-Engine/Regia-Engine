@@ -1,0 +1,11 @@
+(
+    format: "tune",
+    entries: [
+        (
+            version: 1,
+            file: "v1.tune.ron",
+            origin: "frozen copy of the canonical v1 document",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
+    ],
+)

@@ -223,6 +223,8 @@ What an agent sees, without a new method:
 |---|---|---|
 | `net.status` `totals` | `over_rate` | datagrams and unreliable messages dropped by a peer's rate or slice, or the unattributed work budget |
 | `net.status` `totals` | `flood_disconnects` | peers removed with `flood` |
+| `net.status` `totals` | `abuse_strikes` | removals of sealed peers with `flood`, `malformed_packet` or `protocol_error` charged to their address block (ADR-16173) |
+| `net.status` `totals` | `abuse_bans` | timed bans the abuse policy placed, each announced as `ServerEvent::AbuseBanned`; `server.bans` does not list them; see [Running a public server](net-dedicated-server.md#running-a-public-server) |
 | `net.peers` row | `inbound.over_rate_drops` | that peer's drops since it joined |
 | `net.peers` row | `inbound.flood_ms` | its flood timer; removal at `flood_disconnect_ms` (2,000) |
 | `net.peers` row | `inbound.malformed_points` | its malformed score; removal at 1,024 |

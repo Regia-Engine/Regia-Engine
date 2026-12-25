@@ -633,7 +633,10 @@ under the same field path or a path below it (`field:material` matches `material
 `materials.0`), because cooked dependency lists still have no field names (ADR-7236, ADR-14077,
 ADR-14194). A malformed token in either tag is an `optional_reference_syntax` error reported by
 `check_references_with` against the referrer (its chunk, else `base`); the valid tokens beside it
-still apply. The publication integrity check still reports a dependency that is not in the
-registry as `unknown_registry_id`; the field token only feeds the optional set the reference
-checks read. Existing
-unwritten-asset and pak hash/length checks remain in place. No serialized format changes.
+still apply. The publication integrity check reports a dependency that is not in the
+registry as `unknown_registry_id`, except when a `field:` token and a matching `reference_fields`
+entry already recorded that edge as optional: that missing id is not `unknown_registry_id`. A
+path glob, including `*`, still cannot hide an unknown id, because an unknown id has no path. An
+unknown root is still `unknown_registry_id`. A malformed token stays `optional_reference_syntax`
+and does not hide an unmarked unknown id. Existing unwritten-asset and pak hash/length checks
+remain in place. No serialized format changes.

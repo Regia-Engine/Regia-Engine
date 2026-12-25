@@ -80,6 +80,7 @@ pub mod mutants;
 pub mod notices;
 pub mod packaging;
 pub mod perf_budgets;
+pub mod perf_contract;
 pub mod perf_smoke;
 pub mod plate_floors;
 pub mod player_sweep;
@@ -138,6 +139,8 @@ pub mod det_golden;
 pub mod net_soak;
 // `cargo xtask check-net-core`: the ECS-free regia_net core builds, links no ECS and runs its example (ADR-8501).
 pub mod net_core;
+// `cargo xtask check-lua-core`: Lua mods build and run without the ECS and link none of it (ADR-16218).
+pub mod lua_core;
 // `cargo xtask check-server-build`: the server build and the headless regia_platform / regia_net builds (ADR-11115).
 pub mod server_build;
 // `cargo xtask editor-icons`: the Regia Editor's app icons from one SVG (ADR-20000).
@@ -155,6 +158,7 @@ pub mod budget_matrix;
 // `cargo xtask mac-pass`: the macOS pass of the budget matrix's `mac-m5` rows, one verdict per row (gap G-03, ADR-10542).
 pub mod mac_pass;
 // `cargo xtask level-load`: read a sample level-load stamp and print `level_load_ms` (ADR-10505).
+// No stamp path: measure `level_load_wall_ms` with `showcase --level-load-wall-out` (ADR-16417).
 pub mod level_load;
 // `cargo xtask check-gpu-devices`: one device per multi-test GPU binary, or SERIAL_GPU (ADR-1439, ADR-8618).
 pub mod check_gpu_devices;
@@ -185,3 +189,13 @@ pub mod feature_inventory;
 pub mod alpha_handout;
 // `cargo xtask phys-conformance`: the physics backend conformance list and its N-of-M runner (ADR-14239).
 pub mod phys_conformance;
+// `cargo xtask contrast-gate`: WCAG 2.x contrast gate over design token themes and modes (ADR-15346).
+pub mod contrast_gate;
+// Shared median and warm-up drop for launch-to-play and level-load (ADR-16417).
+pub mod measure;
+// `cargo xtask launch-to-play`: median launch-to-play intervals (ADR-16417).
+pub mod launch_to_play;
+// `cargo xtask dist-size`: archive and unpacked install size (ADR-16417).
+pub mod dist_size;
+// `cargo xtask book-md`: page Markdown beside the built book, and llms.txt at the book output (ADR-16420).
+pub mod book_md;

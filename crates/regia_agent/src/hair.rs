@@ -12,9 +12,11 @@
 use std::sync::Arc;
 
 use regia_app::prelude::*;
-use regia_render::{HairAlpha, HairFactors, MeshRenderer};
+use regia_render::hair::cards::CardMaps;
+use regia_render::{GraphTexture, HairAlpha, HairFactors, LabTexture, MeshRenderer};
 use serde_json::{Value, json};
 
+use crate::params::{opt_array, opt_u64};
 use crate::protocol::RpcError;
 use crate::scene::entity_from;
 
@@ -69,6 +71,7 @@ pub fn get(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let material = &renderer.material;
     let mut out = hair_json(entity, &material.hair);
     out["alpha_mode"] = json!(regia_render::hair::effective_alpha_mode(material));
+    out["card_maps"] = card_maps_json(&material.card_maps);
     Ok(out)
 }
 
@@ -107,8 +110,16 @@ pub fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .get::<MeshRenderer>(entity)
         .map(|r| r.material.hair)
         .unwrap_or_default();
+    let before_maps = world
+        .get::<MeshRenderer>(entity)
+        .map(|r| r.material.card_maps.clone())
+        .unwrap_or_default();
+    let maps = match params.get("card_maps") {
+        Some(patch) => patch_card_maps(patch, &before_maps)?,
+        None => before_maps.clone(),
+    };
     let mut h = before;
-    let mut touched = false;
+    let mut touched = params.get("card_maps").is_some();
     if let Some(v) = params.get("alpha") {
         h.alpha = v.as_str().and_then(HairAlpha::from_name).ok_or_else(|| {
             RpcError::invalid_params("`alpha` must be \"hashed\", \"sorted\" or \"coverage\"")
@@ -180,6 +191,7 @@ pub fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         material.alpha_cutoff = p.alpha_cutoff;
     }
     material.hair = h;
+    material.card_maps = maps.clone();
     h.apply_alpha_mode(&mut material.alpha_mode, &mut material.alpha_cutoff);
     renderer.material = Arc::new(material);
     if remember {
@@ -187,7 +199,151 @@ pub fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     } else if restore && prior.is_some() {
         world.entity_mut(entity).remove::<HairPriorAlpha>();
     }
-    Ok(json!({ "before": hair_json(entity, &before), "after": hair_json(entity, &h) }))
+    let mut before_json = hair_json(entity, &before);
+    before_json["card_maps"] = card_maps_json(&before_maps);
+    let mut after_json = hair_json(entity, &h);
+    after_json["card_maps"] = card_maps_json(&maps);
+    Ok(json!({ "before": before_json, "after": after_json }))
+}
+
+fn card_maps_json(maps: &CardMaps) -> Value {
+    let texture = |tex: &Option<GraphTexture>| {
+        tex.as_ref().map(|tex| {
+            json!({
+                "width": tex.image.width, "height": tex.image.height, "srgb": tex.srgb,
+                "compressed": tex.compressed.is_some(),
+            })
+        })
+    };
+    let flags = maps.flags();
+    json!({
+        "strand": texture(&maps.strand), "flow": texture(&maps.flow),
+        "channels": maps.channels, "active_channels": flags,
+        "root_to_tip": flags & 1 != 0, "depth": flags & 2 != 0,
+        "strand_id": flags & 4 != 0, "roughness": flags & 8 != 0,
+        "root_darkening": maps.root_darkening, "depth_scale": maps.depth_scale,
+        "hue_variation": maps.hue_variation, "value_variation": maps.value_variation,
+        "roughness_strength": maps.roughness_strength,
+    })
+}
+
+fn map_error(code: &str, message: &str) -> RpcError {
+    RpcError::new(
+        -32602,
+        code,
+        message,
+        "see book/agents/hair-cards.md#baked-card-maps",
+    )
+}
+
+fn card_texture(value: &Value) -> Result<Option<GraphTexture>, RpcError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let object = value
+        .as_object()
+        .ok_or_else(|| map_error("card_map_image", "map must be {width, height, rgba} or null"))?;
+    if object
+        .keys()
+        .any(|key| !["width", "height", "rgba"].contains(&key.as_str()))
+    {
+        return Err(map_error(
+            "card_map_image",
+            "unknown map field; maps are always linear",
+        ));
+    }
+    let edge = |name: &str| {
+        let bad = || {
+            map_error(
+                "card_map_dimensions",
+                "map width and height must be integers in 1..=256",
+            )
+        };
+        opt_u64(object, name)
+            .map_err(|_| bad())?
+            .filter(|n| (1..=256).contains(n))
+            .ok_or_else(bad)
+    };
+    let width = edge("width")? as u32;
+    let height = edge("height")? as u32;
+    let bad_length = || {
+        map_error(
+            "card_map_dimensions",
+            "rgba must contain width * height * 4 bytes",
+        )
+    };
+    let rgba = opt_array(object, "rgba")
+        .map_err(|_| bad_length())?
+        .filter(|a| a.len() == (width * height * 4) as usize)
+        .ok_or_else(bad_length)?;
+    let rgba = rgba
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .filter(|n| *n <= 255)
+                .map(|n| n as u8)
+                .ok_or_else(|| map_error("card_map_image", "rgba components must be integer bytes"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(GraphTexture::rgba(
+        LabTexture { width, height, rgba },
+        false,
+    )))
+}
+
+fn patch_card_maps(patch: &Value, before: &CardMaps) -> Result<CardMaps, RpcError> {
+    if patch.is_null() {
+        return Ok(CardMaps::EMPTY);
+    }
+    let object = patch
+        .as_object()
+        .ok_or_else(|| map_error("card_map_params", "card_maps must be an object or null"))?;
+    if object.keys().any(|key| {
+        ![
+            "strand",
+            "flow",
+            "channels",
+            "root_darkening",
+            "depth_scale",
+            "hue_variation",
+            "value_variation",
+            "roughness_strength",
+        ]
+        .contains(&key.as_str())
+    }) {
+        return Err(map_error("card_map_params", "unknown card_maps field"));
+    }
+    let mut maps = before.clone();
+    if let Some(value) = object.get("strand") {
+        maps.strand = card_texture(value)?;
+    }
+    if let Some(value) = object.get("flow") {
+        maps.flow = card_texture(value)?;
+    }
+    if let Some(value) = object.get("channels") {
+        maps.channels = value.as_u64().filter(|n| *n <= 15).ok_or_else(|| {
+            map_error(
+                "card_map_params",
+                "channels must be an integer bit mask in 0..=15",
+            )
+        })? as u8;
+    }
+    for (name, hi, slot) in [
+        ("root_darkening", 1.0, &mut maps.root_darkening),
+        ("depth_scale", 8.0, &mut maps.depth_scale),
+        ("hue_variation", 1.0, &mut maps.hue_variation),
+        ("value_variation", 1.0, &mut maps.value_variation),
+        ("roughness_strength", 1.0, &mut maps.roughness_strength),
+    ] {
+        if let Some(value) = object.get(name) {
+            *slot = value
+                .as_f64()
+                .filter(|n| n.is_finite() && (0.0..=hi).contains(n))
+                .ok_or_else(|| map_error("card_map_params", "card map factor outside its documented range"))?
+                as f32;
+        }
+    }
+    Ok(maps)
 }
 
 #[cfg(test)]
@@ -289,6 +445,151 @@ mod tests {
         // Off while already off changes nothing.
         set(&mut world, &json!({ "entity": e.to_bits(), "enabled": false })).expect("off again");
         assert_eq!(mode(&world), (ALPHA_MASK, 0.3));
+    }
+
+    #[test]
+    fn card_maps_round_trip_is_atomic_and_keeps_shared_materials() {
+        let (mut world, e, shared) = world_with_card();
+        let params = json!({ "entity": e.to_bits(), "card_maps": {
+            "strand": {"width": 1, "height": 1, "rgba": [20, 40, 60, 80]},
+            "flow": {"width": 1, "height": 1, "rgba": [255, 128, 0, 255]},
+            "channels": 15, "root_darkening": 0.4, "depth_scale": 2.0,
+            "hue_variation": 0.2, "value_variation": 0.3, "roughness_strength": 0.7
+        }});
+        set(&mut world, &params).expect("maps");
+        let got = get(&mut world, &json!({"entity": e.to_bits()})).expect("inspect");
+        assert_eq!(got["card_maps"]["active_channels"], 31);
+        assert_eq!(got["card_maps"]["strand"]["srgb"], false);
+        assert_eq!(got["card_maps"]["depth_scale"], 2.0);
+        assert_eq!(shared.card_maps.flags(), 0);
+        for patch in [
+            (
+                json!({"strand": {"width": 0, "height": 1, "rgba": []}}),
+                "card_map_dimensions",
+            ),
+            (
+                json!({"flow": {"width": 1, "height": 1, "rgba": [256, 0, 0, 255]}}),
+                "card_map_image",
+            ),
+            (json!({"flow": null, "depth_scale": 9.0}), "card_map_params"),
+            (json!({"channels": 16}), "card_map_params"),
+            (json!({"roughness_strength": -1.0}), "card_map_params"),
+            (json!({"unknown": 1.0}), "card_map_params"),
+        ] {
+            let (patch, code) = patch;
+            let error = set(&mut world, &json!({"entity": e.to_bits(), "card_maps": patch}))
+                .expect_err("invalid patch");
+            assert_eq!(
+                error.data.as_ref().and_then(|data| data["code"].as_str()),
+                Some(code)
+            );
+            assert_eq!(
+                get(&mut world, &json!({"entity": e.to_bits()})).expect("unchanged"),
+                got
+            );
+        }
+        set(
+            &mut world,
+            &json!({"entity": e.to_bits(), "card_maps": {"flow": null}}),
+        )
+        .expect("clear flow");
+        let got = get(&mut world, &json!({"entity": e.to_bits()})).expect("inspect");
+        assert_eq!(got["card_maps"]["active_channels"], 15);
+        assert_eq!(got["card_maps"]["depth_scale"], 2.0, "omitted factors survive");
+        set(&mut world, &json!({"entity": e.to_bits(), "card_maps": null})).expect("clear maps");
+        assert_eq!(
+            get(&mut world, &json!({"entity": e.to_bits()})).expect("inspect")["card_maps"]["active_channels"],
+            0
+        );
+    }
+
+    #[test]
+    fn bad_card_map_size_or_length_is_card_map_dimensions() {
+        const EDGE: &str = "map width and height must be integers in 1..=256";
+        const LENGTH: &str = "rgba must contain width * height * 4 bytes";
+        let (mut world, e, _) = world_with_card();
+        let initial = get(&mut world, &json!({"entity": e.to_bits()})).expect("initial");
+        let good = json!({"width": 1, "height": 1, "rgba": [1, 2, 3, 4]});
+        let mut cases = Vec::new();
+        for (field, message, values) in [
+            (
+                "width",
+                EDGE,
+                vec![
+                    json!(0),
+                    json!(257),
+                    json!(-1),
+                    json!(1.5),
+                    json!(1.0),
+                    json!("1"),
+                    json!(true),
+                    json!([1]),
+                    json!({}),
+                    json!(null),
+                ],
+            ),
+            (
+                "height",
+                EDGE,
+                vec![
+                    json!(0),
+                    json!(257),
+                    json!(-1),
+                    json!(1.5),
+                    json!(1.0),
+                    json!("1"),
+                    json!(true),
+                    json!([1]),
+                    json!({}),
+                    json!(null),
+                ],
+            ),
+            (
+                "rgba",
+                LENGTH,
+                vec![
+                    json!([]),
+                    json!([1, 2, 3]),
+                    json!([1, 2, 3, 4, 5]),
+                    json!("1234"),
+                    json!(4),
+                    json!(true),
+                    json!({}),
+                    json!(null),
+                ],
+            ),
+        ] {
+            for value in values {
+                let mut map = good.clone();
+                map[field] = value;
+                cases.push((map, message));
+            }
+            let mut missing = good.clone();
+            missing
+                .as_object_mut()
+                .expect("the good map is an object")
+                .remove(field);
+            cases.push((missing, message));
+        }
+        for slot in ["strand", "flow"] {
+            for (map, message) in &cases {
+                let patch = json!({"entity": e.to_bits(), "card_maps": {slot: map}});
+                let error = set(&mut world, &patch).expect_err("invalid map");
+                let data = error.data.as_ref();
+                assert_eq!(
+                    data.and_then(|data| data["code"].as_str()),
+                    Some("card_map_dimensions"),
+                    "{patch}"
+                );
+                assert_eq!(error.code, -32602, "{patch}");
+                assert_eq!(error.message, *message, "{patch}");
+            }
+        }
+        assert_eq!(
+            get(&mut world, &json!({"entity": e.to_bits()})).expect("unchanged"),
+            initial,
+            "a refused map changes nothing"
+        );
     }
 
     #[test]

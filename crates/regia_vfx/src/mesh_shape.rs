@@ -48,6 +48,17 @@ pub enum VfxMeshError {
         /// Vertex count.
         vertices: usize,
     },
+    /// Per-vertex UVs, colours or tangents ([`VfxMesh::with_uvs`], [`VfxMesh::with_colors`],
+    /// [`VfxMesh::with_tangents`]) do not match the vertex count, or hold a non-finite value.
+    #[error("mesh has {count} {attribute} for {vertices} vertices (or a non-finite value)")]
+    BadAttribute {
+        /// `"uvs"`, `"colors"` or `"tangents"`.
+        attribute: &'static str,
+        /// Values given.
+        count: usize,
+        /// Vertex count.
+        vertices: usize,
+    },
 }
 
 impl VfxMeshError {
@@ -179,6 +190,12 @@ pub struct VfxMesh {
     normals: Option<Vec<Vec3>>,
     /// Registered as faceted ([`VfxMesh::faceted`]).
     faceted: bool,
+    /// Per-vertex texture coordinates ([`VfxMesh::with_uvs`]).
+    uvs: Option<Vec<[f32; 2]>>,
+    /// Per-vertex linear RGBA colours ([`VfxMesh::with_colors`]).
+    colors: Option<Vec<[f32; 4]>>,
+    /// Per-vertex tangents, `w` the bitangent sign ([`VfxMesh::with_tangents`]).
+    tangents: Option<Vec<[f32; 4]>>,
 }
 
 /// One surface sample: a point and the surface normal there (object space, or the skinned pose).
@@ -231,14 +248,28 @@ impl VfxMesh {
             skin: None,
             normals: None,
             faceted: false,
+            uvs: None,
+            colors: None,
+            tangents: None,
         })
     }
 
     /// A mesh from a loaded mesh asset, with its skin when it has one, and its per-vertex normals
     /// when it has a usable one for every vertex (otherwise lit particles use computed normals,
-    /// [`MeshNormals::Smooth`]).
+    /// [`MeshNormals::Smooth`]). UVs, colours and tangents are carried when the asset has one per
+    /// vertex (`.vfx.ron` v10 textured mesh particles).
     pub fn from_cpu_mesh(mesh: &regia_asset::CpuMesh) -> Result<Self, VfxMeshError> {
         let mut out = Self::from_triangles(&mesh.positions, &mesh.indices)?;
+        let n = mesh.positions.len();
+        if mesh.uvs.len() == n {
+            out = out.with_uvs(&mesh.uvs)?;
+        }
+        if mesh.colors.len() == n {
+            out = out.with_colors(&mesh.colors)?;
+        }
+        if mesh.tangents.len() == n {
+            out = out.with_tangents(&mesh.tangents)?;
+        }
         if mesh.normals.len() == mesh.positions.len()
             && mesh
                 .normals
@@ -281,6 +312,66 @@ impl VfxMesh {
             .collect();
         self.skin = Some(influences);
         Ok(self)
+    }
+
+    /// Gives the mesh per-vertex texture coordinates (`uvs[v]` for vertex `v`, `v` down from the
+    /// image top), read by a textured mesh particle (`.vfx.ron` v10 `render.texture`). Refused
+    /// when the count is not the vertex count or a value is not finite.
+    pub fn with_uvs(mut self, uvs: &[[f32; 2]]) -> Result<Self, VfxMeshError> {
+        self.check_attribute("uvs", uvs.len(), uvs.iter().flatten())?;
+        self.uvs = Some(uvs.to_vec());
+        Ok(self)
+    }
+
+    /// Gives the mesh per-vertex linear RGBA colours, multiplied into the particle colour by a mesh
+    /// particle. Refused like [`Self::with_uvs`].
+    pub fn with_colors(mut self, colors: &[[f32; 4]]) -> Result<Self, VfxMeshError> {
+        self.check_attribute("colors", colors.len(), colors.iter().flatten())?;
+        self.colors = Some(colors.to_vec());
+        Ok(self)
+    }
+
+    /// Gives the mesh per-vertex tangents (`xyz` the tangent along `+u`, `w` the bitangent sign),
+    /// used by a lit mesh particle's normal map. Without them a normal-mapped mesh derives a
+    /// tangent per triangle from its UVs. Refused like [`Self::with_uvs`].
+    pub fn with_tangents(mut self, tangents: &[[f32; 4]]) -> Result<Self, VfxMeshError> {
+        self.check_attribute("tangents", tangents.len(), tangents.iter().flatten())?;
+        self.tangents = Some(tangents.to_vec());
+        Ok(self)
+    }
+
+    fn check_attribute<'a>(
+        &self,
+        attribute: &'static str,
+        count: usize,
+        mut values: impl Iterator<Item = &'a f32>,
+    ) -> Result<(), VfxMeshError> {
+        if count != self.positions.len() || !values.all(|v| v.is_finite()) {
+            return Err(VfxMeshError::BadAttribute {
+                attribute,
+                count,
+                vertices: self.positions.len(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Per-vertex texture coordinates, when the mesh has them.
+    #[must_use]
+    pub fn uvs(&self) -> Option<&[[f32; 2]]> {
+        self.uvs.as_deref()
+    }
+
+    /// Per-vertex linear RGBA colours, when the mesh has them.
+    #[must_use]
+    pub fn colors(&self) -> Option<&[[f32; 4]]> {
+        self.colors.as_deref()
+    }
+
+    /// Per-vertex tangents, when the mesh has them.
+    #[must_use]
+    pub fn tangents(&self) -> Option<&[[f32; 4]]> {
+        self.tangents.as_deref()
     }
 
     /// Marks the mesh faceted: a lit mesh particle drawing it shades each triangle with its face

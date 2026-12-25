@@ -563,3 +563,102 @@ fn an_ended_host_with_no_reachable_successor_ends_the_client_node() {
         |e| matches!(e, regia_net::link::LinkEvent::Ended { reason } if reason == "host_migration_failed")
     ));
 }
+
+#[test]
+fn netlink_migration_reserves_relay_routes_and_reuses_the_promoted_game_socket() {
+    use regia_net::relay::{RelayConfig, RelayCore, RelayServer};
+    let mut rig = Rig::new(5);
+    let relay_addr: SocketAddr = ([192, 0, 2, 1], 7800).into();
+    let mut relay = RelayServer::from_core(
+        rig.net.bind(relay_addr).expect("relay"),
+        (0..8)
+            .map(|i| rig.net.bind(([192, 0, 2, 1], 40_000 + i).into()).expect("port"))
+            .collect(),
+        RelayCore::with_config(39, [45; 32], RelayConfig::default()),
+    );
+    for client in &mut rig.clients {
+        let adapter = client.remove_resource::<NetLinkMigration>().expect("adapter");
+        client.insert_resource(adapter.with_relay(relay_addr));
+    }
+    for step in 0..300 {
+        relay.update(6_000 + step * 17);
+        rig.run(1);
+    }
+    let ready = rig.host.resource::<NetLinkMigration>().handoff_status();
+    assert_eq!(ready.successors.len(), 2);
+    assert!(ready.successors.iter().all(|row| row.route == "relay"));
+    let winner = rig.successor(0);
+    let listening = rig.clients[winner]
+        .resource::<NetLinkMigration>()
+        .handoff_status();
+    assert!(listening.granted);
+    rig.stop_host();
+    for step in 0..280 {
+        relay.update(12_000 + step * 17);
+        rig.run(1);
+    }
+    assert_eq!(rig.assert_promoted(), winner);
+}
+
+/// A follower whose own connection drops just as the host dies (a Wi-Fi blip across the host loss) reaches the
+/// promoted successor once its connection returns: same `PeerId`, its original entity, the promoted entity set, and
+/// the other players' handoff is not held up by it.
+fn a_follower_dark_across_the_host_loss_rejoins_the_successor(dark_ticks: usize) {
+    let mut rig = Rig::new(5);
+    let first = rig.successor(0);
+    let second = rig.successor(1);
+    let follower = (0..rig.clients.len())
+        .find(|i| *i != first && *i != second)
+        .expect("ordinary follower");
+    rig.gates[follower].store(false, Ordering::Relaxed);
+    rig.stop_host();
+    rig.run(dark_ticks);
+    let winner = rig
+        .winner()
+        .expect("the others finish the handoff while the follower is dark");
+    for (i, client) in rig.clients.iter().enumerate() {
+        if i != follower && i != winner {
+            assert!(
+                client.resource::<NetLink>().is_connected(),
+                "player {i} reached the successor without waiting for the dark follower"
+            );
+        }
+    }
+    rig.gates[follower].store(true, Ordering::Relaxed);
+    // The follower's retained link to the stopped host still reads as connected until its timeout:
+    // only a link whose remote is the successor's listen address counts as back.
+    let successor = rig.clients[winner]
+        .resource::<NetLink>()
+        .local_addr()
+        .map(|a| a.to_string());
+    let mut back = None;
+    for tick in 0..600 {
+        rig.run(1);
+        let client = &rig.clients[follower];
+        let link = client.resource::<NetLink>();
+        if link.is_connected()
+            && link.status().and_then(|s| s.remote_addr) == successor
+            && client.resource::<NetEntities>().iter().count() == rig.ids.len()
+        {
+            back = Some(tick);
+            break;
+        }
+    }
+    let back =
+        back.expect("the dark follower reconnects to the successor within 10 s of its connection returning");
+    eprintln!(
+        "follower dark {dark_ticks} ticks across the host loss: back {back} ticks after its connection returned"
+    );
+    rig.run(60);
+    assert_eq!(rig.assert_promoted(), winner);
+}
+
+#[test]
+fn a_follower_dark_for_two_seconds_across_the_host_loss_rejoins_the_successor() {
+    a_follower_dark_across_the_host_loss_rejoins_the_successor(120);
+}
+
+#[test]
+fn a_follower_dark_for_five_seconds_across_the_host_loss_rejoins_the_successor() {
+    a_follower_dark_across_the_host_loss_rejoins_the_successor(300);
+}

@@ -60,6 +60,13 @@ impl FrameRenderer {
                 .get_or_insert_with(crate::post_pass::PostChain::default)
                 .adopt_pipelines(post, same_epoch);
         }
+        // The texture views and stereo eyes this renderer draws later seed their chains from it.
+        if same_epoch {
+            if let Some(post) = self.post.as_ref() {
+                post.publish_to(&mut self.post_shared);
+            }
+            moved |= self.gizmo_renderer.adopt_pipelines(&mut warmed.gizmo_renderer);
+        }
         moved |= self.highend.adopt_pipelines(&mut warmed.highend);
         moved |= self.visbuffer.adopt_pipelines(&mut warmed.visbuffer);
         moved |= self.radiance_cache.adopt_pipelines(&mut warmed.radiance_cache);
@@ -407,6 +414,32 @@ impl FrameRenderer {
         self.graph_cache.settle();
     }
 
+    /// Builds every render pipeline this frame's passes and material variants can need.
+    ///
+    /// Applies the frame's extra lights, runs [`Self::warm_extracted`], waits until every
+    /// queued material-graph build has finished, then builds the blended and transmission
+    /// variants of the sets that landed. A host calls this during loading. After it returns,
+    /// drawing the same frame creates no pipeline for those passes (ADR-16432).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::warm_extracted`], or a blended or transmission variant failed to build.
+    pub fn prewarm_passes(
+        &mut self,
+        device: &RenderDevice,
+        frame: &crate::ExtractedFrame,
+        format: wgpu::TextureFormat,
+        readable: bool,
+    ) -> Result<(), RenderError> {
+        self.set_lights_views(&frame.lights_views);
+        self.warm_extracted(device, frame, format, readable)?;
+        // Sets still compiling when the warm's graph budget ended land here. Their blend
+        // variants are built with the sets the warm frame already had.
+        self.settle_material_graphs();
+        self.prewarm_deferred_variants()?;
+        Ok(())
+    }
+
     /// [`Self::settle_material_graphs`] for at most `budget`: installs the builds that land
     /// in time and returns whether every queued build landed. The rest keep building on the
     /// workers and are installed by the frames that follow (their draws use the standard
@@ -610,6 +643,7 @@ impl FrameRenderer {
         meshes: &[FrameMesh<'_>],
         max_instances: u32,
     ) -> Result<(), RenderError> {
+        self.forward_card_maps = meshes.iter().any(|mesh| mesh.material.hair.enabled);
         let d = &device.device;
         let q = crate::device::TrackedQueue::observe(&device.queue);
         crate::pipeline_warm::warm_checkpoint()?;
@@ -654,6 +688,7 @@ impl FrameRenderer {
             self.skin_generation += 1;
             self.skin_bytes.clear();
             self.objects.clear();
+            self.object_pool.free.clear();
         }
         self.decal_receiver.share_pipelines(device.shared_pipelines());
         if let Some(skin) = self.skin_buf.clone() {
@@ -668,6 +703,53 @@ impl FrameRenderer {
         self.skin_compute.prewarm(device);
         let materials: Vec<&LabMaterial> = meshes.iter().map(|mesh| mesh.material).collect();
         self.prewarm_material_variants(device, &materials)
+    }
+
+    /// Makes `materials` resident before their first draw, so that frame builds nothing for them.
+    ///
+    /// For each material not resident yet this does what its first draw would: uploads its
+    /// constants and textures, creates its texture stream (the `material_stream_new` work: a
+    /// streamed material's first-use levels and views) and its bind group, under the key the
+    /// ECS path draws it with ([`crate::shading_model::material_key`]). It also prewarms the
+    /// material-driven pipeline variants ([`Self::prewarm`] does the same for its meshes'
+    /// materials). Prepared keys are pinned like prewarmed ones (the idle eviction skips them);
+    /// [`Self::unpin_keys`] with their keys lets them be evicted again. A material already
+    /// resident is only pinned.
+    ///
+    /// Streaming follows the policy the renderer holds now: publish the level's policy first
+    /// ([`Self::publish_texture_streaming_policy`]; the render plugin publishes the profile's
+    /// before its first frame) or a streamed material uploads whole here and keeps that
+    /// unstreamed entry. Uses no frame: [`Self::frame_index`] does not move.
+    ///
+    /// # Errors
+    ///
+    /// The forward pipelines failed to build, a material failed to build, or a pipeline
+    /// variant failed to build.
+    #[tracing::instrument(skip_all, fields(materials = materials.len()))]
+    pub fn prepare_materials(
+        &mut self,
+        device: &RenderDevice,
+        materials: &[std::sync::Arc<crate::CpuMaterial>],
+    ) -> Result<(), RenderError> {
+        let d = &device.device;
+        let q = crate::device::TrackedQueue::observe(&device.queue);
+        crate::pipeline_warm::warm_checkpoint()?;
+        if self.pipes.is_none() {
+            self.pipes = Some(build_pipes(
+                d,
+                &q,
+                device.shared_pipelines(),
+                self.material_anisotropy(),
+            )?);
+        }
+        let now = self.frame_index;
+        for material in materials {
+            let key = crate::shading_model::material_key(material);
+            self.ensure_material(d, &q, key, material, now)?;
+            self.pinned.insert(key);
+        }
+        let refs: Vec<&LabMaterial> = materials.iter().map(|material| &**material).collect();
+        self.prewarm_material_variants(device, &refs)
     }
 
     /// The material-driven part of [`Self::prewarm`] (ADR-10738): for `materials`, the material
@@ -1088,6 +1170,62 @@ impl FrameRenderer {
             self.prewarm_glass(device, *target)?;
         }
         Ok(targets.len())
+    }
+
+    /// Builds the display passes' pipelines play can switch on after the warm frame: every post
+    /// chain variant for `format` and for texture views (`PostChain::prewarm_variants`,
+    /// published to the renderer's shared post objects so each new view or eye chain starts
+    /// with them) and every gizmo style for `format`, for offscreen captures (`Rgba8Unorm`) and
+    /// for `Rgba8UnormSrgb`, at the warm's depth sample count. The gizmo key includes the target
+    /// format, so a warm that built only `format` still compiled on the first offscreen or sRGB
+    /// gizmo frame when that format differed. A warm frame without post (a menu), or with bloom,
+    /// auto exposure or gizmos off, otherwise left those to the frame thread on the first stage
+    /// frame that used them. Returns the pipelines built now.
+    ///
+    /// # Errors
+    ///
+    /// A pipeline or SMAA table failed to build, or the warm queue running this shut down
+    /// ([`crate::warm_cancelled`]).
+    #[tracing::instrument(skip_all)]
+    pub(crate) fn prewarm_display_variants(
+        &mut self,
+        device: &RenderDevice,
+        format: wgpu::TextureFormat,
+        multisampled_depth: bool,
+    ) -> Result<usize, RenderError> {
+        crate::pipeline_warm::warm_checkpoint()?;
+        let d = &device.device;
+        let post = self.post.get_or_insert_with(Default::default);
+        post.seed_from(d, &self.post_shared);
+        let mut encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("post prewarm"),
+        });
+        let mut belt = crate::staging::StagingBelt::default();
+        let mut built = post.prewarm_variants(d, &mut belt, &mut encoder, format)?;
+        post.publish_to(&mut self.post_shared);
+        let queue = device.tracked_queue();
+        belt.upload(&queue);
+        queue.submit(std::iter::once(encoder.finish()));
+        belt.after_submit();
+        // Gizmos composite over the finished image. The window uses `format`; offscreen captures
+        // use `Rgba8Unorm` and sRGB views use `Rgba8UnormSrgb`. One entry per distinct format.
+        let mut gizmo_formats = Vec::with_capacity(3);
+        for fmt in [
+            format,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            if !gizmo_formats.contains(&fmt) {
+                gizmo_formats.push(fmt);
+            }
+        }
+        for fmt in gizmo_formats {
+            crate::pipeline_warm::warm_checkpoint()?;
+            built += self
+                .gizmo_renderer
+                .prewarm(&device.tracked(), fmt, multisampled_depth)?;
+        }
+        Ok(built)
     }
 
     /// The engine's frame warm ([`Self::warm_extracted`]): the decal receiver when effect

@@ -832,6 +832,7 @@ pub struct PerceptionPlugin;
 
 impl Plugin for PerceptionPlugin {
     fn build(&self, app: &mut App) {
+        crate::dials::install(app.world_mut());
         // Arrival order of both sides of a sight pair: the visiting order, the score-tie break and
         // eviction follow it instead of the entity id (ids are record-time allocations, ADR-1347).
         regia_ecs::spawn_order::track_spawn_order::<Perception>(app.world_mut());
@@ -868,6 +869,7 @@ impl Plugin for PerceptionPlugin {
             .add_systems(
                 FixedUpdate,
                 (
+                    crate::dials::apply_ai_dials,
                     sync_team_id_to_perception,
                     ensure_perceived,
                     perception_tick,

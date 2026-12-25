@@ -126,7 +126,7 @@ fn upgrade_project_dry_run_lists_files_and_changes_nothing() {
     assert!(out.status.success(), "{}", stderr(&out));
     let text = stderr(&out);
     assert!(text.contains("impact.cue.ron"), "{text}");
-    assert!(text.contains("v1 -> v3"), "{text}");
+    assert!(text.contains("v1 -> v4"), "{text}");
     assert!(text.contains("1 need migration"), "{text}");
     assert_eq!(std::fs::read(&cue).expect("read cue again"), before);
     assert!(
@@ -152,7 +152,7 @@ fn upgrade_project_write_migrates_with_a_backup_and_is_idempotent() {
     );
     let migrated = std::fs::read_to_string(&cue).expect("read migrated cue");
     assert!(migrated.starts_with("// kept\n("), "{migrated}");
-    assert!(migrated.contains("version: 3"), "{migrated}");
+    assert!(migrated.contains("version: 4"), "{migrated}");
     assert_eq!(
         std::fs::read(project.join("impact.cue.ron.bak")).expect("backup exists"),
         original,
@@ -184,7 +184,7 @@ fn upgrade_project_skips_files_from_a_newer_engine_without_touching_them() {
     let out = regia(&["upgrade-project", "--project", path_str(&project), "--write"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let text = stderr(&out);
-    assert!(text.contains("v99 is newer than engine v3; skipped"), "{text}");
+    assert!(text.contains("v99 is newer than engine v4; skipped"), "{text}");
     assert!(text.contains("1 newer version(s) skipped"), "{text}");
     assert_eq!(std::fs::read(&cue).expect("read cue"), future);
     assert!(!project.join("future.cue.ron.bak").exists());

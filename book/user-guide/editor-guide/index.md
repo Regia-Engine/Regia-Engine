@@ -185,6 +185,7 @@ Every tab of the dock has a row here, and `cargo xtask book-check` fails when a 
 | `TagManager` | Tag Manager | [Tag manager](../../agents/tag-manager.md) |
 | `Sessions` | Sessions | [Play-in-editor](play-in-editor.md#sessions) |
 | `PhysicsRecorder` | Physics Recorder | [Physics recorder](../../agents/physics-recorder.md) |
+| `LiveTuning` | Live Tuning | [Live tuning](../../agents/live-tuning.md) |
 
 ### Panels without a page of their own
 
@@ -301,3 +302,6 @@ Build, extensions, accessibility and agents:
 Not planned for v0.6.0: code editing inside the editor (use your own IDE), an asset marketplace, and editing on touch
 devices or in a browser. In-editor polygon modeling, posing a rig in the viewport and a node-based audio graph each need
 their own spec first.
+
+Playtest checklists are a window pinned over the dock, so the list stays up during Play. It is not a dock tab. See
+[Playtest](playtest.md).

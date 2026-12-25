@@ -627,8 +627,9 @@ impl PlantBreaks {
         }
         let limit = self.flaw.clamp(FLAW_RANGE[0], FLAW_RANGE[1]);
         let mut worst: Option<(usize, f32)> = None;
-        for b in 0..model.bones.len().min(sp.bones) {
-            if self.hidden[b] {
+        let bone_count = model.bones.len().min(sp.bones);
+        for (b, hidden) in self.hidden.iter().enumerate().take(bone_count) {
+            if *hidden {
                 continue;
             }
             let ratio = stress_ratio(model, b, displayed_angle(sp, b, q, forces)) / limit;

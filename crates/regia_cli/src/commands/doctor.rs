@@ -4262,14 +4262,17 @@ mod tests {
             let game = dir.join("partner-game-git");
             let url = "https://example.invalid/regia.git";
             put(&game, "Regia.toml", "[project]\nname = \"partner-game\"\n");
+            let patches: String = regia_project_upgrade::distribution::ENGINE_PATCHES
+                .iter()
+                .map(|krate| format!("{krate} = {{ git = \"{url}\", {patch_ref} }}\n"))
+                .collect();
             put(
                 &game,
                 "Cargo.toml",
                 &format!(
                     "[package]\nname = \"partner-game\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
                      [dependencies]\nregia = {{ git = \"{url}\", tag = \"v0.9.0\" }}\n\n\
-                     [patch.crates-io]\nnaga = {{ git = \"{url}\", {patch_ref} }}\n\
-                     wgpu-hal = {{ git = \"{url}\", {patch_ref} }}\n"
+                     [patch.crates-io]\n{patches}"
                 ),
             );
             put(&game, "src/main.rs", "fn main() {}\n");

@@ -52,6 +52,12 @@ pub struct TextureViewSettings {
     /// [`Self::size`], sRGB). `None`: the image is only readable
     /// ([`crate::FrameRenderer::request_texture_readback`]).
     pub texture: Option<crate::DynamicTexture>,
+    /// The [`crate::MaterialQualityLevel`] this view draws [`crate::MaterialScheme`]s at, for this
+    /// view only (a scope or lens picture with the low-detail materials while the window keeps its
+    /// own). `None` (the default): the level the window's frame drew at
+    /// ([`crate::FrameRenderer::set_material_scheme_level`]). Meshes without a scheme are
+    /// unchanged. [`Self::low_detail`] sets [`crate::MaterialQualityLevel::Low`].
+    pub material_level: Option<crate::MaterialQualityLevel>,
 }
 
 impl Default for TextureViewSettings {
@@ -66,6 +72,7 @@ impl Default for TextureViewSettings {
             shadow_resolution: 1024,
             local_shadows: true,
             texture: None,
+            material_level: None,
         }
     }
 }
@@ -89,6 +96,14 @@ impl TextureViewSettings {
     #[must_use]
     pub fn update_every(mut self, frames: u32) -> Self {
         self.update_every = frames;
+        self
+    }
+
+    /// The same settings drawing material schemes at [`crate::MaterialQualityLevel::Low`] in this
+    /// view only ([`Self::material_level`]).
+    #[must_use]
+    pub fn low_detail(mut self) -> Self {
+        self.material_level = Some(crate::MaterialQualityLevel::Low);
         self
     }
 

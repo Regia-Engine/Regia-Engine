@@ -1140,4 +1140,14 @@ mod tests {
             "regia-hub.service TimeoutStopSec={secs}s kills the process before the {drain_s}s relay drain can exit 0"
         );
     }
+
+    #[test]
+    fn kib_net_nat_config_server_package_writes_v5_port_mapping() {
+        let text = server_toml_text("Arena", &["levels/a.level.ron".to_owned()]);
+        assert!(text.starts_with("format_version = 5\n"), "{text}");
+        assert!(text.contains("port_mapping = true"), "{text}");
+        let parsed = regia_net::server_host::config::ServerSettings::from_toml(&text)
+            .expect("generated v5 server.toml parses");
+        assert_eq!(parsed.format_version, 5);
+    }
 }

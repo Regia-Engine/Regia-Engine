@@ -37,6 +37,8 @@ ron = { workspace = true }
 postcard = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# Square root on the hull-water step (ADR-16500). Workspace pin, not a new package.
+libm = { workspace = true }
 
 [dev-dependencies]
 # The lattice ground cut (tests/lattice_cut.rs, ADR-8214): the sim cut and the render mask agree cell for

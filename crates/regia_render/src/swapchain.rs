@@ -265,6 +265,14 @@ pub fn effective_present_mode(mode: wgpu::PresentMode, supported: &[wgpu::Presen
     }
 }
 
+/// A FIFO present can wait for the compositor even after a zero-timeout acquire succeeded.
+pub(crate) fn permits_background_present(effective: wgpu::PresentMode) -> bool {
+    matches!(
+        effective,
+        wgpu::PresentMode::Immediate | wgpu::PresentMode::Mailbox
+    )
+}
+
 /// Whether this present asks for the compositor's frame callback (winit `pre_present_notify`, which only
 /// Wayland implements). While one is pending winit holds the next `RedrawRequested`, and the compositor answers
 /// after it has shown the frame. So with the callback, the next frame's CPU work cannot start while the GPU
@@ -275,8 +283,8 @@ pub fn effective_present_mode(mode: wgpu::PresentMode, supported: &[wgpu::Presen
 /// A focused window skips it on every present mode, as on X11 and Windows. On a vsync mode (`Fifo`,
 /// `FifoRelaxed`) the swapchain paces the loop by itself. With vsync off (`Immediate`, `Mailbox`) nothing should
 /// pace it but the frame cap: a compositor that throttles frame callbacks otherwise holds every frame until the
-/// GPU finished the last one (ADR-8170, which amends ADR-1750 (5)). Every unfocused window keeps it, because the
-/// runner detects a hidden workspace by the missing callback.
+/// GPU finished the last one (ADR-8170). Unfocused windows request callbacks by default. After focus loss
+/// the runner also schedules service updates independently of these callbacks (ADR-15942).
 ///
 /// Every present (the frame, the frame-generation present, the boot splash) asks this before it calls
 /// `pre_present_notify`.
@@ -316,7 +324,7 @@ pub(crate) fn present_focus(focused: bool) -> bool {
 /// while the main thread blocks on that same schedule, so the call deadlocked the app. An unfocused window asks
 /// `wants_frame_callback` on every frame, so a showcase behind a locked screen hung within seconds. Every
 /// `pre_present_notify` call checks this beside `wants_frame_callback`. The other targets keep the call: only
-/// Wayland implements it, and its frame callback is how the runner sees a hidden workspace.
+/// Wayland implements it, letting the compositor pace redraw requests.
 /// The value lives behind the platform seam (`platform/macos.rs`, ADR-10907).
 pub const PRE_PRESENT_NOTIFY: bool = crate::platform::CALLS_PRE_PRESENT_NOTIFY;
 
@@ -907,6 +915,25 @@ mod tests {
 
     /// `PresentPolicy::Fifo` is `Fifo` on every backend and for every window present mode, also
     /// where the surface offers `FifoRelaxed` (which `AutoVsync` would resolve to) and `Mailbox`.
+    #[test]
+    fn background_probes_require_a_non_fifo_present_mode() {
+        use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+        for offered in [&[Fifo][..], &[Fifo, FifoRelaxed]] {
+            for requested in [AutoVsync, AutoNoVsync, Fifo] {
+                let mode = effective_present_mode(requested, offered);
+                let result = regia_app::SurfaceAccess::Poll.acquire(
+                    || permits_background_present(mode),
+                    || panic!("a background FIFO present could block"),
+                );
+                assert_eq!(result, None);
+            }
+        }
+        for mode in [Immediate, Mailbox] {
+            assert!(permits_background_present(mode));
+        }
+    }
+
     #[test]
     fn the_fifo_policy_is_strict_fifo_whatever_the_window_asks() {
         use regia_platform::PresentMode as Window;

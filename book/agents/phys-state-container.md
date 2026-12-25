@@ -74,8 +74,14 @@ exactly those frames.
 
 `window_for(HitTime { tick, frac })` returns the poses at that time: `frac == 0` reads the tick's frame;
 otherwise positions blend linearly and rotations by short-arc normalized lerp toward the next frame.
-`raycast(time, ray, filter)` returns the nearest `HitResult { id, part, tag, distance, point, normal }`;
-equal distances go to the lower id, then the lower part.
+`raycast(time, ray, filter)` returns the nearest `HitResult { id, part, tag, distance, point, normal, bits }`;
+equal distances go to the lower id, then the lower part. `bits` is 0 until `set_hit_bits(tick, &[(id, word)])`
+writes a game-defined `u32` for entities already on that tick (unknown ids are ignored; a missing tick is
+`missing_tick`). `raycast_bits` and `HitWindow::hit_bits` pass the word from the nearer tick (a fraction above
+one half uses the later frame when the entity is in it; a tie, and an entity missing from the later frame, keep
+the earlier word). `raycast` still filters by id and returns the same word on the hit. The words are 4 bytes per
+recorded entry (`hit_bits_bytes`), server memory only: they are not written by `DetState` and not mixed into
+`StateHash`. A loaded history reads them as 0.
 
 | Error code | When |
 |---|---|

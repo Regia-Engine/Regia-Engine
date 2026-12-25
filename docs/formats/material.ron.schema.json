@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://regiaengine.com/schemas/material-ron-v4.json",
-  "title": "Regia Engine .material.ron v1 to v4",
-  "description": "Standard and layered PBR material (specs/12, specs/13 §7, specs/26 §4). v1 documents omit hard_surface, v2 documents the v3 glass fields, v3 documents the thin film and v4 documents the weather response; the loader migrates all four.",
+  "$id": "https://regiaengine.com/schemas/material-ron-v9.json",
+  "title": "Regia Engine .material.ron v1 to v9",
+  "description": "Standard and layered PBR material (specs/12, specs/13 §7, specs/26 §4). v1 documents omit hard_surface, v2 the v3 glass fields, v3 thin_film, v4 weather, v5 subsurface, v6 transmission_roughness, v7 specular and sheen, and v8 real_size_mm, card_maps and mesh_blend_px; the loader migrates all eight.",
   "type": "object",
   "required": [
     "format_version",
@@ -16,7 +16,11 @@
         2,
         3,
         4,
-        5
+        5,
+        6,
+        7,
+        8,
+        9
       ]
     },
     "name": {
@@ -114,6 +118,82 @@
       "minimum": 0,
       "maximum": 1,
       "description": "v7: perceptual roughness of the transmitted lobe (frosted glass); absent or 0 is clear glass."
+    },
+    "specular": {
+      "type": "object",
+      "description": "v8 (ADR-14859): strength and tint of the dielectric reflection (KHR_materials_specular). Absent keeps the ior response.",
+      "properties": {
+        "factor": {
+          "type": "number",
+          "description": "0 removes the reflection, 1 (the default) is the ior response; values above 1 are allowed."
+        },
+        "factor_map": {
+          "$ref": "#/$defs/textureSlot",
+          "description": "Read from A and multiplied into factor."
+        },
+        "color": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Linear RGB tint of the dielectric F0; default white."
+        },
+        "color_map": {
+          "$ref": "#/$defs/textureSlot",
+          "description": "sRGB RGB multiplied into color."
+        }
+      },
+      "additionalProperties": false
+    },
+    "sheen": {
+      "type": "object",
+      "description": "v8 (ADR-14859): cloth sheen lobe (KHR_materials_sheen). Absent is no sheen.",
+      "properties": {
+        "color": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Linear RGB tint, each 0 to 1; default black, no sheen."
+        },
+        "color_map": {
+          "$ref": "#/$defs/textureSlot",
+          "description": "sRGB RGB multiplied into color."
+        },
+        "roughness": {
+          "type": "number",
+          "description": "Perceptual roughness of the lobe, 0 to 1; default 0."
+        },
+        "roughness_map": {
+          "$ref": "#/$defs/textureSlot",
+          "description": "Read from A and multiplied into roughness."
+        }
+      },
+      "additionalProperties": false
+    },
+    "real_size_mm": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "exclusiveMinimum": 0
+      },
+      "minItems": 2,
+      "maxItems": 2,
+      "description": "v9: physical real-world dimensions [width_mm, height_mm] of one UV tile in millimeters; both components finite and positive."
+    },
+    "card_maps": {
+      "$ref": "#/$defs/cardMaps",
+      "description": "v9: optional baked card-map slots (T2 strand_map, T3 flow_map). T0 color+alpha reuses base.base_color_map and T1 normal XY reuses base.normal_map."
+    },
+    "mesh_blend_px": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 16,
+      "description": "v9 (ADR-16524): width in pixels of the screen-space mesh blend band. 0 or absent does not blend."
     }
   },
   "$defs": {
@@ -486,6 +566,21 @@
           "type": "boolean",
           "default": false,
           "description": "Flat, upward parts may hold puddles."
+        }
+      },
+      "additionalProperties": false
+    },
+    "cardMaps": {
+      "type": "object",
+      "description": "v9 (ADR-15797): baked card-map slots. Four-texture contract: T0 color+alpha (sRGB RGB / linear A) reuses base.base_color_map; T1 normal XY (linear) reuses base.normal_map; T2 card strand (linear RGBA: R root-to-tip, G optical depth, B strand ID, A roughness) is strand_map; T3 flow XY (linear tangent-space direction, encoded = direction * 0.5 + 0.5) is flow_map.",
+      "properties": {
+        "strand_map": {
+          "$ref": "#/$defs/textureSlot",
+          "description": "T2 card strand map, linear RGBA (R root-to-tip, G optical depth, B strand ID, A perceptual roughness)."
+        },
+        "flow_map": {
+          "$ref": "#/$defs/textureSlot",
+          "description": "T3 tangent-space flow XY map, linear (encoded = direction * 0.5 + 0.5)."
         }
       },
       "additionalProperties": false

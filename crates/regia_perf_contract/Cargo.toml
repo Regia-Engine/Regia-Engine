@@ -1,0 +1,33 @@
+[package]
+name = "regia_perf_contract"
+description = "Dev-only contract benches for the nine parallel engine services a large match needs: each runs a serial reference and the same batch on the compute pool, checks the outputs are bit-identical every tick and reports median/p95 (ADR-16260)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Every dependency is already in the workspace graph. Nothing depends on this crate: it is run by
+# `cargo xtask perf-contract` and by its own tests.
+[dependencies]
+# The compute pool and its ordered `par_chunks_mut`: every parallel run in this crate goes through it.
+regia_core = { workspace = true }
+# `DetSpatial` (batched spatial queries) and `collide_hulls` with its `SatCache` (collision batches).
+regia_phys_core = { workspace = true }
+# `SnapshotEncoder`: one encoder per recipient. A path dependency so `default-features = false`
+# holds (the encoder is in the ECS-free core; a workspace dependency keeps the `ecs` default).
+regia_net = { path = "../regia_net", default-features = false }
+# The Lua VM the script host runs (same pinned build: Lua 5.1, vendored, `send`).
+mlua = { workspace = true }
+# Affine composition for the transform hierarchy and the snapshot field values.
+glam = { workspace = true }
+# `--json` output of the runner.
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[[bin]]
+name = "perf_contract"
+path = "src/bin/perf_contract.rs"

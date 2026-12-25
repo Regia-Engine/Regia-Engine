@@ -140,13 +140,15 @@ fn parse_class_caster(value: &Value) -> Result<Option<ScatterCasterHint>, RpcErr
 }
 
 /// `class_season`: `null` clears the class's season; `{ density, tint? }` sets one directly (`tint` is a
-/// linear `[r, g, b]`, default no tint); `{ kind, year_fraction? }` takes the look of `kind` (`broadleaf`,
-/// `evergreen` or `grass`) at that time of year, by default the scene's (`scene.season`).
+/// linear `[r, g, b]`, default no tint); optional `reference` and `target` (both, linear RGB) plus
+/// `brightness` (default 1) store a luminance-preserving map instead of the multiply (ADR-16411);
+/// `{ kind, year_fraction? }` takes the look of `kind` (`broadleaf`, `evergreen` or `grass`) at that
+/// time of year, by default the scene's (`scene.season`), including that look's map.
 fn parse_class_season(world: &World, value: &Value) -> Result<Option<ScatterSeason>, RpcError> {
     if value.is_null() {
         return Ok(None);
     }
-    const SHAPE: &str = "`class_season` must be null, { density, tint? } or { kind, year_fraction? }";
+    const SHAPE: &str = "`class_season` must be null, { density, tint?, reference?, target?, brightness? } or { kind, year_fraction? }";
     let object = value.as_object().ok_or_else(|| RpcError::invalid_params(SHAPE))?;
     let number = |name: &str| -> Result<Option<f32>, RpcError> {
         object
@@ -162,7 +164,12 @@ fn parse_class_season(world: &World, value: &Value) -> Result<Option<ScatterSeas
             .transpose()
     };
     if let Some(kind) = object.get("kind") {
-        if object.contains_key("density") || object.contains_key("tint") {
+        if object.contains_key("density")
+            || object.contains_key("tint")
+            || object.contains_key("reference")
+            || object.contains_key("target")
+            || object.contains_key("brightness")
+        {
             return Err(RpcError::invalid_params(SHAPE));
         }
         let kind = kind.as_str().and_then(FoliageKind::from_name).ok_or_else(|| {
@@ -175,7 +182,11 @@ fn parse_class_season(world: &World, value: &Value) -> Result<Option<ScatterSeas
                 .map_or(SeasonState::default().year_fraction(), SeasonState::year_fraction),
         };
         let look = SeasonLook::at(kind, year);
-        return Ok(Some(ScatterSeason::new(look.tint, look.density)));
+        return Ok(Some(ScatterSeason::with_remap(
+            look.tint,
+            look.density,
+            look.remap,
+        )));
     }
     if object.contains_key("year_fraction") {
         return Err(RpcError::invalid_params(SHAPE));
@@ -209,7 +220,43 @@ fn parse_class_season(world: &World, value: &Value) -> Result<Option<ScatterSeas
             }
         }
     };
-    Ok(Some(ScatterSeason::new(tint, density)))
+    let rgb3 = |name: &str| -> Result<Option<[f32; 3]>, RpcError> {
+        match object.get(name) {
+            None => Ok(None),
+            Some(v) => {
+                let channels: Option<Vec<f32>> = v.as_array().filter(|a| a.len() == 3).and_then(|a| {
+                    a.iter()
+                        .map(|c| c.as_f64().map(|n| n as f32).filter(|n| n.is_finite()))
+                        .collect()
+                });
+                match channels.as_deref() {
+                    Some(&[r, g, b]) => Ok(Some([r, g, b])),
+                    _ => Err(RpcError::invalid_params(format!(
+                        "`class_season.{name}` must be a finite [r, g, b]"
+                    ))),
+                }
+            }
+        }
+    };
+    let reference = rgb3("reference")?;
+    let target = rgb3("target")?;
+    let brightness = number("brightness")?.unwrap_or(1.0);
+    let remap = match (reference, target) {
+        (None, None) => None,
+        (Some(reference), Some(target)) => Some(
+            regia_render::SeasonRemap::prepare(reference, target, brightness).ok_or_else(|| {
+                RpcError::invalid_params(
+                    "`class_season` reference and target need positive luminance and a finite brightness",
+                )
+            })?,
+        ),
+        _ => {
+            return Err(RpcError::invalid_params(
+                "`class_season` reference and target are set together",
+            ));
+        }
+    };
+    Ok(Some(ScatterSeason::with_remap(tint, density, remap)))
 }
 
 /// `terrain.set_scatter`: `enabled` (whole field), `contact` (grounding pool), `impostors`

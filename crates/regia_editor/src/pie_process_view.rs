@@ -596,7 +596,10 @@ impl PadForward {
             }
             PadEvent::Button(b) => {
                 let pad = self.slot(b.device, "gamepad")?;
-                let name = format!("{:?}", b.button);
+                let name = match b.button {
+                    regia_platform::GamepadButton::Raw(code) => format!("raw:{code:#x}"),
+                    other => format!("{other:?}"),
+                };
                 let value = if b.value.is_finite() {
                     b.value.clamp(0.0, 1.0)
                 } else {
@@ -620,7 +623,10 @@ impl PadForward {
             }
             PadEvent::Axis(a) => {
                 let pad = self.slot(a.device, "gamepad")?;
-                let name = format!("{:?}", a.axis);
+                let name = match a.axis {
+                    regia_platform::GamepadAxis::Raw(code) => format!("raw:{code:#x}"),
+                    other => format!("{other:?}"),
+                };
                 let low = match a.axis {
                     regia_platform::GamepadAxis::LeftTrigger | regia_platform::GamepadAxis::RightTrigger => {
                         0.0
@@ -1652,6 +1658,31 @@ mod tests {
             ]
         );
         assert!(pads.releases().is_empty(), "releases are sent once");
+    }
+
+    #[test]
+    fn raw_joystick_elements_forward_under_their_native_code() {
+        let mut pads = PadForward::default();
+        pads.translate(&connected(7, "test stick"), false);
+        assert_eq!(
+            pads.translate(&button(7, GamepadButton::Raw(0x2c), true), true),
+            Some(json!({
+                "type": "gamepad_button",
+                "pad": 0,
+                "button": "raw:0x2c",
+                "state": "pressed",
+                "value": 1.0,
+            }))
+        );
+        assert_eq!(
+            pads.translate(&axis(7, GamepadAxis::Raw(0x23), -0.4), true),
+            Some(json!({
+                "type": "gamepad_axis",
+                "pad": 0,
+                "axis": "raw:0x23",
+                "value": -0.4,
+            }))
+        );
     }
 
     fn views_with(roles: &[ProcessRole]) -> GameViews {

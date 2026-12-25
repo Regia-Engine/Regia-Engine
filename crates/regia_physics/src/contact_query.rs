@@ -14,19 +14,22 @@
 //! - [`normal_impulse`]: the impulse that changed a pair's relative normal velocity over a step,
 //!   from the reduced mass (rapier reports only its last substep's impulse in contact-force
 //!   events, so a short impact shows in the velocities, not in the reported force).
+//! - [`shape_closest_points`]: nearest points between two shapes at supplied poses.
 //!
 //! Both backends read contacts and body kinematics in place without materializing lazy
 //! compatibility views (allocation-free in steady state for pairs with up to two manifolds).
 //! Provenance: the point-velocity formula is textbook rigid-body kinematics; the manifold fields
 //! are rapier3d's public narrow-phase API (Apache-2.0).
 
-use regia_core::math::Vec3;
+use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::Entity;
 
 use rapier3d::geometry::ColliderHandle;
 
+use crate::components::ColliderShape;
 use crate::contact_view::PairRef;
-use crate::convert::{from_rapier_pose, from_rapier_vec3};
+use crate::convert::{from_rapier_pose, from_rapier_vec3, to_rapier_pose};
+use crate::step::{shape_axis_rotation, shape_to_shared_shape};
 use crate::world::PhysicsWorld;
 
 /// Contact points farther apart than this (metres) are predicted contacts, not touching ones.
@@ -320,9 +323,70 @@ pub fn normal_impulse(
     change / inverse
 }
 
+/// The world-space points of `a` and `b` nearest to each other, at the given poses (translation,
+/// rotation). Both are the same point when the shapes touch or overlap. `None` when the gap is
+/// wider than `max_gap` meters, for an invalid shape, a pose that is not finite or a pair the
+/// query does not support.
+#[must_use]
+pub fn shape_closest_points(
+    a: &ColliderShape,
+    pose_a: (Vec3, Quat),
+    b: &ColliderShape,
+    pose_b: (Vec3, Quat),
+    max_gap: f32,
+) -> Option<(Vec3, Vec3)> {
+    use rapier3d::parry::query::{ClosestPoints, closest_points};
+    let finite = |p: (Vec3, Quat)| p.0.is_finite() && p.1.is_finite();
+    if !finite(pose_a) || !finite(pose_b) || !max_gap.is_finite() {
+        return None;
+    }
+    let shape_a = shape_to_shared_shape(a)?;
+    let shape_b = shape_to_shared_shape(b)?;
+    let at_a = to_rapier_pose(pose_a.0, pose_a.1 * shape_axis_rotation(a));
+    let at_b = to_rapier_pose(pose_b.0, pose_b.1 * shape_axis_rotation(b));
+    match closest_points(&at_a, &*shape_a, &at_b, &*shape_b, max_gap.max(0.0)).ok()? {
+        ClosestPoints::Intersecting => Some((pose_a.0, pose_a.0)),
+        ClosestPoints::WithinMargin(on_a, on_b) => Some((from_rapier_vec3(on_a), from_rapier_vec3(on_b))),
+        ClosestPoints::Disjoint => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shape_closest_points_names_the_facing_surfaces() {
+        use crate::components::ShapeAxis;
+
+        let capsule = ColliderShape::Capsule {
+            half_height: 0.9,
+            radius: 0.3,
+            axis: ShapeAxis::Y,
+        };
+        let plank = ColliderShape::Box {
+            half_extents: Vec3::new(2.0, 0.25, 0.25),
+        };
+        let at = |x: f32, z: f32| (Vec3::new(x, 0.0, z), Quat::IDENTITY);
+        // Beside one end of the plank: the nearest surface is its long face, not its center.
+        let (on_capsule, on_plank) =
+            shape_closest_points(&capsule, at(0.0, 0.0), &plank, at(1.5, 0.65), 0.2).expect("within 0.2 m");
+        assert!(
+            (on_capsule.z - 0.3).abs() < 1e-4 && on_capsule.x.abs() < 1e-3,
+            "{on_capsule:?}"
+        );
+        assert!(
+            (on_plank.z - 0.4).abs() < 1e-4 && on_plank.x.abs() < 1e-3,
+            "{on_plank:?}"
+        );
+        assert_eq!(
+            shape_closest_points(&capsule, at(0.0, 0.0), &plank, at(1.5, 0.65), 0.05),
+            None
+        );
+        let (a, b) =
+            shape_closest_points(&capsule, at(0.0, 0.0), &plank, at(1.5, 0.4), 0.05).expect("overlap");
+        assert_eq!(a, b);
+    }
 
     #[test]
     fn point_velocity_adds_the_spin() {

@@ -48,6 +48,21 @@ fn project_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// Points this thread's recent-projects list at a fresh file holding two projects, so the project
+/// browser lists them: Tab then also walks the search field and each row's name, path, Pin, Show
+/// in file manager and Remove from list. Returns the directory that holds the list and projects.
+fn seed_recent_projects(tag: &str) -> std::path::PathBuf {
+    let dir = regia_test_utils::unique_temp_dir(tag);
+    regia_editor::project::set_recent_file_for_tests(dir.join("config/recent_projects.txt"));
+    for name in ["alpha", "beta"] {
+        let root = dir.join(name);
+        std::fs::create_dir_all(root.join("assets/levels")).unwrap();
+        std::fs::write(root.join("Regia.toml"), format!("[project]\nname = \"{name}\"\n")).unwrap();
+        regia_editor::project::remember_recent(&root);
+    }
+    dir
+}
+
 impl Editor {
     /// The editor showing the project browser (`project` none) or the dock of `project`.
     fn new(project: Option<std::path::PathBuf>) -> Self {
@@ -174,6 +189,7 @@ fn any_ring_near(shapes: &[ClippedShape], target: egui::Rect, color: Color32) ->
 #[test]
 fn keyboard_focus_shows_the_ring_on_every_focus_stop() {
     let project = project_dir("focus-ring-keyboard");
+    let recents = seed_recent_projects("focus-ring-keyboard-recents");
     let looks: Vec<(&str, ThemeTokens)> = vec![
         ("piercing graphite", ThemeTokens::piercing_graphite()),
         ("amoled night", ThemeTokens::amoled_night()),
@@ -227,8 +243,11 @@ fn keyboard_focus_shows_the_ring_on_every_focus_stop() {
                 ));
             }
         }
+        // The empty project browser is a toolbar, the empty-state buttons and the status bar
+        // (the new-project form lives in its dialog); the dock has menus, toolbars and panels.
+        let floor = if screen == "project browser" { 9 } else { 20 };
         assert!(
-            stops.len() >= 20,
+            stops.len() >= floor,
             "{name}, {screen}: Tab reached only {} widgets",
             stops.len()
         );
@@ -238,6 +257,7 @@ fn keyboard_focus_shows_the_ring_on_every_focus_stop() {
         );
     }
     let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&recents);
 }
 
 /// The ring shows only for keyboard focus: pressing a control with the pointer draws none, a

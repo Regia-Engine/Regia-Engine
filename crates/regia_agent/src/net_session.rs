@@ -24,6 +24,7 @@ use regia_net::session::conditioner::{
 use regia_net::session::hub::{SimInput, SimRecording};
 use regia_net::session::lifecycle::{ClientSessionState, HostOptions, SessionSettings};
 use regia_net::session::net_session::{ConnectOptions, ConnectTarget, SessionError};
+use regia_net::session::rules_transfer::{DEFAULT_RULES_TRANSFER_MAX_BYTES, RulesTransferStatus};
 use serde_json::{Value, json};
 
 use crate::protocol::{INVALID_PARAMS, RpcError};
@@ -74,8 +75,74 @@ fn state_value(state: &ClientSessionState) -> Value {
     }
 }
 
+/// Live host-to-client rules-transfer status (ADR-17231), shared by `net.rules_transfer`,
+/// `session.state`, and `net.play_feel`.
+pub(crate) fn rules_transfer_value(world: &World) -> Value {
+    let (role, status, max_bytes) = if let Some(s) = world.get_resource::<NetSession>() {
+        (
+            s.role_name(),
+            s.rules_transfer_status(),
+            s.settings().effective_rules_transfer_max_bytes(),
+        )
+    } else {
+        let status = world
+            .get_resource::<RulesTransferStatus>()
+            .cloned()
+            .unwrap_or_default();
+        let max_bytes = world
+            .get_resource::<regia_net::NetSettings>()
+            .map_or(DEFAULT_RULES_TRANSFER_MAX_BYTES, |n| {
+                n.session.effective_rules_transfer_max_bytes()
+            });
+        ("idle", status, max_bytes)
+    };
+    json!({
+        "role": role,
+        "state": status.state.as_str(),
+        "reason": status.reason,
+        "local_rules_hash": status.local_rules_hash.map(regia_net::play_feel::format_hash_hex),
+        "remote_rules_hash": status.remote_rules_hash.map(regia_net::play_feel::format_hash_hex),
+        "transfer_id": status.transfer_id,
+        "bytes_received": status.bytes_received,
+        "total_bytes": status.total_bytes,
+        "apply_tick": status.apply_tick,
+        "max_bytes": max_bytes,
+        "wire_version": status.wire_version,
+        "transfers_completed": status.transfers_completed,
+        "transfers_rejected": status.transfers_rejected,
+    })
+}
+
+/// `net.rules_transfer`: live host-to-client rules-transfer state, hashes, transfer progress,
+/// and mismatch/refusal reason (ADR-17231). Read-only.
+pub fn rules_transfer(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    match params {
+        Value::Null => {}
+        Value::Object(map) => {
+            if let Some(key) = map.keys().next() {
+                return Err(RpcError::new(
+                    INVALID_PARAMS,
+                    "rules_transfer_bad_params",
+                    format!("net.rules_transfer: unknown parameter `{key}`"),
+                    "pass {} (net.rules_transfer takes no parameters)",
+                ));
+            }
+        }
+        _ => {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "rules_transfer_bad_params",
+                "net.rules_transfer takes an object",
+                "pass {} (net.rules_transfer takes no parameters)",
+            ));
+        }
+    }
+    Ok(rules_transfer_value(world))
+}
+
 /// `session.state`.
 pub fn state(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    let rules_transfer = rules_transfer_value(world);
     let players = if world
         .get_resource::<NetSession>()
         .is_some_and(|session| session.server().is_some())
@@ -114,6 +181,7 @@ pub fn state(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
                 "persistent": s.travel_counts().persistent,
                 "persistent_ids": s.persistent_ids(),
             },
+            "rules_transfer": rules_transfer,
             "mods": mods,
         }));
     }
@@ -145,11 +213,12 @@ pub fn state(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
                     "tombstoned": tombstoned,
                 }),
             );
+            map.insert("rules_transfer".into(), rules_transfer);
             map.insert("mods".into(), json!(mods));
         }
         return Ok(out);
     }
-    Ok(json!({ "role": "idle", "state": "disconnected", "mods": mods }))
+    Ok(json!({ "role": "idle", "state": "disconnected", "rules_transfer": rules_transfer, "mods": mods }))
 }
 
 fn encryption_param(params: &Value) -> Result<Option<CryptoMode>, RpcError> {
@@ -415,19 +484,43 @@ pub fn sim_clients(world: &mut World, params: &Value) -> Result<Value, RpcError>
 }
 
 /// The `net.stats` result for a session: one row per loopback or simulated client plus the
-/// overlay text lines (spec 77 § 10.2), and on a datagram client the backward steps of its
-/// server-tick estimate (`clock_steps_back`, `null` elsewhere). Shared with the editor's
-/// play-in-editor methods.
+/// overlay text lines (spec 77 § 10.2), one `pacing` row per datagram link with an application
+/// send limit (ADR-16453), and on a datagram client the backward steps of its server-tick estimate
+/// (`clock_steps_back`), the observed server tick rate (`clock_rate`) and its rate-tracking state
+/// (`clock_rate_state`: `"nominal"`, `"slowed"`, or `"holding"`; ADR-16869), and the input sends
+/// whose passive capacity reading did not trim the input redundancy (`uplink_trims_unconfirmed`),
+/// all `null` elsewhere. Shared with the editor's play-in-editor methods.
 #[must_use]
 pub fn stats_value(session: &NetSession) -> Value {
     let rows = session.connection_stats();
     let lines: Vec<String> = rows.iter().map(|r| r.line()).collect();
+    // The application's per-link send limits (ADR-16453): datagram links only.
+    let pacing: Vec<Value> = session
+        .link_pacing()
+        .into_iter()
+        .filter_map(|(peer, s)| {
+            let limit = s.pacing?;
+            Some(json!({
+                "peer": peer.map(|p| p.0),
+                "bytes_per_second": limit.bytes_per_second,
+                "burst_bytes": limit.burst_bytes,
+                "paced_bytes": s.paced_bytes,
+                "pacing_delay_ms": s.pacing_delay_ms,
+            }))
+        })
+        .collect();
     json!({
         "role": session.role_name(),
         "now_ms": session.now_ms(),
         "connections": rows,
+        "pacing": pacing,
         "lines": lines,
         "clock_steps_back": session.clock_steps_back(),
+        "clock_rate": session.clock_rate(),
+        "clock_rate_state": session.clock_rate_state().map(regia_net::ClockRateState::as_str),
+        "uplink_trims_unconfirmed": session.uplink_trims_unconfirmed(),
+        "join_wave": session.server().map(regia_net::session::SessionServer::join_wave),
+        "tables": session.table_sizes(),
     })
 }
 
@@ -443,10 +536,19 @@ pub fn traffic_value(session: &NetSession) -> Value {
     })
 }
 
-/// `net.stats`: the stats overlay rows (server sessions; a client or idle session has none) and a
-/// datagram client's `clock_steps_back`.
+/// `net.stats`: the stats overlay rows (server sessions; a client or idle session has none), the
+/// `pacing` rows of datagram links with an application send limit (ADR-16453), a datagram
+/// client's `clock_steps_back`, `clock_rate`, `clock_rate_state` (ADR-16869), and
+/// `uplink_trims_unconfirmed`, and `prediction` operational status and reason (ADR-17195).
 pub fn stats(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
-    Ok(stats_value(session(world)?))
+    let mut out = stats_value(session(world)?);
+    if let Value::Object(map) = &mut out {
+        map.insert(
+            "prediction".into(),
+            crate::net_predict::prediction_status_value(world),
+        );
+    }
+    Ok(out)
 }
 
 /// `net.traffic`: the bandwidth view, bytes per message kind of the session's links, plus the
@@ -600,6 +702,20 @@ mod tests {
         }
     }
 
+    /// A client the server drained reports `server_shutting_down` in `session.state`; a
+    /// disconnect without a reason carries no `reason` key.
+    #[test]
+    fn session_state_reports_a_server_shutdown_reason() {
+        use regia_net::session::DisconnectReason;
+        let st = state_value(&ClientSessionState::Disconnected(Some(
+            DisconnectReason::ServerShuttingDown,
+        )));
+        assert_eq!(st["state"], "disconnected", "{st}");
+        assert_eq!(st["reason"], "server_shutting_down", "{st}");
+        let bare = state_value(&ClientSessionState::Disconnected(None));
+        assert!(bare.get("reason").is_none(), "{bare}");
+    }
+
     /// Spec 77 §§ 6.1-6.2 (ADR-7212) through the dispatcher: `session.state` reports the join
     /// snapshots a server sent and what its last travel despawned and kept, with the persistent
     /// `NetId`s.
@@ -739,6 +855,250 @@ mod tests {
         assert_eq!(restored["peers"][0]["state"], "in_game");
         assert_eq!(restored["peers"][0]["interrupted"], false);
         assert_eq!(restored["peers"][0]["peer"], clean["peers"][0]["peer"]);
+    }
+
+    /// ADR-16453: `net.stats` lists one `pacing` row per datagram link the game limited, on the
+    /// server (by peer) and on the client (its link to the server, peer `null`).
+    #[test]
+    fn net_stats_lists_paced_links() {
+        use regia_net::PeerPacing;
+        let net = regia_net::LoopbackNet::new();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 7778));
+        let mut server = world();
+        let mut client = world();
+        server
+            .resource_mut::<NetSession>()
+            .host_on(
+                net.bind(addr).expect("server socket"),
+                HostOptions::default(),
+                true,
+            )
+            .expect("host");
+        client
+            .resource_mut::<NetSession>()
+            .connect_on(
+                net.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 8001)))
+                    .expect("client socket"),
+                addr,
+                ConnectOptions::default(),
+            )
+            .expect("connect");
+        pump(&mut [&mut client, &mut server], 200);
+        let unpaced = stats(&mut server, &json!({})).expect("stats");
+        assert_eq!(unpaced["pacing"], json!([]), "no link has a limit");
+        let peer = *server
+            .resource::<NetSession>()
+            .peer_link_stats()
+            .keys()
+            .next()
+            .expect("a peer");
+        let limit = PeerPacing {
+            bytes_per_second: 64 * 1024,
+            burst_bytes: 16 * 1024,
+        };
+        {
+            let mut s = server.resource_mut::<NetSession>();
+            assert!(s.set_link_pacing(Some(peer), Some(limit)));
+            assert!(!s.set_link_pacing(None, Some(limit)), "a server names the peer");
+        }
+        assert!(
+            client
+                .resource_mut::<NetSession>()
+                .set_link_pacing(None, Some(limit))
+        );
+        pump(&mut [&mut client, &mut server], 30);
+        let st = stats(&mut server, &json!({})).expect("stats");
+        let rows = st["pacing"].as_array().expect("pacing rows");
+        assert_eq!(rows.len(), 1, "{st}");
+        assert_eq!(rows[0]["peer"], peer.0);
+        assert_eq!(rows[0]["bytes_per_second"], 64 * 1024);
+        assert_eq!(rows[0]["burst_bytes"], 16 * 1024);
+        assert!(rows[0]["paced_bytes"].as_u64().expect("paced") > 0, "{st}");
+        assert!(rows[0]["pacing_delay_ms"].is_u64());
+        let cl = stats(&mut client, &json!({})).expect("client stats");
+        assert_eq!(cl["pacing"][0]["peer"], Value::Null, "{cl}");
+        assert!(
+            server
+                .resource_mut::<NetSession>()
+                .set_link_pacing(Some(peer), None)
+        );
+        pump(&mut [&mut client, &mut server], 2);
+        assert_eq!(
+            stats(&mut server, &json!({})).expect("stats")["pacing"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn net_stats_reports_join_wave_and_drains_through_dispatch() {
+        use regia_net::session::SimInput;
+
+        let mut w = world();
+        assert_eq!(stats(&mut w, &json!({})).expect("idle")["join_wave"], Value::Null);
+        {
+            let mut session = w.resource_mut::<NetSession>();
+            session
+                .host_local(
+                    HostOptions {
+                        max_players: 16,
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .expect("server");
+            session
+                .add_simulated_clients(16, SimInput::Idle)
+                .expect("clients");
+        }
+        let mut served = 0;
+        let mut pending = 0;
+        for _ in 0..40 {
+            pump(&mut [&mut w], 1);
+            let result = crate::dispatch::call_in_process(&mut w, "net.stats", json!({}))
+                .expect("not deferred")
+                .expect("stats");
+            crate::contract::assert_result_named("net.stats", &result);
+            let wave = &result["join_wave"];
+            let encoded = wave["full_snapshots_encoded"].as_u64().expect("count");
+            assert!(encoded <= 8);
+            served += encoded;
+            pending = wave["joiners_pending"].as_u64().expect("pending");
+            if pending > 0 {
+                assert_eq!(wave["pacing_delay_ticks"], 1);
+                assert_eq!(served + pending, 16);
+            }
+        }
+        assert_eq!(served, 16);
+        assert_eq!(pending, 0);
+    }
+
+    /// ADR-16869: `net.stats` reports `clock_rate` and `clock_rate_state` on a datagram client,
+    /// and `null` on a server or idle session.
+    #[test]
+    fn net_stats_reports_clock_rate_and_state() {
+        let mut idle = world();
+        let idle_st = stats(&mut idle, &json!({})).expect("idle stats");
+        crate::contract::assert_result_named("net.stats", &idle_st);
+        assert_eq!(idle_st["clock_rate"], Value::Null);
+        assert_eq!(idle_st["clock_rate_state"], Value::Null);
+
+        let net = regia_net::LoopbackNet::new();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 7779));
+        let mut server = world();
+        let mut client = world();
+        server
+            .resource_mut::<NetSession>()
+            .host_on(
+                net.bind(addr).expect("server socket"),
+                HostOptions::default(),
+                true,
+            )
+            .expect("host");
+        client
+            .resource_mut::<NetSession>()
+            .connect_on(
+                net.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 8002)))
+                    .expect("client socket"),
+                addr,
+                ConnectOptions::default(),
+            )
+            .expect("connect");
+        // Pump briefly to connect and anchor the client clock before two slow syncs elapse.
+        pump(&mut [&mut client, &mut server], 10);
+
+        let srv_st = stats(&mut server, &json!({})).expect("server stats");
+        crate::contract::assert_result_named("net.stats", &srv_st);
+        assert_eq!(srv_st["clock_rate"], Value::Null);
+        assert_eq!(srv_st["clock_rate_state"], Value::Null);
+
+        let cli_st = stats(&mut client, &json!({})).expect("client stats");
+        crate::contract::assert_result_named("net.stats", &cli_st);
+        assert_eq!(cli_st["clock_rate"], json!(1.0));
+        assert_eq!(cli_st["clock_rate_state"], json!("nominal"));
+
+        // Pumping the session without advancing server ticks drives the observed rate to 0.0 and
+        // puts the client clock filter into its 0x holding state.
+        pump(&mut [&mut client, &mut server], 100);
+        let stalled_st = stats(&mut client, &json!({})).expect("stalled client stats");
+        crate::contract::assert_result_named("net.stats", &stalled_st);
+        assert_eq!(stalled_st["clock_rate"], json!(0.0));
+        assert_eq!(stalled_st["clock_rate_state"], json!("holding"));
+    }
+
+    /// The reliable link can deliver a change while the host clock is held. Reading the
+    /// diagnostics must neither consume the transfer nor advance its simulation deadline.
+    #[test]
+    fn net_rules_wait_for_the_simulation_tick_during_a_host_stall() {
+        use regia_net::session::net_session::net_session_system;
+        use regia_net::{RulesApplyResult, RulesPayload, SessionRules, rules_bytes_hash};
+
+        const APPLY: u64 = 30;
+        const BYTES: &[u8] = b"round_limit=4";
+        struct Rules;
+        impl SessionRules for Rules {
+            fn apply_rules(&mut self, _: &mut World, bytes: &[u8], tick: u64) -> RulesApplyResult {
+                assert_eq!(bytes, BYTES);
+                assert_eq!(tick, APPLY);
+                RulesApplyResult::Applied {
+                    local_hash: rules_bytes_hash(bytes),
+                }
+            }
+        }
+        fn read(world: &mut World, method: &str) -> Value {
+            let value = crate::dispatch::call_in_process(world, method, json!({}))
+                .expect("registered method")
+                .expect("session diagnostics");
+            crate::contract::assert_result_named(method, &value);
+            value
+        }
+
+        let net = regia_net::LoopbackNet::new();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 7780));
+        let mut host = world();
+        let mut client = world();
+        host.resource_mut::<NetSession>()
+            .host_on(net.bind(addr).expect("host socket"), HostOptions::default(), true)
+            .expect("host");
+        client.resource_mut::<NetSession>().set_rules(Rules);
+        client
+            .resource_mut::<NetSession>()
+            .connect_on(
+                net.bind(SocketAddr::from(([127, 0, 0, 1], 8003)))
+                    .expect("client socket"),
+                addr,
+                ConnectOptions::default(),
+            )
+            .expect("connect");
+        pump(&mut [&mut client, &mut host], 10);
+        let id = host
+            .resource_mut::<NetSession>()
+            .broadcast_rules(RulesPayload::from_bytes(BYTES.to_vec()), APPLY)
+            .expect("schedule rules");
+        pump(&mut [&mut client, &mut host], 100);
+
+        assert_eq!(read(&mut client, "net.stats")["clock_rate_state"], "holding");
+        let pending = read(&mut client, "net.rules_transfer");
+        assert_eq!(pending["reason"], "staged_for_apply_tick");
+        assert_eq!(pending["transfer_id"], id);
+        assert_eq!(pending["apply_tick"], APPLY);
+        assert_eq!(pending["bytes_received"], BYTES.len());
+        assert_eq!(pending["transfers_completed"], 0);
+        for method in ["session.state", "net.play_feel"] {
+            assert_eq!(read(&mut client, method)["rules_transfer"], pending);
+        }
+        for side in [&mut host, &mut client] {
+            side.resource_mut::<NetSession>().advance_sim_tick(APPLY - 1);
+            net_session_system(side);
+            assert_eq!(read(side, "net.rules_transfer")["state"], "pending");
+            side.resource_mut::<NetSession>().advance_sim_tick(APPLY);
+            net_session_system(side);
+            assert_eq!(read(side, "net.rules_transfer")["state"], "synced");
+        }
+        let synced = read(&mut client, "net.rules_transfer");
+        assert_eq!(synced["transfers_completed"], 1);
+        assert_eq!(synced["local_rules_hash"], synced["remote_rules_hash"]);
+        let expected = regia_net::play_feel::format_hash_hex(rules_bytes_hash(BYTES));
+        assert_eq!(synced["local_rules_hash"], expected);
     }
 
     #[test]
@@ -1067,6 +1427,8 @@ mod tests {
         assert_eq!(rows[0]["simulated"], true);
         assert!(rows[0]["bytes_out"].as_u64().expect("out") > 0);
         assert_eq!(st["lines"].as_array().map(Vec::len), Some(2));
+        assert!(st["prediction"]["state"].is_string(), "{st}");
+        assert!(st["prediction"]["reason"].is_string(), "{st}");
         let tr = traffic(&mut server, &json!({})).expect("traffic");
         let kinds: Vec<&str> = tr["kinds"]
             .as_array()
@@ -1092,5 +1454,63 @@ mod tests {
             json!([]),
             "no net messages registered in this world"
         );
+    }
+
+    #[test]
+    fn net_rules_transfer_reports_idle_synced_mismatch_and_bad_params() {
+        use regia_net::session::rules_transfer::{RulesSyncState, RulesTransferStatus};
+
+        let mut bare = World::new();
+        let idle = crate::dispatch::call_in_process(&mut bare, "net.rules_transfer", json!({}))
+            .expect("answers")
+            .expect("idle");
+        assert_eq!(idle["role"], "idle");
+        assert_eq!(idle["state"], "idle");
+        assert_eq!(idle["reason"], "idle");
+        assert_eq!(idle["max_bytes"], 1_048_576);
+        assert_eq!(idle["wire_version"], 1);
+
+        let err =
+            crate::dispatch::call_in_process(&mut bare, "net.rules_transfer", json!({ "unexpected": 1 }))
+                .expect("answers")
+                .expect_err("bad params");
+        assert_eq!(
+            err.data
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_str),
+            Some("rules_transfer_bad_params")
+        );
+
+        bare.insert_resource(RulesTransferStatus {
+            state: RulesSyncState::RulesMismatch,
+            reason: "missing_content".to_owned(),
+            local_rules_hash: Some(0x1111_2222_3333_4444),
+            remote_rules_hash: Some(0xaaaa_bbbb_cccc_dddd),
+            transfer_id: 3,
+            bytes_received: 512,
+            total_bytes: 512,
+            apply_tick: 0,
+            wire_version: 1,
+            transfers_completed: 0,
+            transfers_rejected: 1,
+        });
+        let mismatch = crate::dispatch::call_in_process(&mut bare, "net.rules_transfer", json!({}))
+            .expect("answers")
+            .expect("mismatch");
+        assert_eq!(mismatch["state"], "rules_mismatch");
+        assert_eq!(mismatch["reason"], "missing_content");
+        assert_eq!(mismatch["local_rules_hash"], "0x1111222233334444");
+        assert_eq!(mismatch["remote_rules_hash"], "0xaaaabbbbccccdddd");
+        assert_eq!(mismatch["transfer_id"], 3);
+        assert_eq!(mismatch["transfers_rejected"], 1);
+
+        // `session.state` surfaces the same rules_transfer block alongside session role/state.
+        let mut s = world();
+        let st = crate::dispatch::call_in_process(&mut s, "session.state", json!({}))
+            .expect("answers")
+            .expect("state");
+        assert_eq!(st["rules_transfer"]["state"], "idle");
+        assert_eq!(st["rules_transfer"]["max_bytes"], 1_048_576);
     }
 }

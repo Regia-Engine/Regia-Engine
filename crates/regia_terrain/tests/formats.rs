@@ -33,22 +33,22 @@ fn terrain_layers_round_trips() {
 /// A newer `.terrain.layers.ron` version is rejected with a clear error.
 #[test]
 fn terrain_layers_rejects_newer_version() {
-    // One past the current version (v5 since ADR-3367).
-    let newer = include_str!("fixtures/ground.terrain.layers.ron").replace("version: 1", "version: 6");
-    let err = TerrainLayers::from_ron(&newer).expect_err("v6 must be rejected");
-    assert!(err.to_string().contains("version 6"), "{err}");
+    // One past the current version (v6 since ADR-16307).
+    let newer = include_str!("fixtures/ground.terrain.layers.ron").replace("version: 1", "version: 7");
+    let err = TerrainLayers::from_ron(&newer).expect_err("v7 must be rejected");
+    assert!(err.to_string().contains("version 7"), "{err}");
 }
 
 /// A newer layers version whose body no longer deserialises (the required `layers` field is
 /// absent) is still a *version* error, not a RON "missing field" error.
 #[test]
 fn terrain_layers_rejects_newer_version_even_when_body_changed() {
-    let err = TerrainLayers::from_ron("(version: 6, wetness_default: 0.0)").expect_err("v6 must be rejected");
+    let err = TerrainLayers::from_ron("(version: 7, wetness_default: 0.0)").expect_err("v7 must be rejected");
     assert!(
         matches!(err, TerrainError::InvalidLayers(_)),
         "expected a layers error, got: {err}"
     );
-    assert!(err.to_string().contains("version 6"), "{err}");
+    assert!(err.to_string().contains("version 7"), "{err}");
 }
 
 /// A v2 file with texture slots and blend knobs loads with them intact.

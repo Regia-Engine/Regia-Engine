@@ -83,10 +83,31 @@ fn register(app: &mut App) {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static UNLOADS: Cell<u32> = const { Cell::new(0) };
     /// Every game load and unload on this thread, in order.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static GAME_LOG: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
     /// Client worlds whose `register` ran on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CLIENT_REGISTERS: Cell<u32> = const { Cell::new(0) };
 }
 

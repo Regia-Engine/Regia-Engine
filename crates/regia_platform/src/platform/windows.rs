@@ -427,6 +427,12 @@ pub(crate) fn install_alt_menu(window: &winit::window::Window) -> std::io::Resul
 #[path = "windows/alt_menu.rs"]
 mod alt_menu_native;
 
+#[cfg(any(has_window, test))]
+#[path = "windows/exe_icon.rs"]
+mod exe_icon;
+#[cfg(has_window)]
+pub(crate) use exe_icon::apply_exe_icon;
+
 /// The display-settings request winit 0.30 makes for an exclusive video mode: resolution, color
 /// depth and refresh rate in whole hertz (winit reports `dmDisplayFrequency * 1000` millihertz).
 /// Only the windowed build asks for exclusive modes; a window-less build has no caller.
@@ -507,6 +513,49 @@ mod exclusive_devmode_tests {
         assert_eq!((mode.dmPelsWidth, mode.dmPelsHeight), (2560, 1440));
         assert_eq!(mode.dmBitsPerPel, 32);
         assert_eq!(mode.dmDisplayFrequency, 143);
+    }
+
+    /// Millihertz values truncate to whole hertz across standard, fractional and sub-hertz inputs,
+    /// while `dmSize` and the four-field `dmFields` mask stay invariant across depths and sizes.
+    #[test]
+    fn kib_windows_network_cfg_exclusive_devmode_edge_cases() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            DEVMODEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+        };
+        let expected_fields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+        let cases = [
+            ((1920, 1080), 24u16, 59_940u32, 59u32),
+            ((3840, 2160), 32, 143_998, 143),
+            ((1280, 720), 16, 23_976, 23),
+            ((640, 480), 8, 999, 0),
+            ((0, 0), 0, 0, 0),
+        ];
+        for (size, bit_depth, refresh_mhz, expected_hz) in cases {
+            let mode = super::exclusive_devmode(size, bit_depth, refresh_mhz);
+            assert_eq!(usize::from(mode.dmSize), size_of::<DEVMODEW>());
+            assert_eq!(mode.dmFields, expected_fields);
+            assert_eq!((mode.dmPelsWidth, mode.dmPelsHeight), size);
+            assert_eq!(mode.dmBitsPerPel, u32::from(bit_depth));
+            assert_eq!(mode.dmDisplayFrequency, expected_hz);
+        }
+    }
+
+    /// Unspecified `DEVMODEW` header fields remain zeroed so `CDS_TEST` sees only the requested
+    /// resolution, color depth and refresh rate.
+    #[test]
+    fn kib_windows_network_cfg_exclusive_devmode_zeroes_unspecified_fields() {
+        let mode = super::exclusive_devmode((1920, 1080), 32, 60_000);
+        assert_eq!(mode.dmSpecVersion, 0);
+        assert_eq!(mode.dmDriverVersion, 0);
+        assert_eq!(mode.dmDriverExtra, 0);
+        // `dmDisplayFlags` sits in the `Anonymous2` union (bit-field shadows `dmNup` in later
+        // Windows SDK headers). `exclusive_devmode` zero-initializes the whole struct with
+        // `..DEVMODEW::default()`, so the `dmDisplayFlags` member reads initialized zero bytes.
+        // SAFETY: reading a union member is sound here because the union was default-initialized
+        // (all-zero bytes) by the builder, not left uninitialized.
+        let display_flags = unsafe { mode.Anonymous2.dmDisplayFlags };
+        assert_eq!(display_flags, 0);
+        assert!(mode.dmDeviceName.iter().all(|&unit| unit == 0));
     }
 }
 

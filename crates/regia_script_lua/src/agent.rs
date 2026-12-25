@@ -2,7 +2,8 @@
 //! Agent-protocol surface (`book/agents/lua-mods.md`, `book/agents/lua-component-props.md`):
 //! `lua.list`, `lua.run`, `lua.globals`, `lua.errors`, `lua.restart`, `lua.reload`, `lua.state`,
 //! `lua.watch`, `lua.entity_cap`, `lua.components`, `lua.props.get`, `lua.props.set`,
-//! `lua.props.list` and `lua.authority`, registered on the world's
+//! `lua.props.list`, `lua.authority` and `lua.query_stats` (`book/agents/lua-query-batch.md`),
+//! registered on the world's
 //! [`AgentExtension`](regia_agent::extension::AgentExtension) by
 //! [`LuaModsPlugin`](crate::LuaModsPlugin). Script failures come back inside the result with a
 //! lowercase code; bad params use `F0002` and an unknown mod `F0003`.
@@ -17,7 +18,7 @@ use regia_app::prelude::*;
 use crate::ecs::EcsModWorld;
 use crate::error::{LuaErrorCode, ModError};
 use crate::files::ModFiles;
-use crate::host::{LuaMod, LuaMods, MAX_CHUNK_BYTES, ModStatus, ReloadOutcome};
+use crate::host::{LuaMod, LuaMods, MAX_CHUNK_BYTES, MAX_INDEX_ROWS, ModStatus, ReloadOutcome};
 use crate::state::StateCarry;
 use crate::value::ScriptValue;
 use crate::world::ModWorld;
@@ -170,9 +171,9 @@ fn list_schema() -> MethodSchema {
     MethodSchema {
         name: "lua.list",
         tool: "lua_list",
-        description: "Loaded Lua mods: status, error code, call and instruction counters, memory, budgets, subscribed events, reload counters, where each is mounted and the key its saved state goes under; ids a second mount claimed; the last state save and restore.",
+        description: "Loaded Lua mods: status, error code, call and instruction counters, memory, budgets, the last `on_tick`'s milliseconds and whether the mod may tick in parallel, subscribed events, reload counters, where each is mounted and the key its saved state goes under; ids a second mount claimed; the last state save and restore.",
         params: &[],
-        result: "{ plugin, seed, limits, watch_every_frames, emitted_held, emitted_dropped, last_save?, last_restore?, kept_state, contested_ids, held_state, mods: [{ id, name, version, status, code?, message?, calls, last_instructions, peak_instructions, memory_bytes, peak_memory_bytes, instruction_budget, memory_limit_bytes, subscriptions, reloads, failed_reloads, entity_cap, entity_cap_refused, mount?, save_key, last_reload? }] }",
+        result: "{ plugin, seed, limits, parallel: { enabled, workers, last_tick: { wall_ms, mods_ms, apply_ms, parallel_groups, parallel_mods, workers } }, watch_every_frames, emitted_held, emitted_dropped, last_save?, last_restore?, kept_state, contested_ids, held_state, mods: [{ id, name, version, status, code?, message?, calls, last_instructions, peak_instructions, memory_bytes, peak_memory_bytes, instruction_budget, memory_limit_bytes, parallel_tick, tick_ms, subscriptions, reloads, failed_reloads, entity_cap, entity_cap_refused, mount?, save_key, last_reload? }] }",
         mutating: false,
         permission: Permission::Read,
     }
@@ -390,6 +391,79 @@ fn lua_entity_cap(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     }))
 }
 
+fn query_stats_schema() -> MethodSchema {
+    MethodSchema {
+        name: "lua.query_stats",
+        tool: "lua_query_stats",
+        description: "Reads what each mod's batched spatial queries did (regia.spatial_index and regia.query_batch; ADR-16097): index builds and rows, batch calls, queries, hits, the workers a call may use and the host milliseconds spent; and the host's shared snapshot (regia.shared_index; ADR-16193): rows published, rows placed, builds and their milliseconds. `workers` sets the cap on query workers for every mod (0: the compute pool's threads plus the caller); the answers do not depend on it.",
+        params: &[
+            ParamSchema {
+                name: "mod",
+                kind: "string",
+                required: false,
+                description: "only this mod; default every mod",
+            },
+            ParamSchema {
+                name: "workers",
+                kind: "integer",
+                required: false,
+                description: "the new cap on query workers per batch call (0: pool threads plus the caller); omit to read",
+            },
+        ],
+        result: "{ plugin, workers, max_index_rows, shared: { rows, placed, builds, last_ms, host_ms }, mods: [{ id, builds, rows, calls, queries, hits, workers, host_ms }] }",
+        mutating: true,
+        permission: Permission::EditScene,
+    }
+}
+
+fn lua_query_stats(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let only = mod_param(params, false)?.map(str::to_owned);
+    let workers = match params.get("workers") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| RpcError::invalid_params("`workers` is a whole number from 0"))?,
+        ),
+    };
+    let Some(mut mods) = world.get_resource_mut::<LuaMods>() else {
+        return Ok(json!({ "plugin": false }));
+    };
+    if let Some(id) = &only
+        && mods.get(id).is_none()
+    {
+        return Err(no_mod(id));
+    }
+    if let Some(workers) = workers {
+        mods.set_query_workers(workers);
+    }
+    let rows: Vec<Value> = mods
+        .iter()
+        .filter(|m| only.as_deref().is_none_or(|id| m.id() == id))
+        .map(|m| {
+            let c = m.query_counters();
+            json!({
+                "id": m.id(),
+                "builds": c.builds,
+                "rows": c.rows,
+                "calls": c.calls,
+                "queries": c.queries,
+                "hits": c.hits,
+                "workers": c.workers,
+                "host_ms": c.host_ms,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "plugin": true,
+        "workers": mods.query_workers(),
+        "max_index_rows": MAX_INDEX_ROWS,
+        "shared": mods.shared_stats(),
+        "mods": rows,
+    }))
+}
+
 fn error_json(error: &ModError) -> Value {
     json!({ "code": error.code.code(), "message": error.message })
 }
@@ -472,6 +546,8 @@ fn lua_list(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
                 "peak_memory_bytes": c.peak_memory_bytes,
                 "instruction_budget": limits.instruction_budget,
                 "memory_limit_bytes": limits.memory_limit_bytes,
+                "parallel_tick": m.parallel_tick(),
+                "tick_ms": m.last_tick_ms(),
                 "subscriptions": m.subscriptions(),
                 "reloads": c.reloads,
                 "failed_reloads": c.failed_reloads,
@@ -496,6 +572,11 @@ fn lua_list(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
         "plugin": true,
         "seed": mods.seed(),
         "limits": serde_json::to_value(mods.limits()).unwrap_or(Value::Null),
+        "parallel": {
+            "enabled": mods.parallel_ticks(),
+            "workers": mods.tick_workers(),
+            "last_tick": serde_json::to_value(mods.tick_times()).unwrap_or(Value::Null),
+        },
         "watch_every_frames": mods.watch_every(),
         "emitted_held": mods.emitted_held(),
         "emitted_dropped": mods.emitted_dropped(),
@@ -1013,9 +1094,11 @@ pub(crate) fn install(world: &mut World) {
     extension.register(props_list_schema(), lua_props_list);
     // Host and presentation runtimes, the host command queue, the snapshot (ADR-8466).
     extension.register(authority_schema(), lua_authority);
+    // Batched spatial queries (ADR-16097).
+    extension.register(query_stats_schema(), lua_query_stats);
     extension.add_capability(
         CAPABILITY,
-        "Lua 5.1 mods (regia_script_lua): lua.list, lua.run, lua.globals, lua.errors, lua.restart, lua.reload, lua.state, lua.watch, lua.entity_cap, lua.components, lua.props.get, lua.props.set, lua.props.list, lua.authority",
+        "Lua 5.1 mods (regia_script_lua): lua.list, lua.run, lua.globals, lua.errors, lua.restart, lua.reload, lua.state, lua.watch, lua.entity_cap, lua.components, lua.props.get, lua.props.set, lua.props.list, lua.authority, lua.query_stats",
     );
     world.insert_resource(extension);
 }
@@ -1025,7 +1108,7 @@ mod tests {
     use super::*;
 
     /// The method names the book page documents.
-    const METHODS: [&str; 14] = [
+    const METHODS: [&str; 15] = [
         "lua.list",
         "lua.run",
         "lua.globals",
@@ -1040,6 +1123,7 @@ mod tests {
         "lua.props.set",
         "lua.props.list",
         "lua.authority",
+        "lua.query_stats",
     ];
 
     #[test]
@@ -1121,6 +1205,57 @@ mod tests {
         }
         assert!(out.get("last_save").is_some(), "{out}");
         assert!(checked > 20, "{checked}");
+    }
+
+    #[test]
+    fn query_stats_counts_the_batches_and_sets_the_worker_cap() {
+        use crate::sandbox::LuaLimits;
+        use crate::world::NoWorld;
+        let source = r#"
+            local index = regia.spatial_index()
+            index:build(3, {0, 0, 0, 4, 0, 0, 9, 0, 0})
+            local out = regia.query_batch(index, {kind = "nearest", from = {1, 2, 3}, radius = 100})
+            assert(out[1] == 2 and out[2] == 1 and out[3] == 2)"#;
+        let files = ModFiles::from_map([
+            (
+                "luamod.ron".to_owned(),
+                r#"(format_version: 1, id: "q", name: "q", version: "1", entry: "main.lua", api_version: 1)"#
+                    .to_owned(),
+            ),
+            ("main.lua".to_owned(), source.to_owned()),
+        ]);
+        let mut mods = LuaMods::new(7, LuaLimits::default());
+        mods.load(files, &mut NoWorld).expect("loads");
+        let mut world = World::new();
+        world.insert_resource(mods);
+        let out = lua_query_stats(&mut world, &json!({ "workers": 2 })).expect("reads");
+        assert_eq!(out["workers"], 2);
+        assert_eq!(out["max_index_rows"], MAX_INDEX_ROWS);
+        assert_eq!(out["shared"]["rows"], 0, "nothing is published: {out}");
+        assert_eq!(out["shared"]["builds"], 0, "{out}");
+        let row = &out["mods"][0];
+        assert_eq!(row["id"], "q");
+        assert_eq!(
+            (
+                &row["builds"],
+                &row["rows"],
+                &row["calls"],
+                &row["queries"],
+                &row["hits"]
+            ),
+            (&json!(1), &json!(3), &json!(1), &json!(3), &json!(3)),
+            "{out}"
+        );
+        assert_eq!(world.resource::<LuaMods>().query_workers(), 2);
+        assert!(lua_query_stats(&mut world, &json!({ "mod": "nope" })).is_err());
+        assert!(lua_query_stats(&mut world, &json!({ "workers": -1 })).is_err());
+        let schema = query_stats_schema().result;
+        for key in out.as_object().expect("an object").keys() {
+            assert!(schema.contains(key.as_str()), "`{key}` is not in {schema}");
+        }
+        for key in row.as_object().expect("a row").keys() {
+            assert!(schema.contains(key.as_str()), "`{key}` is not in {schema}");
+        }
     }
 
     #[test]

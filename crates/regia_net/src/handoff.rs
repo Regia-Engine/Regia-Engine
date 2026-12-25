@@ -16,8 +16,10 @@
 //!      announced key on the announced port, and [`PromotionPlan::apply`] holds every player of
 //!      the lost host as a dormant peer of that server under its old `PeerId`. It keeps its own
 //!      connection to the host and its shadow world. When a majority of the players has resumed
-//!      to it (or its own connection to the host ended) it **commits**
-//!      ([`HandoffAction::Commit`]): the game takes the shadow world out of the journal
+//!      to it, its own connection to the host ended, the lost host had no other client to wait
+//!      for (a two-player listen match), or [`HandoffConfig::quorum_wait_ms`] passed without the
+//!      host being heard (every other player dropped too), it **commits**
+//!      ([`HandoffAction::Commit`]; ADR-16149): the game takes the shadow world out of the journal
 //!      ([`crate::migration::JournalSuccessor::promote`]) and the server starts to tick. When it
 //!      hears the host again first it **disarms** ([`HandoffAction::Disarm`]): the silence was
 //!      its own outage and nothing happened;
@@ -44,9 +46,22 @@
 //! that secret and the client's id. A successor can therefore check every ticket for its own
 //! server and cannot forge one for the other successor's.
 //!
+//! NATed or relayed successors reserve their future game socket with the relay before announcing
+//! a [`SuccessorRoute`]. Promotion keeps that socket and its registrar; [`ResumePath`] resolves
+//! clients through the existing ICE checks and relay fallback while retaining the roster's key.
+//!
 //! The module is sans-IO and in the ECS-free core. [`HandoffHost::pump_server`] does the host's
 //! side on a [`NetServer`]; the client's side is a handful of calls in the game's network loop
 //! (`book/user-guide/networking.md`, "Host migration: the hand-off").
+
+pub mod pump;
+pub mod reliable;
+mod route;
+
+pub use route::{
+    HANDOFF_ROUTE_FORMAT_VERSION, ResumePath, ResumeRouteError, ResumeSocket, SuccessorRoute,
+    handoff_route_migration_sources, handoff_route_schema_fingerprint, migrate_handoff_route_payload,
+};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
@@ -115,7 +130,7 @@ pub enum HandoffError {
     /// A grant with more players than [`MAX_HANDOFF_PEERS`].
     #[error("grant lists {0} players")]
     TooManyPeers(usize),
-    /// A roster or grant older than the one held.
+    /// An older roster or grant, or a conflicting roster at the held version.
     #[error("older than the roster or grant held")]
     Stale,
     /// A roster whose successors repeat a peer, or a grant whose players do.
@@ -127,6 +142,15 @@ pub enum HandoffError {
     /// A threshold of zero or over a minute in a roster.
     #[error("roster threshold out of range")]
     BadThreshold,
+    /// A route has an invalid address, join code or encoding.
+    #[error("invalid successor route")]
+    BadRoute,
+    /// A registrar ticket does not pin the successor's promotion identity.
+    #[error("successor relay registration key differs from promotion key")]
+    RouteIdentity,
+    /// A successor relay registration has not received its code yet.
+    #[error("successor relay registration pending")]
+    RoutePending,
 }
 
 impl HandoffError {
@@ -143,6 +167,9 @@ impl HandoffError {
             Self::Duplicate => "handoff_duplicate_peer",
             Self::ZeroTicket => "handoff_zero_ticket",
             Self::BadThreshold => "handoff_bad_threshold",
+            Self::BadRoute => "handoff_bad_route",
+            Self::RouteIdentity => "handoff_route_identity",
+            Self::RoutePending => "handoff_route_pending",
         }
     }
 }
@@ -158,7 +185,10 @@ pub struct HandoffConfig {
     pub takeover_ms: u64,
     /// How long a successor that took the match over without a majority of the players (it
     /// announced no port, or its own connection to the host ended first) waits for one before it
-    /// reports [`HandoffEvent::NoQuorum`], milliseconds.
+    /// reports [`HandoffEvent::NoQuorum`], milliseconds. An armed successor that has not heard
+    /// the host again takes the match over after this long even when no majority came, and
+    /// reports [`HandoffEvent::NoQuorum`] as it does (ADR-16149). The successor's own value
+    /// applies: a roster does not carry it.
     pub quorum_wait_ms: u64,
 }
 
@@ -210,8 +240,10 @@ fn ticket_for(secret: &[u8; 32], peer: PeerId) -> [u8; RESUME_TICKET_BYTES] {
 pub struct RosterEntry {
     /// The successor's peer id on the host.
     pub peer: PeerId,
-    /// The address it serves on after a promotion.
+    /// Direct game address, or relay control address. Resolve [`Self::route`] before resuming.
     pub addr: SocketAddr,
+    /// Reachability of the successor; a relay address requires the route resolver.
+    pub route: SuccessorRoute,
     /// The public key of the server it becomes.
     pub key: ServerKey,
     /// This client's resume ticket for that server.
@@ -224,6 +256,7 @@ impl std::fmt::Debug for RosterEntry {
         f.debug_struct("RosterEntry")
             .field("peer", &self.peer)
             .field("addr", &self.addr)
+            .field("route", &self.route)
             .field("key", &self.key)
             .finish_non_exhaustive()
     }
@@ -259,6 +292,17 @@ impl Roster {
             w.raw(&s.key.0);
             w.raw(&s.ticket);
         }
+        if self
+            .successors
+            .iter()
+            .any(|s| !matches!(s.route, SuccessorRoute::Direct(_)))
+        {
+            route::write_tail(&mut w);
+            w.u8(self.successors.len() as u8);
+            for s in &self.successors {
+                s.route.encode(&mut w);
+            }
+        }
         w.finish()
     }
 
@@ -292,9 +336,22 @@ impl Roster {
             successors.push(RosterEntry {
                 peer,
                 addr,
+                route: SuccessorRoute::Direct(addr),
                 key,
                 ticket,
             });
+        }
+        if r.remaining() != 0 {
+            route::read_tail(r)?;
+            if usize::from(r.u8()?) != successors.len() {
+                return Err(HandoffError::BadRoute);
+            }
+            for successor in &mut successors {
+                successor.route = SuccessorRoute::decode(r)?;
+                if successor.route.address() != successor.addr {
+                    return Err(HandoffError::BadRoute);
+                }
+            }
         }
         r.finish()?;
         Ok(Self {
@@ -420,6 +477,7 @@ struct Announce {
     key: ServerKey,
     /// 0: the address the host sees this client at (it serves on its client socket).
     port: u16,
+    route: Option<SuccessorRoute>,
 }
 
 impl Announce {
@@ -428,17 +486,27 @@ impl Announce {
         w.u8(KIND_ANNOUNCE);
         w.raw(&self.key.0);
         w.u16(self.port);
+        if let Some(route) = self.route {
+            route::write_tail(&mut w);
+            route.encode(&mut w);
+        }
         w.finish()
     }
 
     fn decode(r: &mut WireReader<'_>) -> Result<Self, HandoffError> {
         let key = ServerKey(r.array()?);
         let port = r.u16()?;
+        let route = if r.remaining() != 0 {
+            route::read_tail(r)?;
+            Some(SuccessorRoute::decode(r)?)
+        } else {
+            None
+        };
         r.finish()?;
         if key.0.iter().all(|b| *b == 0) {
             return Err(HandoffError::ZeroKey);
         }
-        Ok(Self { key, port })
+        Ok(Self { key, port, route })
     }
 }
 
@@ -457,6 +525,7 @@ pub struct HandoffOut {
 struct Ready {
     peer: PeerId,
     addr: SocketAddr,
+    route: SuccessorRoute,
     key: ServerKey,
 }
 
@@ -478,6 +547,8 @@ pub struct HandoffHost {
     ready: Vec<Ready>,
     sent_roster: BTreeMap<PeerId, u32>,
     sent_grant: BTreeMap<PeerId, u32>,
+    /// The `PeerId` this host's own player has, when it has one (a promoted successor's).
+    host_peer: Option<PeerId>,
     rosters_sent: u64,
     grants_sent: u64,
     refused: u64,
@@ -515,6 +586,7 @@ impl HandoffHost {
             ready: Vec::new(),
             sent_roster: BTreeMap::new(),
             sent_grant: BTreeMap::new(),
+            host_peer: None,
             rosters_sent: 0,
             grants_sent: 0,
             refused: 0,
@@ -527,6 +599,23 @@ impl HandoffHost {
     pub fn with_epoch(mut self, epoch: u32) -> Self {
         self.epoch = epoch.max(1);
         self
+    }
+
+    /// Sets the `PeerId` this host's own player has: a promoted successor passes
+    /// [`PromotionPlan::own_peer`] (its player kept its id). The host never lists it as a player
+    /// to hold (it is not one of its connections), and [`Self::comeback`] brings it back under
+    /// that id. The clients learn it when they resume to this host
+    /// ([`HandoffClient::host_peer`]), so the next successor holds this host's player under the
+    /// same id and `PeerId`s stay the same over chained migrations. `PeerId::SERVER` clears it.
+    pub fn with_host_peer(mut self, peer: PeerId) -> Self {
+        self.host_peer = (peer != PeerId::SERVER).then_some(peer);
+        self.peers.remove(&peer);
+        self
+    }
+
+    /// The `PeerId` this host's own player has, when it has one ([`Self::with_host_peer`]).
+    pub fn host_peer(&self) -> Option<PeerId> {
+        self.host_peer
     }
 
     /// The thresholds in force.
@@ -549,7 +638,7 @@ impl HandoffHost {
     pub fn set_peers(&mut self, peers: &[(PeerId, SocketAddr)]) {
         let next: BTreeMap<PeerId, SocketAddr> = peers
             .iter()
-            .filter(|(p, _)| *p != PeerId::SERVER)
+            .filter(|(p, _)| *p != PeerId::SERVER && Some(*p) != self.host_peer)
             .take(MAX_HANDOFF_PEERS)
             .copied()
             .collect();
@@ -589,9 +678,11 @@ impl HandoffHost {
                 } else {
                     SocketAddr::new(addr.ip(), a.port)
                 };
+                let route = a.route.unwrap_or(SuccessorRoute::Direct(addr));
                 Some(Ready {
                     peer: *peer,
-                    addr,
+                    addr: route.address(),
+                    route,
                     key: a.key,
                 })
             })
@@ -642,6 +733,7 @@ impl HandoffHost {
                 .map(|r| RosterEntry {
                     peer: r.peer,
                     addr: r.addr,
+                    route: r.route,
                     key: r.key,
                     ticket: ticket_for(&successor_secret(&self.master, r.peer, &r.key), peer),
                 })
@@ -717,9 +809,11 @@ impl HandoffHost {
         wrap: impl Fn(Vec<u8>) -> G::Message,
     ) -> usize {
         let session = server.session();
+        // The host's own seat (ADR-16182) leaves with the host: it comes back through
+        // `Self::comeback`, not the roster.
         let peers: Vec<(PeerId, SocketAddr)> = session
             .peers()
-            .filter(|p| p.role == PeerRole::Player)
+            .filter(|p| p.role == PeerRole::Player && !session.is_local(p.id))
             .chain(session.peers().filter(|p| p.role == PeerRole::Spectator))
             .map(|p| (p.id, p.addr))
             .collect();
@@ -758,8 +852,9 @@ impl HandoffHost {
     /// The lost host's way back into its own match (spec 120 § 10.5): a client state machine that
     /// is already past the host's loss and resumes to the first successor, then the second, with
     /// the host's own tickets. The promoted successor holds the host's player dormant under a
-    /// new `PeerId` ([`PromotionPlan::host_seat`]); the accept names it. `None` when no successor
-    /// was ever announced to the clients.
+    /// new `PeerId` ([`PromotionPlan::host_seat`]), or under the host's own one when it has one
+    /// ([`Self::with_host_peer`]); the accept names it. `None` when no successor was ever
+    /// announced to the clients.
     pub fn comeback(&self, now_ms: u64) -> Option<HandoffClient> {
         if self.ready.is_empty() {
             return None;
@@ -775,12 +870,14 @@ impl HandoffHost {
                 .map(|r| RosterEntry {
                     peer: r.peer,
                     addr: r.addr,
+                    route: r.route,
                     key: r.key,
                     ticket: ticket_for(&successor_secret(&self.master, r.peer, &r.key), PeerId::SERVER),
                 })
                 .collect(),
         };
         let mut client = HandoffClient::new(self.config);
+        client.me = self.host_peer;
         client.returning_host = true;
         client.roster = Some(roster);
         client.host_losses = 1;
@@ -812,6 +909,7 @@ impl HandoffHost {
                     peer: r.peer.0,
                     rank: rank as u8,
                     addr: r.addr.to_string(),
+                    route: r.route.kind().into(),
                     key: r.key.to_string(),
                 })
                 .collect(),
@@ -838,8 +936,11 @@ pub struct HandoffSuccessorRow {
     pub peer: u32,
     /// 0 is the first successor.
     pub rank: u8,
-    /// The address it serves on after a promotion.
+    /// Direct game address, or relay control address when [`Self::route`] is `relay`.
     pub addr: String,
+    /// Reachability: `direct` or `relay`. Join codes and credentials are omitted.
+    #[serde(default)]
+    pub route: String,
     /// The public key of the server it becomes (64 hex digits).
     pub key: String,
 }
@@ -917,13 +1018,17 @@ pub struct ResumeTarget {
     pub rank: u8,
     /// The successor's peer id on the lost host.
     pub peer: PeerId,
-    /// Its server's address.
+    /// Direct game address, or relay control address. [`ResumePath`] resolves relay routes.
     pub addr: SocketAddr,
+    /// Reachability of the successor; a relay address requires the route resolver.
+    pub route: SuccessorRoute,
     /// Its server's public key; the client pins it.
     pub server_key: ServerKey,
     /// The client's resume ticket for that server.
     pub ticket: [u8; RESUME_TICKET_BYTES],
-    /// How long this successor has to answer, milliseconds.
+    /// How long this successor has to answer, milliseconds: [`HandoffConfig::takeover_ms`], and
+    /// as much again for a successor that passed its own turn, because the next one waits that
+    /// long for it first.
     pub takeover_ms: u64,
 }
 
@@ -934,6 +1039,7 @@ impl std::fmt::Debug for ResumeTarget {
             .field("rank", &self.rank)
             .field("peer", &self.peer)
             .field("addr", &self.addr)
+            .field("route", &self.route)
             .field("server_key", &self.server_key)
             .finish_non_exhaustive()
     }
@@ -942,9 +1048,8 @@ impl std::fmt::Debug for ResumeTarget {
 impl ResumeTarget {
     /// `base` set up for the resume: the ticket as the resume ticket, the successor's key pinned,
     /// a connect timeout of [`Self::takeover_ms`] so the attempt ends when the next successor is
-    /// due, and handshake packets resent at least every [`HANDOFF_HANDSHAKE_RESEND_MS`] (the
-    /// attempt lasts 3 s at most and every lost handshake packet is time the match stands
-    /// still).
+    /// due, and handshake packets resent at least every [`HANDOFF_HANDSHAKE_RESEND_MS`] (every
+    /// lost handshake packet is time the match stands still).
     pub fn client_config(&self, mut base: ClientConfig) -> ClientConfig {
         base.resume = Some(self.ticket);
         base.server_key = Some(self.server_key);
@@ -959,21 +1064,27 @@ impl ResumeTarget {
 pub struct PromotionPlan {
     /// The successor's rank (0: the first).
     pub rank: u8,
-    /// The `PeerId` this client had on the lost host; its player keeps it.
+    /// The `PeerId` this client had on the lost host; its player keeps it. Pass it to the new
+    /// host's [`HandoffHost::with_host_peer`], so the next migration keeps it too.
     pub own_peer: PeerId,
     /// The new host's generation, for [`HandoffHost::with_epoch`].
     pub epoch: u32,
     /// The key pair every client pinned.
     pub identity: ServerIdentity,
-    /// The port announced; 0 means the client's own socket (the address the lost host saw).
+    /// Local listen port announced; 0 selects immediate promotion. A direct route with 0 uses
+    /// the client's socket; a relay route always uses its reserved game half.
     pub port: u16,
+    /// Route reserved for this server. Keep its game socket and relay registrar alive.
+    pub route: SuccessorRoute,
     /// The players to hold dormant, each with the ticket it will present.
     pub adopt: Vec<(PeerId, [u8; RESUME_TICKET_BYTES])>,
     /// The lost host's spectators to hold dormant as spectators, each with its ticket (wire 7
     /// N-27, ADR-11576). They are not voters: the quorum counts [`Self::adopt`] only.
     pub spectators: Vec<(PeerId, [u8; RESUME_TICKET_BYTES])>,
-    /// The `PeerId` the lost host's own player gets on this server: the lowest id above every
-    /// player's. The game moves what `PeerId::SERVER` owned in the shadow world to it.
+    /// The `PeerId` the lost host's own player gets on this server: the id it already had when
+    /// the lost host was itself a promoted successor ([`HandoffClient::host_peer`]), otherwise
+    /// the lowest id above every player's. The game moves what the lost host's player owned in
+    /// the shadow world (`PeerId::SERVER`'s, on a first host) to it.
     pub host_seat: PeerId,
     /// The lost host's ticket.
     pub host_ticket: [u8; RESUME_TICKET_BYTES],
@@ -1036,8 +1147,8 @@ impl PromotionPlan {
 pub enum HandoffAction {
     /// Become the server at once: promote the shadow world and open a server from the plan on
     /// the client's own socket. Only for a successor that announced no port
-    /// ([`HandoffClient::with_port`]): it has one socket, so it cannot wait for other players
-    /// before it gives its connection to the host up.
+    /// ([`HandoffClient::with_port`]). A direct route then serves on the client's socket and gives
+    /// up its old connection. A relay route serves on its reserved game half.
     Promote(Box<PromotionPlan>),
     /// Open a server from the plan on the announced port, hold every player
     /// ([`PromotionPlan::apply`]) and start it at the shadow's tick
@@ -1141,8 +1252,10 @@ pub enum HandoffEvent {
         /// Milliseconds from the promotion.
         after_ms: u64,
     },
-    /// Promoted server: no majority within [`HandoffConfig::quorum_wait_ms`]. The lost host may
-    /// still be serving the others; the game decides whether to go on.
+    /// Promoted server: no majority within [`HandoffConfig::quorum_wait_ms`] (of the promotion,
+    /// or of arming for an armed server that took over on that wait). The lost host may still be
+    /// serving the others; the game decides whether to go on. Players that resume later are
+    /// still counted and raise [`Self::Quorum`] and [`Self::AllResumed`].
     NoQuorum {
         /// Players that resumed.
         resumed: u32,
@@ -1204,6 +1317,7 @@ pub struct HandoffClient {
     config: HandoffConfig,
     identity: Option<ServerIdentity>,
     port: u16,
+    route: Option<SuccessorRoute>,
     me: Option<PeerId>,
     appointed: bool,
     /// The announcement to send.
@@ -1218,6 +1332,9 @@ pub struct HandoffClient {
     last_handoff_rank: Option<u8>,
     /// The highest host generation seen; older rosters are refused.
     epoch_floor: u32,
+    /// The `PeerId` the current host's own player has, when it has one: the host is a promoted
+    /// successor whose player kept its id. `None` for a host whose player is `PeerId::SERVER`.
+    host_peer: Option<PeerId>,
     refused: u64,
     last_refusal: Option<&'static str>,
 }
@@ -1240,6 +1357,7 @@ impl HandoffClient {
             config: config.sanitized(),
             identity: None,
             port: 0,
+            route: None,
             me: None,
             appointed: false,
             out: None,
@@ -1252,6 +1370,7 @@ impl HandoffClient {
             last_handoff_ms: None,
             last_handoff_rank: None,
             epoch_floor: 0,
+            host_peer: None,
             refused: 0,
             last_refusal: None,
         }
@@ -1264,15 +1383,47 @@ impl HandoffClient {
         self
     }
 
+    /// Public key of the server this client may become, once an identity was supplied or made.
+    pub fn promotion_key(&self) -> Option<ServerKey> {
+        self.identity.as_ref().map(ServerIdentity::public)
+    }
+
     /// The port this client would serve on as a successor: a second socket the game can bind,
     /// at the address the host sees this client at. With a port the successor arms first and
     /// takes the match over only when a majority of the players arrived
     /// ([`HandoffAction::Arm`]). 0 (the default) is its client socket: the promoted server takes
     /// that socket over, so the successor promotes at once ([`HandoffAction::Promote`]) and a
-    /// successor in its own outage gives up its place on a host that is still there.
+    /// successor in its own outage gives up its place on a host that is still there. Relay routes
+    /// use their reserved game socket; pass its local port to arm before committing.
     pub fn with_port(mut self, port: u16) -> Self {
         self.port = port;
         self
+    }
+
+    /// Announces a reserved relay route or a verified direct address. A change while appointed
+    /// queues a replacement announcement on the authenticated link to the current host.
+    pub fn set_route(&mut self, route: SuccessorRoute) -> Result<(), HandoffError> {
+        route.validate()?;
+        if self.route != Some(route) {
+            self.route = Some(route);
+            if self.appointed {
+                self.queue_announcement();
+            }
+        }
+        Ok(())
+    }
+
+    fn queue_announcement(&mut self) {
+        if let Some(identity) = &self.identity {
+            self.out = Some(
+                Announce {
+                    key: identity.public(),
+                    port: self.port,
+                    route: self.route,
+                }
+                .encode(),
+            );
+        }
     }
 
     /// Sets this client's `PeerId` (`ClientEvent::Connected`).
@@ -1285,6 +1436,23 @@ impl HandoffClient {
         self.me
     }
 
+    /// Sets the `PeerId` the current host's own player has (`None`: the host's player is
+    /// `PeerId::SERVER`, as on a match's first host). A promoted successor's player keeps its id
+    /// on the server it opens ([`PromotionPlan::own_peer`]), so after a migration the host's
+    /// player has one. [`Self::resumed`] sets it to the successor resumed to, so a game rarely
+    /// calls this; it is for a client that joined a promoted host directly and learned the
+    /// host's player from the game's state. When this client is promoted in its turn, the plan
+    /// holds the lost host's player under this id ([`PromotionPlan::host_seat`]) instead of a
+    /// new one, so `PeerId`s stay the same over chained migrations.
+    pub fn set_host_peer(&mut self, peer: Option<PeerId>) {
+        self.host_peer = peer.filter(|p| *p != PeerId::SERVER);
+    }
+
+    /// The `PeerId` the current host's own player has, when it has one ([`Self::set_host_peer`]).
+    pub fn host_peer(&self) -> Option<PeerId> {
+        self.host_peer
+    }
+
     /// Tells the client whether the journal appointed it (`JournalSuccessor::is_successor`); call
     /// it every frame. On an appointment the client makes its key pair and queues its
     /// announcement ([`Self::poll_out`]). False when the system's random source failed and no
@@ -1294,15 +1462,7 @@ impl HandoffClient {
             if self.identity.is_none() {
                 self.identity = ServerIdentity::generate().ok();
             }
-            if let Some(identity) = &self.identity {
-                self.out = Some(
-                    Announce {
-                        key: identity.public(),
-                        port: self.port,
-                    }
-                    .encode(),
-                );
-            }
+            self.queue_announcement();
         }
         self.appointed = appointed;
         self.identity.is_some() || !appointed
@@ -1368,7 +1528,12 @@ impl HandoffClient {
                     .roster
                     .as_ref()
                     .map_or((self.epoch_floor, 0), |h| (h.epoch, h.version));
-                if roster.epoch < self.epoch_floor || (roster.epoch, roster.version) < held {
+                if roster.epoch < self.epoch_floor
+                    || (roster.epoch, roster.version) < held
+                    || self.roster.as_ref().is_some_and(|h| {
+                        (h.epoch, h.version) == (roster.epoch, roster.version) && h != &roster
+                    })
+                {
                     return Err(HandoffError::Stale);
                 }
                 self.epoch_floor = roster.epoch;
@@ -1411,13 +1576,19 @@ impl HandoffClient {
             || row.key != identity.public()
             || grant.key != row.key
             || grant.epoch != roster.epoch
+            || self.route.is_some_and(|route| route != row.route)
         {
             return None;
         }
+        // The lost host's player keeps the id it had when the host was itself a promoted
+        // successor; it is held on the host's own ticket, never as an ordinary player.
+        let kept_seat = self
+            .host_peer
+            .filter(|p| *p != me && !grant.spectators.contains(p));
         let adopt: Vec<(PeerId, [u8; RESUME_TICKET_BYTES])> = grant
             .peers
             .iter()
-            .filter(|p| **p != me && **p != PeerId::SERVER)
+            .filter(|p| **p != me && **p != PeerId::SERVER && Some(**p) != kept_seat)
             .map(|p| (*p, ticket_for(&grant.secret, *p)))
             .collect();
         let spectators: Vec<(PeerId, [u8; RESUME_TICKET_BYTES])> = grant
@@ -1439,9 +1610,10 @@ impl HandoffClient {
             epoch: roster.epoch.saturating_add(1),
             identity: identity.clone(),
             port: self.port,
+            route: row.route,
             adopt,
             spectators,
-            host_seat: PeerId(top.saturating_add(1)),
+            host_seat: kept_seat.unwrap_or(PeerId(top.saturating_add(1))),
             host_ticket: ticket_for(&grant.secret, PeerId::SERVER),
         })
     }
@@ -1478,27 +1650,42 @@ impl HandoffClient {
         if let Phase::Armed {
             at_ms,
             step,
+            since_ms,
             expected,
             host_seat,
             resumed,
-            ..
         } = &self.phase
         {
             let (at_ms, rank) = (*at_ms, *step as u8);
             let clients = resumed.iter().filter(|p| expected.contains(p)).count();
             // Others lost the host too: a majority of the players is here.
             let evidence = !expected.is_empty() && majority(clients, expected.len());
-            if evidence || link.ended {
+            let heard_again = !link.ended && link.last_heard_ms > at_ms;
+            // Nobody else to wait for (the lost host had no other client), or nobody came within
+            // `quorum_wait_ms`: there is no rule that ends the match because one player is left
+            // (ADR-16110 for lockstep, ADR-16149 here). The armed server takes the match over
+            // rather than wait for the transport to time the host out; a player that resumes
+            // later is still held dormant and counted.
+            let waited = if expected.is_empty() {
+                true
+            } else {
+                now_ms.saturating_sub(*since_ms) >= self.config.quorum_wait_ms
+            };
+            if evidence || link.ended || (waited && !heard_again) {
                 let after_ms = now_ms.saturating_sub(at_ms);
                 let all = clients == expected.len();
+                // Taken over without a majority on the wait: the wait was the quorum wait, so
+                // `NoQuorum` is said now rather than another `quorum_wait_ms` later.
+                let judged = !evidence && !link.ended && !expected.is_empty();
+                let counts = (resumed.len() as u32, expected.len() as u32);
                 self.phase = Phase::Hosting {
                     since_ms: now_ms,
+                    quorum: evidence || expected.is_empty(),
                     expected: expected.clone(),
                     host_seat: *host_seat,
                     resumed: resumed.clone(),
-                    quorum: evidence || expected.is_empty(),
                     all,
-                    judged: false,
+                    judged,
                 };
                 self.events.push_back(HandoffEvent::Promoted { rank, after_ms });
                 if evidence {
@@ -1507,11 +1694,17 @@ impl HandoffClient {
                 if all && evidence {
                     self.events.push_back(HandoffEvent::AllResumed { after_ms: 0 });
                 }
+                if judged {
+                    self.events.push_back(HandoffEvent::NoQuorum {
+                        resumed: counts.0,
+                        expected: counts.1,
+                    });
+                }
                 self.last_handoff_ms = Some(after_ms);
                 self.last_handoff_rank = Some(rank);
                 return Some(HandoffAction::Commit);
             }
-            if link.last_heard_ms > at_ms {
+            if heard_again {
                 // The silence was this successor's own outage.
                 self.phase = Phase::Watching;
                 self.events.push_back(HandoffEvent::HostRestored {
@@ -1609,11 +1802,13 @@ impl HandoffClient {
                         return Some(HandoffAction::Promote(Box::new(plan)));
                     }
                     None => {
+                        // The next successor does not know of the passed turn: it waits
+                        // `takeover_ms` for this rank before its own starts.
                         self.events.push_back(HandoffEvent::NotPromotable { rank });
                         self.phase = Phase::Lost {
                             at_ms,
                             step: step + 1,
-                            since_ms: now_ms,
+                            since_ms: now_ms.saturating_add(takeover_ms),
                             asked: false,
                         };
                         continue;
@@ -1635,9 +1830,10 @@ impl HandoffClient {
                     rank,
                     peer: target.peer,
                     addr: target.addr,
+                    route: target.route,
                     server_key: target.key,
                     ticket: target.ticket,
-                    takeover_ms,
+                    takeover_ms: since_ms.saturating_sub(now_ms).saturating_add(takeover_ms),
                 }));
             }
             if now_ms.saturating_sub(since_ms) < takeover_ms {
@@ -1655,13 +1851,22 @@ impl HandoffClient {
 
     /// The resume attempt connected (`ClientEvent::Connected` on the new connection): the match
     /// goes on under the successor, and this client watches its new host. The roster and grant
-    /// of the lost host are dropped; the new host sends its own.
+    /// of the lost host are dropped; the new host sends its own. The new host's replication
+    /// stream numbers its packets from 1 again: drop the old host's connection and call
+    /// [`crate::external_replication::ExternalInterpolator::reset_stream`] (or reset the
+    /// [`crate::snapshot_delta::SnapshotDecoder`]) before feeding the new connection's packets.
     pub fn resumed(&mut self, now_ms: u64, peer: PeerId) {
         let Phase::Lost { at_ms, step, .. } = self.phase else {
             return;
         };
         let after_ms = now_ms.saturating_sub(at_ms);
         let rank = step as u8;
+        // The successor's player keeps its id on the server it opened: that is the new host's.
+        self.host_peer = self
+            .roster
+            .as_ref()
+            .and_then(|r| r.successors.get(step))
+            .map(|s| s.peer);
         self.events.push_back(HandoffEvent::Resumed { rank, after_ms });
         if let Some(was) = self.me
             && was != peer
@@ -1683,19 +1888,29 @@ impl HandoffClient {
         self.phase = Phase::Watching;
     }
 
-    /// The ECS adapter preserves the local peer of a host which was itself a successor.
-    #[cfg(feature = "ecs")]
-    pub(crate) fn remap_host_seat(&mut self, peer: PeerId) {
+    /// The game moved the lost host's player to `peer` in the plan it was handed
+    /// ([`PromotionPlan::host_seat`], with `peer` taken out of [`PromotionPlan::adopt`]), for
+    /// example because its own state records the host's player under that id. Call it before
+    /// [`PromotionPlan::apply`]; the armed or promoted client then counts that player's resume on
+    /// `peer`. Nothing happens in any other phase. [`Self::set_host_peer`] makes the same change
+    /// before the plan is built.
+    pub fn remap_host_seat(&mut self, peer: PeerId) {
         match &mut self.phase {
             Phase::Armed { host_seat, .. } | Phase::Hosting { host_seat, .. } => *host_seat = peer,
             _ => {}
         }
     }
 
-    /// A driver could not bind or install its proposed authority. Try the next successor while
-    /// retaining the connection to the old host. Passive adopted seats are not election voters.
-    #[cfg(feature = "ecs")]
-    pub(crate) fn promotion_failed(&mut self, now_ms: u64) -> Option<u64> {
+    /// The game could not carry out the [`HandoffAction::Arm`], [`HandoffAction::Promote`] or
+    /// [`HandoffAction::Commit`] it was handed (the announced port could not be bound, the plan
+    /// could not be applied, or the shadow world could not be promoted). This client gives its
+    /// turn up: it raises [`HandoffEvent::SuccessorSilent`] for its rank and goes on as a client
+    /// to the next successor in the roster, keeping its connection to the lost host. Drop the
+    /// armed or promoted server first. Returns the time from which that next step's
+    /// [`HandoffConfig::takeover_ms`] runs (`now_ms` plus `takeover_ms`), so a game may hold its
+    /// next [`Self::poll`] until then unless the host is heard; `None` when this client was not
+    /// armed or promoted. Players held dormant on the dropped server are not voters elsewhere.
+    pub fn promotion_failed(&mut self, now_ms: u64) -> Option<u64> {
         let (at_ms, rank) = match &self.phase {
             Phase::Armed { at_ms, step, .. } => (*at_ms, *step as u8),
             Phase::Hosting { .. } => (
@@ -1734,6 +1949,39 @@ impl HandoffClient {
                 asked: false,
             };
         }
+    }
+
+    /// Works through the lost host's roster again after a pass that found nobody
+    /// ([`HandoffAction::ReturnToHost`]), for a client the roster does not list as a successor.
+    /// A client whose own connection was down across the host loss tries every successor while it
+    /// cannot send, so the first pass ends with nobody answering even though one of them took the
+    /// match over and holds this client's seat for [`HANDOFF_RESUME_GRACE_MS`]. Returns `true`
+    /// when a new pass starts at the first successor: only while the lost host stays silent
+    /// (`link` not ended and not heard since the loss) and less than [`HANDOFF_RESUME_GRACE_MS`]
+    /// after the loss. [`Self::poll`] then hands out the [`HandoffAction::Resume`] steps as before.
+    /// A listed successor never retries here: going round again could arm it a second time.
+    pub fn retry_roster(&mut self, now_ms: u64, link: HostLink) -> bool {
+        let Phase::Abandoned { at_ms } = self.phase else {
+            return false;
+        };
+        let Some(roster) = self.roster.as_ref() else {
+            return false;
+        };
+        if roster.successors.is_empty()
+            || roster.successors.iter().any(|s| Some(s.peer) == self.me)
+            || link.ended
+            || link.last_heard_ms > at_ms
+            || now_ms.saturating_sub(at_ms) >= HANDOFF_RESUME_GRACE_MS
+        {
+            return false;
+        }
+        self.phase = Phase::Lost {
+            at_ms,
+            step: 0,
+            since_ms: now_ms,
+            asked: false,
+        };
+        true
     }
 
     /// Armed or promoted server: a player resumed (`ServerEvent::PeerResumed`). Raises
@@ -1835,6 +2083,7 @@ impl HandoffClient {
                         peer: s.peer.0,
                         rank: rank as u8,
                         addr: s.addr.to_string(),
+                        route: s.route.kind().into(),
                         key: s.key.to_string(),
                     })
                     .collect()

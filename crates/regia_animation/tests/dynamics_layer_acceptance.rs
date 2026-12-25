@@ -908,6 +908,7 @@ fn runtime_ecs_dynamics_layer_runs_alongside_spring_bones() {
             hit_radius: 0.05,
             colliders: Vec::new(),
             enabled: true,
+            joint_limits: Vec::new(),
         }],
         ..SpringBoneSetup::default()
     };

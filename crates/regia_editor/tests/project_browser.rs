@@ -5,10 +5,12 @@
 //! - Tags are stored in a sidecar (`recent_projects_meta.ron`); the recent list itself is unchanged.
 //! - A tag chip and the `tag:` search term filter the list; the agent answers the same filter.
 //! - Each row shows its thumbnail source, path, last opened and engine version.
-//! - Up, Down and Enter operate the list; every control has a spoken name; Remove from list
-//!   leaves the project folder alone.
-//! - A project whose folder is gone stays listed as missing; a pinned project stays on top; quick
-//!   settings shown before any project opens write the user preferences (ADR-13622).
+//! - Up, Down and Enter operate the list; a click selects a row and a double click opens it; every
+//!   control has a spoken name; Remove from list leaves the project folder alone.
+//! - The selected project's column runs, renames and duplicates it; Scan folder lists the projects
+//!   under a folder (ADR-16115).
+//! - A project whose folder is gone stays listed as missing; a pinned project stays on top; the
+//!   Settings dialog shown before any project opens writes the user preferences (ADR-13622).
 
 use std::path::{Path, PathBuf};
 
@@ -61,6 +63,8 @@ struct Harness {
     state: ProjectBrowserState,
     texts: Vec<String>,
     rects: Vec<(String, Rect)>,
+    /// The window height in points.
+    height: f32,
 }
 
 impl Harness {
@@ -74,7 +78,13 @@ impl Harness {
             },
             texts: Vec::new(),
             rects: Vec::new(),
+            height: 2400.0,
         }
+    }
+
+    /// Where `text` is drawn, when it is.
+    fn rect_of(&self, text: &str) -> Option<Rect> {
+        self.rects.iter().find(|(t, _)| t == text).map(|(_, r)| *r)
     }
 
     fn frame(&mut self, events: Vec<Event>) -> Option<BrowserAction> {
@@ -90,7 +100,7 @@ impl Harness {
         }
         self.time += 0.05;
         let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 2400.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, self.height))),
             events,
             time: Some(self.time),
             ..Default::default()
@@ -149,6 +159,36 @@ impl Harness {
         let b = self.frame(vec![button(false)]);
         let c = self.frame(vec![]);
         a.or(b).or(c)
+    }
+
+    /// Two quick clicks on `text`, inside egui's double-click window. The leftmost copy is the
+    /// list row's: a selected project's name and path are drawn again in the action column.
+    fn double_click(&mut self, text: &str) -> Option<BrowserAction> {
+        // A click less than twice the double-click delay before the pair would make its second
+        // click a triple click, which is not a double click; the input clock moves past it.
+        self.time += 1.0;
+        self.frame(vec![]);
+        self.frame(vec![]);
+        let at = self
+            .rects
+            .iter()
+            .filter(|(t, _)| t == text)
+            .map(|(_, r)| *r)
+            .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+            .map(|r| r.center())
+            .unwrap_or_else(|| panic!("`{text}` is drawn; drawn: {:?}", self.texts));
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![Event::PointerMoved(at)]);
+        let mut action = None;
+        for pressed in [true, false, true, false] {
+            action = action.or(self.frame(vec![button(pressed)]));
+        }
+        action.or(self.frame(vec![]))
     }
 }
 
@@ -325,11 +365,33 @@ fn up_down_enter_open_a_project_without_the_mouse() {
 }
 
 #[test]
-fn clicking_a_projects_path_still_opens_it() {
+fn a_click_selects_a_row_and_a_double_click_opens_it() {
     let (dir, roots) = three_projects("pb-click");
     let mut ui = Harness::new();
-    let action = ui.click(&roots[0].display().to_string());
-    assert_eq!(action, Some(BrowserAction::Open(roots[0].clone())));
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    assert!(!ui.drawn("Run"), "no action column before a selection");
+    let path = roots[0].display().to_string();
+    assert_eq!(ui.click(&path), None, "one click only selects");
+    ui.frame(vec![]);
+    for label in [
+        "Open",
+        "Run",
+        "Rename",
+        "Duplicate",
+        "Remove from list",
+        "Manage tags",
+    ] {
+        assert!(ui.drawn(label), "{label} in the action column: {:?}", ui.texts);
+    }
+    // The row's path is shortened in the middle once the action column narrows the list, so
+    // the double click lands on the row's name.
+    assert_eq!(
+        ui.double_click("alpha"),
+        Some(BrowserAction::Open(roots[0].clone()))
+    );
+    assert_eq!(ui.click("Open"), Some(BrowserAction::Open(roots[0].clone())));
+    assert_eq!(ui.click("Run"), Some(BrowserAction::Run(roots[0].clone())));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -369,7 +431,8 @@ fn remove_from_list_forgets_the_project_but_not_its_folder() {
     ui.frame(vec![]);
     ui.frame(vec![]);
     assert!(ui.drawn(&roots[1].display().to_string()));
-    // gamma is the first row, so the first button is its.
+    // Select gamma; its column's button removes it.
+    ui.click(&roots[2].display().to_string());
     ui.click("Remove from list");
     ui.frame(vec![]);
     assert!(
@@ -652,9 +715,14 @@ fn a_deleted_project_folder_shows_as_missing_and_can_be_removed() {
     assert!(ui.drawn("Missing"), "{:?}", ui.texts);
     assert!(ui.drawn("Remove missing projects"), "{:?}", ui.texts);
     assert_eq!(
-        ui.click(&roots[0].display().to_string()),
+        ui.double_click(&roots[0].display().to_string()),
         None,
         "a missing project does not open"
+    );
+    assert!(
+        ui.drawn("This project's folder is gone. Remove it from the list, or restore the folder."),
+        "{:?}",
+        ui.texts
     );
     for _ in 0..3 {
         ui.key(Key::ArrowDown);
@@ -722,12 +790,20 @@ fn a_pinned_project_stays_on_top_and_the_pin_persists() {
         .expect("sidecar");
     assert!(sidecar.contains("pinned: true"), "{sidecar}");
 
-    // The row's Pin button: the first unpinned row is the newest project.
+    // The column's Pin button, on the newest unpinned project.
     let mut ui = Harness::new();
     ui.frame(vec![]);
     ui.frame(vec![]);
-    assert!(ui.drawn("Unpin"), "{:?}", ui.texts);
+    ui.click(&path(&roots[0]));
+    assert!(
+        ui.drawn("Unpin"),
+        "a pinned selection offers Unpin: {:?}",
+        ui.texts
+    );
+    ui.click(&path(&more[11]));
     ui.click("Pin");
+    ui.frame(vec![]);
+    assert!(ui.drawn("Unpin"), "{:?}", ui.texts);
     let listed = call("editor.recent_projects", json!({})).expect("list");
     let pins: Vec<&Value> = listed["entries"]
         .as_array()
@@ -772,6 +848,8 @@ struct WorldHarness {
     state: ProjectBrowserState,
     world: World,
     rects: Vec<(String, Rect)>,
+    /// The window height in points.
+    height: f32,
 }
 
 impl WorldHarness {
@@ -785,6 +863,7 @@ impl WorldHarness {
             },
             world,
             rects: Vec::new(),
+            height: 2400.0,
         }
     }
 
@@ -801,7 +880,7 @@ impl WorldHarness {
         }
         self.time += 0.05;
         let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 2400.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, self.height))),
             events,
             time: Some(self.time),
             ..Default::default()
@@ -846,9 +925,9 @@ impl WorldHarness {
     }
 }
 
-/// Before any project opens, the browser offers language, theme, UI scale and default layout; on
-/// a first run (no preferences file yet) the section starts open. A choice is written to the user
-/// preferences at once and applied in the same frame.
+/// Before any project opens, the browser's Settings dialog offers language, theme, UI scale and
+/// default layout; on a first run (no preferences file yet) it opens by itself. A choice is written
+/// to the user preferences at once and applied in the same frame.
 #[test]
 fn first_run_quick_settings_save_to_prefs_and_apply_at_once() {
     use regia_editor::editor_prefs::{AppearanceBase, EditorConfigPaths, EditorPreferences};
@@ -919,7 +998,7 @@ fn first_run_quick_settings_save_to_prefs_and_apply_at_once() {
         "de"
     );
 
-    // The next session reads the choices back, and the section starts folded.
+    // The next session reads the choices back, and the dialog waits for the Settings button.
     let saved = std::fs::read_to_string(&prefs_file).expect("prefs");
     for want in ["paper", "1.25", "layout.restore", "\"de\""] {
         assert!(saved.contains(want), "{want} in {saved}");
@@ -934,8 +1013,12 @@ fn first_run_quick_settings_save_to_prefs_and_apply_at_once() {
     let mut again = WorldHarness::new(world);
     again.frame(vec![]);
     again.frame(vec![]);
+    assert!(!again.drawn("Default layout"), "closed once preferences exist");
+    again.click("Settings");
     assert!(again.drawn("Quick settings"));
-    assert!(!again.drawn("Default layout"), "folded once preferences exist");
+    assert!(again.drawn("Default layout"));
+    again.click("Done");
+    assert!(!again.drawn("Default layout"), "Done closes it");
 
     // Settings are not document edits: nothing went on an undo stack.
     assert!(
@@ -988,5 +1071,365 @@ fn every_quick_settings_control_has_a_spoken_name() {
     ] {
         assert!(names.iter().any(|(_, n)| n == want), "{want} in {names:?}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `count` existing projects `p00`, `p01`, … listed newest first in that order, written straight to
+/// the recent file (opening them one by one would keep only the newest few unpinned ones).
+fn many_projects(label: &str, count: usize) -> (PathBuf, Vec<PathBuf>) {
+    let dir = regia_test_utils::unique_temp_dir(label);
+    project::set_recent_file_for_tests(dir.join("config/recent_projects.txt"));
+    let roots: Vec<PathBuf> = (0..count)
+        .map(|i| make_project(&dir, &format!("p{i:02}")))
+        .collect();
+    std::fs::create_dir_all(dir.join("config")).expect("config");
+    let body: String = roots.iter().map(|root| format!("{}\n", root.display())).collect();
+    std::fs::write(project::recent_file(), body).expect("the recent list");
+    (dir, roots)
+}
+
+#[test]
+fn a_long_recent_list_scrolls_under_a_fixed_toolbar() {
+    let (dir, _roots) = many_projects("pb-scroll", 40);
+    let mut ui = Harness::new();
+    ui.height = 720.0;
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    // The toolbar with New project and the search box is on screen however long the list is.
+    let toolbar_bottom = |ui: &Harness| {
+        let new = ui
+            .rect_of("New project")
+            .unwrap_or_else(|| panic!("New project is drawn: {:?}", ui.texts));
+        let search = ui
+            .rect_of("Search projects, or tag:name")
+            .unwrap_or_else(|| panic!("the search box is drawn: {:?}", ui.texts));
+        assert!(new.min.y >= 0.0 && search.min.y >= 0.0, "{new:?} {search:?}");
+        new.max.y.max(search.max.y)
+    };
+    let top = toolbar_bottom(&ui);
+    let first = ui.rect_of("p00").expect("the newest project is drawn");
+    assert!(first.min.y >= top, "{first:?} below the toolbar at {top}");
+    let visible = |ui: &Harness, text: &str| {
+        let top = toolbar_bottom(ui);
+        ui.rect_of(text)
+            .is_some_and(|r| r.min.y >= top && r.max.y <= ui.height)
+    };
+    assert!(
+        !visible(&ui, "p39"),
+        "the 40th project is below the fold before scrolling"
+    );
+    // Scroll the list with the wheel until the last project shows.
+    ui.frame(vec![Event::PointerMoved(first.center())]);
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -400.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    let mut reached = false;
+    for _ in 0..80 {
+        ui.frame(vec![wheel.clone()]);
+        if visible(&ui, "p39") {
+            reached = true;
+            break;
+        }
+    }
+    assert!(
+        reached,
+        "the 40th project is reachable by scrolling: {:?}",
+        ui.texts
+    );
+    assert!(
+        toolbar_bottom(&ui) <= ui.rect_of("p39").expect("p39").min.y,
+        "the toolbar stays above the scrolled rows"
+    );
+    // The keyboard reaches it too: End of the list by Down steps, from the top.
+    let mut ui = Harness::new();
+    ui.height = 720.0;
+    ui.frame(vec![]);
+    for _ in 0..40 {
+        ui.key(Key::ArrowDown);
+    }
+    ui.frame(vec![]);
+    assert!(
+        visible(&ui, "p39"),
+        "Down scrolls the highlight into view: {:?}",
+        ui.texts
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_list_of_only_missing_projects_offers_one_click_removal_of_list_and_metadata() {
+    let (dir, roots) = three_projects("pb-all-missing");
+    call(
+        "editor.recent_projects_edit",
+        json!({ "path": roots[1].display().to_string(), "tags": ["old"] }),
+    )
+    .expect("tags");
+    for root in &roots {
+        std::fs::remove_dir_all(root).expect("delete the project folder");
+    }
+    let mut ui = Harness::new();
+    ui.frame(vec![]);
+    assert!(
+        ui.drawn("None of your recent projects exist anymore."),
+        "{:?}",
+        ui.texts
+    );
+    let notice = ui
+        .rect_of("None of your recent projects exist anymore.")
+        .expect("notice");
+    let sweep = ui.rect_of("Remove missing projects").expect("the sweep button");
+    let first_row = ui.rect_of("gamma").expect("the newest row");
+    assert!(
+        notice.max.y <= first_row.min.y && sweep.max.y <= first_row.min.y,
+        "notice and button above the list"
+    );
+    ui.click("Remove missing projects");
+    assert!(project::load_recent_list().is_empty());
+    let meta = regia_editor::recent_meta::load_meta().expect("the sidecar reads");
+    assert!(meta.projects.is_empty(), "{:?}", meta.projects);
+    assert!(ui.drawn("No recent projects."), "{:?}", ui.texts);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn removing_missing_projects_keeps_the_rest_and_their_metadata() {
+    let (dir, roots) = three_projects("pb-some-missing");
+    for (root, tag) in roots.iter().zip(["a", "b", "c"]) {
+        call(
+            "editor.recent_projects_edit",
+            json!({ "path": root.display().to_string(), "tags": [tag] }),
+        )
+        .expect("tags");
+    }
+    std::fs::remove_dir_all(&roots[1]).expect("delete beta");
+    let mut ui = Harness::new();
+    ui.frame(vec![]);
+    assert!(
+        ui.texts
+            .iter()
+            .any(|t| t.contains("1") && t.contains("of") && t.contains("no longer exist")),
+        "{:?}",
+        ui.texts
+    );
+    assert!(!ui.drawn("None of your recent projects exist anymore."));
+    ui.click("Remove missing projects");
+    assert_eq!(
+        project::load_recent_list(),
+        vec![roots[2].clone(), roots[0].clone()]
+    );
+    let meta = regia_editor::recent_meta::load_meta().expect("the sidecar reads");
+    let keys: Vec<&String> = meta.projects.keys().collect();
+    assert_eq!(
+        keys.len(),
+        2,
+        "beta's tags went with it, the others kept theirs: {keys:?}"
+    );
+    assert!(!keys.iter().any(|k| k.ends_with("beta")), "{keys:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Projects screen: empty state, New project dialog, Rename, Duplicate and Scan folder
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn an_empty_list_offers_new_project_and_import() {
+    let dir = regia_test_utils::unique_temp_dir("pb-empty");
+    project::set_recent_file_for_tests(dir.join("config/recent_projects.txt"));
+    let mut ui = Harness::new();
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    assert!(ui.drawn("No recent projects."), "{:?}", ui.texts);
+    let news = ui.texts.iter().filter(|t| *t == "New project").count();
+    assert_eq!(news, 2, "the toolbar's and the empty state's: {:?}", ui.texts);
+    assert!(
+        ui.texts.iter().filter(|t| *t == "Import").count() == 2,
+        "{:?}",
+        ui.texts
+    );
+    assert!(!ui.drawn("Create project"), "the dialog is closed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_new_project_dialog_validates_inline_and_cancels() {
+    let dir = regia_test_utils::unique_temp_dir("pb-new-dialog");
+    project::set_recent_file_for_tests(dir.join("config/recent_projects.txt"));
+    let mut ui = Harness::new();
+    ui.state.parent = dir.display().to_string();
+    ui.state.name = String::new();
+    ui.click("New project");
+    for label in [
+        "Create project",
+        "Cancel",
+        "Blank",
+        "First Person",
+        "Third Person",
+        "Top Down",
+        "Browse…",
+    ] {
+        assert!(ui.drawn(label), "{label} in the dialog: {:?}", ui.texts);
+    }
+    // No name yet: Create is disabled, without an error before anything was typed.
+    assert!(!ui.drawn("Give the project a name."), "{:?}", ui.texts);
+    assert_eq!(ui.click("Create project"), None);
+    ui.state.name = "9 lives".into();
+    ui.frame(vec![]);
+    assert!(
+        ui.drawn("Use letters, digits, spaces, dashes or underscores, starting with a letter."),
+        "{:?}",
+        ui.texts
+    );
+    assert!(ui.drawn("Create project"), "still open");
+    // A taken folder is named before Create is pressed.
+    std::fs::create_dir_all(dir.join("taken_game")).expect("taken");
+    std::fs::write(dir.join("taken_game/file.txt"), "x").expect("file");
+    ui.state.name = "Taken Game".into();
+    ui.frame(vec![]);
+    let taken = format!(
+        "{} already exists and is not empty.",
+        dir.join("taken_game").display()
+    );
+    assert!(ui.drawn(&taken), "{:?}", ui.texts);
+    assert_eq!(ui.click("Create project"), None);
+    // A good name creates with the chosen template.
+    ui.state.name = "Fresh Game".into();
+    ui.click("Top Down");
+    assert_eq!(ui.state.template, "top_down");
+    assert_eq!(ui.click("Create project"), Some(BrowserAction::Create));
+    ui.frame(vec![]);
+    assert!(!ui.drawn("Create project"), "Create closes the dialog");
+    // Cancel closes it without an action.
+    ui.click("New project");
+    assert_eq!(ui.click("Cancel"), None);
+    ui.frame(vec![]);
+    assert!(!ui.drawn("Create project"), "{:?}", ui.texts);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rename_in_the_action_column_writes_the_manifest_name() {
+    let (dir, roots) = three_projects("pb-rename");
+    let mut ui = Harness::new();
+    ui.click(&roots[1].display().to_string());
+    ui.click("Rename");
+    assert!(ui.drawn("Save name"), "{:?}", ui.texts);
+    // The field opens with the current name and the keyboard; select it all and type the new one.
+    ui.frame(vec![]);
+    let select_all = Event::Key {
+        key: Key::A,
+        physical_key: Some(Key::A),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    ui.frame(vec![select_all, Event::Text("Better Beta".into())]);
+    ui.click("Save name");
+    ui.frame(vec![]);
+    let listed = call("editor.recent_projects", json!({})).expect("list");
+    let beta = entry_of(&listed, &roots[1]).expect("beta");
+    assert_eq!(beta["name"], "Better Beta", "{listed}");
+    let manifest = std::fs::read_to_string(roots[1].join("Regia.toml")).expect("manifest");
+    assert!(manifest.contains("name = \"Better Beta\""), "{manifest}");
+    assert!(!ui.drawn("Save name"), "the field closes on success");
+    assert!(ui.drawn("Better Beta"), "{:?}", ui.texts);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_agent_renames_duplicates_and_scans() {
+    let (dir, roots) = three_projects("pb-agent-edit");
+    let path = |root: &Path| root.display().to_string();
+    let renamed = call(
+        "editor.recent_projects_edit",
+        json!({ "path": path(&roots[0]), "rename": "  Alpha Prime " }),
+    )
+    .expect("rename");
+    assert_eq!(renamed["name"], "Alpha Prime");
+    let bad = call(
+        "editor.recent_projects_edit",
+        json!({ "path": path(&roots[0]), "rename": "" }),
+    )
+    .expect_err("empty name");
+    assert_eq!(reason(&bad), "recent_rename_invalid");
+
+    let copied = call(
+        "editor.recent_projects_edit",
+        json!({ "path": path(&roots[0]), "duplicate": true }),
+    )
+    .expect("duplicate");
+    let copy = dir.join("alpha-copy");
+    assert_eq!(copied["copy"], json!(path(&copy)), "{copied}");
+    assert!(copy.join("Regia.toml").is_file());
+    let listed = call("editor.recent_projects", json!({})).expect("list");
+    assert_eq!(
+        listed["projects"][0],
+        json!(path(&copy)),
+        "the copy is listed first: {listed}"
+    );
+    assert_eq!(listed["entries"][0]["name"], "Alpha Prime copy", "{listed}");
+    let again = call(
+        "editor.recent_projects_edit",
+        json!({ "path": path(&roots[0]), "duplicate": true }),
+    )
+    .expect("second copy");
+    assert_eq!(again["copy"], json!(path(&dir.join("alpha-copy-2"))));
+
+    let shelf = dir.join("shelf");
+    make_project(&shelf, "one");
+    make_project(&shelf.join("nested"), "two");
+    make_project(&shelf.join(".hidden"), "three");
+    let scanned = call(
+        "editor.recent_projects_edit",
+        json!({ "path": path(&shelf), "scan": true }),
+    )
+    .expect("scan");
+    assert_eq!(
+        scanned["added"],
+        json!([path(&shelf.join("nested/two")), path(&shelf.join("one"))]),
+        "{scanned}"
+    );
+    let rescan = call(
+        "editor.recent_projects_edit",
+        json!({ "path": path(&shelf), "scan": true }),
+    )
+    .expect("rescan");
+    assert_eq!(rescan["added"], json!([]), "listed ones are skipped");
+    let not_dir = call(
+        "editor.recent_projects_edit",
+        json!({ "path": path(&dir.join("nowhere")), "scan": true }),
+    )
+    .expect_err("not a folder");
+    assert_eq!(reason(&not_dir), "recent_scan_failed");
+    let both = call(
+        "editor.recent_projects_edit",
+        json!({ "path": path(&roots[1]), "rename": "x", "duplicate": true }),
+    )
+    .expect_err("two edits");
+    assert_eq!(both.code, regia_agent::protocol::INVALID_PARAMS);
+    let stranger = call(
+        "editor.recent_projects_edit",
+        json!({ "path": path(&dir.join("elsewhere")), "duplicate": true }),
+    )
+    .expect_err("not listed");
+    assert_eq!(reason(&stranger), "recent_not_found");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_in_the_action_column_selects_the_copy() {
+    let (dir, roots) = three_projects("pb-duplicate");
+    let mut ui = Harness::new();
+    ui.click(&roots[2].display().to_string());
+    ui.click("Duplicate");
+    ui.frame(vec![]);
+    let copy = dir.join("gamma-copy");
+    assert!(copy.join("Regia.toml").is_file());
+    let banner = format!("Copied to {}", copy.display());
+    assert!(ui.drawn(&banner), "{:?}", ui.texts);
+    assert!(ui.drawn("gamma copy"), "the copy's name: {:?}", ui.texts);
     let _ = std::fs::remove_dir_all(&dir);
 }

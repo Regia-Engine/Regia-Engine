@@ -47,7 +47,11 @@ impl<S: Surface + DynResource> DynSurface for S {
 
     unsafe fn unconfigure(&self, device: &dyn DynDevice) {
         let device = device.expect_downcast_ref();
-        unsafe { S::unconfigure(self, device) }
+        // The device reference is only used when the driver call runs. The skip path
+        // leaks the configuration; process exit reclaims the swapchain (ADR-16433).
+        crate::regia_exit::release(crate::regia_exit::Stage::Surface, (), |_| {
+            unsafe { S::unconfigure(self, device) };
+        });
     }
 
     unsafe fn acquire_texture(
@@ -67,6 +71,8 @@ impl<S: Surface + DynResource> DynSurface for S {
     }
 
     unsafe fn discard_texture(&self, texture: Box<dyn DynSurfaceTexture>) {
-        unsafe { S::discard_texture(self, texture.unbox()) }
+        crate::regia_exit::release(crate::regia_exit::Stage::Surface, texture, |texture| {
+            unsafe { S::discard_texture(self, texture.unbox()) };
+        });
     }
 }

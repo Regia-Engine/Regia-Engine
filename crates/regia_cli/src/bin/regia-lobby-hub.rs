@@ -7,7 +7,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clap::Parser;
 use regia_cli::lobby_hub_args::LobbyHubArgs as Args;
@@ -167,6 +167,9 @@ fn start_health(addr: SocketAddr) -> Result<HealthServer, Stop> {
         .map_err(|e| Stop::Bind(format!("status.bind: expected a free TCP port for /health ({e})")))
 }
 
+/// Milliseconds between hub session updates (and health publishes) in the serve loop.
+const HUB_TICK_MS: u32 = 2;
+
 fn serve(
     process: &mut HubProcess<UdpTransport>,
     health: Option<HealthServer>,
@@ -174,6 +177,7 @@ fn serve(
     log: &HubLog,
 ) {
     let start = Instant::now();
+    let mut next_hub_ms = 0u64;
     loop {
         if signals.take_shutdown() {
             if process.note_shutdown() {
@@ -181,17 +185,26 @@ fn serve(
             }
             signals.mark_draining();
             log.note("draining");
+            next_hub_ms = 0;
         }
         let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        process.update(now_ms);
-        if let Some(endpoint) = &health {
-            endpoint.publish(process.health_snapshot());
+        if now_ms >= next_hub_ms {
+            // The hub sessions and the health body tick every HUB_TICK_MS, however often relay
+            // traffic wakes the loop.
+            process.update(now_ms);
+            if let Some(endpoint) = &health {
+                endpoint.publish(process.health_snapshot());
+            }
+            next_hub_ms = now_ms.saturating_add(u64::from(HUB_TICK_MS));
+        } else {
+            process.update_relay(now_ms);
         }
         if process.finished_draining() {
             break;
         }
         let _ = signals.take_reload();
-        std::thread::sleep(Duration::from_millis(2));
+        // Hub requests wait at most one tick; relay datagrams wake the loop at once.
+        process.wait(HUB_TICK_MS);
     }
     log.note("stopped");
     signals.mark_stopped();

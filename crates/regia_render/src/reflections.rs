@@ -101,6 +101,7 @@ pub fn capture_quality(mut quality: FrameQuality) -> FrameQuality {
     quality.sun_shadow_trace = crate::hwrt::RtShadowRequest::Off;
     // A probe capture sees the surfaces from everywhere at once, at probe resolution.
     quality.subsurface_scattering = false;
+    quality.mesh_blend = false;
     quality.blue_noise = false;
     quality.order_independent_transparency = false;
     quality

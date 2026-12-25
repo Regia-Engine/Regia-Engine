@@ -71,22 +71,6 @@ pub fn jitter_projection(mut proj: regia_core::glam::Mat4, jitter: [f32; 2]) -> 
 /// grow it mid-play.
 const VELOCITY_JOINTS_MIN_BYTES: u64 = 128 * 1024;
 
-/// One object drawn into the motion-vector target.
-#[derive(Clone, Copy, Debug)]
-pub struct VelocityInstance {
-    /// Current model matrix.
-    pub model: [[f32; 4]; 4],
-    /// Previous frame's model matrix (current, if this object is new).
-    pub prev_model: [[f32; 4]; 4],
-    /// A skinned object: the first joint of this frame's palette and of last frame's in the
-    /// `joints` of [`TaauPass::record_velocity`]. `None` for a rigid object.
-    pub skin: Option<[u32; 2]>,
-    /// Position in the frame's draw order. Where objects overlap, the later one keeps
-    /// its motion, as if drawn one by one in this order (a depth test on the key), so
-    /// instances of one mesh draw together.
-    pub order: u32,
-}
-
 /// The velocity depth value of draw-order position `order`: `(order + 1) / 2²⁴`, exact
 /// in `f32` and in a `Depth32Float` target, so `GreaterEqual` keeps the latest draw.
 #[must_use]
@@ -114,7 +98,7 @@ pub struct VelocityDraw {
     /// uses the cull-none velocity pipeline, the same choice as its colour and depth draws.
     /// Part of the batch key: two instances merge only when this matches.
     pub cull_none: bool,
-    /// Skinned instances (`VelocityInstance::skin`): drawn with the skinning velocity
+    /// Skinned instances ([`VelocityObject::new`]): drawn with the skinning velocity
     /// pipeline. Part of the batch key.
     pub skinned: bool,
     /// A material graph with a vertex stage: its velocity pipeline and material group (the
@@ -151,13 +135,33 @@ struct VelocityFrame {
     clock_live: [f32; 4],
 }
 
+/// One object drawn into the motion-vector target, as the shader reads it (`MdiObject`).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct VelocityObject {
+pub struct VelocityObject {
     model: [[f32; 4]; 4],
     prev_model: [[f32; 4]; 4],
+    /// First joint of this frame's palette and of last frame's, the draw-order key's bits, 0.
     skin: [u32; 4],
-    pad: [u32; 4],
+}
+
+impl VelocityObject {
+    /// An object that moved from `prev_model` (`model` itself for a new object) to `model`.
+    ///
+    /// `skin` is a skinned object's first joint of this frame's palette and of last frame's in
+    /// the `joints` of [`TaauPass::record_velocity`], `None` for a rigid object. `order` is its
+    /// position in the frame's draw order: where objects overlap, the later one keeps its
+    /// motion, as if drawn one by one in this order (a depth test on the key), so instances of
+    /// one mesh draw together.
+    #[must_use]
+    pub fn new(model: [[f32; 4]; 4], prev_model: [[f32; 4]; 4], skin: Option<[u32; 2]>, order: u32) -> Self {
+        let [current, prev] = skin.unwrap_or([0; 2]);
+        Self {
+            model,
+            prev_model,
+            skin: [current, prev, order_depth(order).to_bits(), 0],
+        }
+    }
 }
 
 #[repr(C)]
@@ -243,13 +247,16 @@ pub struct TaauPass {
     velocity_obj_cap: u64,
     /// Objects the velocity buffer is sized for at least ([`Self::reserve`]).
     reserved: u32,
-    /// Bytes the velocity object buffer holds (changed-range uploads).
-    velocity_obj_bytes: Vec<u8>,
-    /// Object pack reused across frames. Grown when the instance count exceeds its capacity.
+    /// Objects the velocity object buffer holds (changed-range uploads).
+    velocity_held: Vec<VelocityObject>,
+    /// Object list reused across frames ([`Self::take_velocity_objects`]).
     velocity_pack: Vec<VelocityObject>,
-    /// Times [`Self::record_velocity`] allocated a fresh object pack. Test builds only.
+    /// Times a frame's object list outgrew the one it was taken as. Test builds only.
     #[cfg(test)]
     velocity_pack_allocs: u32,
+    /// Capacity of the list [`Self::take_velocity_objects`] gave out. Test builds only.
+    #[cfg(test)]
+    velocity_pack_room: usize,
     /// Bytes the last object upload wrote (0 when the matrices already matched). Test builds only.
     #[cfg(test)]
     velocity_last_written: usize,
@@ -262,6 +269,12 @@ pub struct TaauPass {
     velocity_frame_bg: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     /// Velocity object group, keyed by the object and joint buffers (rebuilt when one grows).
     velocity_obj_cache: crate::bind_cache::BindCache<(wgpu::Buffer, wgpu::Buffer)>,
+    /// Object storage for the view-model motion overlay. Not the world's velocity objects.
+    view_model_velocity_objects: Option<wgpu::Buffer>,
+    /// Bytes allocated in `view_model_velocity_objects`.
+    view_model_velocity_obj_cap: u64,
+    /// Bind group over the overlay object buffer and the shared joint buffer.
+    view_model_velocity_obj_bg: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     /// Resolve group, keyed by the five views and the params buffer.
     resolve_cache: crate::bind_cache::BindCache<(
         wgpu::TextureView,
@@ -276,6 +289,16 @@ pub struct TaauPass {
     bind_trims: bool,
     /// Binds [`Self::record_velocity`] recorded and skipped since the frame last took them.
     velocity_binds: crate::submission::BindCounts,
+}
+
+/// Matrices the view-model color pass used, so the motion overlay matches that projection.
+pub(crate) struct ViewModelVelocityMats {
+    /// Jittered view-projection.
+    pub jittered: [[f32; 4]; 4],
+    /// View-projection without the temporal jitter.
+    pub unjittered: [[f32; 4]; 4],
+    /// Previous frame's unjittered view-projection, or this frame's when there is no history.
+    pub prev: [[f32; 4]; 4],
 }
 
 impl TaauPass {
@@ -352,9 +375,22 @@ impl TaauPass {
         self.graph_clock_live = live;
     }
 
+    /// An empty object list for this frame's [`Self::record_velocity`], with the room an earlier
+    /// frame's list grew to.
+    pub fn take_velocity_objects(&mut self) -> Vec<VelocityObject> {
+        let mut objects = std::mem::take(&mut self.velocity_pack);
+        objects.clear();
+        #[cfg(test)]
+        {
+            self.velocity_pack_room = objects.capacity();
+        }
+        objects
+    }
+
     /// Uploads motion-vector state and records the velocity pass.
     ///
-    /// `joints` holds the palettes the skinned `instances` index (`VelocityInstance::skin`).
+    /// `objects` is the list of [`Self::take_velocity_objects`], filled; `joints` holds the
+    /// palettes its skinned objects index ([`VelocityObject::new`]).
     #[allow(clippy::too_many_arguments)]
     pub fn record_velocity(
         &mut self,
@@ -366,7 +402,7 @@ impl TaauPass {
         jittered: [[f32; 4]; 4],
         unjittered: [[f32; 4]; 4],
         prev: [[f32; 4]; 4],
-        instances: &[VelocityInstance],
+        mut objects: Vec<VelocityObject>,
         joints: &[crate::JointMatrix],
         draws: &[VelocityDraw],
         depth: Option<&wgpu::TextureView>,
@@ -394,22 +430,9 @@ impl TaauPass {
             0,
             bytemuck::bytes_of(&frame),
         );
-        let count = instances.len();
+        let count = objects.len();
         #[cfg(test)]
-        let pack_before = self.velocity_pack.capacity();
-        self.velocity_pack.clear();
-        self.velocity_pack.extend(instances.iter().map(|instance| {
-            VelocityObject {
-                model: instance.model,
-                prev_model: instance.prev_model,
-                skin: instance
-                    .skin
-                    .map_or([0; 4], |[current, prev]| [current, prev, 0, 0]),
-                pad: [order_depth(instance.order).to_bits(), 0, 0, 0],
-            }
-        }));
-        #[cfg(test)]
-        if pack_before < count {
+        if self.velocity_pack_room < count {
             self.velocity_pack_allocs = self.velocity_pack_allocs.saturating_add(1);
         }
         let needed = ((count * std::mem::size_of::<VelocityObject>()) as u64)
@@ -425,19 +448,23 @@ impl TaauPass {
             }));
             self.velocity_obj_cap = cap;
             self.velocity_obj_cache.clear();
-            self.velocity_obj_bytes.clear();
+            self.velocity_held.clear();
         }
         // Only the objects whose matrices changed (static objects keep their bytes).
-        // Take the pack so the upload can borrow the byte cache at the same time, then put it back.
-        let pack = std::mem::take(&mut self.velocity_pack);
         let buffer = self.velocity_objects.clone();
         let written = if let Some(buffer) = buffer.as_ref() {
-            let bytes = bytemuck::cast_slice(&pack);
-            crate::staging::write_changed(belt, device, encoder, buffer, bytes, &mut self.velocity_obj_bytes)
+            crate::staging::write_changed_list(
+                belt,
+                device,
+                encoder,
+                buffer,
+                &mut objects,
+                &mut self.velocity_held,
+            )
         } else {
             0
         };
-        self.velocity_pack = pack;
+        self.velocity_pack = objects;
         #[cfg(test)]
         {
             self.velocity_last_written = written;
@@ -621,6 +648,143 @@ impl TaauPass {
                 draw.first_index..draw.first_index + draw.index_count,
                 draw.base_vertex,
                 slot..slot + draw.instances,
+            );
+        }
+        drop(pass);
+        self.velocity_binds.add(binds.counts());
+        Ok(())
+    }
+
+    /// Draws view-model motion into the velocity target the world pass already filled.
+    ///
+    /// Does not swap the velocity textures and does not clear the color. Occlusion is off:
+    /// the view model's clip depth is not the scene depth, so the depth test in `velocity.wgsl`
+    /// would discard a mesh that sits inside a wall. Object rows go to a buffer of their own.
+    ///
+    /// Missing velocity resources (a frame that did not run the world velocity pass) draw nothing.
+    pub(crate) fn record_velocity_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        belt: &mut crate::staging::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
+        draws: &[VelocityDraw],
+        instances: &[VelocityObject],
+        mats: ViewModelVelocityMats,
+    ) -> Result<(), RenderError> {
+        if draws.is_empty() || instances.is_empty() {
+            return Ok(());
+        }
+        let Some(pipe) = self.velocity_pipe.clone() else {
+            return Ok(());
+        };
+        let Some(frame_buf) = self.velocity_frame.clone() else {
+            return Ok(());
+        };
+        let Some(frame_bg) = self.velocity_frame_bg.as_ref().map(|(_, bg)| bg.clone()) else {
+            return Ok(());
+        };
+        let Some(joint_buf) = self.velocity_joints.clone() else {
+            return Ok(());
+        };
+        let Some(obj_layout) = self.velocity_obj_bgl.clone() else {
+            return Ok(());
+        };
+        let Some(color) = self.velocity.as_ref().map(|tex| tex.view.clone()) else {
+            return Ok(());
+        };
+        let Some(order) = self.velocity_order.as_ref().map(|(view, _, _)| view.clone()) else {
+            return Ok(());
+        };
+
+        let _span = tracing::info_span!("view_model_velocity").entered();
+        let device = &crate::device::TrackedDevice::observe(device);
+        let frame = VelocityFrame {
+            view_proj: mats.jittered,
+            unjittered: mats.unjittered,
+            prev_view_proj: mats.prev,
+            inv_view_proj: regia_core::glam::Mat4::from_cols_array_2d(&mats.jittered)
+                .inverse()
+                .to_cols_array_2d(),
+            occlusion: [0.0, 0.0, 0.0, 0.0],
+            clock: self.graph_clock,
+            clock_live: [f32::from(self.graph_clock_live), 0.0, 0.0, 0.0],
+        };
+        belt.write(device, encoder, &frame_buf, 0, bytemuck::bytes_of(&frame));
+
+        let needed = std::mem::size_of_val(instances).max(std::mem::size_of::<VelocityObject>()) as u64;
+        if self.view_model_velocity_obj_cap < needed || self.view_model_velocity_objects.is_none() {
+            let cap = needed.next_power_of_two();
+            self.view_model_velocity_objects = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("view model velocity objects"),
+                size: cap,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.view_model_velocity_obj_cap = cap;
+            self.view_model_velocity_obj_bg = None;
+        }
+        let Some(objects) = self.view_model_velocity_objects.clone() else {
+            return Ok(());
+        };
+        belt.write(device, encoder, &objects, 0, bytemuck::cast_slice(instances));
+        let stale = self
+            .view_model_velocity_obj_bg
+            .as_ref()
+            .is_none_or(|(buf, _)| buf != &objects);
+        if stale {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("view model velocity objects"),
+                layout: &obj_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: objects.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: joint_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.view_model_velocity_obj_bg = Some((objects, bg));
+        }
+        let Some(obj_bg) = self.view_model_velocity_obj_bg.as_ref().map(|(_, bg)| bg.clone()) else {
+            return Ok(());
+        };
+
+        let mut pass = encoder.counted_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("view model velocity"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &order,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.counted_set_pipeline(&pipe);
+        pass.counted_set_bind_group(0, &frame_bg, &[]);
+        pass.counted_set_bind_group(1, &obj_bg, &[]);
+        let mut binds = crate::submission::PassBinds::new(self.bind_trims);
+        for draw in draws {
+            binds.mesh(&mut pass, &draw.vb, &draw.ib);
+            pass.counted_draw_indexed(
+                draw.first_index..draw.first_index + draw.index_count,
+                draw.base_vertex,
+                draw.slot..draw.slot + draw.instances,
             );
         }
         drop(pass);
@@ -1549,8 +1713,7 @@ pub(crate) fn contract_rows() -> Vec<crate::ContractRow> {
             VelocityObject {
                 model,
                 prev_model,
-                skin,
-                pad
+                skin
             }
         ),
     ]

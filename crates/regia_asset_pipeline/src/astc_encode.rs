@@ -3006,6 +3006,13 @@ mod tests {
     std::thread_local! {
         /// Candidate blocks packed and decoded for scoring on this thread (the speed guard's
         /// deterministic work measure; test builds only).
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         pub(super) static SCORED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 

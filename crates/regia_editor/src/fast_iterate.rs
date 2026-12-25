@@ -695,7 +695,7 @@ fn running_launch(world: &World) -> Option<(u32, LaunchTarget, String)> {
     let (id, target) = world.get_resource::<Launcher>()?.running()?;
     let platform = match target {
         LaunchTarget::Android => "android".to_owned(),
-        LaunchTarget::Standalone => regia_asset::current_platform(),
+        LaunchTarget::Standalone | LaunchTarget::External => regia_asset::current_platform(),
         LaunchTarget::IosSimulator | LaunchTarget::IosDevice => "ios".to_owned(),
     };
     Some((id, target, platform))
@@ -780,7 +780,9 @@ pub fn start(world: &mut World) -> Result<u64, RpcError> {
         ));
     };
     let agent_dir = match target {
-        LaunchTarget::Standalone => crate::launch::launch_agent_dir(world).map(|(_, dir)| dir),
+        LaunchTarget::Standalone | LaunchTarget::External => {
+            crate::launch::launch_agent_dir(world).map(|(_, dir)| dir)
+        }
         LaunchTarget::Android => crate::launch::device_agent_dir(world).map(|(_, _, dir)| dir),
         // No fast iterate into an iOS launch yet (ADR-10926): it answers no transport.
         LaunchTarget::IosSimulator | LaunchTarget::IosDevice => None,

@@ -60,7 +60,12 @@ The same missing path named by two glTF files is filled once.
 `CookReport::overlay_fill` is the summary. When the feature is on, the same JSON is written to
 `.regia/cooked/<platform>/overlay_fill.json` (never packed), next to the cook ledger. A cook with
 the feature off removes that file, so a later read does not report a fill the last cook did not
-do. `root_index` counts existing directories only: 0 is the earliest one that existed.
+do. A cook that fails earlier, on a bad `[cook.textures]`, `[cook] texture_quality`,
+`[content.diet]`, `config/import_rules.ron`, `[cook.shared_cache]` or `[cook.overlay_roots]`
+table, removes that file too: the fill did not run. If the summary cannot be removed, the cook
+warns `overlay fill summary was not cleared` and still returns the table error. A cook that fills
+and then fails on a later source leaves the summary of that fill. `root_index` counts existing
+directories only: 0 is the earliest one that existed.
 
 ## Agent
 

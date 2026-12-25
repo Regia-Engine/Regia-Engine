@@ -1,0 +1,13 @@
+[project]
+name = "Handoff Demo"
+id = "com.regiaengine.samples.handoff_demo"
+version = "0.1.0"
+build_number = 1
+engine = "0.9"
+
+[platforms.android]
+min_sdk = 29
+target_sdk = 35
+orientation = "portrait"
+abis = ["arm64-v8a"]
+cargo_package = "handoff_demo_android"

@@ -949,14 +949,20 @@ pub fn folder_pane(
                         "Under { $parent }",
                         parent = parent
                     ));
-                    if crate::a11y_audit::glyph_button(
+                    let top = tr!(
+                        "ed-content-favorites-create-at-top-level",
+                        "Create at the top level instead"
+                    );
+                    if crate::toolbar_chrome::tool_button(
                         ui,
-                        "\u{2715}",
-                        &tr!(
-                            "ed-content-favorites-create-at-top-level",
-                            "Create at the top level instead"
-                        ),
+                        true,
+                        crate::icons::Icon::Close,
+                        &top,
+                        crate::toolbar_chrome::Show::IconOnly,
+                        None,
+                        &top,
                     )
+                    .on_hover_text(&top)
                     .clicked()
                     {
                         nav.new_child_of = None;
@@ -975,14 +981,20 @@ pub fn folder_pane(
                     &tr!("ed-content-favorites-new-collection-name", "New collection name"),
                 );
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if (crate::a11y_audit::glyph_button(
+                let create = tr!(
+                    "ed-content-favorites-create-the-collection",
+                    "Create the collection"
+                );
+                if (crate::toolbar_chrome::tool_button(
                     ui,
-                    "+",
-                    &tr!(
-                        "ed-content-favorites-create-the-collection",
-                        "Create the collection"
-                    ),
+                    true,
+                    crate::icons::Icon::Plus,
+                    &create,
+                    crate::toolbar_chrome::Show::IconOnly,
+                    None,
+                    &create,
                 )
+                .on_hover_text(&create)
                 .clicked()
                     || enter)
                     && !form.name.trim().is_empty()
@@ -1282,27 +1294,38 @@ pub fn breadcrumb_bar(
     let mut focus = false;
     let mut toggle_star = false;
     ui.horizontal(|ui| {
-        let back = ui.add_enabled_ui(nav.can_back(), |ui| {
-            crate::a11y_audit::glyph_button(
-                ui,
-                "\u{2190}",
-                &tr!("ed-content-favorites-back-alt-left", "Back (Alt+Left)"),
-            )
-        });
-        if back.inner.clicked() {
+        use crate::icons::Icon;
+        use crate::toolbar_chrome::{Show, tool_button};
+        let tokens = crate::theme::ui_tokens(ui.ctx());
+        let back_name = tr!("ed-content-favorites-back-alt-left", "Back (Alt+Left)");
+        let back = tool_button(
+            ui,
+            nav.can_back(),
+            Icon::ArrowLeft,
+            &back_name,
+            Show::IconOnly,
+            None,
+            &back_name,
+        )
+        .on_hover_text(&back_name);
+        if back.clicked() {
             nav.back();
         }
-        let forward = ui.add_enabled_ui(nav.can_forward(), |ui| {
-            crate::a11y_audit::glyph_button(
-                ui,
-                "\u{2192}",
-                &tr!("ed-content-favorites-forward-alt-right", "Forward (Alt+Right)"),
-            )
-        });
-        if forward.inner.clicked() {
+        let forward_name = tr!("ed-content-favorites-forward-alt-right", "Forward (Alt+Right)");
+        let forward = tool_button(
+            ui,
+            nav.can_forward(),
+            Icon::ArrowRight,
+            &forward_name,
+            Show::IconOnly,
+            None,
+            &forward_name,
+        )
+        .on_hover_text(&forward_name);
+        if forward.clicked() {
             nav.forward();
         }
-        focus |= back.inner.has_focus() || forward.inner.has_focus();
+        focus |= back.has_focus() || forward.has_focus();
         if let Some(name) = nav.collection.clone() {
             ui.strong(tr!(
                 "ed-content-favorites-collection",
@@ -1320,24 +1343,42 @@ pub fn breadcrumb_bar(
             let mut go: Option<String> = None;
             for crumb in &crumbs {
                 let name = crumb.rsplit('/').next().unwrap_or(crumb);
-                let button = ui.button(name);
+                // Folder names are paths: the monospace family, on a ghost button.
+                let button = ui.add(crate::controls::styled_button(
+                    crate::controls::ButtonKind::Ghost,
+                    egui::RichText::new(name).monospace(),
+                    &tokens,
+                ));
                 focus |= button.has_focus();
                 if button.clicked() {
                     go = Some(crumb.clone());
                 }
                 let inside = subfolders(folders, crumb);
                 if !inside.is_empty() {
-                    let menu = ui.menu_button("\u{203a}", |ui| {
-                        for folder in &inside {
-                            let label = folder.rsplit('/').next().unwrap_or(folder);
-                            if ui.button(label).clicked() {
-                                go = Some(folder.clone());
-                                ui.close();
-                            }
+                    let size = crate::icons::row_icon_size(ui);
+                    let chevron = match crate::icons::image(ui.ctx(), Icon::ChevronRight, size, tokens.muted)
+                    {
+                        Some(image) => {
+                            crate::controls::styled_button(crate::controls::ButtonKind::Ghost, image, &tokens)
                         }
-                    });
+                        None => crate::controls::styled_button(
+                            crate::controls::ButtonKind::Ghost,
+                            "\u{203a}",
+                            &tokens,
+                        ),
+                    };
+                    let (response, _) =
+                        egui::containers::menu::MenuButton::from_button(chevron).ui(ui, |ui| {
+                            for folder in &inside {
+                                let label = folder.rsplit('/').next().unwrap_or(folder);
+                                if ui.button(egui::RichText::new(label).monospace()).clicked() {
+                                    go = Some(folder.clone());
+                                    ui.close();
+                                }
+                            }
+                        });
                     let menu = crate::a11y_audit::name(
-                        menu.response,
+                        response,
                         egui::WidgetType::Button,
                         &tr!(
                             "ed-content-favorites-folders-in",
@@ -1353,12 +1394,23 @@ pub fn breadcrumb_bar(
             }
             let library = world.get_resource::<ContentLibrary>();
             let starred = library.is_some_and(|library| is_favorite(library, &nav.folder));
-            let (glyph, spoken) = if starred {
-                ("\u{2605}", "Remove the folder from favorites")
+            let (icon, spoken) = if starred {
+                (
+                    Icon::StarFilled,
+                    tr!(
+                        "ed-content-favorites-unstar-folder",
+                        "Remove the folder from favorites"
+                    ),
+                )
             } else {
-                ("\u{2606}", "Add the folder to favorites")
+                (
+                    Icon::Star,
+                    tr!("ed-content-favorites-star-folder", "Add the folder to favorites"),
+                )
             };
-            let star = crate::a11y_audit::glyph_button(ui, glyph, spoken);
+            let spoken = spoken.as_str();
+            let star = tool_button(ui, true, icon, spoken, Show::IconOnly, Some(starred), spoken)
+                .on_hover_text(spoken);
             focus |= star.has_focus();
             if star.clicked() {
                 toggle_star = true;

@@ -120,6 +120,11 @@ blake3 = { workspace = true }
 ron = { workspace = true }
 # `web_bridge`: serves a browser game's development facade behind the agent endpoint (spec 141 § 10, ADR-11328).
 regia_web_bridge = { workspace = true }
+# Live dials (ADR-16389). The ecs feature lets tune.* write SharedTune when a pack installed
+# one, so a queued edit is what the next tick copies onto components.
+regia_tune = { workspace = true, features = ["ecs"] }
+# LAN bundle handoff methods (book/agents/companion-handoff.md, ADR-16512).
+regia_handoff = { workspace = true }
 
 [dev-dependencies]
 # The `sim.tick_profile` dispatcher test builds a ManualClock profiler (ADR-8498).
@@ -137,7 +142,8 @@ semver = { workspace = true }
 postcard = { workspace = true }
 sim_bridge = { workspace = true }
 png = { workspace = true }
-# Encodes PNG fixtures for the `assets.texture_sets` tests.
+# Decodes the JPEG replies the tests produce (and encodes PNG fixtures for `assets.texture_sets`);
+# test-only, so the runtime tree stays free of `image` (docs/06 § 7).
 image = { workspace = true }
 # Glyph images for the `ui.glyph_atlas` test (ADR-8832); already a regia_ui dependency.
 cosmic-text = { workspace = true }

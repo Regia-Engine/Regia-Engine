@@ -83,10 +83,14 @@ fn lifecycle_json(world: &World) -> Value {
             "fixed_window": caps.fixed_window,
         },
         "surfaces": surfaces,
+        // Device output streams still alive (ADR-16176): every suspend closes the stream and
+        // every resume opens one, so after a drill this is 1 with an output device, 0 without.
+        "audio": { "live_output_streams": regia_audio::live_output_streams() },
     })
 }
 
-/// `lifecycle.get`: lifecycle state, drill queue and the surface audit.
+/// `lifecycle.get`: lifecycle state, drill queue, the surface audit and the live audio output
+/// streams.
 pub(crate) fn lifecycle_get(world: &mut World) -> Result<Value, RpcError> {
     Ok(lifecycle_json(world))
 }
@@ -380,6 +384,7 @@ mod tests {
         assert_eq!(state["drill"]["pending"], 3);
         assert_eq!(state["audit"]["clean"], true);
         assert_eq!(state["surfaces"], Value::Null, "no renderer");
+        assert!(state["audio"]["live_output_streams"].is_u64(), "{state}");
         let got = lifecycle_drill(&mut world, &json!({ "cancel": true })).expect("cancel");
         assert_eq!(got["cancelled"], 3);
     }

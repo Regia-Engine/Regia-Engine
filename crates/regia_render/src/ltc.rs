@@ -598,9 +598,22 @@ pub const LTC_SPHERE_MIN_TAN: f32 = 0.02;
 /// sphere's radiance and the lobe's magnitude, this is the light it reflects (`π` is already inside).
 #[must_use]
 pub fn sphere_form_factor(m: Mat3, to_center: Vec3, radius: f32) -> f32 {
+    // Zero radius is an empty source. A non-finite radius or centre is not a direction
+    // (`0 * inf` at the centre used to be NaN). Mirrors `ltc_sphere` in `forward_ltc.wgsl`.
+    if !radius.is_finite() || radius <= 0.0 || !to_center.is_finite() {
+        return 0.0;
+    }
     let d2 = to_center.length_squared();
-    let axis = to_center * d2.max(1e-12).sqrt().recip();
-    let tan_r = radius * (d2 - radius * radius).max(1e-4 * d2).sqrt().recip() * 1.023_326_7;
+    // At the centre the direction is undefined. The sphere covers the hemisphere (z is the normal).
+    // A finite stand-in for that cone stays in range; the same cap a hair off the centre is already ~1.
+    // Elsewhere `tan_r` is clamped so a point just inside the sphere cannot overflow the 12-gon.
+    let (axis, tan_r) = if d2 <= 1e-20 {
+        (Vec3::Z, 1.0e3)
+    } else {
+        let axis = to_center * d2.max(1e-12).sqrt().recip();
+        let tan_r = (radius * (d2 - radius * radius).max(1e-4 * d2).sqrt().recip() * 1.023_326_7).min(1.0e4);
+        (axis, tan_r)
+    };
     let up = if axis.z.abs() > 0.9 { Vec3::X } else { Vec3::Z };
     let e1 = axis.cross(up).normalize_or_zero() * tan_r;
     let e2 = axis.cross(e1);
@@ -964,5 +977,65 @@ mod sphere_study {
             sphere_form_factor(Mat3::IDENTITY, Vec3::new(x, 0.0, z) * 2.0, 0.3)
         };
         assert!((at(0.8999) / at(0.9001) - 1.0).abs() < 0.002);
+    }
+
+    /// KIB-024 / KIM-036. A shading point at the sphere's centre used to make the silhouette axis
+    /// `0 * inf` (NaN). Zero radius is an empty source. A glossy exterior sample stays finite; the
+    /// floor sweep in `the_glossy_frame_geometry_on_the_cpu` keeps its 3 % highlight and 5 % energy
+    /// tolerances.
+    #[test]
+    fn kib_mobile_sphere_ltc_center_zero_radius_and_glossy_are_finite() {
+        let center = sphere_form_factor(Mat3::IDENTITY, Vec3::ZERO, 0.5);
+        assert!(
+            center.is_finite(),
+            "centre form factor must be finite, got {center}"
+        );
+        assert!(
+            (center - 1.0).abs() < 0.05,
+            "a point at the centre sees the hemisphere, got {center}"
+        );
+        assert_eq!(
+            sphere_form_factor(Mat3::IDENTITY, Vec3::ZERO, 0.0),
+            0.0,
+            "zero radius at the centre"
+        );
+        assert_eq!(
+            sphere_form_factor(Mat3::IDENTITY, Vec3::new(0.0, 0.0, 2.0), 0.0),
+            0.0,
+            "zero radius off the centre"
+        );
+        assert!(
+            !sphere_form_factor(Mat3::IDENTITY, Vec3::ZERO, f32::NAN).is_nan(),
+            "a non-finite radius stays finite"
+        );
+
+        let table = ltc_table();
+        let v = Vec3::new(0.2f32.sin(), 0.0, 0.2f32.cos());
+        let c = Vec3::new(-v.x, 0.0, v.z) * 2.0;
+        let glossy = sphere_form_factor(ltc_inverse(&table, 0.3, v.z), c, 0.5);
+        assert!(
+            glossy.is_finite() && glossy > 0.0,
+            "glossy exterior reference must stay a positive finite form factor, got {glossy}"
+        );
+        let at_centre = sphere_form_factor(ltc_inverse(&table, 0.3, v.z), Vec3::ZERO, 0.5);
+        assert!(
+            at_centre.is_finite(),
+            "glossy form factor at the centre must be finite, got {at_centre}"
+        );
+    }
+
+    /// The Mobile forward (`forward_mobile.wgsl`) must shade a negative `cone_shadow.w`
+    /// (`LightSourceLtc`) through [`sphere_form_factor`]'s shader mirror `ltc_sphere`.
+    #[test]
+    fn kib_mobile_sphere_ltc_mobile_forward_reads_the_marker() {
+        let src = include_str!("../shaders/forward_mobile.wgsl");
+        assert!(
+            src.contains("ltc_sphere"),
+            "mobile forward has no LTC sphere specular"
+        );
+        assert!(
+            src.contains("cone_shadow.w < 0.0"),
+            "mobile forward ignores LightSourceLtc (negative cone_shadow.w)"
+        );
     }
 }

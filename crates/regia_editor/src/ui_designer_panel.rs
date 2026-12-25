@@ -5008,6 +5008,13 @@ mod tests {
 
     thread_local! {
         /// The hierarchy rows the last frame laid out, by node path.
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         pub(super) static TREE_ROWS: std::cell::RefCell<Vec<String>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }

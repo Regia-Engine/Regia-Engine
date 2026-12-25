@@ -1992,11 +1992,30 @@ prelude::propagate_transforms	pub fn propagate_transforms(_: &mut World)
 prelude::snapshot_scene	pub use spawn::snapshot_scene
 prelude::spawn_scene	pub use spawn::spawn_scene
 propagate	pub mod propagate
+propagate::DEFAULT_PARALLEL_MIN_NODES	pub const DEFAULT_PARALLEL_MIN_NODES: usize
+propagate::DEFAULT_PARALLEL_MIN_ROOTS	pub const DEFAULT_PARALLEL_MIN_ROOTS: usize
 propagate::PropagationCache	pub struct PropagationCache { .. }
 propagate::PropagationCache impl Default	derive(Default)
 propagate::PropagationCache impl Resource	derive(Resource)
 propagate::PropagationCache::last_run	pub fn last_run(&self) -> PropagationStats
+propagate::PropagationCache::last_run_dirty_roots	pub fn last_run_dirty_roots(&self) -> usize
+propagate::PropagationCache::last_run_mark_ms	pub fn last_run_mark_ms(&self) -> f64
+propagate::PropagationCache::last_run_ms	pub fn last_run_ms(&self) -> f64
+propagate::PropagationCache::last_run_parallel	pub fn last_run_parallel(&self) -> bool
+propagate::PropagationCache::last_run_path	pub fn last_run_path(&self) -> &'static str
+propagate::PropagationCache::last_run_settle_ms	pub fn last_run_settle_ms(&self) -> f64
+propagate::PropagationCache::last_run_walk_ms	pub fn last_run_walk_ms(&self) -> f64
+propagate::PropagationCache::last_run_workers	pub fn last_run_workers(&self) -> usize
+propagate::PropagationCache::last_run_writeback_ms	pub fn last_run_writeback_ms(&self) -> f64
 propagate::PropagationMode	pub use prelude::PropagationMode
+propagate::PropagationParallelConfig	pub struct PropagationParallelConfig { pub min_dirty_roots: usize, pub min_nodes: usize, pub max_workers: Option<usize> }
+propagate::PropagationParallelConfig impl Clone	derive(Clone)
+propagate::PropagationParallelConfig impl Copy	derive(Copy)
+propagate::PropagationParallelConfig impl Debug	derive(Debug)
+propagate::PropagationParallelConfig impl Default	impl Default for PropagationParallelConfig
+propagate::PropagationParallelConfig impl Eq	derive(Eq)
+propagate::PropagationParallelConfig impl PartialEq	derive(PartialEq)
+propagate::PropagationParallelConfig impl Resource	derive(Resource)
 propagate::PropagationStats	pub struct PropagationStats { pub tracked: usize, pub changed: usize, pub roots: usize, pub visited: usize, pub recomputed: usize, pub settled: usize, pub snapshot_gets: usize, pub affines: usize }
 propagate::PropagationStats impl Clone	derive(Clone)
 propagate::PropagationStats impl Copy	derive(Copy)
@@ -2005,6 +2024,8 @@ propagate::PropagationStats impl Default	derive(Default)
 propagate::PropagationStats impl Eq	derive(Eq)
 propagate::PropagationStats impl PartialEq	derive(PartialEq)
 propagate::propagate_transforms	pub use prelude::propagate_transforms
+propagate::propagate_transforms_serial	pub fn propagate_transforms_serial(_: &mut World)
+propagate::propagate_transforms_with_pool	pub fn propagate_transforms_with_pool(_: &mut World, _: &TaskPool, _: PropagationParallelConfig)
 shape	pub mod shape
 shape::PreparedShape	pub struct PreparedShape { .. }
 shape::PreparedShape impl Clone	derive(Clone)
@@ -2814,6 +2835,17 @@ weather::SceneWindMode impl Hash	derive(Hash)
 weather::SceneWindMode impl PartialEq	derive(PartialEq)
 weather::SceneWindMode impl Reflect	derive(Reflect)
 weather::SceneWindMode impl Serialize	derive(Serialize)
+weather::SkyFlash	pub struct SkyFlash { pub radiance: [f32; 3], pub source: [f32; 3] }
+weather::SkyFlash impl Clone	derive(Clone)
+weather::SkyFlash impl Copy	derive(Copy)
+weather::SkyFlash impl Debug	derive(Debug)
+weather::SkyFlash impl Default	derive(Default)
+weather::SkyFlash impl PartialEq	derive(PartialEq)
+weather::SkyFlash impl Reflect	derive(Reflect)
+weather::SkyFlash impl Resource	derive(Resource)
+weather::SkyFlash::NONE	pub const NONE: Self
+weather::SkyFlash::is_lit	pub fn is_lit(&self) -> bool
+weather::SkyFlash::sanitized_radiance	pub fn sanitized_radiance(&self) -> [f32; 3]
 weather::SurfaceWeather	pub struct SurfaceWeather { pub mode: SurfaceWeatherMode, pub wetness: f32, pub puddles: f32, pub snow_we_mm: f32, pub snow_depth_m: f32, pub snow_cover: f32, pub rain_mm_per_h: f32, pub snow_we_mm_per_h: f32, pub ripple: f32 }
 weather::SurfaceWeather impl Clone	derive(Clone)
 weather::SurfaceWeather impl Copy	derive(Copy)
@@ -2966,6 +2998,7 @@ wind_field::WindField::sample	pub fn sample(&self, _: [f32; 3], _: u64) -> WindS
 wind_field::WindField::set_shelter	pub fn set_shelter(&mut self, _: WindShelter)
 wind_field::WindField::set_sources	pub fn set_sources(&mut self, _: Vec<WindSourceInstance>)
 wind_field::WindField::shelter_at	pub fn shelter_at(&self, _: [f32; 3]) -> (f32, f32)
+wind_field::WindField::trade	pub fn trade() -> Self
 wind_field::WindField::turbulence_intensity	pub fn turbulence_intensity(&self) -> f32
 wind_field::WindField::with_mean	pub fn with_mean(_: [f32; 2]) -> Self
 wind_field::WindFieldAdvance	pub struct WindFieldAdvance;

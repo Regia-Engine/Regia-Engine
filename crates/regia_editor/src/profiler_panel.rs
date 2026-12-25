@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The Profiler panel (`docs/specs/83-prefab-profiler-volumes.md` § 4.3, ADR-2323, ADR-9740): a
 //! floating window (View → Profiler) with a source picker (edit world, play, a separate-process
-//! PIE child or a dev build, [`crate::profiler_source`]), the frame time, and six tabs: a flame
+//! PIE child or a dev build, [`crate::profiler_source`]), the frame time, and these tabs: a flame
 //! view of the span call tree with the GPU passes; the per-thread Timeline of the retained
 //! multi-frame strip ([`crate::thread_timeline`], ADR-7325, ADR-15101); the 300-frame history with its hitches (click a frame to
 //! freeze its spans); entity counts; memory per subsystem, owner, GPU allocation and asset type;
-//! and Compare, two opened captures diffed per span with the flame colored by the change. Capture writes `captures/<time>.rprof.json` under the project; Open reads one back. The
+//! and Compare, two opened captures diffed per span with the flame colored by the change.
+//! Advise lists the ranked causes from `profiler.advise` (ADR-16416) and does not change settings.
+//! Capture writes `captures/<time>.rprof.json` under the project; Open reads one back. The
 //! agent twins are `profiler.*` and `editor.profiler_*` (`book/agents/profiler.md`).
 //!
 //! The flame view's geometry is [`flame_layout`](crate::profiler_panel::flame_layout), a pure
@@ -1334,6 +1336,7 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                 ProfilerTab::Memory => crate::memory_browser::memory_tab(ui, world, data.memory.as_ref()),
                 ProfilerTab::Compare => compare_tab(ui, world),
                 ProfilerTab::Lockstep => lockstep_tab(ui, world),
+                ProfilerTab::Advise => crate::profiler_advise_list::advise_tab(ui, world),
             }
         });
     panel.open = open;

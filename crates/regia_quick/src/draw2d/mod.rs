@@ -6,7 +6,8 @@
 //! segments, glyphs of shaped text runs and images. [`Draw2dLayer`] draws a list with one
 //! instanced pipeline and one shader (`draw2d.wgsl`): every instance is one quad, coverage is
 //! computed per pixel (signed distance for boxes and segments, the glyph atlas for text, the image
-//! for images), so a frame of a few thousand instances is one draw call and one buffer write.
+//! for images), so a frame of a few thousand instances is one buffer write and one draw call per
+//! change of image slot ([`IMAGE_SLOTS`] slots, each its own texture).
 //! Glyphs live in a paged atlas ([`regia_ui::atlas::GlyphAtlases`]): a glyph is rasterized once
 //! and its page uploaded once; later frames only look it up.
 //!
@@ -51,15 +52,18 @@ use regia_render::{ImmediateImage, WindowOverlay};
 use regia_ui::atlas::{GlyphAtlases, MAX_PAGES, PAGE_SIZE};
 use regia_ui::text::{ShapedText, TextSystem};
 
-pub use gpu::{Draw2dGpuStats, Draw2dLayer, UI_FORMAT};
+pub use gpu::{Draw2dGpuStats, Draw2dLayer, UI_DISPLAY_FORMAT, UI_FORMAT};
 pub use hud::{HudAnchor, HudLayer, TextAlign};
 pub use tiles::{DirtyRun, Draw2dTileStats, Draw2dTiles};
 
 /// The WGSL source of the draw list's pipeline (`shaders/draw2d.wgsl`).
 pub const SHADER: &str = include_str!("../../shaders/draw2d.wgsl");
 
-/// Image slots a list can draw from in one frame ([`Draw2dImage`]).
-pub const IMAGE_SLOTS: usize = 4;
+/// Image slots a list can draw from in one frame ([`Draw2dImage`]). Each slot is its own
+/// texture of its own size, bound as its own bind group (group 1 of `draw2d.wgsl`), so the count is
+/// not limited by the per-stage sampled-texture limit (16 on WebGL2 and many mobile GPUs) and a
+/// small icon does not take the size of the largest image (ADR-16490).
+pub const IMAGE_SLOTS: usize = 16;
 
 /// A clip rectangle that clips nothing.
 const NO_CLIP: [f32; 4] = [-1.0e9, -1.0e9, 1.0e9, 1.0e9];
@@ -116,6 +120,40 @@ impl PxRect {
 /// An image slot of the layer (`0..IMAGE_SLOTS`), filled with [`Draw2dList::set_image`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Draw2dImage(pub u8);
+
+/// Why an image call was refused ([`Draw2dList::try_set_image`], [`Draw2dList::try_push_image`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Draw2dImageError {
+    /// The slot is not below [`IMAGE_SLOTS`].
+    SlotOutOfRange {
+        /// The slot asked for.
+        slot: u8,
+    },
+}
+
+impl std::fmt::Display for Draw2dImageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SlotOutOfRange { slot } => {
+                write!(f, "Draw2dImage({slot}) is outside the {IMAGE_SLOTS} image slots")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Draw2dImageError {}
+
+impl Draw2dImage {
+    /// The slot, or [`Draw2dImageError::SlotOutOfRange`] when it is not below [`IMAGE_SLOTS`].
+    pub fn checked(self) -> Result<Self, Draw2dImageError> {
+        if usize::from(self.0) < IMAGE_SLOTS {
+            Ok(self)
+        } else {
+            Err(Draw2dImageError::SlotOutOfRange { slot: self.0 })
+        }
+    }
+}
 
 /// One instance: one quad of the instanced pipeline (80 bytes, the vertex layout of
 /// `draw2d.wgsl`).
@@ -411,15 +449,25 @@ impl Draw2dList {
     }
 
     /// The part `uv` (`u0 v0 u1 v1`, 0-1) of image `image` stretched over `rect`, multiplied by
-    /// `tint` (white keeps the image's colours). An empty slot draws nothing.
+    /// `tint` (white keeps the image's colours). An empty slot draws nothing; a slot outside
+    /// `0..IMAGE_SLOTS` draws nothing and logs one warning ([`Self::try_push_image`] returns the
+    /// error instead).
     pub fn push_image(&mut self, image: Draw2dImage, rect: PxRect, uv: [f32; 4], tint: Color) {
-        if usize::from(image.0) >= IMAGE_SLOTS {
-            crate::warn_once!(
-                "Draw2dImage({}) is outside the {IMAGE_SLOTS} image slots; not drawn",
-                image.0
-            );
-            return;
+        if let Err(err) = self.try_push_image(image, rect, uv, tint) {
+            crate::warn_once!("{err}; not drawn");
         }
+    }
+
+    /// [`Self::push_image`], returning [`Draw2dImageError::SlotOutOfRange`] (and drawing nothing)
+    /// for a slot outside `0..IMAGE_SLOTS`.
+    pub fn try_push_image(
+        &mut self,
+        image: Draw2dImage,
+        rect: PxRect,
+        uv: [f32; 4],
+        tint: Color,
+    ) -> Result<(), Draw2dImageError> {
+        let image = image.checked()?;
         self.kinds.images += 1;
         self.instances.push(Draw2dInstance {
             geo: rect.corners(),
@@ -428,6 +476,7 @@ impl Draw2dList {
             clip: self.clip,
             params: [kind::IMAGE, 0.0, 0.0, f32::from(image.0)],
         });
+        Ok(())
     }
 
     /// The glyphs of a shaped run (from [`TextSystem::shape`], physical pixels) with the block's
@@ -483,14 +532,26 @@ impl Draw2dList {
     }
 
     /// Fills image slot `slot` (premultiplied sRGB RGBA8; an R8 image becomes a white mask). The
-    /// layer uploads it before its next draw.
+    /// layer uploads it before its next draw; the other slots keep their images. A slot outside
+    /// `0..IMAGE_SLOTS` is ignored with one warning ([`Self::try_set_image`] returns the error
+    /// instead).
     pub fn set_image(&mut self, slot: Draw2dImage, image: ImmediateImage) {
-        if usize::from(slot.0) >= IMAGE_SLOTS {
-            crate::warn_once!("Draw2dImage({}) is outside the {IMAGE_SLOTS} image slots", slot.0);
-            return;
+        if let Err(err) = self.try_set_image(slot, image) {
+            crate::warn_once!("{err}");
         }
+    }
+
+    /// [`Self::set_image`], returning [`Draw2dImageError::SlotOutOfRange`] (and staging nothing)
+    /// for a slot outside `0..IMAGE_SLOTS`.
+    pub fn try_set_image(
+        &mut self,
+        slot: Draw2dImage,
+        image: ImmediateImage,
+    ) -> Result<(), Draw2dImageError> {
+        let slot = slot.checked()?;
         self.images.retain(|(s, _)| *s != slot);
         self.images.push((slot, image));
+        Ok(())
     }
 
     /// The instances, in draw order.
@@ -702,10 +763,7 @@ impl regia_render::OverlayDraw for Draw2dPass {
         width: u32,
         height: u32,
     ) {
-        let _span = tracing::info_span!(target: "regia_quick", "draw2d_overlay_record").entered();
-        let mut shared = self.overlay.lock();
-        let Draw2dShared { frame, layer, .. } = &mut *shared;
-        layer.draw_frame(device, encoder, view, format, width, height, frame);
+        self.draw_unscoped(device, encoder, view, None, format, width, height);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -715,6 +773,65 @@ impl regia_render::OverlayDraw for Draw2dPass {
         device: &regia_render::RenderDevice,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        self.draw_window(window, device, encoder, view, None, format, width, height);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_for_window_with_target(
+        &mut self,
+        window: Draw2dWindowId,
+        is_primary: bool,
+        device: &regia_render::RenderDevice,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        target: Option<&wgpu::Texture>,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        if is_primary {
+            self.draw_unscoped(device, encoder, view, target, format, width, height);
+        }
+        self.draw_window(window, device, encoder, view, target, format, width, height);
+    }
+
+    fn warm(&mut self, device: &regia_render::RenderDevice, format: wgpu::TextureFormat) {
+        self.overlay.lock().layer.warm(device, format);
+    }
+}
+
+impl Draw2dPass {
+    /// Draws the unscoped list over `view`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_unscoped(
+        &mut self,
+        device: &regia_render::RenderDevice,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        target: Option<&wgpu::Texture>,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        let _span = tracing::info_span!(target: "regia_quick", "draw2d_overlay_record").entered();
+        let mut shared = self.overlay.lock();
+        let Draw2dShared { frame, layer, .. } = &mut *shared;
+        layer.draw_frame_with_target(device, encoder, view, target, format, width, height, frame);
+    }
+
+    /// Draws `window`'s list (if it has one) with that window's own layer.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_window(
+        &mut self,
+        window: Draw2dWindowId,
+        device: &regia_render::RenderDevice,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        target: Option<&wgpu::Texture>,
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
@@ -729,6 +846,7 @@ impl regia_render::OverlayDraw for Draw2dPass {
             return;
         };
         let dirty = shared.layer.dirty_regions();
+        let blend_space = shared.layer.blend_space();
         let (tile_w, tile_h) = self.tile_size;
         let layer = if let Some(pos) = self.window_layers.iter().position(|(id, _)| *id == window) {
             &mut self.window_layers[pos].1
@@ -741,39 +859,46 @@ impl regia_render::OverlayDraw for Draw2dPass {
             &mut self.window_layers[last].1
         };
         layer.set_dirty_regions(dirty);
+        layer.set_blend_space(blend_space);
         let mut frame = std::mem::take(&mut shared.windows[index].frame);
-        layer.draw_frame(device, encoder, view, format, width, height, &mut frame);
+        layer.draw_frame_with_target(device, encoder, view, target, format, width, height, &mut frame);
         if let Some(slot) = shared.windows.get_mut(index) {
             slot.frame = frame;
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_for_window_with_target(
-        &mut self,
-        window: Draw2dWindowId,
-        is_primary: bool,
-        device: &regia_render::RenderDevice,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        _target: Option<&wgpu::Texture>,
-        format: wgpu::TextureFormat,
-        width: u32,
-        height: u32,
-    ) {
-        if is_primary {
-            self.draw(device, encoder, view, format, width, height);
-        }
-        self.draw_for_window(window, device, encoder, view, format, width, height);
-    }
-
-    fn warm(&mut self, device: &regia_render::RenderDevice, format: wgpu::TextureFormat) {
-        self.overlay.lock().layer.warm(device, format);
     }
 }
 
 /// Order of the draw list among window overlays: above the quick layer, under the UI.
 pub const DRAW2D_OVERLAY_ORDER: i32 = WindowOverlay::UI_ORDER - 5;
+
+/// Where a [`Draw2dLayer`] blends its colors with each other and with what is under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Draw2dBlendSpace {
+    /// Blend premultiplied linear light (the default). On an sRGB target the hardware decodes
+    /// the frame, blends and encodes again.
+    #[default]
+    Linear,
+    /// Blend display (sRGB-encoded) values: every primitive and the finished overlay give
+    /// `shown = src * a + under * (1 - a)` on the 0..1 display values, then the result is encoded
+    /// for the target. Images ([`Draw2dList::set_image`]) hold display values premultiplied in
+    /// display space and are used as stored; tints and solid colors are converted to display
+    /// values first. On an sRGB or float target the layer copies the frame under its painted
+    /// tiles, so that target needs `COPY_SRC` (without it the frame blends in linear light and
+    /// [`Draw2dGpuStats::display_fallback`] is set). The world under the overlay is read as
+    /// display values in 0..1, so HDR values above 1 clip under the painted tiles.
+    DisplaySrgb,
+}
+
+impl Draw2dBlendSpace {
+    /// The name agents see (`"linear"`, `"display_srgb"`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::DisplaySrgb => "display_srgb",
+        }
+    }
+}
 
 /// How [`Draw2dPlugin`]'s layer draws (a resource; insert your own before the plugin to change
 /// it, it is read when the plugin finishes).
@@ -786,6 +911,8 @@ pub struct Draw2dSettings {
     pub tile_w: u32,
     /// Tile height in pixels ([`tiles::TILE_H`] by default).
     pub tile_h: u32,
+    /// Where the layer blends ([`Draw2dBlendSpace::Linear`] by default).
+    pub blend_space: Draw2dBlendSpace,
 }
 
 impl Default for Draw2dSettings {
@@ -794,6 +921,7 @@ impl Default for Draw2dSettings {
             dirty_regions: true,
             tile_w: tiles::TILE_W,
             tile_h: tiles::TILE_H,
+            blend_space: Draw2dBlendSpace::Linear,
         }
     }
 }
@@ -820,6 +948,7 @@ impl Plugin for Draw2dPlugin {
             let mut shared = handle.lock();
             shared.layer.set_tile_size(settings.tile_w, settings.tile_h);
             shared.layer.set_dirty_regions(settings.dirty_regions);
+            shared.layer.set_blend_space(settings.blend_space);
         }
         if let Some(mut overlay) = app.world_mut().get_resource_mut::<WindowOverlay>() {
             overlay.insert(
@@ -932,7 +1061,8 @@ mod tests {
         );
         list.set_clip(None);
         list.push_round_segment(Vec2::ZERO, Vec2::new(5.0, 0.0), 3.0, Color::WHITE);
-        list.push_image(Draw2dImage(9), PxRect::default(), [0.0; 4], Color::WHITE);
+        let past_last = Draw2dImage(u8::try_from(IMAGE_SLOTS).expect("slot count fits a u8"));
+        list.push_image(past_last, PxRect::default(), [0.0; 4], Color::WHITE);
         list.end_frame();
         let i = list.instances();
         assert_eq!(i.len(), 2, "an out-of-range image slot draws nothing");
@@ -987,6 +1117,56 @@ mod tests {
             1,
             "clearing window lists does not touch the unscoped list"
         );
+    }
+
+    #[test]
+    fn a_slot_past_the_last_is_an_error_not_a_panic() {
+        const { assert!(IMAGE_SLOTS >= 16) };
+        let image = || ImmediateImage {
+            width: 1,
+            height: 1,
+            format: regia_render::ImmediateImageFormat::Rgba8SrgbPremultiplied,
+            data: Arc::from(vec![255u8; 4]),
+        };
+        let mut list = Draw2dList::new();
+        list.begin_frame();
+        for slot in 0..16u8 {
+            assert_eq!(
+                list.try_set_image(Draw2dImage(slot), image()),
+                Ok(()),
+                "slot {slot}"
+            );
+            assert_eq!(
+                list.try_push_image(Draw2dImage(slot), PxRect::default(), [0.0; 4], Color::WHITE),
+                Ok(()),
+                "slot {slot}"
+            );
+        }
+        assert_eq!(list.instances().len(), 16);
+        assert_eq!(list.instances()[15].params, [kind::IMAGE, 0.0, 0.0, 15.0]);
+
+        let last = u8::try_from(IMAGE_SLOTS).expect("slot count fits a u8");
+        for slot in [last, 16, 200, u8::MAX] {
+            let err = Draw2dImageError::SlotOutOfRange { slot };
+            assert_eq!(list.try_set_image(Draw2dImage(slot), image()), Err(err));
+            assert_eq!(
+                list.try_push_image(Draw2dImage(slot), PxRect::default(), [0.0; 4], Color::WHITE),
+                Err(err)
+            );
+            list.set_image(Draw2dImage(slot), image());
+            list.push_image(Draw2dImage(slot), PxRect::default(), [0.0; 4], Color::WHITE);
+            assert!(err.to_string().contains(&slot.to_string()), "{err}");
+        }
+        assert_eq!(
+            list.instances().len(),
+            16,
+            "an out-of-range slot adds no instance"
+        );
+        assert_eq!(list.stats().images, 16);
+        list.end_frame();
+        let mut frame = Draw2dFrame::default();
+        list.hand_over(&mut frame);
+        assert_eq!(frame.images.len(), 16, "an out-of-range slot stages no image");
     }
 
     #[test]

@@ -231,7 +231,12 @@ struct InstancedDepth<'a> {
 }
 
 /// The instanced depth batches (storage-object path): directly, or from a two-phase cull's
-/// commands with one multi-draw per batch.
+/// commands.
+///
+/// From commands, an opaque standard batch joins the one before it in one multi-draw when their
+/// commands follow each other and the pass already holds its pipeline and buffers: its shaders
+/// read no material (`fs_depth` without `ALPHA_TEST`), so the material group stays as it is. A
+/// frame that records its draws keeps one draw per batch, so each names its mesh and material.
 fn draw_instanced_depth(
     pass: &mut wgpu::RenderPass<'_>,
     tally: &mut crate::frame_stats::DrawTally,
@@ -257,6 +262,22 @@ fn draw_instanced_depth(
     let mut bound_pipe: Option<(u64, bool, bool)> = None;
     let mut bound_material: Option<u64> = None;
     let mut bound_mesh: Option<u64> = None;
+    // The bound material group has the standard material layout, not a graph's.
+    let mut standard_bound = false;
+    let merge = trims && !tally.logging();
+    let mut run = crate::submission::CommandRun::default();
+    let draw_commands = |pass: &mut wgpu::RenderPass<'_>,
+                         tally: &mut crate::frame_stats::DrawTally,
+                         range: Option<(u32, u32)>| {
+        if let (Some((start, count)), Some((commands, depth_base))) = (range, indirect) {
+            tally.multi_draw_indexed_indirect(
+                pass,
+                commands,
+                u64::from(start.saturating_sub(depth_base)) * crate::prepass_occlusion::CMD_STRIDE,
+                count,
+            );
+        }
+    };
     for group in depth_batches {
         let Some(mesh) = meshes.get(&group.mesh) else {
             continue;
@@ -279,6 +300,15 @@ fn draw_instanced_depth(
             Some((key, pipe, set.uv1))
         });
         let want = (graph.map_or(0, |(key, ..)| key), mask, group.double_sided);
+        let mergeable = merge && indirect.is_some() && group.graph.is_none() && !mask;
+        let joins = mergeable
+            && standard_bound
+            && bound_pipe == Some(want)
+            && mesh_binds.holds_mesh(&mesh.vb, &mesh.ib);
+        if !joins {
+            let gathered = run.take();
+            draw_commands(pass, tally, gathered);
+        }
         if bound_pipe != Some(want) {
             let pipe = match graph {
                 Some((_, pipe, _)) => pipe,
@@ -293,9 +323,10 @@ fn draw_instanced_depth(
             tally.set_pipeline_named(pass, pipe, name);
             bound_pipe = Some(want);
         }
-        if bound_material != Some(group.material) {
+        if bound_material != Some(group.material) && !(mergeable && standard_bound) {
             tally.set_bind_group(pass, 2, &material.bg, material.offsets());
             bound_material = Some(group.material);
+            standard_bound = group.graph.is_none();
         }
         if graph.is_some_and(|(.., uv1)| uv1) {
             let Some(uv1) = mesh.uv1.as_ref() else {
@@ -326,12 +357,11 @@ fn draw_instanced_depth(
             instances: Some(group.count),
         });
         match indirect {
-            Some((commands, depth_base)) => tally.multi_draw_indexed_indirect(
-                pass,
-                commands,
-                u64::from(group.start.saturating_sub(depth_base)) * crate::prepass_occlusion::CMD_STRIDE,
-                group.count,
-            ),
+            Some(_) if mergeable => {
+                let before = run.push(group.start, group.count);
+                draw_commands(pass, tally, before);
+            }
+            Some(_) => draw_commands(pass, tally, Some((group.start, group.count))),
             None => tally.draw_indexed(
                 pass,
                 mesh.indices(),
@@ -340,6 +370,8 @@ fn draw_instanced_depth(
             ),
         }
     }
+    let gathered = run.take();
+    draw_commands(pass, tally, gathered);
 }
 
 /// Phase 2 of a two-phase prepass (`crate::prepass_occlusion`): the instances phase 1 skipped

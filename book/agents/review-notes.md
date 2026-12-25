@@ -70,11 +70,22 @@ metadata are likewise empty. Hosts can supply those through `EditorCommand::acti
 standard scene edits and generic asset edits provide their targets. Sequence cursors belong to this process; start at zero after restarting.
 The activity query itself appears in subsequent audit results, not in its own response.
 
+Each entry also has `has_diff`. It is true when that row's edit is still in the undo stack or the retained edit journal and the row recorded its before and after state. A read call, a refused call, and a row loaded from an earlier process's audit file have `has_diff` false. The audit file is unchanged: the diff stays in process memory with the undo stack.
+
+`editor.activity_diff` needs `read`. `seq` is the sequence from `editor.activity`. `max_values` is optional and defaults to 200. The result is `{seq, method, who, entities, assets, truncated}`. Each entity is `{id, name, change, fields}` and, when `change` is `reparented`, also `parent_before` and `parent_after`. `change` is `spawned`, `despawned`, `modified`, or `reparented`. A field is `{component, path, before, after}` in the same JSON `scene.get_entity` uses. Adding or removing a component is reported as `modified`: the side that did not exist is null. `max_values` counts field rows, not entity rows. Past that cap, `truncated` is true and the entity row is still returned with the fields that fit. A text asset is `{path, diff}`, a unified diff with the same line alignment and size cap as `review.diff`. A binary asset is `{path, bytes_before, bytes_after}` and has no diff text.
+
+`activity_not_found` means `seq` is unknown or was folded out of the browser. `activity_no_diff` means the row has no stored before/after state. `activity_diff_params` means `seq` is missing or not an unsigned integer, or `max_values` is present and not an unsigned integer.
+
+The Activity panel draws a Diff button on a row whose `has_diff` is true. The button opens that row in the panel's detail pane. It does not undo. The detail names `editor.undo_to` and how many later applied entries that linear undo would also undo. Reverting one row while keeping later ones is not offered. The diff is computed only while a row is open.
+
 ## Verification
 
 `cargo test -p regia_editor --lib review_notes` exercises dispatcher add/reply/resolve/list, save/load,
 undo/redo, invalid inputs and the Notes keyboard path. `cargo test -p regia_editor --lib activity_panel`
 checks call/edit order, equal-clock ordering and keyboard target selection.
+`cargo test -p regia_editor --lib activity_diff` checks field before/after, spawn, despawn and reparent
+kinds, a direct batch kept after `editor.undo_to`, text diffs against `review.diff`, read rows, the field
+cap and the Diff view's entity button.
 `cargo test -p regia_asset_pipeline --lib cook_review_notes` checks stripped cooked payloads and streamed
 partitions. The package review-note test checks ordinary staging without an editor dependency.
 
@@ -85,4 +96,8 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 
 ```json
 editor.activity {"since": 0.0}
+```
+
+```json
+editor.activity_diff {"seq": 1, "max_values": 200}
 ```

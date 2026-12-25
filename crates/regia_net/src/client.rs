@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::build_check::{RefusalReason, VersionExtension};
 use crate::capture::{CaptureError, CaptureRecord, CaptureTap, ReplayFeed};
 use crate::conditioner::{ConditionerConfig, NetConditioner};
 use crate::connection::{Channel, Connection, LinkConfig, SendError};
@@ -21,7 +22,10 @@ use crate::crypto::{
     ResumeFlight, ResumeHello, ResumeInit, ResumeReply, ResumeRetry, SEALED_RESERVED_HEADER_BYTES,
     SealedHeader, SealedKind, SecureLink, ServerKey,
 };
-use crate::feedback::{ClockFilter, FEEDBACK_WINDOW_MS, InputTiming, LeadController, LinkFeedback};
+use crate::feedback::{
+    ClockFilter, ClockRateState, FEEDBACK_WINDOW_MS, InputTiming, LeadController, LeadFeedbackArgs,
+    LinkFeedback, RateRegime,
+};
 use crate::handshake::{
     Accept, CONNECTED_HEADER_BYTES, Challenge, ChallengeResponse, ConnectRequest, Deny, DenyReason,
     DisconnectReason, JoinToken, MAX_JOIN_DATA_BYTES, PacketKind, PeerRole, RESUME_TICKET_BYTES,
@@ -30,12 +34,13 @@ use crate::handshake::{
 use crate::password::prove;
 use crate::path::{CandidateLimiter, PathState};
 use crate::payload::{NetCodec, NetGame, protocol_id};
+use crate::payload_compress::{COMPRESSED_PAYLOAD_VERSION, decompress_payload};
 use crate::quality::{GradeChange, InputTotals, LinkGrade, PeerQuality, QUALITY_SAMPLE_MS, QualityTracker};
 use crate::server::{
-    LANE_CLOCK, LANE_GAME, LANE_INPUT, LANE_INPUT_RELIABLE, LANE_LINK_FEEDBACK, LANE_TICK_SYNC,
-    RELIABLE_INPUT_CHANNEL,
+    LANE_CLOCK, LANE_COMPRESS_ACCEPT, LANE_GAME, LANE_GAME_COMPRESSED, LANE_INPUT, LANE_INPUT_RELIABLE,
+    LANE_LINK_FEEDBACK, LANE_TICK_SYNC, RELIABLE_INPUT_CHANNEL,
 };
-use crate::session::PeerId;
+use crate::session::{PeerId, PeerTimeout};
 use crate::socket::{DatagramSocket, MAX_DATAGRAM_BYTES};
 use crate::status::{CryptoStatus, EndpointReport, EndpointTotals, NetAgentState, NetStatus};
 use crate::tick::{InputBundle, InputHistory, encode_reliable_input};
@@ -48,6 +53,10 @@ use crate::wire::{WireError, WireReader, WireWriter};
 /// Messages of one channel one `receive` delivers at most. Past it unreliable messages are dropped;
 /// a reliable one ends the connection.
 pub const MAX_MESSAGES_PER_RECEIVE: u32 = 8192;
+/// Bytes one `receive` decompresses at most (ADR-16964): four of the largest reliable messages.
+/// DEFLATE can expand a thousandfold, so without it a hostile server fills this client's memory
+/// from a few megabytes of traffic. Past it the connection ends.
+pub const MAX_DECOMPRESSED_BYTES_PER_RECEIVE: usize = 64 * 1024 * 1024;
 
 /// Furthest a tick sync may lead the estimate, in seconds of ticks.
 const MAX_TICK_SYNC_JUMP_S: u64 = 10;
@@ -405,6 +414,8 @@ pub struct NetClient<G: NetGame, S: DatagramSocket> {
     last_handshake_ms: Option<u64>,
     /// The `receive` before the current one: a reply read now was not in the socket then.
     prev_poll_ms: Option<u64>,
+    /// Override of the silence timeout toward the server (ADR-16453).
+    server_timeout: PeerTimeout,
     /// When the handshake flight now going out was first sent (ADR-10096): the earliest send the
     /// next answer that moves the handshake on can be an answer to. A replaced challenge or
     /// cookie does not move it.
@@ -439,7 +450,12 @@ pub struct NetClient<G: NetGame, S: DatagramSocket> {
     server_key: Option<ServerKey>,
     unreliable_this_receive: u32,
     reliable_this_receive: u32,
+    /// Bytes decompressed in the current `receive` ([`MAX_DECOMPRESSED_BYTES_PER_RECEIVE`]).
+    decompressed_this_receive: usize,
     conn: Option<Connection>,
+    /// The application's send limit on the link (ADR-16453), kept across connections so a
+    /// reconnect sends under the same limit.
+    pacing: Option<crate::connection::PeerPacing>,
     tick_rate_hz: u32,
     /// The server-tick estimate (spec 120 § 9.1, ADR-8077).
     clock: Option<ClockFilter>,
@@ -449,6 +465,9 @@ pub struct NetClient<G: NetGame, S: DatagramSocket> {
     feedback: Option<LinkFeedback>,
     /// Newest tick [`NetClient::due_input_ticks`] handed out.
     last_due_tick: Option<u64>,
+    /// The clock filter's epoch at the latest [`NetClient::due_input_ticks`] call: a re-anchor
+    /// or step back since restarts the due ticks from the estimate (ADR-16146).
+    due_epoch: u64,
     /// [`ClientEvent::InputsLate`] events so far.
     late_spells: u64,
     /// When the game last handed this client an input (`send_input`), for the idle check of
@@ -464,6 +483,9 @@ pub struct NetClient<G: NetGame, S: DatagramSocket> {
     input_copies: u8,
     /// Input redundancy held to what the uplink carries (ADR-11022).
     uplink_trim: crate::tick::UplinkTrim,
+    /// Input sends whose passive capacity reading alone would have trimmed the redundancy
+    /// (ADR-16164).
+    uplink_trims_unconfirmed: u64,
     /// The input send cadence of a thin uplink (ADR-11160 (1)).
     input_cadence: crate::tick::InputCadence,
     /// The tick of an input the cadence holds for the next send, and when it was handed over:
@@ -472,6 +494,18 @@ pub struct NetClient<G: NetGame, S: DatagramSocket> {
     /// The input bundles in flight: `(essential message id, first tick, last tick)`, oldest
     /// first, at most [`MAX_BUNDLES_IN_FLIGHT`] (ADR-11160 (3)).
     sent_bundles: VecDeque<(u64, u64, u64)>,
+    /// Most recent unsent essential input bundle `(id, first_tick, last_tick, at_ms)` so a
+    /// catch-up burst within the same frame timestamp replaces a strictly covered older bundle
+    /// instead of emitting stale copies (ADR-17190).
+    pending_input_bundle: Option<(u64, u64, u64, u64)>,
+    /// When the I/O pump last sent a redundant copy of unacknowledged inputs during a frame stall.
+    last_input_resend_ms: Option<u64>,
+    /// Consecutive stall resends emitted since the last fresh `send_input`.
+    stall_input_resends: u32,
+    /// Total redundant input resends emitted by [`NetClient::pump_io`].
+    input_resends_total: u64,
+    /// Stale unsent input bundles replaced during catch-up bursts.
+    catchup_inputs_coalesced: u64,
     /// The quality of the link to the server (ADR-8182).
     quality: QualityTracker,
     /// When the next clock stamp is due, and the queued one not packed yet.
@@ -480,6 +514,8 @@ pub struct NetClient<G: NetGame, S: DatagramSocket> {
     /// The server stamped a tick sync (ADR-8889): only then does this client send its own clock
     /// stamps, so a server without the clock lane never sees one.
     server_stamps: bool,
+    /// This connection's server was told that compressed messages are welcome.
+    pub(crate) compress_accepted: bool,
     /// The newest tick timeline a tick sync carried (ADR-14597); `None` until a server that
     /// skipped ticks sends one.
     tick_timeline: Option<u8>,
@@ -519,6 +555,10 @@ pub struct NetClient<G: NetGame, S: DatagramSocket> {
     probe_wait: Option<ProbeWait>,
     /// The last `protocol_mismatch` refusal, resolved.
     version_mismatch: Option<VersionMismatchReport>,
+    /// The replicated-schema hash sent in the version extension ([`NetClient::set_schema_hash`]).
+    schema_hash: u64,
+    /// The server's typed refusal (ADR-16185), once known.
+    refusal: Option<RefusalReason>,
     /// Client capture (spec 120 § 15.5, ADR-8221): every receive, decrypted packet, input and
     /// flush goes here.
     capture: Option<CaptureTap>,
@@ -602,6 +642,7 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             restarts: 0,
             last_handshake_ms: None,
             prev_poll_ms: None,
+            server_timeout: PeerTimeout::Default,
             flight_sent_ms: None,
             handshake_rtt_ms: None,
             handshake_one_way_ms: 0.0,
@@ -619,25 +660,35 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             server_key: None,
             unreliable_this_receive: 0,
             reliable_this_receive: 0,
+            decompressed_this_receive: 0,
             conn: None,
+            pacing: None,
             tick_rate_hz: 0,
             clock: None,
             lead: LeadController::default(),
             feedback: None,
             last_due_tick: None,
+            due_epoch: 0,
             late_spells: 0,
             last_input_ms: None,
             inputs_withheld: 0,
             withhold_spectator_input: true,
             input_copies: 0,
             uplink_trim: crate::tick::UplinkTrim::default(),
+            uplink_trims_unconfirmed: 0,
             input_cadence: crate::tick::InputCadence::default(),
             held_input: None,
             sent_bundles: VecDeque::new(),
+            pending_input_bundle: None,
+            last_input_resend_ms: None,
+            stall_input_resends: 0,
+            input_resends_total: 0,
+            catchup_inputs_coalesced: 0,
             quality: QualityTracker::default(),
             next_clock_ms: None,
             pending_clock: None,
             server_stamps: false,
+            compress_accepted: false,
             tick_timeline: None,
             tick_timeline_from: 0,
             clock_reanchors: 0,
@@ -658,6 +709,8 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             stamp_override: None,
             probe_wait: None,
             version_mismatch: None,
+            schema_hash: 0,
+            refusal: None,
             capture: None,
             replay: None,
             replay_sealed: false,
@@ -689,6 +742,27 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
     /// The last `protocol_mismatch` refusal and which side is older, once known.
     pub fn version_mismatch(&self) -> Option<&VersionMismatchReport> {
         self.version_mismatch.as_ref()
+    }
+
+    /// Declares the replicated-schema hash in this client's version extension (ADR-16185; a
+    /// `NetLink` app's `regia_net::runtime::protocol_hash`); a server that requires one
+    /// ([`crate::server::NetServer::set_schema_hash`]) refuses another with `schema_mismatch`.
+    /// Call it before the first [`NetClient::flush`].
+    pub fn set_schema_hash(&mut self, schema_hash: u64) {
+        self.schema_hash = schema_hash;
+    }
+
+    /// The version extension this client sends: its schema hash and its build id's hash.
+    pub fn version_extension(&self) -> VersionExtension {
+        VersionExtension::new(self.schema_hash, &self.config.build)
+    }
+
+    /// Why the server refused this client, typed so the game can show "update your game"
+    /// (ADR-16185): the reason the server sent, or one read from the deny (`build_mismatch`) or
+    /// from the versions (`protocol_mismatch` from a server that sends no reason). `None` until a
+    /// version or build refusal arrives.
+    pub fn refusal(&self) -> Option<RefusalReason> {
+        self.refusal
     }
 
     /// True while a version probe waits for the server's answer.
@@ -770,6 +844,50 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
     /// True while connected.
     pub fn is_connected(&self) -> bool {
         matches!(self.state, ClientState::Connected { .. })
+    }
+
+    /// Overrides this client's silence timeout toward the server, and the interruption threshold
+    /// that follows from it ([`PeerTimeout::apply`] on the configured thresholds, ADR-16453).
+    /// [`PeerTimeout::Never`] is meant for the in-process player of a listen server only: its
+    /// link then ends on the server's goodbye or kick, [`Self::disconnect`] or a protocol failure,
+    /// never on silence or on a long gap between this client's own polls. Applies from the next
+    /// [`Self::receive`] and lasts for this client's life.
+    pub fn set_server_timeout(&mut self, timeout: PeerTimeout) {
+        self.server_timeout = timeout;
+    }
+
+    /// The silence override toward the server ([`Self::set_server_timeout`]).
+    #[must_use]
+    pub fn server_timeout(&self) -> PeerTimeout {
+        self.server_timeout
+    }
+
+    /// The policy that judges the server's silence under the override; `None` when silence never
+    /// ends the link. The override is applied to the configured thresholds before sanitizing, so
+    /// an explicit `timeout_ms` keeps the configured interruption threshold when it still fits.
+    fn silence_policy(&self) -> Option<crate::session::TimeoutPolicy> {
+        self.server_timeout.apply(crate::session::TimeoutPolicy {
+            timeout_ms: self.config.timeout_ms,
+            interrupt_ms: self.config.interrupt_ms,
+            start_grace_ms: self.config.start_grace_ms,
+        })
+    }
+
+    /// Limits what this client sends to the server to `pacing` (ADR-16453): a token bucket of
+    /// `burst_bytes` refilled at `bytes_per_second`, counted in packet body bytes, applied with
+    /// the rate controller on or off (the tighter of the two paces the link). `None` clears it.
+    /// The limit is kept across reconnects and takes effect at once on a live connection.
+    pub fn set_peer_pacing(&mut self, pacing: Option<crate::connection::PeerPacing>) {
+        self.pacing = pacing;
+        if let Some(conn) = self.conn.as_mut() {
+            conn.set_peer_pacing(pacing);
+        }
+    }
+
+    /// The send limit set by [`NetClient::set_peer_pacing`] (`None` when there is none).
+    #[must_use]
+    pub fn peer_pacing(&self) -> Option<crate::connection::PeerPacing> {
+        self.pacing
     }
 
     /// The server's tick rate (0 before the accept).
@@ -887,15 +1005,29 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         &self.conditioner
     }
 
+    /// Shortest round-trip time measured during the transport connect handshake (ADR-10096), in
+    /// milliseconds, once the server has accepted. Used to seed client prediction's initial RTT
+    /// so clients joining mid-match start predicting on the first server state instead of
+    /// stalling for an extra post-connect round trip (ADR-17231).
+    #[must_use]
+    pub fn handshake_rtt_ms(&self) -> Option<u64> {
+        self.handshake_rtt_ms
+    }
+
     /// Estimated server tick at `now_ms`: the tick the server will be on when a packet sent now
     /// arrives, from an NTP-style filter over the last eight tick syncs (spec 120 § 9.1,
     /// ADR-8077): the least delayed sync sets the offset, plus half the round-trip time bounded to
     /// the server input horizon with room for two lead ticks. It slews by at most 5 % toward a
-    /// new offset and steps forward only over 8 ticks ([`NetClient::clock_resyncs`]). It moves
-    /// backward only after the server's tick syncs fell silent and the server came back more
-    /// than 8 ticks behind it (a server that stopped ticking for a while): then it steps back to
-    /// the server once ([`NetClient::clock_steps_back`]). Stamp inputs
-    /// [`NetClient::input_lead_ticks`] ahead of it, or use [`NetClient::due_input_ticks`].
+    /// new offset and steps forward only over 8 ticks ([`NetClient::clock_resyncs`]). When
+    /// consecutive tick syncs show the server ticking slower than nominal (below
+    /// [`crate::feedback::CLOCK_RATE_SLOW_THRESHOLD`], e.g. a CPU-starved listen host; ADR-16869),
+    /// the filter tracks the server's observed tick rate ([`NetClient::clock_rate`]), holds at
+    /// `0x` without stepping backward while the server is behind ([`NetClient::clock_rate_state`]),
+    /// and recovers smoothly to `1.0x` once nominal ticks return. It moves backward only after the
+    /// server's tick syncs fell silent and the server came back steady more than 8 ticks behind it
+    /// (a server that stopped ticking for a while): then it steps back to the server once
+    /// ([`NetClient::clock_steps_back`]). Stamp inputs [`NetClient::input_lead_ticks`] ahead of
+    /// it, or use [`NetClient::due_input_ticks`].
     ///
     /// On a symmetric path this is the tick the server is on now: the way to the server is the
     /// lead's to cover, and the server's feedback sets it. Right after the accept, before the
@@ -932,7 +1064,18 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
     /// more skips apart (a client that heard no sync across that many). The tick settles it: a
     /// different timeline whose tick is past the one that began the current timeline is newer,
     /// and one whose tick is before it is older.
+    #[cfg(test)]
     pub(crate) fn on_tick_sync(&mut self, tick: u64, timeline: Option<u8>, now: u64) {
+        self.on_tick_sync_with_stamp(tick, timeline, None, now);
+    }
+
+    pub(crate) fn on_tick_sync_with_stamp(
+        &mut self,
+        tick: u64,
+        timeline: Option<u8>,
+        sent_ms: Option<u32>,
+        now: u64,
+    ) {
         let newer = match (timeline, self.tick_timeline) {
             (None, None) => false,
             (Some(_), None) => true,
@@ -964,9 +1107,20 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             self.reanchor_clock(tick, now);
         }
         let one_way = self.clock_one_way_ms();
+        // The larger of the smoothed and the latest round trip: a queue that builds up raises
+        // the latest sample at once, the smoothed one only over several round trips.
+        let path_one_way = self
+            .conn
+            .as_ref()
+            .and_then(Connection::round_trip_ms)
+            .map(|ms| ms / 2.0)
+            .filter(|ms| *ms > 0.0);
         let poll_gap_ms = self.prev_poll_ms.map_or(0, |prev| now.saturating_sub(prev));
         if let Some(clock) = self.clock.as_mut() {
-            clock.on_sync_with_poll_gap(tick, now, one_way, poll_gap_ms);
+            if let Some(ms) = path_one_way {
+                clock.set_path_one_way(ms);
+            }
+            clock.on_sync_with_stamp(tick, now, one_way, poll_gap_ms, sent_ms);
         }
     }
 
@@ -978,13 +1132,40 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
 
     /// Times the tick estimate stepped back to the server's tick instead of slewing (spec 120
     /// § 9.1): the server's tick syncs fell silent while the client was polling for longer than
-    /// their usual spacing plus 8 ticks, and once the clock filter's eight steady post-silence
-    /// syncs replaced the window the server was more than 8 ticks behind the estimate (it stopped
-    /// ticking and carried on from the tick it stopped at). Slewing back at 5 % took twenty times
-    /// the silence. Syncs queued while the client was not polling coalesce in one poll and do not
-    /// trigger a backward step (ADR-15913).
+    /// their usual spacing plus 8 ticks, and on the third steady sync after the silence
+    /// ([`crate::feedback::CLOCK_BACK_CONFIRM_SYNCS`], judged on the post-silence syncs alone)
+    /// the server was more than 8 ticks behind the estimate (it stopped ticking and carried on
+    /// from the tick it stopped at). Slewing back at 5 % took twenty times the silence. Syncs
+    /// queued while the client was not polling coalesce in one poll and do not trigger a backward
+    /// step (ADR-15913). After a step back, [`NetClient::due_input_ticks`] restarts at the new
+    /// target (ADR-16146).
     pub fn clock_steps_back(&self) -> u64 {
         self.clock.as_ref().map_or(0, ClockFilter::steps_back)
+    }
+
+    /// Observed server tick progression rate relative to nominal (`1.0` nominal, down to `0.0`
+    /// stalled; ADR-16869). Returns `1.0` before the clock filter is anchored.
+    pub fn clock_rate(&self) -> f64 {
+        self.clock.as_ref().map_or(1.0, ClockFilter::observed_rate)
+    }
+
+    /// Rate-tracking state of the server-tick estimate at `now_ms`: `Nominal`, `Slowed`, or
+    /// `Holding` (advancing at `0x` while a starved server catches up; ADR-16869).
+    pub fn clock_rate_state(&self, now_ms: u64) -> ClockRateState {
+        self.clock
+            .as_ref()
+            .map_or(ClockRateState::Nominal, |c| c.rate_state(now_ms))
+    }
+
+    /// Input sends whose uplink capacity reading came from passive packet-pair samples alone,
+    /// put the send over the uplink's share and found no standing queue behind it, so the reading
+    /// did not trim the input redundancy (ADR-16164). Per-packet jitter spreads a pair that met no
+    /// bottleneck, so such a reading alone does not show one; a packet train's narrow-path rate,
+    /// or a queue delay of at least 25 ms, still trims. A count that grows on a link with random
+    /// loss and no bottleneck is the expected reading; the trim's queue-and-loss rule still
+    /// applies to every send.
+    pub fn uplink_trims_unconfirmed(&self) -> u64 {
+        self.uplink_trims_unconfirmed
     }
 
     /// Ticks ahead of [`NetClient::estimated_server_tick`] to stamp inputs (spec 120 § 9.2,
@@ -1008,15 +1189,53 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
     /// Ticks to sample and send inputs for now: every tick after the last one this returned, up
     /// to `estimated_server_tick(now_ms) + input_lead_ticks()`, so a raised lead or a clock step
     /// leaves no gap and no tick is stamped twice. Empty when no new tick is due (the server
-    /// clock has not moved a tick, the lead dropped, or the estimate stepped back: the ticks up to
-    /// the last one returned were sent already and are not stamped again). Call once per frame and
-    /// [`NetClient::send_input`] each tick:
+    /// clock has not moved a tick or the lead dropped: the ticks up to the last one returned were
+    /// sent already and are not stamped again). After the estimate re-anchored or stepped back to
+    /// or before a tick already returned (a server that came back from a stall,
+    /// [`NetClient::clock_reanchors`], [`NetClient::clock_steps_back`]), the ticks restart at the
+    /// new target and are stamped again with fresh inputs, so the inputs resume at once instead
+    /// of after the estimate climbed back past the ticks stamped before the jump (ADR-16146).
+    /// Call once per frame and [`NetClient::send_input`] each tick:
     /// `for tick in client.due_input_ticks(now_ms) { client.send_input(tick, sample())?; }`.
     pub fn due_input_ticks(&mut self, now_ms: u64) -> std::ops::Range<u64> {
         if !self.is_connected() {
             return 0..0;
         }
-        let target = self.estimated_server_tick(now_ms) + self.input_lead_ticks();
+        let lead = self.input_lead_ticks();
+        let mut target = self.estimated_server_tick(now_ms) + lead;
+        if let Some(clock) = self.clock.as_ref()
+            && clock.rate_slowed()
+            && let Some(newest_sync) = clock.newest_sync_tick()
+        {
+            // While the server is ticking slower than nominal, never stamp ticks past the bounded
+            // lead above the newest confirmed server tick (ADR-16869).
+            let scaled_one_way = (clock.observed_rate() * clock.last_one_way_ms() / self.tick_ms())
+                .ceil()
+                .max(0.0) as u64;
+            let max_lead = u64::from(self.max_input_lead());
+            let bounded_lead = (lead + 2 * crate::feedback::CLOCK_STEP_TICKS).min(max_lead);
+            let horizon = newest_sync
+                .saturating_add(scaled_one_way)
+                .saturating_add(bounded_lead);
+            target = target.min(horizon);
+        }
+        let epoch = self.clock.as_ref().map_or(0, ClockFilter::epoch);
+        if epoch != self.due_epoch {
+            self.due_epoch = epoch;
+            // A jump back to or before the ticks already stamped restarts them at the new
+            // target. The record of those ticks goes with them (remembered, arrived, held or in
+            // flight), so each is sampled and sent again as a fresh input: the server keeps the
+            // first input of a tick it still holds and takes the new one for a tick it dropped
+            // as too far ahead.
+            if self.last_due_tick.is_some_and(|last| last >= target) {
+                self.inputs.forget_from(target);
+                self.sent_bundles.retain(|b| b.2 < target);
+                if self.held_input.is_some_and(|(held, _)| held >= target) {
+                    self.held_input = None;
+                }
+                self.last_due_tick = Some(target.saturating_sub(1));
+            }
+        }
         let from = self.last_due_tick.map_or(target, |t| t + 1);
         if from <= target {
             self.last_due_tick = Some(target);
@@ -1138,6 +1357,33 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         Ok(())
     }
 
+    /// Queues an essential unreliable message, cancelling any previous unsent message recorded in
+    /// `slot` so repeated ACKs or stall resends between flushes never pile up duplicates
+    /// (ADR-17190).
+    #[cfg(feature = "ecs")]
+    pub(crate) fn send_essential_message_replacing(
+        &mut self,
+        slot: &mut Option<u64>,
+        message: &G::Message,
+    ) -> Result<(), SendError> {
+        let header_bytes = self.header_bytes();
+        let conn = self.conn.as_mut().ok_or(SendError::NotConnected)?;
+        let mut w = WireWriter::new();
+        w.u8(LANE_GAME);
+        message.encode(&mut w);
+        let bytes = w.finish_checked().map_err(|error| {
+            self.totals.encode_errors += 1;
+            SendError::Encode(error)
+        })?;
+        if let Some(prev) = slot.take() {
+            conn.cancel_essential(prev);
+        }
+        let id = conn.queue_unreliable(bytes, header_bytes, true)?;
+        *slot = Some(id);
+        self.note_started_sending();
+        Ok(())
+    }
+
     /// Queues a game message.
     pub fn send(&mut self, channel: Channel, message: &G::Message) -> Result<(), SendError> {
         let header_bytes = self.header_bytes();
@@ -1196,6 +1442,8 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             return Ok(());
         }
         self.last_input_ms = Some(self.now_ms);
+        self.last_input_resend_ms = Some(self.now_ms);
+        self.stall_input_resends = 0;
         let header_bytes = self.header_bytes();
         if self.capture.is_some()
             && let Ok(bytes) = input.to_bytes()
@@ -1259,7 +1507,10 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             // Feedback may name this held tick as its p5 witness. Its sampling
             // offset is fixed now, not when a later bundle finally carries it.
             let offset = tick as f64 - self.now_ms as f64 / self.tick_ms();
-            self.lead.note_stamp(tick, offset);
+            let lead_used = self.input_lead_ticks() as f64;
+            let rate_epoch = self.clock.as_ref().map_or(0, ClockFilter::rate_epoch);
+            self.lead
+                .note_stamp_with_lead(tick, offset, lead_used, rate_epoch);
             return Ok(());
         }
         self.input_cadence.last_sent_tick = Some(tick);
@@ -1274,6 +1525,16 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
                 Err(e)
             }
         }
+    }
+
+    /// Runs the thin-uplink input cadence (ADR-11160 (1), (2)) for inputs that leave as essential
+    /// messages instead of through [`Self::send_input`], such as the ECS prediction stream's input
+    /// frames, and returns the send interval in ticks (1: every tick). Like [`Self::send_input`]
+    /// it sets the acknowledgment ride to one interval while that is over a tick. 1 while not
+    /// connected.
+    pub fn update_essential_input_cadence(&mut self) -> u32 {
+        let header_bytes = self.header_bytes();
+        self.update_input_cadence(header_bytes)
     }
 
     /// The input send interval (ADR-11160 (1)) from the uplink's capacity (packet dispersion,
@@ -1322,6 +1583,8 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         let sends_hz = self.tick_rate_hz.max(1).div_ceil(interval.max(1));
         let handshake_bound = self.handshake_round_trip_bound_ms();
         let tick_ms = self.tick_ms();
+        let lead_used = self.input_lead_ticks() as f64;
+        let rate_epoch = self.clock.as_ref().map_or(0, ClockFilter::rate_epoch);
         let conn = self.conn.as_mut().ok_or(SendError::NotConnected)?;
         // Input redundancy sized to the uplink (ADR-11022, ADR-11049): while the client overfills
         // its path, one bundle of a share of what the path carries per tick, so the redundancy
@@ -1346,6 +1609,17 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             crate::cc::DATAGRAM_OVERHEAD_BYTES + header_bytes + crate::connection::PACKET_HEADER_BYTES;
         let wire = untrimmed + (datagram as f64) * f64::from(sends_hz);
         let over_capacity = capacity.filter(|c| wire > crate::tick::UPLINK_CAPACITY_SHARE * c);
+        // A packet train's narrow-path rate is a measurement of the bottleneck and trims at
+        // once, before any queue stands (a thin link's connect). A passive packet-pair sample
+        // is not: per-packet jitter spreads a pair that met no bottleneck, and on a fast link
+        // with 20 % random loss one such sample read 56 kB/s against 97 kB/s sent, so every
+        // input went out once. That reading trims only behind a standing queue (ADR-16164).
+        let unconfirmed = over_capacity.is_some()
+            && !crate::tick::capacity_reading_trims(conn.narrow_path_measured(), queue_ms);
+        if unconfirmed {
+            self.uplink_trims_unconfirmed += 1;
+        }
+        let over_capacity = over_capacity.filter(|_| !unconfirmed);
         let trim = self.uplink_trim.update(
             self.now_ms,
             queue_ms,
@@ -1401,8 +1675,27 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
                 .first()
                 .is_some_and(|b| b.inputs.len() < self.inputs.len());
             let bundle = bundles.get(carrier);
+            // Catch-up coalescing (ADR-17190): if an earlier bundle from the same render frame
+            // timestamp is still unsent in the essential queue and this newer bundle carries its
+            // full tick range, replace it instead of bursting overlapping stale bundles on flush.
+            let superseded = bundle
+                .and_then(|b| b.last_tick().map(|last| (b.first_tick, last)))
+                .and_then(|(first, last)| {
+                    self.pending_input_bundle.filter(|&(prev_id, pf, pl, at_ms)| {
+                        at_ms == self.now_ms && first <= pf && last >= pl && conn.is_essential_queued(prev_id)
+                    })
+                });
             let bytes = bundle.map(encode_bundle).unwrap_or_default();
             conn.queue_unreliable(bytes, header_bytes, true).map(|id| {
+                if let Some((prev_id, _, _, _)) = superseded {
+                    conn.cancel_essential(prev_id);
+                    if let Some(pos) = self.sent_bundles.iter().position(|b| b.0 == prev_id) {
+                        self.sent_bundles.remove(pos);
+                    }
+                    self.catchup_inputs_coalesced = self.catchup_inputs_coalesced.saturating_add(1);
+                }
+                self.pending_input_bundle =
+                    bundle.and_then(|b| b.last_tick().map(|last| (id, b.first_tick, last, self.now_ms)));
                 self.totals.input_bundles_trimmed += u64::from(trimmed);
                 if let Some(bundle) = bundle {
                     self.inputs.note_queued(bundle);
@@ -1420,7 +1713,8 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         sent?;
         // The stamp offset (tick minus the local clock) corrects the lead (ADR-8077).
         let offset = tick as f64 - self.now_ms as f64 / (1000.0 / f64::from(self.tick_rate_hz.max(1)));
-        self.lead.note_stamp(tick, offset);
+        self.lead
+            .note_stamp_with_lead(tick, offset, lead_used, rate_epoch);
         // The older inputs are redundancy only: a full queue may refuse one after the
         // newest was accepted. Only a queued bundle spends its inputs' copies (ADR-11288).
         for (i, bundle) in bundles.iter().enumerate() {
@@ -1574,13 +1868,17 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         let started = *self.started_ms.get_or_insert(self.now_ms);
         self.unreliable_this_receive = 0;
         self.reliable_this_receive = 0;
+        self.decompressed_this_receive = 0;
         let now = self.now_ms;
         self.record(|| CaptureRecord::Receive { at_ms: now });
         if self.replay.is_some() {
             self.replay_receive();
-            if matches!(self.state, ClientState::Connected { .. })
-                && self.now_ms.saturating_sub(self.last_heard_ms) >= self.config.timeout_ms
-            {
+            let silent_ms = self.now_ms.saturating_sub(self.last_heard_ms);
+            let expired = match self.server_timeout {
+                PeerTimeout::Default => silent_ms >= self.config.timeout_ms,
+                _ => self.silence_policy().is_some_and(|t| silent_ms >= t.timeout_ms),
+            };
+            if matches!(self.state, ClientState::Connected { .. }) && expired {
                 self.end(ClientEnd::Disconnected(DisconnectReason::Timeout));
             }
             return;
@@ -1592,8 +1890,11 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         // floor): the server last heard from us no later than our previous poll, so when
         // that policy has expired here it has expired the peer there too, while a slow
         // loader inside its grace keeps its link.
-        let timeouts = self.config.timeouts();
+        // A `Never` override (ADR-16453) skips it: that link's server is in this process and
+        // stalled with it.
+        let timeouts = self.silence_policy();
         if self.is_connected()
+            && let Some(timeouts) = timeouts
             && self
                 .prev_poll_ms
                 .is_some_and(|last| timeouts.expired(self.now_ms, self.joined_ms, last, self.started))
@@ -1624,7 +1925,9 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         }
         if self.is_connected()
             && !self.interrupted
-            && self.now_ms.saturating_sub(self.last_heard_ms) >= self.config.timeouts().interrupt_ms
+            && self
+                .silence_policy()
+                .is_some_and(|t| self.now_ms.saturating_sub(self.last_heard_ms) >= t.interrupt_ms)
         {
             self.interrupted = true;
             if let Some(conn) = self.conn.as_mut() {
@@ -1679,12 +1982,9 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
                 self.end(ClientEnd::ConnectTimeout);
             }
             ClientState::Connected { .. }
-                if self.config.timeouts().expired(
-                    self.now_ms,
-                    self.joined_ms,
-                    self.last_heard_ms,
-                    self.started,
-                ) =>
+                if self.silence_policy().is_some_and(|t| {
+                    t.expired(self.now_ms, self.joined_ms, self.last_heard_ms, self.started)
+                }) =>
             {
                 self.end(ClientEnd::Disconnected(DisconnectReason::Timeout));
             }
@@ -1741,17 +2041,19 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
                 }
                 _ => self.totals.malformed += 1,
             },
-            (PacketKind::Deny, true, _) => match Deny::decode_with_stamp(body) {
+            (PacketKind::Deny, true, _) => match Deny::decode_extended(body) {
                 // A link that must be sealed takes a plain refusal only for a reason the server
                 // sends before the keys exist; the rest come sealed.
-                Ok((deny, _))
+                Ok((deny, _, _))
                     if deny.client_nonce == self.client_nonce
                         && self.crypto_required()
                         && !deny.reason.sent_before_keys() =>
                 {
                     self.totals.auth_failed += 1;
                 }
-                Ok((deny, stamp)) if deny.client_nonce == self.client_nonce => self.on_deny(deny, stamp),
+                Ok((deny, stamp, ext)) if deny.client_nonce == self.client_nonce => {
+                    self.on_deny(deny, stamp, ext);
+                }
                 _ => self.totals.malformed += 1,
             },
             (PacketKind::Payload, _, true) => self.on_payload(body),
@@ -1959,8 +2261,8 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
                     }
                 }
                 CaptureRecord::Deny { datagram } if connecting => {
-                    match split_datagram(&datagram).map(|(_, body)| Deny::decode_with_stamp(body)) {
-                        Some(Ok((deny, stamp))) => self.on_deny(deny, stamp),
+                    match split_datagram(&datagram).map(|(_, body)| Deny::decode_extended(body)) {
+                        Some(Ok((deny, stamp, ext))) => self.on_deny(deny, stamp, ext),
                         _ => self.totals.malformed += 1,
                     }
                 }
@@ -1974,13 +2276,20 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         }
     }
 
-    fn on_deny(&mut self, deny: Deny, server: Option<VersionStamp>) {
+    fn on_deny(&mut self, deny: Deny, server: Option<VersionStamp>, server_ext: Option<VersionExtension>) {
         self.record(|| CaptureRecord::Deny {
-            datagram: server
-                .as_ref()
-                .map_or_else(|| deny.to_datagram(), |stamp| deny.to_datagram_with_stamp(stamp)),
+            datagram: match (&server, &server_ext) {
+                (Some(stamp), Some(ext)) => deny.to_datagram_extended(stamp, ext),
+                (Some(stamp), None) => deny.to_datagram_with_stamp(stamp),
+                (None, _) => deny.to_datagram(),
+            },
         });
         let mismatch = deny.reason == DenyReason::ProtocolMismatch;
+        // The server's typed reason (ADR-16185); a sealed `build_mismatch` deny is one by itself.
+        self.refusal = server_ext.and_then(|ext| ext.refusal).or(match deny.reason {
+            DenyReason::BuildMismatch => Some(RefusalReason::BuildMismatch),
+            _ => None,
+        });
         self.end(ClientEnd::Denied {
             reason: deny.reason,
             detail: deny.detail,
@@ -2019,6 +2328,10 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
     fn resolve_mismatch(&mut self, server: Option<VersionStamp>) {
         self.probe_wait = None;
         let report = VersionMismatchReport::new(Some(self.version_stamp()), server);
+        // A server that sent no typed reason: the versions name one.
+        if self.refusal.is_none() {
+            self.refusal = Some(RefusalReason::from_side(report.side));
+        }
         tracing::info!(
             target: "regia_net",
             server = %self.server,
@@ -2445,7 +2758,7 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
                 _ => self.totals.malformed += 1,
             },
             SealedKind::Deny if connecting => match Deny::decode(&plain) {
-                Ok(deny) if deny.client_nonce == self.client_nonce => self.on_deny(deny, None),
+                Ok(deny) if deny.client_nonce == self.client_nonce => self.on_deny(deny, None, None),
                 _ => self.totals.malformed += 1,
             },
             SealedKind::Payload if self.is_connected() => {
@@ -2504,6 +2817,7 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         self.held_input = None;
         self.sent_bundles.clear();
         self.last_due_tick = None;
+        self.due_epoch = 0;
         self.last_heard_ms = self.now_ms;
         // The server dates the grace from admitting the peer, which follows the join this
         // attempt sent: anchoring here at that send keeps this end's grace inside the server's,
@@ -2515,10 +2829,12 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         self.next_clock_ms = None;
         self.pending_clock = None;
         self.server_stamps = false;
+        self.compress_accepted = false;
         let mut conn = Connection::new(self.config.link.clone());
         conn.set_tick_rate(self.tick_rate_hz);
         conn.begin_delivery_measurement();
         conn.limit_packet_bytes(self.socket.max_datagram_size(self.server), self.header_bytes());
+        conn.set_peer_pacing(self.pacing);
         self.conn = Some(conn);
         let peer = PeerId(u32::from(acc.peer_id));
         self.state = ClientState::Connected { peer };
@@ -2611,23 +2927,47 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
                     }
                     Err(e) => Some(e),
                 },
+                // Reliable only, like the messages the server compresses (ADR-16964).
+                Ok(LANE_GAME_COMPRESSED) if channel.is_reliable() => {
+                    match self.decode_compressed(bytes.get(1..).unwrap_or_default()) {
+                        Ok(message) => {
+                            self.started = true;
+                            self.events.push_back(ClientEvent::Message { channel, message });
+                            None
+                        }
+                        Err(e) => Some(e),
+                    }
+                }
                 Ok(LANE_TICK_SYNC) => match r.u64() {
                     Ok(tick) => {
                         // The server's clock stamp after the tick (ADR-8182). A server that sends
                         // none (an older build) gets no clock stamps back (ADR-8889).
                         let mut timeline = None;
+                        let mut offer = None;
+                        let mut sent_stamp = None;
                         if let Ok(sent_ms) = r.u32() {
                             self.quality.on_stamp(sent_ms, now);
                             self.server_stamps = true;
+                            sent_stamp = Some(sent_ms);
                             // The tick timeline, sent once the server has skipped ticks
                             // (ADR-14597).
                             timeline = r.u8().ok();
+                            offer = r.u8().ok();
                             #[cfg(test)]
                             if self.legacy_tick_sync {
                                 timeline = None;
+                                offer = None;
+                            }
+                            // Before the first skip the offer rides behind a zero that stands for
+                            // "no timeline yet".
+                            if offer.is_some() && timeline == Some(0) && self.tick_timeline.is_none() {
+                                timeline = None;
                             }
                         }
-                        self.on_tick_sync(tick, timeline, now);
+                        if offer == Some(COMPRESSED_PAYLOAD_VERSION) {
+                            self.accept_compression();
+                        }
+                        self.on_tick_sync_with_stamp(tick, timeline, sent_stamp, now);
                         None
                     }
                     Err(e) => Some(e),
@@ -2659,6 +2999,36 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             }
             tracing::debug!(target: "regia_net", server = %self.server, %error, "unreliable message dropped");
         }
+    }
+
+    /// Tells the server once per connection that this client decodes compressed messages
+    /// (ADR-16964). A full send queue is tried again at the next tick sync.
+    fn accept_compression(&mut self) {
+        if self.compress_accepted {
+            return;
+        }
+        let header_bytes = self.header_bytes();
+        if let Some(conn) = self.conn.as_mut() {
+            let frame = vec![LANE_COMPRESS_ACCEPT, COMPRESSED_PAYLOAD_VERSION];
+            self.compress_accepted = conn.send(Channel::GAME_RPC, frame, header_bytes).is_ok();
+        }
+    }
+
+    /// The game message of a compressed frame (without its lane byte), within the link's largest
+    /// reliable message and what is left of [`MAX_DECOMPRESSED_BYTES_PER_RECEIVE`].
+    fn decode_compressed(&mut self, frame: &[u8]) -> Result<G::Message, WireError> {
+        let largest = self
+            .conn
+            .as_ref()
+            .map_or(0, |conn| conn.config().max_reliable_message_bytes);
+        let left = MAX_DECOMPRESSED_BYTES_PER_RECEIVE.saturating_sub(self.decompressed_this_receive);
+        let raw = decompress_payload(frame, largest.min(left))
+            .map_err(|_| WireError::Invalid("compressed payload"))?;
+        self.decompressed_this_receive += raw.len();
+        let mut r = WireReader::new(&raw);
+        let message = G::Message::decode(&mut r)?;
+        r.finish()?;
+        Ok(message)
     }
 
     /// Ends the link with [`DisconnectReason::ProtocolError`] and tells the server, so its slot is
@@ -2693,13 +3063,23 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         let estimate = self.estimated_server_tick(now) as f64;
         let local = now as f64 / tick_ms;
         let window_ticks = (FEEDBACK_WINDOW_MS as f64 / tick_ms).ceil() as u64;
-        let late = self.lead.on_feedback(
+        let regime = self
+            .clock
+            .as_ref()
+            .map_or_else(RateRegime::default, |c| RateRegime {
+                slowed: c.rate_slowed(),
+                epoch: c.rate_epoch(),
+            });
+        let late = self.lead.on_feedback_with_rate(
             &fb,
-            now,
-            fallback,
             |lead| estimate + f64::from(lead) - local,
-            window_ticks,
-            max_lead,
+            LeadFeedbackArgs {
+                now_ms: now,
+                fallback,
+                window_ticks,
+                max_lead,
+                regime,
+            },
         );
         // Unacked-only redundancy (spec 120 § 6.1 item 1, ADR-8312): inputs up to the newest
         // contiguous tick arrived or no longer matter, and are never sent again.
@@ -2934,7 +3314,7 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
                     },
                     crypto_required: self.crypto_required(),
                 }
-                .to_datagram_with_stamp(&self.version_stamp()),
+                .to_datagram_extended(&self.version_stamp(), &self.version_extension()),
             );
         };
         let password = self.config.password.as_deref();
@@ -2989,9 +3369,88 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         self.flush(now_ms);
     }
 
+    /// Frame-independent network I/O pump step using [`crate::io_pump::IoPumpConfig::default`]
+    /// (ADR-17190): drains incoming datagrams, advances reliable stream credit consumption,
+    /// resends unacknowledged inputs during render stalls (bounded), and flushes transport ACKs
+    /// and `MAX_STREAM_DATA` credits without waiting for the render loop.
+    pub fn pump_io(&mut self, now_ms: u64) {
+        self.pump_io_with(now_ms, crate::io_pump::IoPumpConfig::default());
+    }
+
+    /// [`Self::pump_io`] with an explicit [`crate::io_pump::IoPumpConfig`].
+    pub fn pump_io_with(&mut self, now_ms: u64, config: crate::io_pump::IoPumpConfig) {
+        self.receive(now_ms);
+        self.pump_stall_input_resend(now_ms, config.max_stall_input_resends);
+        self.flush(now_ms);
+    }
+
+    /// Resends the latest unacknowledged input bundle during a render-frame stall when no newer
+    /// input has arrived from the game loop, bounded to `max_resends` copies (ADR-17190).
+    fn pump_stall_input_resend(&mut self, now_ms: u64, max_resends: u32) {
+        if !self.is_connected() || self.replay.is_some() || max_resends == 0 {
+            return;
+        }
+        self.note_delivered_inputs();
+        let Some(newest) = self.inputs.newest_tick() else {
+            return;
+        };
+        if self.stall_input_resends >= max_resends {
+            return;
+        }
+        let resend_interval = (self.tick_ms().ceil() as u64).max(20);
+        let since_fresh = self.last_input_ms.map_or(0, |t| now_ms.saturating_sub(t));
+        let since_resend = self
+            .last_input_resend_ms
+            .map_or(u64::MAX, |t| now_ms.saturating_sub(t));
+        if since_fresh < resend_interval || since_resend < resend_interval {
+            return;
+        }
+        let header_bytes = self.header_bytes();
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        if self
+            .pending_input_bundle
+            .is_some_and(|(id, _, _, _)| conn.is_essential_queued(id))
+        {
+            return;
+        }
+        let budget = input_bundle_budget(conn, header_bytes);
+        let copies = self.input_copies.max(1);
+        let bundles = self.inputs.plan_bundles(budget, 1, copies);
+        let Some(bundle) = bundles.first() else {
+            return;
+        };
+        if bundle.last_tick() != Some(newest) {
+            return;
+        }
+        let bytes = encode_bundle(bundle);
+        if let Ok(id) = conn.queue_unreliable(bytes, header_bytes, true) {
+            self.pending_input_bundle = bundle
+                .last_tick()
+                .map(|last| (id, bundle.first_tick, last, now_ms));
+            self.inputs.note_queued(bundle);
+            note_bundle(&mut self.sent_bundles, id, Some(bundle));
+            self.last_input_resend_ms = Some(now_ms);
+            self.stall_input_resends = self.stall_input_resends.saturating_add(1);
+            self.input_resends_total = self.input_resends_total.saturating_add(1);
+        }
+    }
+
+    /// Stale unsent input bundles replaced during multi-substep catch-up bursts (ADR-17190).
+    #[must_use]
+    pub fn catchup_inputs_coalesced(&self) -> u64 {
+        self.catchup_inputs_coalesced
+    }
+
+    /// Redundant input bundles resent by [`Self::pump_io`] during render stalls (ADR-17190).
+    #[must_use]
+    pub fn input_resends(&self) -> u64 {
+        self.input_resends_total
+    }
+
     // Session envelopes are not game traffic until their owning lifecycle reaches InGame.
-    // Only the ECS session driver (`NetSession`) calls it.
-    #[cfg(feature = "ecs")]
+    // The session drivers (`NetSession` and `session::driver`) call it.
     pub(crate) fn set_started(&mut self, started: bool) {
         self.started = started;
     }
@@ -3037,6 +3496,7 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
                 },
             },
             version_mismatch: self.version_mismatch.clone(),
+            refusal: self.refusal,
             input_timing: self.input_timing(),
             reconnect: None,
             streams: self
@@ -3049,6 +3509,10 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             spectators: None,
             password_backoff: None,
             tick_timeline: self.tick_timeline,
+            local_seat: None,
+            tables: None,
+            flush_budget: None,
+            payload_compression: None,
         }
     }
 
@@ -3067,6 +3531,24 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
                 rejections: Vec::new(),
             },
         );
+        let peers = if self.is_connected() {
+            vec![crate::status::PeerSilence {
+                peer: PeerId::SERVER,
+                timeout: self.server_timeout,
+                effective: self.silence_policy(),
+            }]
+        } else {
+            Vec::new()
+        };
+        state.publish_peer_silence(label, peers);
+    }
+
+    /// Queues a hand-made message, lane byte included.
+    #[cfg(test)]
+    pub(crate) fn testing_send_frame(&mut self, channel: Channel, frame: Vec<u8>) {
+        let header_bytes = self.header_bytes();
+        let conn = self.conn.as_mut().expect("connected");
+        conn.send(channel, frame, header_bytes).expect("queued");
     }
 
     /// Seals `body` as one session record whose kind byte is `kind`.

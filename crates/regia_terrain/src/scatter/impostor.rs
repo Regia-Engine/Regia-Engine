@@ -168,7 +168,7 @@ pub struct ImpostorCard {
     pub normal_depth: Vec<Vec<u8>>,
 }
 
-/// Per-prototype draw parameters (`ImpProto` in `impostor_common.wgsl`; 80 bytes).
+/// Per-prototype draw parameters (`ImpProto` in `impostor_common.wgsl`; 112 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ImpostorProto {
@@ -185,7 +185,14 @@ pub struct ImpostorProto {
     pub extra: [f32; 4],
     /// RGB = the class season's tint on the leaf card, A = its density ([`crate::ScatterSeason`]; `1` for
     /// all four without a season). Rewritten on a season change; instances stay as they are.
+    /// Ignored for colour when [`Self::remap_axis`]`.w` is above 0.5; the density in A still decides
+    /// which instances keep leaves.
     pub season: [f32; 4],
+    /// xyz = season-map delta (`c' − s`), w = brightness. Zero with mode 0 keeps the multiply
+    /// (ADR-16411).
+    pub remap_delta: [f32; 4],
+    /// xyz = season-map axis `u = s / |s|²`, w = mode (`1` runs the map).
+    pub remap_axis: [f32; 4],
 }
 
 /// One instance the GPU culls and draws as an impostor (`ImpInstance` in `impostor.wgsl`;
@@ -767,6 +774,11 @@ pub fn bake_cards(sources: &[ImpostorSource<'_>], settings: &ImpostorSettings) -
 mod tests {
     use super::*;
     use crate::scatter::rock::{RockStyle, procedural_rock};
+
+    #[test]
+    fn the_prototype_is_112_bytes() {
+        assert_eq!(std::mem::size_of::<ImpostorProto>(), 112);
+    }
 
     #[test]
     fn sample_texture_with_wrapping_dimensions_is_neutral() {

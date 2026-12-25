@@ -21,6 +21,10 @@
 //! state and bands, and `water.ocean_check` compares the compute pass with the CPU mirror on the
 //! GPU in use. `water.set_mode` switches one plane between its swell and its ocean and picks the
 //! drawn grid, and `water.ocean_cost` times the compute pass at each grid (ADR-2126).
+//! `ocean.foam_look` and `ocean.tile_blend` (ADR-16498) default off, so a save from before them
+//! still loads and the drawn sea stays as it was. `look.preset` (`cove`, `clear_stream`, `lake`,
+//! `ocean`) replaces the look and is not reported back; [`WaterLook::clear_stream`], `lake` and
+//! `ocean` are unchanged.
 
 use regia_app::prelude::*;
 use regia_terrain::water_body::float::Floater;
@@ -28,12 +32,13 @@ use regia_terrain::water_body::mesh_shape;
 use regia_terrain::water_body::ocean::{self, FftOcean, OCEAN_GRIDS, OCEAN_LOOP_SECONDS, OCEAN_QUERY_SIZE};
 use regia_terrain::water_body::swell::{MAX_RAY_DISTANCE, MAX_SWELL_WAVES};
 use regia_terrain::water_body::{
-    BodyRef, FloaterState, MIN_FETCH, SeaWind, ShoreField, TerrainWater, WaterDebug, WaterPoint, WaterShore,
-    WaterSurface, WaveMode, WeatherSea, raycast_all, surface_at,
+    BodyRef, FloaterState, MIN_FETCH, SeaWind, ShoreField, TerrainWater, WakeField, WakeTrail, WaterDebug,
+    WaterPoint, WaterShore, WaterSurface, WaveMode, WeatherSea, raycast_all, surface_at,
 };
 use regia_terrain::{
-    IceShelf, LavaLook, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, Swell, WaterBody, WaterCaustics, WaterClock,
-    WaterLook, WaterMeshVertex, WaterSettings, WaterShape, WaterState, WaterTier,
+    IceShelf, LavaLook, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, SwashConfig, SwashSettings, SwashStats,
+    SwashWetnessMask, Swell, WaterBody, WaterCaustics, WaterClock, WaterLook, WaterMeshVertex, WaterSettings,
+    WaterShape, WaterState, WaterTier,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -86,6 +91,11 @@ fn refs(list: &[(Entity, WaterBody, Option<Arc<ShoreField>>)]) -> impl Iterator<
 /// The shore switch in effect (on without the plugin, as `WaterQuery` does).
 fn shore_on(world: &World) -> bool {
     world.get_resource::<WaterSettings>().is_none_or(|s| s.shore)
+}
+
+/// The wake switch in effect (on without the plugin, as `WaterQuery` does).
+fn wake_on(world: &World) -> bool {
+    world.get_resource::<WaterSettings>().is_none_or(|s| s.wake)
 }
 
 /// The bodies the queries answer with: as the tier draws them when
@@ -192,6 +202,8 @@ fn ocean_json_of(o: &FftOcean) -> Value {
         "foam_decay_s": o.foam_decay,
         "foam_growth_s": o.foam_growth,
         "whitecap_rescale": o.whitecap_rescale,
+        "foam_look": o.foam_look,
+        "tile_blend": o.tile_blend,
     })
 }
 
@@ -325,11 +337,13 @@ pub(crate) fn state(world: &mut World) -> Result<Value, RpcError> {
         "debug": settings.map(|s| s.debug.name()),
         "terrain_planes": settings.map(|s| s.terrain_planes),
         "shore": settings.map(|s| s.shore),
+        "shore_refraction": settings.map(|s| s.shore_refraction),
         "ocean_draw": settings.map(|s| s.ocean_draw),
         "underwater": settings.map(|s| s.underwater),
         "ring_culling": settings.map(|s| s.ring_culling),
         "ring_snap": settings.map(|s| s.ring_snap),
         "queries_follow_tier": settings.map(|s| s.queries_follow_tier),
+        "wake": settings.map(|s| s.wake),
         "gpu_timing": settings.map(|s| s.gpu_timing),
         "sea_wind": world.get_resource::<SeaWind>().map(|w| w.wind_m_per_s),
         "clock": clock.map(|c| json!({
@@ -341,6 +355,15 @@ pub(crate) fn state(world: &mut World) -> Result<Value, RpcError> {
         "renderer": stats.is_some(),
         // ADR-11028: the renderer is built on a warm worker in a windowed app; true until it lands.
         "renderer_building": renderer_building(world),
+        "wake_field": world.get_resource::<WakeField>().map(|w| {
+            let clock = world.get_resource::<WaterClock>().copied().unwrap_or_default();
+            json!({
+                "patches": w.len(),
+                "live": w.live(&clock),
+                "injected": w.injected(),
+                "dropped": w.dropped(),
+            })
+        }),
         "last_frame": last_frame,
         "bodies": list,
     }))
@@ -444,9 +467,14 @@ pub(crate) fn surface(world: &mut World, params: &Value) -> Result<Value, RpcErr
     let clock = world.get_resource::<WaterClock>().copied().unwrap_or_default();
     let shore = shore_on(world);
     let list = query_bodies(world);
+    let wake = if wake_on(world) {
+        world.get_resource::<WakeField>()
+    } else {
+        None
+    };
     let answers: Vec<Value> = points
         .iter()
-        .map(|at| surface_json(*at, surface_at(refs(&list), at[0], at[1], &clock, shore)))
+        .map(|at| surface_json(*at, surface_at(refs(&list), at[0], at[1], &clock, shore, wake)))
         .collect();
     Ok(json!({
         "shore": shore,
@@ -505,7 +533,12 @@ pub(crate) fn raycast(world: &mut World, params: &Value) -> Result<Value, RpcErr
     let clock = world.get_resource::<WaterClock>().copied().unwrap_or_default();
     let shore = shore_on(world);
     let list = query_bodies(world);
-    let best = raycast_all(refs(&list), origin, direction, max_distance, &clock, shore);
+    let wake = if wake_on(world) {
+        world.get_resource::<WakeField>()
+    } else {
+        None
+    };
+    let best = raycast_all(refs(&list), origin, direction, max_distance, &clock, shore, wake);
     Ok(match best {
         None => json!({ "hit": false, "bodies": list.len(), "tick": clock.tick }),
         Some((entity, h)) => json!({
@@ -540,11 +573,11 @@ pub(crate) fn floaters(world: &mut World, params: &Value) -> Result<Value, RpcEr
                 .ok_or_else(|| RpcError::invalid_params("`entity` must be an entity id (u64 bits)"))?,
         ),
     };
-    let mut query = world.query::<(Entity, &Floater, Option<&FloaterState>)>();
+    let mut query = world.query::<(Entity, &Floater, Option<&FloaterState>, Option<&WakeTrail>)>();
     let mut list: Vec<(Entity, Value)> = query
         .iter(world)
-        .filter(|(e, _, _)| only.is_none_or(|o| o == *e))
-        .map(|(e, f, st)| {
+        .filter(|(e, _, _, _)| only.is_none_or(|o| o == *e))
+        .map(|(e, f, st, trail)| {
             let state = st.map(|st| {
                 json!({
                     "tick": st.tick,
@@ -553,6 +586,12 @@ pub(crate) fn floaters(world: &mut World, params: &Value) -> Result<Value, RpcEr
                     "submerged_volume_m3": st.forces.submerged_volume,
                     "submerged_fraction": st.forces.submerged_fraction,
                     "wet_points": st.forces.wet_points,
+                })
+            });
+            let wake = trail.map(|t| {
+                json!({
+                    "last_pos": t.last_pos,
+                    "last_tick": t.last_tick,
                 })
             });
             (
@@ -565,6 +604,7 @@ pub(crate) fn floaters(world: &mut World, params: &Value) -> Result<Value, RpcEr
                     "linear_drag": f.linear_drag,
                     "angular_drag": f.angular_drag,
                     "state": state,
+                    "wake": wake,
                 }),
             )
         })
@@ -951,20 +991,51 @@ fn patched_value<T: serde::de::DeserializeOwned>(
     serde_json::from_value(merged).map_err(|e| RpcError::invalid_params(format!("invalid {what}: {e}")))
 }
 
+/// A named [`WaterLook`] a `look.preset` string may select. Not a field of the look.
+fn look_from_preset(name: &str) -> Result<WaterLook, RpcError> {
+    match name {
+        "cove" => Ok(WaterLook::cove()),
+        "clear_stream" => Ok(WaterLook::clear_stream()),
+        "lake" => Ok(WaterLook::lake()),
+        "ocean" => Ok(WaterLook::ocean()),
+        other => Err(RpcError::invalid_params(format!(
+            "unknown look preset `{other}` (cove | clear_stream | lake | ocean)"
+        ))),
+    }
+}
+
 /// A `look` patch over `base`: a field patch whose `lava` is itself a field patch over the
 /// current or default [`LavaLook`], or `false` or `null` to draw the body as water again
-/// (ADR-14606).
+/// (ADR-14606). `preset` (`cove`, `clear_stream`, `lake`, `ocean`) replaces `base` first; the
+/// other fields then patch that look. `preset` is not a look field and is not written back.
 fn look_patched(base: &WaterLook, patch: &Value) -> Result<WaterLook, RpcError> {
     let Value::Object(fields) = patch else {
         return Err(RpcError::invalid_params("`look` must be an object"));
     };
     let mut rest = fields.clone();
     let lava = rest.remove("lava");
-    let mut look = patched_value::<WaterLook>(look_json(base)?, &Value::Object(rest), "look")?;
+    let preset = rest.remove("preset");
+    let preset_look = match preset {
+        None => None,
+        Some(Value::String(name)) => Some(look_from_preset(&name)?),
+        Some(_) => {
+            return Err(RpcError::invalid_params(
+                "`look.preset` must be a string (cove | clear_stream | lake | ocean)",
+            ));
+        }
+    };
+    let base_look = preset_look.as_ref().unwrap_or(base);
+    let mut look = patched_value::<WaterLook>(look_json(base_look)?, &Value::Object(rest), "look")?;
     match lava {
         None => {}
         Some(Value::Bool(false) | Value::Null) => look.lava = None,
-        Some(p) => look.lava = Some(patched::<LavaLook>(&base.lava.unwrap_or_default(), &p, "lava")?),
+        Some(p) => {
+            look.lava = Some(patched::<LavaLook>(
+                &base_look.lava.unwrap_or_default(),
+                &p,
+                "lava",
+            )?)
+        }
     }
     Ok(look)
 }
@@ -1379,11 +1450,13 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     let running = bool_param(params, "running")?;
     let terrain_planes = bool_param(params, "terrain_planes")?;
     let shore = bool_param(params, "shore")?;
+    let shore_refraction = bool_param(params, "shore_refraction")?;
     let ocean_draw = bool_param(params, "ocean_draw")?;
     let underwater = bool_param(params, "underwater")?;
     let ring_culling = bool_param(params, "ring_culling")?;
     let ring_snap = bool_param(params, "ring_snap")?;
     let queries_follow_tier = bool_param(params, "queries_follow_tier")?;
+    let wake = bool_param(params, "wake")?;
     let gpu_timing = match params.get("gpu_timing") {
         None => None,
         Some(v) => Some(v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| {
@@ -1451,11 +1524,13 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         tick.is_some(),
         terrain_planes.is_some(),
         shore.is_some(),
+        shore_refraction.is_some(),
         ocean_draw.is_some(),
         underwater.is_some(),
         ring_culling.is_some(),
         ring_snap.is_some(),
         queries_follow_tier.is_some(),
+        wake.is_some(),
         gpu_timing.is_some(),
         body_edit,
     ]
@@ -1463,7 +1538,7 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     .all(|set| !set)
     {
         return Err(RpcError::invalid_params(
-            "pass any of enabled, tier, debug, running, tick, terrain_planes, shore, ocean_draw, underwater, ring_culling, ring_snap, queries_follow_tier, gpu_timing, look, body_tier, ice, swell, ocean, sea, outline, mesh",
+            "pass any of enabled, tier, debug, running, tick, terrain_planes, shore, shore_refraction, ocean_draw, underwater, ring_culling, ring_snap, queries_follow_tier, wake, gpu_timing, look, body_tier, ice, swell, ocean, sea, outline, mesh",
         ));
     }
     let settings = world
@@ -1557,6 +1632,9 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     if let Some(shore) = shore {
         next.shore = shore;
     }
+    if let Some(shore_refraction) = shore_refraction {
+        next.shore_refraction = shore_refraction;
+    }
     if let Some(ocean_draw) = ocean_draw {
         next.ocean_draw = ocean_draw;
     }
@@ -1571,6 +1649,9 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     }
     if let Some(queries_follow_tier) = queries_follow_tier {
         next.queries_follow_tier = queries_follow_tier;
+    }
+    if let Some(wake) = wake {
+        next.wake = wake;
     }
     if let Some(gpu_timing) = gpu_timing {
         next.gpu_timing = gpu_timing;
@@ -1603,6 +1684,273 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     }
     let after = state(world)?;
     Ok(json!({ "before": before, "after": after }))
+}
+
+fn swash_config_json(cfg: &SwashConfig) -> Value {
+    json!({
+        "origin": cfg.origin,
+        "strip_size": cfg.strip_size,
+        "cell_size": cfg.cell_size,
+        "yaw": cfg.yaw,
+        "edge_margin": cfg.edge_margin,
+        "grid_size": cfg.grid_size(),
+        "sea_level": cfg.sea_level,
+        "gravity": cfg.gravity,
+        "manning": cfg.manning,
+        "calm": cfg.calm,
+        "rim_width": cfg.rim_width,
+        "rim_edges": cfg.rim_edges,
+        "foam_gain": cfg.foam_gain,
+        "foam_life": cfg.foam_life,
+        "wet_dry_seconds": cfg.wet_dry_seconds,
+        "wave_amplitude": cfg.wave_amplitude,
+        "wave_period": cfg.wave_period,
+        "wave_dir": cfg.wave_dir,
+        "wave_variation": cfg.wave_variation,
+        "wave_seed": cfg.wave_seed,
+        "breaking_index": cfg.breaking_index,
+    })
+}
+
+fn swash_no_plugin() -> RpcError {
+    RpcError::not_found(
+        "no SwashSettings resource in this app",
+        "add regia_terrain::WaterPlugin (it inserts SwashSettings and SwashWetnessMask)",
+    )
+}
+
+fn vec2_param_opt(params: &Value, name: &str) -> Result<Option<[f32; 2]>, RpcError> {
+    let Some(v) = params.get(name) else {
+        return Ok(None);
+    };
+    let arr = v
+        .as_array()
+        .filter(|a| a.len() == 2)
+        .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be [x, z]")))?;
+    let x = arr[0]
+        .as_f64()
+        .map(|n| n as f32)
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| RpcError::invalid_params(format!("`{name}[0]` must be a finite number")))?;
+    let z = arr[1]
+        .as_f64()
+        .map(|n| n as f32)
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| RpcError::invalid_params(format!("`{name}[1]` must be a finite number")))?;
+    Ok(Some([x, z]))
+}
+
+fn f32_param_opt(params: &Value, name: &str) -> Result<Option<f32>, RpcError> {
+    let Some(v) = params.get(name) else {
+        return Ok(None);
+    };
+    let n = v
+        .as_f64()
+        .map(|x| x as f32)
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be a finite number")))?;
+    Ok(Some(n))
+}
+
+fn bool_param_opt(params: &Value, name: &str) -> Result<Option<bool>, RpcError> {
+    let Some(v) = params.get(name) else {
+        return Ok(None);
+    };
+    v.as_bool()
+        .map(Some)
+        .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be a boolean")))
+}
+
+/// `water.swash_enable { enabled, reset?, paused? }`: turns the shallow-water swash solver on or
+/// off, optionally pausing or scheduling a reset to still sea level (ADR-16505).
+pub(crate) fn swash_enable(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let enabled = params
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| RpcError::invalid_params("`enabled` (boolean) is required"))?;
+    let reset = bool_param_opt(params, "reset")?;
+    let paused = bool_param_opt(params, "paused")?;
+    let mut settings = world
+        .get_resource::<SwashSettings>()
+        .cloned()
+        .ok_or_else(swash_no_plugin)?;
+    let before = json!({
+        "enabled": settings.enabled,
+        "paused": settings.paused,
+        "generation": settings.generation,
+    });
+    if settings.enabled != enabled {
+        settings.enabled = enabled;
+        settings.generation = settings.generation.wrapping_add(1);
+    }
+    if let Some(p) = paused {
+        settings.paused = p;
+    }
+    if reset == Some(true) {
+        settings.reset_requested = true;
+    }
+    let reply = json!({
+        "before": before,
+        "enabled": settings.enabled,
+        "paused": settings.paused,
+        "generation": settings.generation,
+        "reset_requested": settings.reset_requested,
+        "config": swash_config_json(&settings.config),
+    });
+    world.insert_resource(settings);
+    Ok(reply)
+}
+
+/// `water.swash_set_strip { origin?, strip_size?, cell_size?, ... }`: updates the shore strip
+/// geometry and shallow-water / surf parameters, validates before applying, and bumps the
+/// swash generation (ADR-16505).
+pub(crate) fn swash_set_strip(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let mut settings = world
+        .get_resource::<SwashSettings>()
+        .cloned()
+        .ok_or_else(swash_no_plugin)?;
+    let before = json!({
+        "enabled": settings.enabled,
+        "generation": settings.generation,
+        "config": swash_config_json(&settings.config),
+    });
+    let mut cfg = settings.config;
+    if let Some(v) = vec2_param_opt(params, "origin")? {
+        cfg.origin = v;
+    }
+    if let Some(v) = vec2_param_opt(params, "strip_size")? {
+        cfg.strip_size = v;
+    }
+    if let Some(v) = f32_param_opt(params, "cell_size")? {
+        cfg.cell_size = v;
+    }
+    if let Some(v) = f32_param_opt(params, "yaw")? {
+        cfg.yaw = v;
+    }
+    if let Some(v) = vec2_param_opt(params, "edge_margin")? {
+        cfg.edge_margin = v;
+    }
+    if let Some(v) = f32_param_opt(params, "sea_level")? {
+        cfg.sea_level = v;
+    }
+    if let Some(v) = f32_param_opt(params, "manning")? {
+        cfg.manning = v;
+    }
+    if let Some(v) = f32_param_opt(params, "calm")? {
+        cfg.calm = v;
+    }
+    if let Some(v) = f32_param_opt(params, "rim_width")? {
+        cfg.rim_width = v;
+    }
+    if let Some(v) = params.get("rim_edges") {
+        let bits = v
+            .as_u64()
+            .filter(|b| *b <= 15)
+            .ok_or_else(|| RpcError::invalid_params("`rim_edges` must be an integer bitmask in 0..=15"))?;
+        cfg.rim_edges = bits as u32;
+    }
+    if let Some(v) = f32_param_opt(params, "foam_gain")? {
+        cfg.foam_gain = v;
+    }
+    if let Some(v) = f32_param_opt(params, "foam_life")? {
+        cfg.foam_life = v;
+    }
+    if let Some(v) = f32_param_opt(params, "wet_dry_seconds")? {
+        cfg.wet_dry_seconds = v;
+    }
+    if let Some(v) = f32_param_opt(params, "wave_amplitude")? {
+        cfg.wave_amplitude = v;
+    }
+    if let Some(v) = f32_param_opt(params, "wave_period")? {
+        cfg.wave_period = v;
+    }
+    if let Some(v) = vec2_param_opt(params, "wave_dir")? {
+        cfg.wave_dir = v;
+    }
+    if let Some(v) = f32_param_opt(params, "wave_variation")? {
+        cfg.wave_variation = v;
+    }
+    if let Some(v) = params.get("wave_seed") {
+        let seed = v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| RpcError::invalid_params("`wave_seed` must be an unsigned 32-bit integer"))?;
+        cfg.wave_seed = seed;
+    }
+    if let Some(v) = f32_param_opt(params, "breaking_index")? {
+        cfg.breaking_index = v;
+    }
+    if bool_param_opt(params, "align_to_shore")? == Some(true) {
+        let mut q = world.query::<&WaterShore>();
+        if let Some(shore) = q.iter(world).next() {
+            cfg.align_to_shore_field(&shore.field);
+        }
+    }
+    cfg.validate()
+        .map_err(|e| RpcError::invalid_params(format!("invalid swash strip config: {e}")))?;
+
+    if let Some(en) = bool_param_opt(params, "enabled")? {
+        settings.enabled = en;
+    }
+    if bool_param_opt(params, "reset")? == Some(true) {
+        settings.reset_requested = true;
+    }
+    settings.config = cfg;
+    settings.generation = settings.generation.wrapping_add(1);
+
+    let reply = json!({
+        "before": before,
+        "enabled": settings.enabled,
+        "generation": settings.generation,
+        "grid_size": cfg.grid_size(),
+        "config": swash_config_json(&cfg),
+    });
+    world.insert_resource(settings);
+    Ok(reply)
+}
+
+/// `water.swash_stats { readback? }`: reports swash strip configuration, wetness mask format and
+/// metadata, and live GPU solver statistics (ADR-16505).
+pub(crate) fn swash_stats(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let readback = bool_param_opt(params, "readback")?.unwrap_or(false);
+    let settings = world.get_resource::<SwashSettings>().cloned();
+    let wetness = world.get_resource::<SwashWetnessMask>().cloned();
+    let renderer = world.get_resource::<WaterState>().map(|s| s.renderer.clone());
+    let stats: SwashStats = match (&renderer, readback) {
+        (Some(r), true) if settings.as_ref().is_some_and(|s| s.enabled) => r
+            .swash_stats_readback()
+            .map_err(|e| RpcError::internal(format!("swash readback failed: {e}")))?,
+        (Some(r), _) => r.swash_stats(),
+        (None, _) => SwashStats {
+            enabled: settings.as_ref().is_some_and(|s| s.enabled),
+            grid_size: settings.as_ref().map_or([0, 0], |s| s.config.grid_size()),
+            strip_size: settings.as_ref().map_or([0.0, 0.0], |s| s.config.strip_size),
+            cell_size: settings.as_ref().map_or(0.0, |s| s.config.cell_size),
+            ..SwashStats::default()
+        },
+    };
+    let stats_val = serde_json::to_value(stats)
+        .map_err(|e| RpcError::internal(format!("swash stats serialization failed: {e}")))?;
+    Ok(json!({
+        "plugin": settings.is_some(),
+        "renderer": renderer.is_some(),
+        "enabled": settings.as_ref().map(|s| s.enabled),
+        "paused": settings.as_ref().map(|s| s.paused),
+        "generation": settings.as_ref().map(|s| s.generation),
+        "deterministic_sim_path": false,
+        "config": settings.as_ref().map(|s| swash_config_json(&s.config)),
+        "wetness_mask": wetness.map(|m| json!({
+            "format": "Rg32Float",
+            "channels": ["wetness_01", "last_wet_time_s"],
+            "origin": m.origin,
+            "yaw": m.yaw,
+            "grid_size": m.grid_size,
+            "cell_size": m.cell_size,
+            "sim_time_s": m.sim_time_s,
+            "gpu_ready": m.texture_view.is_some(),
+        })),
+        "stats": stats_val,
+    }))
 }
 
 #[cfg(test)]
@@ -1706,6 +2054,36 @@ mod tests {
         assert!((rough - 0.2).abs() < 1.0e-6);
     }
 
+    /// An ocean starts at glitter 0.25. A `look` patch that omits `glitter` keeps it, and an
+    /// explicit 0 stays 0 (ADR-16468).
+    #[test]
+    fn set_glitter_keeps_an_explicit_zero_and_an_unpatched_ocean() {
+        let mut ocean = sea_app();
+        let glitter = state(ocean.world_mut()).expect("state")["bodies"][0]["look"]["glitter"]
+            .as_f64()
+            .expect("glitter");
+        assert!((glitter - 0.25).abs() < 1.0e-6);
+        let patched = set(ocean.world_mut(), &json!({ "look": { "roughness": 0.2 } })).expect("set");
+        let kept = patched["after"]["bodies"][0]["look"]["glitter"]
+            .as_f64()
+            .expect("glitter");
+        assert!(
+            (kept - 0.25).abs() < 1.0e-6,
+            "omitting glitter keeps the ocean value"
+        );
+        let zero = set(ocean.world_mut(), &json!({ "look": { "glitter": 0.0 } })).expect("set");
+        let off = zero["after"]["bodies"][0]["look"]["glitter"]
+            .as_f64()
+            .expect("glitter");
+        assert!(off.abs() < 1.0e-6, "an explicit 0 stays 0");
+        // A stream starts at 0.
+        let mut stream = app();
+        let stream_glitter = state(stream.world_mut()).expect("state")["bodies"][0]["look"]["glitter"]
+            .as_f64()
+            .expect("glitter");
+        assert!(stream_glitter.abs() < 1.0e-6);
+    }
+
     fn sea_app() -> App {
         let mut app = App::new();
         app.add_plugins(WaterPlugin);
@@ -1715,6 +2093,29 @@ mod tests {
             WaterLook::ocean(),
         ));
         app
+    }
+
+    /// `water.set { wake: false }` ignores the wake field in `water.surface`, so the agent query
+    /// and the `WaterQuery` the buoyancy reads stay in step.
+    #[test]
+    fn wake_switch_ignores_the_field_in_surface() {
+        let mut app = sea_app();
+        app.world_mut()
+            .resource_mut::<WakeField>()
+            .inject([0.0, 0.0], [1.0, 0.0], 3.0, 1.0, 0);
+        let on = surface(app.world_mut(), &json!({ "at": [[0.0, 0.0]] })).expect("surface");
+        assert_ne!(
+            on["points"][0]["height"].as_f64().expect("height"),
+            2.0,
+            "a live wake disturbs the surface"
+        );
+        set(app.world_mut(), &json!({ "wake": false })).expect("set");
+        let off = surface(app.world_mut(), &json!({ "at": [[0.0, 0.0]] })).expect("surface");
+        assert_eq!(
+            off["points"][0]["height"].as_f64().expect("height"),
+            2.0,
+            "the wake switch ignores the field"
+        );
     }
 
     /// A swell put on by `water.set` shows in `water.state`, moves the surface `water.surface`
@@ -1919,12 +2320,14 @@ mod tests {
                 min: [-200.0, -200.0],
                 max: [200.0, 200.0],
                 cell: 2.0,
+                period: 8.0,
             },
             |x, _| 2.0 + (x - 50.0) / 10.0,
         )
         .expect("bake");
         app.world_mut().entity_mut(sea).insert(WaterShore {
             field: Arc::new(field),
+            period: 8.0,
         });
         app.world_mut().spawn(WaterBody::plane(
             [100.0, 9.0, 0.0],
@@ -2681,6 +3084,14 @@ mod tests {
             state_fn(&mut app)["bodies"][0]["ocean"]["foam_decay_s"],
             json!(3.0)
         );
+        assert_eq!(
+            state_fn(&mut app)["bodies"][0]["ocean"]["foam_look"],
+            json!(false)
+        );
+        assert_eq!(
+            state_fn(&mut app)["bodies"][0]["ocean"]["tile_blend"],
+            json!(false)
+        );
         let at = json!({ "at": [[3.0, 4.0], [40.0, -11.0], [-70.0, 25.0]] });
         let ocean_answer = surface(app.world_mut(), &at).expect("surface");
         // Low, queries still on the ocean (the default): the same answer as on High.
@@ -2715,6 +3126,49 @@ mod tests {
         // High draws the ocean: following the tier answers the ocean again.
         set(app.world_mut(), &json!({ "tier": "high" })).expect("high");
         assert_eq!(surface(app.world_mut(), &at).expect("surface"), ocean_answer);
+    }
+
+    /// ADR-16498: `foam_look` and `tile_blend` round-trip through `water.set`, a non-boolean is
+    /// `F0002` and leaves them, and `look.preset` selects a look without becoming a reported field.
+    #[test]
+    fn foam_look_tile_blend_and_cove_preset() {
+        let mut app = sea_app();
+        let out = set(
+            app.world_mut(),
+            &json!({ "ocean": { "foam_look": true, "tile_blend": true } }),
+        )
+        .expect("flags");
+        let ocean = &out["after"]["bodies"][0]["ocean"];
+        assert_eq!(ocean["foam_look"], json!(true), "{ocean}");
+        assert_eq!(ocean["tile_blend"], json!(true), "{ocean}");
+        let err = set(app.world_mut(), &json!({ "ocean": { "foam_look": "yes" } })).expect_err("type");
+        assert_eq!(code(&err), Some("F0002"), "{err:?}");
+        assert_eq!(state_fn(&mut app)["bodies"][0]["ocean"]["foam_look"], json!(true));
+        let cove = set(app.world_mut(), &json!({ "look": { "preset": "cove" } })).expect("cove");
+        let look = &cove["after"]["bodies"][0]["look"];
+        assert!(look.get("preset").is_none(), "{look}");
+        let blue = look["absorption"][2].as_f64().expect("blue");
+        assert!((blue - 0.02).abs() < 1.0e-6, "{look}");
+        let wet_w = look["wet_width"].as_f64().expect("wet_width");
+        assert!((wet_w - 0.8).abs() < 1.0e-5, "{look}");
+        let err = set(app.world_mut(), &json!({ "look": { "preset": "lagoon" } })).expect_err("name");
+        assert_eq!(code(&err), Some("F0002"), "{err:?}");
+        let err = set(app.world_mut(), &json!({ "look": { "preset": 1 } })).expect_err("preset type");
+        assert_eq!(code(&err), Some("F0002"), "{err:?}");
+        let still = state_fn(&mut app)["bodies"][0]["look"]["absorption"][2]
+            .as_f64()
+            .expect("blue");
+        assert!((still - 0.02).abs() < 1.0e-6);
+        let ocean_look = set(app.world_mut(), &json!({ "look": { "preset": "ocean" } })).expect("ocean");
+        let ocean_blue = ocean_look["after"]["bodies"][0]["look"]["absorption"][2]
+            .as_f64()
+            .expect("blue");
+        let ocean_wet_w = ocean_look["after"]["bodies"][0]["look"]["wet_width"]
+            .as_f64()
+            .expect("ocean wet_width");
+        assert!((ocean_blue - 0.03).abs() < 1.0e-5, "{ocean_look}");
+        assert!((ocean_wet_w - 3.0).abs() < 1.0e-5, "{ocean_look}");
+        assert!((ocean_blue - blue).abs() > 1.0e-4);
     }
 
     /// ADR-14609: `water.set { body_tier, look: { low_refraction } }` pins one body's tier and opts
@@ -3050,5 +3504,75 @@ mod tests {
         )
         .expect("raycast gap");
         assert_eq!(miss["hit"], json!(false));
+    }
+
+    #[test]
+    fn swash_agent_enable_set_strip_and_stats_roundtrip() {
+        let mut app = App::new();
+        app.add_plugins(WaterPlugin);
+
+        let st0 = swash_stats(app.world_mut(), &json!({})).expect("swash.stats");
+        assert_eq!(st0["plugin"], json!(true));
+        assert_eq!(st0["enabled"], json!(false));
+        assert_eq!(st0["deterministic_sim_path"], json!(false));
+        assert_eq!(st0["wetness_mask"]["format"], json!("Rg32Float"));
+
+        let en =
+            swash_enable(app.world_mut(), &json!({ "enabled": true, "reset": true })).expect("swash.enable");
+        assert_eq!(en["before"]["enabled"], json!(false));
+        assert_eq!(en["enabled"], json!(true));
+        assert_eq!(en["reset_requested"], json!(true));
+
+        let strip = swash_set_strip(
+            app.world_mut(),
+            &json!({
+                "origin": [10.0, -4.0],
+                "strip_size": [256.0, 48.0],
+                "cell_size": 0.25,
+                "yaw": 0.35,
+                "edge_margin": [24.0, 10.0],
+                "wave_amplitude": 0.4,
+                "wave_period": 6.5,
+                "wave_variation": 0.55,
+                "wave_seed": 17,
+                "breaking_index": 0.78
+            }),
+        )
+        .expect("swash.set_strip");
+        assert_eq!(strip["grid_size"], json!([1024, 192]));
+        assert_eq!(strip["config"]["origin"], json!([10.0, -4.0]));
+        assert_eq!(strip["config"]["strip_size"], json!([256.0, 48.0]));
+        assert!(
+            (strip["config"]["yaw"].as_f64().expect("yaw") - 0.35).abs() < 1.0e-5,
+            "yaw mismatch: {}",
+            strip["config"]["yaw"]
+        );
+        assert_eq!(strip["config"]["edge_margin"], json!([24.0, 10.0]));
+        assert!(
+            (strip["config"]["wave_variation"]
+                .as_f64()
+                .expect("wave_variation")
+                - 0.55)
+                .abs()
+                < 1.0e-5,
+            "wave_variation mismatch: {}",
+            strip["config"]["wave_variation"]
+        );
+        assert_eq!(strip["config"]["wave_seed"], json!(17));
+
+        // Validation rejects zero wave_dir, out-of-range wave_variation, or negative margin.
+        let bad = swash_set_strip(app.world_mut(), &json!({ "wave_dir": [0.0, 0.0] }))
+            .expect_err("zero wave_dir refused");
+        assert_eq!(bad.code, crate::protocol::INVALID_PARAMS);
+        let bad_var = swash_set_strip(app.world_mut(), &json!({ "wave_variation": 1.5 }))
+            .expect_err("wave_variation > 1 refused");
+        assert_eq!(bad_var.code, crate::protocol::INVALID_PARAMS);
+        let bad_margin = swash_set_strip(app.world_mut(), &json!({ "edge_margin": [-1.0, 4.0] }))
+            .expect_err("negative edge_margin refused");
+        assert_eq!(bad_margin.code, crate::protocol::INVALID_PARAMS);
+
+        let st1 = swash_stats(app.world_mut(), &json!({})).expect("swash.stats after");
+        assert_eq!(st1["enabled"], json!(true));
+        assert_eq!(st1["config"]["grid_size"], json!([1024, 192]));
     }
 }

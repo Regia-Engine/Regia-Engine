@@ -54,6 +54,20 @@ pub fn sin_cos(x: f32) -> (f32, f32) {
     (s as f32, c as f32)
 }
 
+/// `(sin 2πu, cos 2πu)` in `f64` for `u` in turns (full circles), bit-identical on every
+/// target. Absolute error below `1e-15` for `|u| ≤ 2^20`; past that the reduction loses the
+/// fraction of `u` that `f64` cannot hold. Non-finite input gives `(NaN, NaN)`. Callers that
+/// keep a phase in turns (periodic waves, clocks) reduce it with `u - u.floor()` first and pass
+/// a value in `[0, 1)`.
+#[inline]
+#[must_use]
+pub fn sin_cos_turns_f64(u: f64) -> (f64, f64) {
+    if !u.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    sin_cos_quarters(u * 4.0)
+}
+
 /// `sin x` for `x` in radians; see [`sin_cos`].
 #[inline]
 pub fn sin(x: f32) -> f32 {
@@ -231,6 +245,63 @@ pub fn quat_from_rotation_z(angle: f32) -> Quat {
 #[must_use]
 pub fn quat_normalize(q: Quat) -> Quat {
     q / quat_dot(q, q).sqrt()
+}
+
+/// The quaternion product `a * b` (apply `b`, then `a`) with the same bits on every target.
+///
+/// glam's `Quat * Quat` fuses multiply-adds on aarch64 (NEON `vfmaq_f32`) but rounds every
+/// product and sum on x86_64 (SSE2), so the same inputs give different last bits on Apple
+/// Silicon, Android and x86_64. This writes the SSE2 kernel out in scalar `f32` with its exact
+/// grouping and signs, so x86_64 keeps its bits and every other target matches them. Plain `f32`
+/// `*`/`+`: Rust never fuses them.
+///
+/// With the `cross-platform-determinism` feature glam runs its scalar path, which is already the
+/// same on every target but groups the sums left to right; the helper follows that grouping
+/// there, so it equals glam's operator bit for bit in both builds.
+#[inline]
+#[must_use]
+pub fn quat_mul(a: Quat, b: Quat) -> Quat {
+    if cfg!(feature = "cross-platform-determinism") {
+        return Quat::from_xyzw(
+            a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        );
+    }
+    // Per lane: (w·b + x·b′·sign) + (z·b″·sign + y·b‴·sign), the SSE2 lane order; a product by
+    // the ±1 control is exact, so it is written as a negation.
+    Quat::from_xyzw(
+        (a.x * b.w + a.w * b.x) + (-(a.z * b.y) + a.y * b.z),
+        (-(a.x * b.z) + a.w * b.y) + (a.z * b.x + a.y * b.w),
+        (a.x * b.y + a.w * b.z) + (a.z * b.w + -(a.y * b.x)),
+        (-(a.x * b.x) + a.w * b.w) + (-(a.z * b.z) + -(a.y * b.y)),
+    )
+}
+
+/// The rotation `q * v` of a vector by a unit quaternion with the same bits on every target.
+///
+/// glam's `Quat * Vec3` goes through `Vec3A::cross`, which fuses on aarch64 (NEON `vfmsq_f32`)
+/// and not on x86_64. This is glam's SSE2 formula `v·(w² − b·b) + b·(2·(v·b)) + (b × v)·(2w)`
+/// (`b` the vector part, dot products summed `(x + y) + z`) in scalar `f32` with the same order,
+/// so x86_64 keeps its bits and every other target matches them.
+#[inline]
+#[must_use]
+pub fn quat_rotate(q: Quat, v: Vec3) -> Vec3 {
+    let (bx, by, bz, w) = (q.x, q.y, q.z, q.w);
+    let b2 = (bx * bx + by * by) + bz * bz;
+    let d = (v.x * bx + v.y * by) + v.z * bz;
+    let s1 = w * w - b2;
+    let t = d * 2.0;
+    let u = w * 2.0;
+    let cx = by * v.z - bz * v.y;
+    let cy = bz * v.x - bx * v.z;
+    let cz = bx * v.y - by * v.x;
+    Vec3::new(
+        (v.x * s1 + bx * t) + cx * u,
+        (v.y * s1 + by * t) + cy * u,
+        (v.z * s1 + bz * t) + cz * u,
+    )
 }
 
 /// Shortest rotation between unit directions, including the parallel and antiparallel limits.
@@ -622,6 +693,24 @@ mod framework_tests {
     }
 
     #[test]
+    fn sin_cos_turns_f64_tracks_libm_and_hits_quarters_exactly() {
+        let mut worst = 0.0f64;
+        for i in -4000..=4000 {
+            let u = f64::from(i) * 0.000_731;
+            let (s, c) = sin_cos_turns_f64(u);
+            let x = u * std::f64::consts::TAU;
+            worst = worst.max((s - x.sin()).abs()).max((c - x.cos()).abs());
+        }
+        assert!(worst <= 1.0e-14, "{worst}");
+        assert_eq!(sin_cos_turns_f64(0.0), (0.0, 1.0));
+        assert_eq!(sin_cos_turns_f64(0.25).0, 1.0);
+        assert_eq!(sin_cos_turns_f64(0.5).1, -1.0);
+        assert_eq!(sin_cos_turns_f64(-0.25).0, -1.0);
+        let (s, c) = sin_cos_turns_f64(f64::NAN);
+        assert!(s.is_nan() && c.is_nan());
+    }
+
+    #[test]
     fn det_exp_tracks_libm_and_is_pinned() {
         let mut worst = 0.0f32;
         for i in -4000..=400 {
@@ -842,6 +931,108 @@ mod framework_tests {
             );
         }
         assert_eq!(det_nlerp(Quat::IDENTITY, Quat::IDENTITY, 0.5), Quat::IDENTITY);
+    }
+
+    /// Unit quaternions and vectors from a fixed xorshift stream: the same inputs on every target.
+    /// The quaternion is normalized in scalar `f32` with a fixed grouping (glam's `normalize` goes
+    /// through its SIMD dot).
+    fn product_cases() -> impl Iterator<Item = (Quat, Quat, Vec3)> {
+        let mut state = 0x6a09_e667_f3bc_c909_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+        };
+        fn unit(next: &mut impl FnMut() -> f32) -> Quat {
+            let (x, y, z, w) = (next(), next(), next(), next());
+            let n = ((x * x + y * y) + (z * z + w * w)).sqrt();
+            if n > 1e-3 {
+                Quat::from_xyzw(x / n, y / n, z / n, w / n)
+            } else {
+                Quat::IDENTITY
+            }
+        }
+        (0..4096).map(move |_| {
+            let a = unit(&mut next);
+            let b = unit(&mut next);
+            let v = Vec3::new(next() * 50.0, next() * 50.0, next() * 50.0);
+            (a, b, v)
+        })
+    }
+
+    /// FNV-1a over the bits of `quat_mul` and `quat_rotate` on [`product_cases`].
+    fn product_digest(mul: impl Fn(Quat, Quat) -> Quat, rotate: impl Fn(Quat, Vec3) -> Vec3) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        let mut fold = |x: f32| {
+            for byte in x.to_bits().to_le_bytes() {
+                h = (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for (a, b, v) in product_cases() {
+            mul(a, b).to_array().into_iter().for_each(&mut fold);
+            rotate(a, v).to_array().into_iter().for_each(&mut fold);
+        }
+        h
+    }
+
+    /// The pinned product bits: `quat_mul` and `quat_rotate` give this digest on every target (the
+    /// value is the x86_64 SSE2 result; the scalar grouping under `cross-platform-determinism`).
+    /// glam's own operators give a different digest on aarch64 default builds, where they fuse
+    /// multiply-adds; that digest is printed for the record.
+    #[test]
+    fn det_quat_products_are_pinned_on_every_target() {
+        const PINNED: u64 = if cfg!(feature = "cross-platform-determinism") {
+            0x08ce_5367_081c_c97d
+        } else {
+            0xe2e5_73de_367d_88de
+        };
+        let det = product_digest(quat_mul, quat_rotate);
+        let glam = product_digest(|a, b| a * b, |q, v| q * v);
+        eprintln!("det quat products 0x{det:016x}, glam operators 0x{glam:016x}");
+        assert_eq!(det, PINNED, "det quat product digest 0x{det:016x}");
+    }
+
+    /// On x86_64 without FMA, glam's SIMD path rounds each product and sum, and the helpers
+    /// reproduce it bit for bit: switching a call site from the operator to the helper leaves
+    /// x86_64 output unchanged. Under `cross-platform-determinism` glam's scalar path is the
+    /// reference, on every target.
+    #[cfg(any(
+        feature = "cross-platform-determinism",
+        all(target_arch = "x86_64", not(target_feature = "fma"))
+    ))]
+    #[test]
+    fn det_quat_products_match_glam_bits() {
+        for (i, (a, b, v)) in product_cases().enumerate() {
+            assert_eq!(
+                quat_mul(a, b).to_array().map(f32::to_bits),
+                (a * b).to_array().map(f32::to_bits),
+                "case {i}: quat_mul({a:?}, {b:?})"
+            );
+            assert_eq!(
+                quat_rotate(a, v).to_array().map(f32::to_bits),
+                (a * v).to_array().map(f32::to_bits),
+                "case {i}: quat_rotate({a:?}, {v:?})"
+            );
+        }
+        // Signed zeros follow glam's lane signs too.
+        let z = Quat::from_xyzw(0.0, -0.0, 0.0, -0.0);
+        assert_eq!(
+            quat_mul(z, z).to_array().map(f32::to_bits),
+            (z * z).to_array().map(f32::to_bits)
+        );
+    }
+
+    /// The helpers are rotations: composing and applying agree with glam within rounding.
+    #[test]
+    fn det_quat_products_agree_with_glam_within_rounding() {
+        for (a, b, v) in product_cases() {
+            assert!(quat_mul(a, b).abs_diff_eq(a * b, 1e-6));
+            assert!(quat_rotate(a, v).abs_diff_eq(a * v, 1e-4));
+            let ab = quat_rotate(quat_mul(a, b), v);
+            let a_b = quat_rotate(a, quat_rotate(b, v));
+            assert!(ab.abs_diff_eq(a_b, 1e-4));
+        }
     }
 }
 

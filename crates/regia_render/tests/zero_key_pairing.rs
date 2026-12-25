@@ -6,6 +6,10 @@
 //! despawn or a reorder pairs it with another object's matrix (known behavior, documented in
 //! the host checklist's "Object keys"). `DrawStats::zero_key_moving_meshes` counts zero-key
 //! meshes whose matrix changed at their list index; real keys never count.
+//!
+//! Mesh and material key `0` upload every frame. Draws that borrow one mesh or material share
+//! that frame's upload. One nonzero mesh key on meshes of different sizes uploads on every draw,
+//! and `FrameRenderer::mesh_key_conflicts` counts it.
 
 use regia_render::{
     DirectionalLightUniform, DrawStats, FrameQuality, FrameRenderer, LabMaterial, LabMesh, LabScene,
@@ -142,4 +146,90 @@ fn real_keys_pair_by_identity() {
     for (i, s) in stats.iter().enumerate() {
         assert_eq!(s.zero_key_moving_meshes, 0, "frame {i}: {s:?}");
     }
+}
+
+/// Renders three frames of `COUNT` boxes that borrow one mesh and one material, moving them
+/// between frames, with the mesh and material keys `key` gives. Returns the last image and the
+/// cache totals and the mesh key conflicts after each frame.
+fn run_borrowed(device: &RenderDevice, key: u64) -> (Vec<u8>, Vec<(regia_render::CacheStats, u64)>) {
+    let lab = scene();
+    let post = PostSettings {
+        auto_exposure: false,
+        exposure_ev: 14.5,
+        bloom: false,
+        taa: false,
+        ..PostSettings::golden_deterministic()
+    };
+    let mut frame = lab.as_frame_scene_with_quality(quality());
+    frame.post = Some(&post);
+    let (vertices, indices) = (frame.meshes[0].vertices, frame.meshes[0].indices);
+    for mesh in &mut frame.meshes {
+        mesh.mesh_key = key;
+        mesh.material_key = key;
+        mesh.vertices = vertices;
+        mesh.indices = indices;
+    }
+    let mut renderer = FrameRenderer::new();
+    let (mut pixels, mut stats) = (Vec::new(), Vec::new());
+    for step in 0..3 {
+        for mesh in &mut frame.meshes {
+            mesh.model[3][1] = 0.5 + step as f32 * 0.1;
+        }
+        pixels = renderer.render_offscreen(device, &frame).expect("frame").pixels;
+        stats.push((renderer.cache_stats(), renderer.mesh_key_conflicts()));
+    }
+    (pixels, stats)
+}
+
+/// Moving draws of one borrowed mesh cost one upload a frame without a key and one upload in all
+/// with a key, and both draw the same image.
+#[test]
+fn unkeyed_draws_of_one_borrowed_mesh_share_an_upload() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let (unkeyed_image, unkeyed) = run_borrowed(&device, 0);
+    let (keyed_image, keyed) = run_borrowed(&device, 77);
+    let uploads = |stats: &[(regia_render::CacheStats, u64)]| -> Vec<(u64, u64)> {
+        stats
+            .iter()
+            .map(|(s, _)| (s.mesh_uploads, s.material_uploads))
+            .collect()
+    };
+    assert_eq!(uploads(&unkeyed), [(1, 1), (2, 2), (3, 3)]);
+    assert_eq!(uploads(&keyed), [(1, 1); 3]);
+    assert!(unkeyed.iter().chain(&keyed).all(|(_, conflicts)| *conflicts == 0));
+    assert!(unkeyed_image == keyed_image, "the key changes no pixel");
+}
+
+/// One mesh key on meshes of two sizes uploads again at every change of mesh, and is counted.
+#[test]
+fn one_key_on_meshes_of_two_sizes_is_counted() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let mut lab = scene();
+    for mesh in lab.meshes.iter_mut().step_by(2) {
+        mesh.indices.truncate(mesh.indices.len() - 3);
+    }
+    let mut frame = lab.as_frame_scene_with_quality(quality());
+    for mesh in &mut frame.meshes {
+        mesh.mesh_key = 77;
+    }
+    let mut renderer = FrameRenderer::new();
+    renderer.render_offscreen(&device, &frame).expect("frame");
+    let first = renderer.cache_stats();
+    let count = COUNT as u64;
+    assert_eq!(
+        (first.mesh_uploads, renderer.mesh_key_conflicts()),
+        (count, count - 1)
+    );
+    renderer.render_offscreen(&device, &frame).expect("frame");
+    let second = renderer.cache_stats();
+    let second_conflicts = renderer.mesh_key_conflicts();
+    assert_eq!(second.mesh_uploads, 2 * count);
+    // The second frame's first draw replaces the last frame's mesh, which is no conflict.
+    assert_eq!(second_conflicts, 2 * (count - 1));
 }

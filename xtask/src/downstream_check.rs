@@ -379,7 +379,8 @@ mod tests {
     use super::*;
 
     /// The patch table a game needs is the engine's minus the entries an engine crate already names
-    /// by the same path; the engine's own table gives naga and wgpu-hal.
+    /// by the same path; the engine's own table gives its vendored egui, egui-wgpu, naga, wgpu-hal
+    /// and winit (gilrs is named by path, so a game reaches it without a patch).
     #[test]
     fn engine_patches_skip_entries_the_workspace_names_by_path() -> Result<()> {
         let manifest = "[workspace.dependencies]\ngilrs = { path = \"vendor/gilrs\" }\nnaga = \"29\"\n\n\
@@ -390,7 +391,7 @@ mod tests {
         );
         let engine = engine_patches(include_str!("../../Cargo.toml"))?;
         let names: Vec<&str> = engine.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["naga", "wgpu-hal"]);
+        assert_eq!(names, ["egui", "egui-wgpu", "naga", "wgpu-hal", "winit"]);
         Ok(())
     }
 

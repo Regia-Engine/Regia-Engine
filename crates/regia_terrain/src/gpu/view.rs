@@ -147,6 +147,9 @@ impl ViewGpu {
                 .then_some((&gpu.engine_lights_dummy, &gpu.engine_ao_dummy)),
             &gpu.engine_ao_dummy,
             &gpu.engine_csm_dummy,
+            gpu.engine_canopy_dummy
+                .as_ref()
+                .map(|(u, tv, col, s)| (u, tv, col, s)),
         );
         let identity = regia_core::glam::Mat4::IDENTITY.to_cols_array_2d();
         Self {

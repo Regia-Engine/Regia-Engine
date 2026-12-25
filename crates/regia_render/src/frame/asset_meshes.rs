@@ -167,6 +167,7 @@ impl FrameRenderer {
         let Some(entry) = self.meshes.get_mut(&mesh.mesh_key) else {
             return false;
         };
+        let mark = super::upload_stats::UploadMark::now();
         let bytes: &[u8] = bytemuck::cast_slice(mesh.uv1);
         let buf = make_buffer(
             d,
@@ -174,9 +175,11 @@ impl FrameRenderer {
             bytes.len() as u64,
             wgpu::BufferUsages::VERTEX,
         );
+        crate::frame_stats::note_mesh_upload(bytes.len() as u64, 1);
         q.write_buffer(&buf, 0, bytes);
         entry.uv1 = Some(buf);
         self.asset_uv1_sources.insert(mesh.mesh_key, (source, now));
+        self.upload_stats.note_mesh(&mark);
         true
     }
 
@@ -325,6 +328,7 @@ impl FrameRenderer {
                     return 0;
                 }
                 let bytes: &[u8] = bytemuck::cast_slice(mesh.indices);
+                let mark = super::upload_stats::UploadMark::now();
                 let _span = tracing::info_span!("counted_lod_upload", bytes = bytes.len()).entered();
                 let ib = make_buffer(
                     d,
@@ -332,9 +336,12 @@ impl FrameRenderer {
                     bytes.len() as u64,
                     wgpu::BufferUsages::INDEX | crate::mesh_storage::blas_input_usage(d.features()),
                 );
+                let started = std::time::Instant::now();
                 q.write_buffer(&ib, 0, bytes);
+                self.persist.note_mesh(bytes.len() as u64, started.elapsed());
                 crate::frame_stats::note_mesh_upload(bytes.len() as u64, 1);
                 self.counted_lod_uploads += 1;
+                self.upload_stats.note_mesh(&mark);
                 (ib, index_count)
             }
         };
@@ -361,9 +368,15 @@ impl FrameRenderer {
             static_bound,
             uv_span: source.uv_span,
             last_used: now,
+            settled_at: Default::default(),
             dithered: mesh.lod_dither != LOD_DITHER_NONE,
             generation: self.mesh_generation,
             content_rev: source.content_rev,
+            index_hash: if mesh.indices.is_empty() {
+                source.index_hash
+            } else {
+                crate::asset_upload::index_list_hash(mesh.indices)
+            },
         };
         self.meshes.insert(mesh.mesh_key, entry);
         index_count
@@ -431,9 +444,11 @@ impl FrameRenderer {
             static_bound: src.static_bound,
             uv_span: src.uv_span,
             last_used: now,
+            settled_at: Default::default(),
             dithered: src.dithered,
             generation: 0,
             content_rev: src.content_rev,
+            index_hash: src.index_hash,
         };
         self.morph.seed(&src_vb, 0, &vb, 0, bytes);
         self.mesh_generation += 1;
@@ -481,10 +496,14 @@ impl FrameRenderer {
                 static_bound: true,
                 uv_span: resident.uv_span,
                 last_used: now,
+                settled_at: Default::default(),
                 dithered: false,
                 generation: self.mesh_generation,
                 // The upload serial: a re-upload (hot reload) is a new entry.
                 content_rev: resident.serial,
+                // No CPU index list was hashed with this adopt. A later rewrite writes the
+                // index buffer once, then records the fingerprint (ADR-16440).
+                index_hash: 0,
             },
         );
         self.asset_mesh_keys.insert(key);

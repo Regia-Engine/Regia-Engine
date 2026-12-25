@@ -40,6 +40,11 @@ pub use wheeled::{
     step_wheeled_vehicles,
 };
 
+mod dials;
+
+/// Seeds the engine, gearbox and belt dials when their first id is absent.
+pub use dials::seed as seed_drivetrain;
+
 use crate::solver::{BodyState, StepContext, SubstepConstraintHook};
 use crate::world::World;
 

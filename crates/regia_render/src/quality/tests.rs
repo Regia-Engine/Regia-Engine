@@ -1766,3 +1766,20 @@ fn of_settings_masks_sun_shadow_trace_from_metal_rt_defaults() {
         }
     }
 }
+
+#[test]
+fn medium_and_above_use_the_screen_skin_path() {
+    use crate::subsurface::SkinScatterPath;
+    for tier in [QualityTier::Medium, QualityTier::High, QualityTier::Ultra] {
+        assert_eq!(tier.skin_scatter(), SkinScatterPath::Screen, "{tier:?}");
+    }
+    for tier in [
+        QualityTier::MobileLow,
+        QualityTier::MobileHigh,
+        QualityTier::Deck,
+        QualityTier::VeryLow,
+        QualityTier::Low,
+    ] {
+        assert_eq!(tier.skin_scatter(), SkinScatterPath::PreIntegrated, "{tier:?}");
+    }
+}

@@ -97,6 +97,12 @@ impl RibbonTrack {
         self.points.len()
     }
 
+    /// Empties the track and keeps its storage.
+    pub(crate) fn reset(&mut self) {
+        self.points.clear();
+        self.group = 0;
+    }
+
     /// Whether no point is alive.
     #[must_use]
     pub fn is_empty(&self) -> bool {

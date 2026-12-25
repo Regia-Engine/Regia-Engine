@@ -1,0 +1,27 @@
+// A v8 material graph (ADR-16099): the particle domain. The graph reads the particle
+// inputs through top-level Input nodes and drives base_color and alpha only.
+(
+    format_version: 8,
+    name: "spark_age_ramp",
+    domain: Particle,
+    params: [
+        (name: "end", value: Vec3((0.0, 0.2, 1.0))),
+    ],
+    nodes: {
+        "age": Input("age"),
+        "color": Input("color"),
+        "uv": Input("uv"),
+        "start": Vec3((1.0, 0.4, 0.0)),
+        "end": Param("end"),
+        "ramp": Lerp(a: "start", b: "end", t: "age"),
+        "fade": OneMinus("age"),
+        "pa": Swizzle(input: "color", channels: "w"),
+        "u": Swizzle(input: "uv", channels: "x"),
+        "edge": Smoothstep(edge0: "zero", edge1: "half", x: "u"),
+        "zero": Float(0.0),
+        "half": Float(0.5),
+        "fa": Mul("fade", "pa"),
+        "alpha": Mul("fa", "edge"),
+    },
+    output: (base_color: Some("ramp"), alpha: Some("alpha")),
+)

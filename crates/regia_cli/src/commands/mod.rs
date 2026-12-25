@@ -36,6 +36,8 @@ pub mod loc_vo;
 pub mod mcp;
 // `regia mcp --http` (ADR-2346).
 pub mod mcp_http;
+// Resource subscription state for `regia mcp` (specs/23 § 3.7, ADR-16399).
+pub(crate) mod mcp_diag;
 // `regia net desync-replay` (spec 120 § 7.6, ADR-8455).
 pub mod net;
 pub mod new_project;

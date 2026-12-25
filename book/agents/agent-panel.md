@@ -135,14 +135,16 @@ its own work through this method.
 
 | Parameter | Meaning |
 |---|---|
-| `action` | `list` (default), `start`, `stop`, `send`, `mode`, `staged`, or `acknowledge` |
+| `action` | `list` (default), `start`, `stop`, `send`, `mode`, `staged`, `acknowledge`, `undo_turn`, or `retry_turn` |
 | `command` | Configured display name, required for `start` |
-| `session` | Numeric session id, required for `stop`, `send`, `mode`, `staged`, and `acknowledge` |
+| `session` | Numeric session id, required for `stop`, `send`, `mode`, `staged`, `acknowledge`, `undo_turn`, and `retry_turn` |
 | `mode` | `ask` (default for start), `propose`, or `act` |
-| `text` | `send` message, 1–8192 bytes |
+| `text` | `send` message (or override prompt for `retry_turn`), 1–8192 bytes |
 | `approve_plan` | `send` a boolean plan decision instead of `text` |
 | `approve` | `staged`: `true` runs the chosen staged calls, `false` discards them |
 | `items` | `staged`: staged call ids to decide, at most 32 (default: all of them) |
+| `turn` | `undo_turn` / `retry_turn`: turn id to undo or retry (default: the session's latest turn) |
+| `force` | `undo_turn` / `retry_turn`: `true` also undoes later edits made by you or another session |
 
 ```json
 {"action":"start","command":"Local assistant","mode":"ask"}
@@ -156,8 +158,8 @@ its own work through this method.
 ```
 
 `list` returns `{commands,sessions}`. Other actions return the affected session:
-`{id,name,mode,running,restored,attention,messages,plan,history,history_error,staged}`. A message has
-`{mode,role,text}`; every entry keeps its reception-time mode. A plan has
+`{id,name,mode,running,restored,attention,messages,plan,history,history_error,staged,current_turn,turns,accepted_kinds}`. A message has
+`{mode,role,text,turn?}`; every entry keeps its reception-time mode and, for user turn starts, the optional `turn` id. A plan has
 `{steps,approved,revision}`. A staged call has `{id,method,params,preview,restored}`; see
 [Propose and staged calls](#propose-and-staged-calls). No response includes tokens, environment variables or command
 arguments. History lives in `.regia/agent_sessions/<pid>-<timestamp>-<id>.jsonl`;
@@ -248,6 +250,34 @@ optional `items`.
   chosen stay staged.
 - **Reject** discards the chosen calls; nothing runs and the world is unchanged.
 
+### Previewing staged calls
+
+**Preview checked calls** runs the checked staged calls inside the same undo
+transaction approval uses, then aborts that transaction. The world, the undo
+stack and the audit log stay as they were, and the staged calls stay queued.
+The reply is not a session snapshot. It carries:
+
+- `ok` — false when a staged call fails. `failed_at` is that call's id and
+  `error` is the call's message. The calls before it are reverted with the abort.
+- `diff` — `added` and `removed` are `{guid, name}` rows. `changed` rows are
+  `{guid, name, components}` where each component is `{type, fields}` and each
+  field is `{path, before, after}`. A name or parent change is a component
+  whose `type` is `name` or `parent`. The diff stops at 500 entities and 50
+  fields on one entity; `truncated` is then true.
+- `screenshots` — `before` and `after` are project-relative PNG paths, or null
+  when that side was not captured. Pass `screenshots: true` to require a shot.
+  With no viewport open the diff is still returned and `error` is
+  `session_preview_no_viewport`. Omit `screenshots` (or pass false) and a shot
+  is taken only when a viewport is already open.
+- `elapsed_ms` — how long the preview took.
+
+`session_preview_too_large` is the `error` string when the diff is truncated
+and a viewport was not required. `session_staged_busy`, a bad `items` list and
+a queue staged in another project are still hard errors and return no diff.
+The panel shows the before and after images side by side and the diff tree.
+Approve and Reject stay available. The protocol call is `action: "staged_preview"`
+with the session id, optional `items`, and optional `screenshots`.
+
 Read-only calls are never staged, so they see the world without the staged edits.
 The queue holds at most 32 calls and 8 MiB of saved data (more is refused with `session_staged_full`).
 The byte check includes the whole serialized queue and the candidate call before it is accepted,
@@ -308,10 +338,15 @@ Stdout is UTF-8 JSON, one object per line, flushed after each object:
 ```json
 {"kind":"message","text":"I found three lights."}
 {"kind":"plan","steps":["Select the light","Adjust its intensity"]}
+{"kind":"accepts","kinds":["retry"]}
+{"kind":"turn_end"}
 ```
 
-Other output is ignored; stderr is discarded. A recognized `message` or `plan`
-object with invalid fields stops the session. A message is at most 8192 bytes;
+Other output is ignored; stderr is discarded. A recognized `message`, `plan`,
+`question`, `accepts`, or `turn_end` object with invalid fields stops the
+session. An `accepts` line declares at most 32 capability names (1–32 printable
+ASCII bytes each) for additive editor → child lines; a v1 child that never
+prints `accepts` receives only the base v1 lines. A message is at most 8192 bytes;
 a whole line at most 16384 bytes; a plan has 1–32 nonempty steps of at most 512
 bytes each. Oversized lines or queue overflow stop the session. Tokens and values
 of credential-named environment variables are redacted before display or storage;
@@ -323,10 +358,41 @@ Stdin also carries flushed JSON lines:
 ```json
 {"kind":"mode","mode":"ask"}
 {"kind":"message","mode":"act","text":"Proceed with the selection."}
+{"kind":"message","mode":"act","text":"Proceed with the selection.","retry_of":1}
 {"kind":"plan_pending","mode":"act"}
 {"kind":"plan_decision","mode":"act","approved":true}
 {"kind":"staged_decision","mode":"propose","approved":true,"items":[2,3]}
 ```
+
+The `retry_of` field is added to a retried `message` line only when the child
+previously announced `"retry"` in `accepts`.
+
+## Agent turns (`undo_turn`, `retry_turn`, `editor.agent_turn`)
+
+A **turn** spans one hosted session's work on one owner message or approved plan:
+
+- **Open:** delivering `send` with `text` or `approve_plan: true` opens a monotonic
+  session-local turn (`1`, `2`, …). When `agents.mark_before_plan` (default `true`)
+  is enabled, approving a plan also records a project history marker named after
+  the plan's first step (see [History markers](history-markers.md)).
+- **Tagging:** every undo entry created by the session's calls while the turn is
+  open carries `{ kind: "agent", client, session, turn }` on `editor.history`.
+  Entries stay individual undo steps so the owner can still step inside a turn.
+- **Close:** printing `{"kind":"turn_end"}`, a `question`, or a new `plan` closes
+  the turn cleanly. Stopping the session or child exit while a turn is open marks
+  the turn `interrupted: true` and keeps all of its entries (nothing is undone
+  silently); the Agent panel shows **Undo the interrupted turn**.
+- **Undo turn (`action: "undo_turn"`):** owner-only. Undoes back to before the
+  turn's first applied entry (default: the latest turn). Refuses with
+  `turn_not_undoable` if later applied entries belong to the user or another
+  session unless `force: true` is passed (the panel offers **Undo them as well**).
+- **Retry turn (`action: "retry_turn"`):** owner-only. Undoes the turn as above
+  and resends its original message (or an optional `text` override), attaching
+  `retry_of` when the child announced `"retry"` in `accepts`.
+- **External clients (`editor.agent_turn`):** non-hosted clients can open and close
+  their own turns with `editor.agent_turn { action: "begin" | "end", label? }`
+  (`edit_scene`). Calling `begin` while open fails with `turn_open`; calling `end`
+  without an open turn fails with `turn_not_found`.
 
 The first line reports the initial mode. Wait for `plan_pending` after emitting a
 plan, then for `plan_decision` with `approved: true` before making mutation calls.
@@ -342,8 +408,8 @@ job object on Windows, using the same platform helpers as editor launches.
 ## Keyboard and limits
 
 Tab and Shift+Tab traverse the command picker, Start, session picker, Stop, mode
-buttons, plan checklist and decisions, staged-call checks and decisions, message
-field and Send. Space toggles a focused check. Enter in the message
+buttons, plan checklist and decisions, staged-call checks, Preview checked calls
+and the approve or reject decisions, message field and Send. Space toggles a focused check. Enter in the message
 field sends once. Buttons also use standard keyboard activation. Controls inherit
 appearance scaling and theme tokens; there are no icon-only buttons. The panel
 guards side effects with egui's cumulative frame number.
@@ -351,6 +417,24 @@ guards side effects with egui's cumulative frame number.
 At most 16 sessions are retained; a stopped session is evicted before the next
 start at capacity. Input and output queues are bounded. Idle ticks do not write
 history or request repaint. Output and protocol arrivals wake the editor.
+
+## Usage and budget
+
+A child may print a usage line. Every field is optional:
+
+```json
+{"kind":"usage","input_tokens":10,"output_tokens":4,"cost":{"amount":"0.042","currency":"USD"},"note":"reported by the agent"}
+```
+
+`amount` is a decimal string of at most 24 bytes. `currency` is a 3-letter code. `note` is at most 256 bytes. The editor sums the lines with decimal arithmetic and shows the session total and each day's total, labeled "Reported by &lt;agent name&gt;". A day without a saved ordinal is labeled `saved`. The editor does not bill, store a balance, or contact a provider.
+
+`editor.agent_sessions` snapshots add `usage` (`input_tokens`, `output_tokens`, `cost` as `[{amount, currency}]`), `budget_closed`, `usage_reported`, `usage_summary`, and `usage_days`. Usage is also stored in the session history file as rows that have a `usage` object and no `message` field, so an older reader skips them. `format_version` stays 1.
+
+`agents.session_budget` is an owner-only preference. Empty means no ceiling. Otherwise it is a JSON object of currency code to decimal amount, for example `{"USD":"1.00"}`. When a session's reported cost in one of those currencies reaches that amount, the next non-read call from the child returns `session_budget_reached`. Read calls still run. The editor itself keeps working. `{"action":"continue_budget","session":1}` reopens edits until a later reported cost passes the amount that was current at Continue. Continue and Stop are the panel's choices. This cannot stop the child's own spending outside the protocol.
+
+A usage line whose `kind` is `usage` but whose fields are the wrong type stops the session (`session_bad_usage`), the same as any other recognized kind with invalid fields. A child that prints no usage lines is unchanged.
+
+While a hosted session is running, Show ▸ Agent changes outlines entities that session's current turn touched. The focus marker, the outline and camera follow are described in [Agent focus and changes](agent-presence.md).
 
 ## Errors
 
@@ -379,6 +463,14 @@ history or request repaint. Output and protocol arrivals wake the editor.
 | `session_staged_invalid` | A staged call's parameters are malformed or a `staged_ref` does not resolve; nothing was staged |
 | `session_staged_other_project` | The staged calls belong to another project; open it to approve them, or reject them |
 | `session_stopped` | The session has ended |
+| `session_bad_usage` | A usage line was recognized but a field was the wrong type or out of range; the session stops |
+| `session_budget_reached` | The session's reported cost reached `agents.session_budget`; non-read calls are refused until Continue |
+| `session_preview_no_viewport` | `staged_preview` was asked for screenshots and no viewport is open. The diff is still returned |
+| `session_preview_too_large` | The preview diff passed 500 entities or 50 fields on one entity. The truncated diff is still returned |
+| `turn_bad_action` | `editor.agent_turn` action is not `begin` or `end` |
+| `turn_not_found` | Requested turn id does not exist or no turn is open |
+| `turn_not_undoable` | Turn has no applied undo entries, or later edits belong to someone else without `force: true` |
+| `turn_open` | `editor.agent_turn` `begin` called while a turn is already open |
 
 `F0012` is the existing permission-denied code. Revoked connections use the existing
 `tool_token_revoked` response. Usual envelope, parameter and rate-limit errors apply.
@@ -392,8 +484,11 @@ file review, history redaction, working directory, token revocation and idle wor
 `propose_mode_stages_a_spawn_without_changing_the_world`,
 `approving_runs_the_staged_calls_as_one_undo_step` and
 `rejecting_leaves_the_world_unchanged` compare scene snapshots around staging,
-approval with one Undo, and rejection; further tests cover per-item decisions and a
-failing call reverting the group.
+approval with one Undo, and rejection.
+`staged_preview_shows_spawn_and_move_and_leaves_the_world_unchanged` checks that
+a preview's added and changed rows match the staged spawn and transform, and that
+the scene text, undo fingerprint and audit log are unchanged. Further tests cover
+per-item decisions and a failing call reverting the group.
 `agent_sessions_staged_calls_survive_a_session_stop`,
 `agent_sessions_staged_queue_restores_after_a_restart`,
 `agent_sessions_a_restored_call_whose_entity_is_gone_applies_nothing` and
@@ -412,8 +507,9 @@ through the scoped dispatcher and verifies refusal without queue or id changes.
 runs the fixture behind a launcher that clears the environment down to the four
 session variables and checks the agent's environment, Ask refusal, Act selection and
 token revocation (X-05, ADR-11306).
-`cargo test -p regia_editor --lib agent_panel` checks keyboard Enter at 1.5x scale
-and approving a checked staged call from the keyboard in a two-pass frame.
+`cargo test -p regia_editor --lib agent_panel` checks keyboard Enter at 1.5x scale,
+approving a checked staged call from the keyboard in a two-pass frame, and
+Preview checked calls from Tab and Enter.
 `cargo test -p regia_editor --test agent_sessions` pins the disabled default and
 registered panel/preferences surface.
 
@@ -443,6 +539,10 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 
 ```json
 editor.agent_sessions
+editor.agent_sessions {"action": "undo_turn", "session": 1}
+editor.agent_sessions {"action": "retry_turn", "session": 1}
+editor.agent_turn {"action": "begin", "label": "Lighting pass"}
+editor.agent_turn {"action": "end"}
 editor.undo_to {"entry": 1}
 ```
 

@@ -46,15 +46,49 @@
 //! [`GridGround`] (its own heights, patches and centre), so a host builds the grid and the tunnel
 //! layer from the terrain it arms the tunnels with.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use regia_detsim::math;
 use regia_world_geom::compat::layout::SampledLayout;
+use regia_world_geom::compat::pack::map_dir;
 use regia_world_geom::compat::sampler::TerrainSampler;
 use regia_world_geom::compat::state::{TunnelNavBake, TunnelsState};
 
 use super::grid::{GridGround, MoveClass, patch_signature};
-use super::navmesh::{BakeParts, Corridor, GroundRaster, NavMesh};
+use super::navmesh::{BakeParts, Corridor, GroundRaster, NAVMESH_SUFFIX, NavMesh};
+
+/// Default cooked tunnel navmesh filename beside `tunnels.json` in a map directory.
+pub const TUNNEL_NAVMESH_FILE: &str = "tunnels.detnav";
+
+/// `<root>/assets_regia/maps/<map_id>/tunnels.detnav`, beside `tunnels.json`.
+pub fn tunnel_navmesh_path(root: &Path, map_id: &str) -> PathBuf {
+    map_dir(root, map_id).join(format!("tunnels{NAVMESH_SUFFIX}"))
+}
+
+/// Read the cooked tunnel navmesh bytes for `map_id` under `root`, if present and readable.
+pub fn load_cooked_tunnel_navmesh_bytes(root: &Path, map_id: &str) -> Option<Vec<u8>> {
+    std::fs::read(tunnel_navmesh_path(root, map_id)).ok()
+}
+
+/// Why cooked `.detnav` tunnel navmesh verification failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CookedTunnelNavError {
+    /// No terrain was supplied, so the expected bake id cannot be formed.
+    #[error("cooked tunnel navmesh requires terrain to verify its bake id")]
+    NoTerrain,
+    /// The cooked bytes failed [`NavMesh::from_bytes`] (bad magic, version, truncation, or bounds).
+    #[error("cooked tunnel navmesh bytes are invalid or unsupported")]
+    InvalidBytes,
+    /// The cooked mesh's [`NavMesh::bake_id`] does not match the map's sampled tunnels and terrain.
+    #[error("cooked tunnel navmesh bake_id {cooked:016x} does not match expected {expected:016x}")]
+    BakeIdMismatch {
+        /// Bake id stored inside the cooked `.detnav`.
+        cooked: u64,
+        /// Bake id computed from the current sampled layout and terrain.
+        expected: u64,
+    },
+}
 
 /// The tunnel arm of a host that links the deterministic navmesh: `TunnelsState` with a [`NavMesh`]
 /// baked beside the collision mesh (arm it with the `*_with_nav` constructors and
@@ -99,6 +133,133 @@ impl TunnelNavMeshBake {
             extent_m: terrain.width() as f32 * terrain.spacing,
             ..BakeParts::default()
         })
+    }
+
+    /// Expected [`NavMesh::bake_id`] for `sampled` and `terrain`, without running the full bake.
+    pub fn expected_bake_id(&self, sampled: &SampledLayout, terrain: Option<&TerrainSampler>) -> Option<u64> {
+        let parts = self.parts(sampled, terrain)?;
+        Some(NavMesh::bake_id_for(&parts))
+    }
+
+    /// Bake the tunnel navmesh and serialize it as cooked `.detnav` bytes (`NVM2`).
+    pub fn cook_bytes(&self, sampled: &SampledLayout, terrain: Option<&TerrainSampler>) -> Option<Vec<u8>> {
+        let mesh = self.bake(sampled, terrain)?;
+        Some(mesh.to_bytes())
+    }
+
+    /// Bake and atomically write `<root>/assets_regia/maps/<map_id>/tunnels.detnav`.
+    ///
+    /// Writes to a sibling temporary file and renames it into place so concurrent readers never
+    /// observe a half-written file. Returns `Ok(Some(bake_id))` when written, or `Ok(None)` when
+    /// no terrain was supplied or the bake refused the parts.
+    pub fn cook_to_dir(
+        &self,
+        root: &Path,
+        map_id: &str,
+        sampled: &SampledLayout,
+        terrain: Option<&TerrainSampler>,
+    ) -> Result<Option<u64>, std::io::Error> {
+        let Some(mesh) = self.bake(sampled, terrain) else {
+            return Ok(None);
+        };
+        let path = tunnel_navmesh_path(root, map_id);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        static COOK_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COOK_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!("{TUNNEL_NAVMESH_FILE}.{}.{seq}.tmp", std::process::id()));
+        std::fs::write(&tmp, mesh.to_bytes())?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(Some(mesh.bake_id()))
+    }
+
+    /// Decode cooked `.detnav` bytes and verify their [`NavMesh::bake_id`] against `sampled` and
+    /// `terrain` without running the load-time polygon bake.
+    pub fn load_cooked_verified(
+        &self,
+        bytes: &[u8],
+        sampled: &SampledLayout,
+        terrain: Option<&TerrainSampler>,
+    ) -> Result<NavMesh, CookedTunnelNavError> {
+        let expected = self
+            .expected_bake_id(sampled, terrain)
+            .ok_or(CookedTunnelNavError::NoTerrain)?;
+        let mesh = NavMesh::from_bytes(bytes).ok_or(CookedTunnelNavError::InvalidBytes)?;
+        let cooked = mesh.bake_id();
+        if cooked != expected {
+            return Err(CookedTunnelNavError::BakeIdMismatch { cooked, expected });
+        }
+        Ok(mesh)
+    }
+}
+
+/// [`TunnelNavBake`] that loads a cooked `.detnav` tunnel navmesh when present and verified by
+/// [`NavMesh::bake_id`], falling back to the load-time [`TunnelNavMeshBake`] otherwise (KI-WD-028,
+/// ADR-16508).
+///
+/// Set [`Self::with_fallback`]`(false)` for a strict cooked-only authority that refuses to bake at
+/// load time when the `.detnav` file is missing, corrupt, or drifted.
+#[derive(Debug, Clone)]
+pub struct CookedTunnelNavBake {
+    cooked_bytes: Option<Vec<u8>>,
+    fallback: TunnelNavMeshBake,
+    allow_fallback: bool,
+}
+
+impl CookedTunnelNavBake {
+    /// Construct from preloaded `.detnav` bytes (or `None` when absent) and a load-time fallback.
+    pub fn from_bytes(cooked_bytes: Option<Vec<u8>>, fallback: TunnelNavMeshBake) -> Self {
+        Self {
+            cooked_bytes,
+            fallback,
+            allow_fallback: true,
+        }
+    }
+
+    /// Load `<root>/assets_regia/maps/<map_id>/tunnels.detnav` if present, keeping `fallback` for
+    /// missing or drifted files.
+    pub fn from_dir(root: &Path, map_id: &str, fallback: TunnelNavMeshBake) -> Self {
+        Self::from_bytes(load_cooked_tunnel_navmesh_bytes(root, map_id), fallback)
+    }
+
+    /// Control whether missing, corrupt, or mismatched `.detnav` bytes fall back to baking at load
+    /// time (default `true`).
+    #[must_use]
+    pub fn with_fallback(mut self, allow_fallback: bool) -> Self {
+        self.allow_fallback = allow_fallback;
+        self
+    }
+
+    /// Resolve the tunnel navmesh and report whether it was loaded from the cooked `.detnav` bytes
+    /// (`true`) or baked at load time (`false`).
+    pub fn resolve(
+        &self,
+        sampled: &SampledLayout,
+        terrain: Option<&TerrainSampler>,
+    ) -> Option<(Arc<NavMesh>, bool)> {
+        let _span = tracing::trace_span!("cooked_tunnel_navmesh_resolve").entered();
+        if let Some(bytes) = self.cooked_bytes.as_deref() {
+            match self.fallback.load_cooked_verified(bytes, sampled, terrain) {
+                Ok(mesh) => return Some((Arc::new(mesh), true)),
+                Err(err) => {
+                    tracing::warn!("cooked tunnel navmesh rejected ({err})");
+                }
+            }
+        }
+        if self.allow_fallback {
+            self.fallback.bake(sampled, terrain).map(|mesh| (mesh, false))
+        } else {
+            None
+        }
+    }
+}
+
+impl TunnelNavBake for CookedTunnelNavBake {
+    type Mesh = NavMesh;
+
+    fn bake(&self, sampled: &SampledLayout, terrain: Option<&TerrainSampler>) -> Option<Arc<NavMesh>> {
+        self.resolve(sampled, terrain).map(|(mesh, _)| mesh)
     }
 }
 
@@ -191,5 +352,125 @@ impl GridGround for TerrainSampler {
                 .iter()
                 .map(|p| (p.cols, p.rows, p.heights.as_slice())),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use regia_world_geom::compat::layout::{
+        LAYOUT_VERSION, Passage, PassageKind, SAMPLE_STEP_M, TunnelLayout,
+    };
+    use regia_world_geom::compat::sampler::HeightGrid;
+
+    use super::*;
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root() -> PathBuf {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("regia-navdet-cooked-{}-{seq}", std::process::id()))
+    }
+
+    fn sample_terrain_and_layout() -> (TerrainSampler, TunnelLayout) {
+        let terrain =
+            TerrainSampler::new(HeightGrid::square(8, vec![0; 64]).expect("grid"), 64.0).with_zero_counts(0);
+        let layout = TunnelLayout {
+            map_id: "cooked_sample".into(),
+            version: LAYOUT_VERSION,
+            sample_step_m: SAMPLE_STEP_M,
+            passages: vec![Passage {
+                id: "corridor".into(),
+                kind: PassageKind::Tube,
+                width_m: 8.0,
+                ceiling_m: 4.0,
+                points: vec![[-12.0, -8.0, 0.0], [12.0, -8.0, 0.0]],
+            }],
+            openings: Vec::new(),
+            junctions: Vec::new(),
+            crawlways: Vec::new(),
+        };
+        (terrain, layout)
+    }
+
+    #[test]
+    fn kib_nav_request_layers_cooked_tunnel_navmesh_matches_load_bake() {
+        let (terrain, layout) = sample_terrain_and_layout();
+        let sampled = layout.sample(Some(&terrain));
+        let bake = TunnelNavMeshBake::default();
+        let live = bake.bake(&sampled, Some(&terrain)).expect("live bake");
+        let root = temp_root();
+        let cooked_id = bake
+            .cook_to_dir(&root, "cooked_sample", &sampled, Some(&terrain))
+            .expect("write cooked")
+            .expect("bake id");
+        assert_eq!(cooked_id, live.bake_id());
+        assert_eq!(
+            bake.expected_bake_id(&sampled, Some(&terrain)),
+            Some(live.bake_id())
+        );
+
+        let loader = CookedTunnelNavBake::from_dir(&root, "cooked_sample", bake);
+        let (loaded, from_cooked) = loader.resolve(&sampled, Some(&terrain)).expect("load cooked");
+        assert!(from_cooked, "must load from cooked .detnav without baking");
+        assert_eq!(loaded.bake_id(), live.bake_id());
+        assert_eq!(loaded.to_bytes(), live.to_bytes());
+
+        // Arming through TunnelsState uses the cooked loader seamlessly.
+        let armed = NavTunnelsState::for_layout_with_nav(layout.clone(), Some(&terrain), &loader);
+        let armed_mesh = armed.navmesh.as_deref().expect("armed cooked navmesh");
+        assert_eq!(armed_mesh.to_bytes(), live.to_bytes());
+
+        // Corrupt bytes: strict mode refuses; fallback mode bakes at load.
+        let corrupt = CookedTunnelNavBake::from_bytes(Some(b"not-a-detnav".to_vec()), bake);
+        assert!(
+            corrupt
+                .clone()
+                .with_fallback(false)
+                .resolve(&sampled, Some(&terrain))
+                .is_none()
+        );
+        let (rebuilt, from_cooked_fallback) = corrupt
+            .resolve(&sampled, Some(&terrain))
+            .expect("fallback rebuild");
+        assert!(!from_cooked_fallback);
+        assert_eq!(rebuilt.to_bytes(), live.to_bytes());
+
+        // Mismatched bake id (different terrain) is refused in strict mode and falls back otherwise.
+        let other_terrain = TerrainSampler::new(HeightGrid::square(8, vec![320; 64]).expect("grid"), 64.0)
+            .with_zero_counts(0);
+        let err = bake
+            .load_cooked_verified(&live.to_bytes(), &sampled, Some(&other_terrain))
+            .expect_err("drifted terrain must be refused");
+        assert!(matches!(err, CookedTunnelNavError::BakeIdMismatch { .. }));
+        assert!(
+            loader
+                .clone()
+                .with_fallback(false)
+                .resolve(&sampled, Some(&other_terrain))
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR-16508: test thread verifies cooked .detnav bytes match across threads"
+    )]
+    fn kib_nav_request_layers_cooked_bytes_are_bit_identical_across_threads() {
+        let (terrain, layout) = sample_terrain_and_layout();
+        let sampled = layout.sample(Some(&terrain));
+        let bake = TunnelNavMeshBake::default();
+        let bytes_a = bake.cook_bytes(&sampled, Some(&terrain)).expect("cook a");
+        let sampled_t = sampled.clone();
+        let terrain_t = terrain.clone();
+        let bytes_b =
+            std::thread::spawn(move || bake.cook_bytes(&sampled_t, Some(&terrain_t)).expect("cook b"))
+                .join()
+                .expect("join");
+        assert_eq!(bytes_a, bytes_b);
     }
 }

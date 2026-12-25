@@ -76,15 +76,17 @@ A cell's cost for a profile has three parts, all integers:
    touched clusters. The scaled cost is `max(1, (terrain * cost_pct + 50) / 100)`: half rounds up, a passable cell never
    reaches 0, a cliff stays a cliff. A profile in `blocked_for` cannot stand in the area at all (`passable` is false and
    its label is `BLOCKED`).
-3. The **cost overlay**: `CostOverlay { profiles: ProfileMask, cells: Vec<u16> }`, one `u16` per cell, added to the
-   cost of the profiles in the mask. It never opens or closes a cell. `NavGrid::set_overlay(Some(Arc<CostOverlay>))`
-   sets it (the same `Arc` again is a no-op; `None` clears it); a game rewrites it per tick or per cadence, for example
-   a threat grid resampled onto the nav cells.
+3. The **cost overlays**: `CostOverlay { profiles: ProfileMask, cells: Vec<u16> }`, one `u16` per cell, added to the
+   cost of the profiles in the mask. An overlay never opens or closes a cell. Multiple keyed slots may be active at
+   once via `NavGrid::set_overlay_slot(slot, Some(Arc<CostOverlay>))` (`set_overlay` / `overlay` address slot `0`;
+   `clear_overlays()` drops every slot; ADR-16508). Active overlays matching a profile stack additively.
 
 `NavGrid::cost(profile, cell)` returns the sum (0 when blocked); searches read every cell cost through it. Region
-costs (the coarse search's) are the mean of the same cell costs, so a road or a threat moves the coarse corridor too;
-`set_overlay` relabels every cluster for that reason (about the cost of `set_exclusions`). Painting and a new overlay
-bump `NavGrid::generation()`, which route caches key on.
+costs (the coarse search's) are the mean of the same cell costs, so a road or a threat moves the coarse corridor too.
+`set_overlay` and `set_overlay_slot` scan clusters and relabel only the clusters whose effective cost actually changed
+for an active profile (recording them in `dirty_clusters()`), leaving untouched clusters at their prior
+`cluster_generation` (KI-WD-031, ADR-16508). Painting and changing an overlay bump `NavGrid::generation()`, which
+route caches key on.
 
 ```rust
 use std::sync::Arc;
@@ -205,10 +207,12 @@ the obstacle sync is `sync_stamps`. The tunnel layer is `det::layer` (below); cr
 
 `regia_nav::det::search` is a two-level A* on the grid (ADR-8195). A coarse search over the regions of 8 x 8 cell
 clusters finds the long haul; a cell search inside the corridor of clusters it crosses (dilated by one cluster, then
-three if that fails) finds the cells; string pulling turns them into waypoints. Every search finishes inside the call
-that starts it, and its work is capped: `fine_expansions_for(width, height)` cell expansions (12 000 up to a 256 x 256
-grid, more on larger ones), then the plan falls back to straight legs between region centers. Ties break on
-`(f, h, index)`, so every peer pops the same node. Costs are integers (tenths of a cell).
+three if that fails) finds the cells; string pulling turns them into waypoints. `plan` still finishes inside the call
+that starts it. Its work is capped: `fine_expansions_for(width, height)` cell expansions (12 000 up to a 256 x 256
+grid, more on larger ones), then the plan falls back to straight legs between region centers. `SearchJob` is the
+resumable surface search: it stops after a budget of expansions and continues on the next call with the same cell
+path as one unbudgeted run (ADR-16454). Ties break on `(f, h, index)`, so every peer pops the same node. Costs are
+integers (tenths of a cell). No float orders the open set.
 
 | Item | What it is |
 |---|---|
@@ -216,7 +220,9 @@ grid, more on larger ones), then the plan falls back to straight legs between re
 | `plan_layered(grid, layer, scratch, profile, from, from_tunnel, goal, goal_tunnel, tunnel_pct)` | The same over the surface and a tunnel layer. `from_tunnel`/`goal_tunnel` name the node a body underground stands on (`TunnelLayer::locate`); `tunnel_pct` is a tunnel meter's share of an open one (`TUNNEL_COST_PCT` 75, `FLANK_COST_PCT` 20; clamped to 10-100). |
 | `Plan` | `waypoints` (the first is `from`), `kind` (`Full`, `Partial` when the goal is unreachable and the plan ends at the nearest reachable point, `Coarse` when the cell search ran out), `snapped` (the goal was in a blocked cell), `layers` (per waypoint: underground), `cells` (the node path), and the work spent. |
 | `Scratch` | Search buffers a host keeps per sim and reuses. Not sim state: a clone starts empty and plans the same routes. |
-| `PATH_TICK_BUDGET`, `path_tick_budget_for` | The per-tick expansion budget a host's request queue spends (6000 up to 256 x 256). |
+| `PATH_TICK_BUDGET`, `path_tick_budget_for` | The per-tick expansion budget a host's request queue spends (6000 up to 256 x 256). One request still finishes inside its call. |
+| `SearchJob` | A surface cell search that stops after N expansions and resumes. `SearchJob::start` / `resume` return `SearchStatus` (`Finished`, `Paused`, `Exhausted`, `Invalid`). The same start, goal, profile, links, mask, and budgets match one call with budget `u32::MAX`. |
+| `SearchSnapshot` | The paused job as integers (`SearchJob::snapshot` / `from_snapshot`). A rebuilt grid does not share the mask clock: after checking reached cells, call `adopt_mask_clock`. |
 
 ## The tunnel layer: `det::layer`
 
@@ -253,6 +259,16 @@ fn route(map: &MapTunnels, stat: Arc<NavStatic>) -> Option<bool> {
   must apply the same list on the same tick.
 - `locate(pos, surface_y)` finds the node a body underground (or on a ramp floor) stands on; `set_levels` tags nodes
   with mesh-layer levels for multi-level bakes.
+- `TunnelLayer::build_from_triangles(&[FloorTriCm], &NavStatic, &TriangleLayerConfig)` builds a tunnel layer and
+  open-cut mask directly from host walkable floor triangles using integer centimeter geometry only (ADR-16508):
+  deterministic `BTreeMap` vertex welding (`vertex_weld_cm`), shared-edge adjacency with integer octile cost
+  (`octile_cm`), boundary-edge portal detection within `portal_max_y_gap_cm` of the surface height, exact `i128`
+  open-cut mask rasterization within `open_cut_depth_cm` (with portal cells kept open), and `TunnelLayer::bits_hash`
+  for determinism checks and cache invalidation.
+- Cooked tunnel navmeshes (`tunnels.detnav`, KI-WD-028, ADR-16508): `TunnelNavMeshBake::cook_to_dir` writes a
+  cooked `.detnav` file atomically beside `tunnels.json`; `CookedTunnelNavBake` verifies `NavMesh::bake_id` against
+  `NavMesh::bake_id_for` to load without baking at load time, falling back to load-time baking unless
+  `with_fallback(false)` is set.
 
 The search and the layer are copied from a partner game with their arithmetic unchanged (ADR-8012, ADR-8195). Checks:
 
@@ -447,7 +463,12 @@ does not share is bit for bit the direct `search::plan` call. A shared route can
 would get only when two region routes tie in cost, or when the goal region cannot be reached and the route ends at
 the region nearest the first requester's goal. Every peer serves in the same order, so every peer shares the same way.
 
-**Surface only.** The queue plans on the surface grid. Tunnel plans call `plan_layered` directly.
+**Cross-layer / tunnel requests (KI-WD-031, ADR-16508).** Queue a cross-layer request with
+`PathRequests::request_layered(unit_id, LayeredQuery)` and serve with `serve_layered(&grid, Some(&layer), &mut scratch)`.
+`LayeredQuery` carries optional `from_tunnel` / `goal_tunnel` nodes, `tunnel_pct` (10 to 100), and an optional
+`size_limit` (filtered via `layer_for`). Layered requests share coarse routes per clamped `tunnel_pct` while both
+`grid.generation()` and `layer.bits_hash()` hold; closing or opening tunnel nodes invalidates the layered cache on the
+next serve. Plain `request(...)` calls stay surface-only and keep their own cache.
 
 **Agent surface.** There is no protocol method: the queue is host-owned sim state, like the grid. A host shows an
 agent `counters()` (it serializes) from its own method. The det AI and nav agent surface (planned row ai-nav-05) is
@@ -631,6 +652,110 @@ plan on it (`MoveTo::new(..).with_provider("det_grid")`). It converts at the bou
 tickets served in ticket order at the start of each tick. The grid module itself still imports no ECS type. When to
 pick the grid over the other stacks: [Choosing a navigation stack](../user-guide/choosing-navigation.md).
 
+## Host step, cost, shape class, one-way links, and a resumable search
+
+`NavStatic::build` and `build_sized` stay the default: they bake `StepRule::SlopeCliff` and `CostRule::Slope`
+(ADR-16454). `NavStatic::build_with` takes the same ground and settings plus a step rule and a cost rule, and
+applies both once while the grid is built. Searches then read the baked edge mask and cost bytes.
+
+| Rule | What it stores |
+|---|---|
+| `StepRule::SlopeCliff` | `\|destination − source\| <= cliff * run`, the same test `build` uses. Symmetric. |
+| `StepRule::MaxRise { up_cm, down_cm }` | The step is open when the signed rise in centimeters is at most `up_cm` and at least `-down_cm`. Both limits are zero or positive. A negative limit is `GridError::BadStepLimit` and builds nothing. |
+| `StepRule::Predicate` | The host's pure function of `StepSample`, once per directed 8-neighbor. |
+| `CostRule::Slope` | `MoveClass::cost` of the cell's slope, the same test `build` uses. |
+| `CostRule::PerCell` | The host's pure function of `CostSample`, once per cell per movement class. `0` blocks the cell. Values above 255 are stored as 255. |
+
+Heights in those samples are centimeters, half away from zero (`meters_to_cm`).
+
+Each size class is already one clearance layer: `stamp` adds `SizeClass::inflate_m` to every obstacle and writes
+that class's layer. A query reads the layer of the agent's profile (`NavGrid::clearance_layer`). There is not a
+second inflation system. `SizeClass::layer_bytes(cells)` is one byte per cell. `shape_class_bytes` is that times
+`shape_class_count`. The preset's three classes on a 512 x 512 grid are 786 432 bytes. Obstacle shapes that are
+not discs are `StampShape`. The agent's own footprint stays the isotropic `inflate_m`.
+
+`NavGrid::set_directed_links` stores one-way steps (a drop, a ramp, a gate). Each link is `from`, `to`, and an
+integer `cost` of at least 1. The list is sorted by `(from, to)`. A self-link, a zero cost, an off-grid cell, or
+a duplicate pair is `GridError::BadDirectedLink` and leaves the previous list in place. An unchanged list does
+nothing. A change bumps `generation` and does not rebuild the terrain. The cell search steps the link only in
+the stored direction, with the host cost, and does not apply corner-cutting. The coarse search adds a hop from
+the source region to the destination region when those differ, so `plan` can cross a gap that grid neighbors
+cannot. An empty list leaves every existing plan bit-identical.
+
+`NavGrid::set_dynamic_blocked` and `set_dynamic_mask` flip cells (a door, a wreck) without rebuilding
+`NavStatic`. Any non-zero mask byte blocks. The mask clock skips 0. A cell's `cell_mask_generation` is the clock
+value of its last flip, or 0 if it has never flipped. Clusters of cells that changed are relabeled, so later
+region searches see the door. `bits_hash` does not include the mask. `state_hash` includes it only while some
+cell is blocked, and includes links only while the list is non-empty.
+
+`SearchJob` searches the surface only (no tunnel layer). The open set is integer `(f, h, cell)`, lowest first,
+ties on the cell index. A budget of 0 pauses before the first pop. The expansion that pops the goal still
+finishes when it is the one that hits the budget. A later resume generates that cell's neighbors before it pops
+again. A dynamic-mask flip on a cell the search has already reached (`SearchJob::saw`) makes the next `resume`
+`Invalid`. A flip on a cell it has not reached does not: the search reads the new bit when it gets there.
+Changing the directed links also makes `resume` `Invalid`. `SearchSnapshot` stores the paused integers.
+`from_snapshot` checks lengths and indices against the grid it is restored onto and does not compare the mask.
+Call `adopt_mask_clock` with the new grid's clock after the host has checked that no reached cell's block bit
+changed.
+
+### The agent surface: `nav.det_cell_search`
+
+`nav.det_cell_search` builds a flat canvas (`GridSettings::three_class` with the request's `width` and `height`,
+each from 2 to 64, 5 m cells) and runs `SearchJob` on it. It does not read a published grid. `from` and `goal`
+are `[x, z]` cell coordinates. `budget` omitted runs until the search finishes or the open set is empty.
+`profile` omitted is 0. `links` is a list of `{ from, to, cost }`. `blocked` is a list of cell indices.
+`resume` is the token from a previous paused answer.
+
+The result always has `status`, `cells`, `expansions`, and `resume`. `status` is `finished` (cells are the
+path), `paused` (`resume` is the token, `cells` is empty), `none` (the open set emptied), or `invalid` (a
+reached cell's block bit changed, or the link set changed). `invalid` is a result, not an error. Rebuilding
+the grid each call gives a new mask clock; the token carries the blocked-cell set, and the method adopts the
+new clock when no reached cell's bit changed.
+
+| Code | When |
+|---|---|
+| `det_search_bad_size` | `width` or `height` is missing or is not an integer from 2 to 64. |
+| `det_search_bad_cell` | `from`, `goal`, or a blocked entry is missing, the wrong shape, or off the grid. |
+| `det_search_bad_budget` | `budget` is present and is not an integer from 0 to 4294967295. |
+| `det_search_bad_link` | A link is off the grid, a self-link, a zero cost, or a duplicate. |
+| `det_search_bad_resume` | `resume` is not a paused search, or it does not match `width`, `height`, `profile`, `from`, or `goal`. |
+
+A wrong JSON type or an unknown parameter is `F0002` (`data.param` names it). Checks:
+
+```text
+cargo test -p regia_nav_det --lib grid::tests
+cargo test -p regia_nav_det --lib search::budget
+cargo test -p regia_agent --lib nav_det_cell_search
+```
+
+### The agent surface: `nav.det_tunnel_layer`
+
+`nav.det_tunnel_layer` builds a deterministic grid (`width` and `height` from 2 to 64, optional `cell_m` default 5.0
+and optional row-major `heights_cm`), constructs a `TunnelLayer` and open-cut mask via
+`TunnelLayer::build_from_triangles`, applies optional `closed_nodes`, and optionally plans a cross-layer route via
+`plan_layered` when both `from` and `goal` (world XZ meters) are provided (ADR-16508).
+
+The result returns `nodes`, `edges`, `portals` (`[[node, cell], ...]`), `junctions`, `cut_cells`, `bits_hash` (16 hex
+digits), and `plan` (`null` when `from`/`goal` are omitted, or `{ kind, snapped, cells, waypoints, layers,
+underground, work }`).
+
+| Code | When |
+|---|---|
+| `det_tunnel_bad_size` | `width` or `height` is missing or not in 2..=64, `cell_m` is out of 0.05..=100.0, or `heights_cm` has the wrong length or non-integer entries. |
+| `det_tunnel_bad_triangle` | `triangles` is missing, exceeds 4096 entries, or an entry has unknown keys or invalid integer centimeter `verts`. |
+| `det_tunnel_bad_config` | `config` has an unknown field, a negative centimeter threshold, or an out-of-range integer. |
+| `det_tunnel_bad_query` | Only one of `from`/`goal` was given, coordinates are non-finite, `profile` > 255, `tunnel_pct` is outside 10..=100, or a `closed_nodes` index is out of range. |
+
+Checks:
+
+```text
+cargo test -p regia_nav_det --lib layer::tests
+cargo test -p regia_nav_det --lib tunnel_bake::tests
+cargo test -p regia_nav_det --lib kib_nav_request_layers
+cargo test -p regia_world_geom --lib kib_nav_request_layers
+cargo test -p regia_agent --lib nav_det_tunnel_layer
+```
+
 <!-- example-calls (ADR-12468) -->
 ## Example calls
 
@@ -638,4 +763,6 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 
 ```json
 nav.det_agents
+nav.det_cell_search {"width":8,"height":4,"from":[0,0],"goal":[7,0],"budget":64}
+nav.det_tunnel_layer {"width":12,"height":8,"triangles":[{"verts":[[-1500,0,-500],[-1500,0,500],[-500,-400,-500]],"passage":1},{"verts":[[-1500,0,500],[-500,-400,500],[-500,-400,-500]],"passage":1},{"verts":[[-500,-400,-500],[-500,-400,500],[500,0,-500]],"passage":2},{"verts":[[-500,-400,500],[500,0,500],[500,0,-500]],"passage":2}]}
 ```

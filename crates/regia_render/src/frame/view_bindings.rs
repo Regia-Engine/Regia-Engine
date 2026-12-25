@@ -30,6 +30,7 @@ pub(super) struct ViewBindFields<'a> {
     pub(super) probe_atlas: &'a Option<(wgpu::Texture, wgpu::TextureView)>,
     pub(super) studio: &'a super::studio_state::StudioState,
     pub(super) outdoor: &'a crate::outdoor::OutdoorState,
+    pub(super) canopy_medium: &'a crate::canopy_medium::gpu::CanopyMediumGpu,
 }
 
 /// What the view bind group binds from the frame.
@@ -66,6 +67,7 @@ pub(super) struct ViewBindInputs<'a> {
 }
 
 /// The view bind group for `inputs.key`: the cached one, or a new one (cached).
+#[tracing::instrument(skip_all)]
 pub(super) fn frame_view_bind_group(
     fields: ViewBindFields<'_>,
     d: &TrackedDevice,
@@ -91,6 +93,7 @@ pub(super) fn frame_view_bind_group(
         probe_atlas,
         studio,
         outdoor,
+        canopy_medium,
     } = fields;
     let ViewBindInputs {
         pipes,
@@ -221,6 +224,22 @@ pub(super) fn frame_view_bind_group(
                     .expect("mesh occluders far")
                     .as_entire_binding(),
             ));
+        }
+        if pipes.canopy_medium_binding {
+            let (u_buf, tv_view, col_view, samp) = canopy_medium.bindings().expect("canopy medium stand-in");
+            entries.push(binding(
+                crate::canopy_medium::CANOPY_UNIFORM_BINDING,
+                u_buf.as_entire_binding(),
+            ));
+            entries.push(texture_binding(crate::canopy_medium::CANOPY_TV_BINDING, tv_view));
+            entries.push(texture_binding(
+                crate::canopy_medium::CANOPY_COL_BINDING,
+                col_view,
+            ));
+            entries.push(wgpu::BindGroupEntry {
+                binding: crate::canopy_medium::CANOPY_SAMP_BINDING,
+                resource: wgpu::BindingResource::Sampler(samp),
+            });
         }
         let bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("frame view"),

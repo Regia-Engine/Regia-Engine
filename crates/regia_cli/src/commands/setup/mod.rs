@@ -16,6 +16,7 @@
 
 pub mod answers;
 pub mod archive;
+pub mod client_config;
 pub mod connect;
 pub mod download;
 pub mod host;
@@ -87,6 +88,9 @@ pub const ERROR_CODES: &[&str] = &[
     "verify_sample_failed",
     "verify_screenshot_uniform",
     "setup_interrupted",
+    "connect_home_unset",
+    "connect_scope_invalid",
+    "connect_flag_mismatch",
 ];
 
 /// The `pkg-config` arguments of the `system_packages` check (the fake host's tests answer it).

@@ -155,7 +155,7 @@ impl NetClientRecorder {
             return;
         };
         match tag {
-            TAG_TICK | TAG_UMSG | TAG_RUMSG => {}
+            TAG_TICK | runtime::TAG_TICK_RUNS | TAG_UMSG | TAG_RUMSG => {}
             runtime::TAG_STATE | crate::entropy::TAG_STATE_ENTROPY => {
                 self.fail(NetDemoError::ConfigInvalid(
                     "an own-stream recording needs the stream wire: this connection runs on the state channel",
@@ -173,7 +173,7 @@ impl NetClientRecorder {
             return;
         };
         if !self.joined {
-            if tag != TAG_TICK {
+            if runtime::tick_removal_form(tag).is_none() {
                 let added = format::FRAME_HEADER_BYTES.saturating_add(bytes.len());
                 if self.early_bytes.saturating_add(added) > format::MAX_CHUNK_BYTES {
                     self.fail(NetDemoError::ConfigInvalid(

@@ -264,7 +264,7 @@ pub enum VfxChange {
     DuplicateEmitter(usize),
     /// Writes a copied module into emitter `emitter`, replacing that module's values (see
     /// [`paste_into`]).
-    PasteModule(usize, ModuleClip),
+    PasteModule(usize, Box<ModuleClip>),
     /// Declares `name` from the literal of `field` on `emitter` and binds it.
     PromoteInput {
         /// Emitter name. Empty binds every emitter and reads the first.
@@ -571,6 +571,13 @@ pub fn apply_change(state: &mut DocState, change: &VfxChange) -> Result<(), Pane
             }
             if let Some(data) = ModuleData::default_for(*kind) {
                 modules::put(e, data);
+            }
+            // Ground follow and depth collision share the kernel's surface mode and exclude each
+            // other in a valid asset, so adding one replaces the other.
+            match kind {
+                ModuleKind::GroundFollow => e.update.depth_collision = None,
+                ModuleKind::DepthCollision => e.update.ground_follow = None,
+                _ => {}
             }
         }
         VfxChange::RemoveModule(i, kind) => {
@@ -1039,7 +1046,7 @@ pub fn paste_module(world: &mut World, emitter: usize) -> Result<bool, PanelErro
         .get_resource::<VfxEditorPanel>()
         .and_then(|p| p.clipboard.clone())
         .ok_or_else(|| err("clipboard_empty", "nothing is copied: copy a module first"))?;
-    edit_effect(world, &VfxChange::PasteModule(emitter, clip))
+    edit_effect(world, &VfxChange::PasteModule(emitter, Box::new(clip)))
 }
 
 /// What a save did.

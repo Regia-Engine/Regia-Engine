@@ -44,6 +44,18 @@ pending camera ease and preserves your fly speed. It does not copy selection, ed
 change undo history, or keep following later camera movement. A departed or pending id cannot
 be jumped to. Independent additional viewport windows are not published in this wave.
 
+## Follow
+
+`editor.collab_follow` keeps the active viewport on a camera until you move it, press Esc, or stop.
+
+- `editor.collab_follow { "participant": 2 }` copies that accepted remote participant's camera, then keeps copying it on later presence updates. The same camera path as Jump is used. No new network message is sent.
+- `editor.collab_follow { "agent": true }` frames the agent focus marker (set it with `editor.agent_focus` first). See [Agent focus and changes](agent-presence.md).
+- `editor.collab_follow { "stop": true }` stops following. Pass exactly one of `participant`, `agent` or `stop`.
+
+The result is `{ applied: false, following, participant }`. `following` is `agent`, `participant` or `off`. `participant` is the id while a person is followed, and null otherwise. `applied` is false, so the call does not enter `agent.changes`. It still needs `edit_scene` because it writes the viewport camera, the same way Jump does.
+
+Moving the camera, pressing Esc while follow is on, or a participant who is no longer accepted stops follow. Jump still copies one pose and does not keep following.
+
 ## Design limits
 
 The UDP presence layer carries cameras and selections only (ADR-7842, ADR-10216). Level
@@ -58,8 +70,8 @@ These presence-layer limits still apply:
 
 ## Contract and limits
 
-All five methods are editor extensions. `editor.collab_participants` needs `read`; host, join,
-leave and jump need `edit_scene`. They return `applied: false` (no scene edit) and do not enter the scene change log or undo history.
+All six methods are editor extensions. `editor.collab_participants` needs `read`; host, join,
+leave, jump and follow need `edit_scene`. They return `applied: false` (no scene edit) and do not enter the scene change log or undo history.
 Session controls are mutating calls for rate limiting; the participant query is read-only.
 Read calls do not pump the network. GUI and headless loops pump it independently, at most
 10 times/second (one update per 100 ms, no catch-up bursts), up to 32 incoming datagrams/update.
@@ -81,6 +93,8 @@ Error codes (`data.code`):
 | `collab_not_pending` | That id is no longer pending. Refresh the list. |
 | `collab_full` | Eight accepted participants already occupy the session. |
 | `collab_unknown_participant` | Jump requires a currently accepted remote id. |
+| `follow_unknown_participant` | Follow requires a currently accepted remote id. Refresh the list. |
+| `follow_bad_params` | Pass exactly one of `participant`, `agent` or `stop`, with the types above. Set a focus before `agent: true`. |
 
 Transport status errors (returned in `error`, not RPC failures): `collab_rejected`,
 `collab_timeout`, `collab_host_left`, `collab_io`. Join rejection arrives on a later tick.
@@ -112,6 +126,7 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 editor.collab_host
 editor.collab_join {"address": "<address>", "name": "<name>"}
 editor.collab_jump {"participant": 1}
+editor.collab_follow {"participant": 1}
 editor.collab_leave
 editor.collab_participants
 ```

@@ -10,7 +10,9 @@
 //! The session lifecycle of spec 77 lives in the child modules: the state machines
 //! ([`lifecycle`]), the wire messages ([`proto`]), the content manifest ([`manifest`]), the ban
 //! list ([`bans`]), streams ([`streams`]), the conditioner ([`conditioner`]), loopback and simulated
-//! clients ([`hub`]) and the ECS resource that drives them (`net_session`, `NetSession`).
+//! clients ([`hub`]) and the ECS resource that drives them (`net_session`, `NetSession`). A game
+//! without the `ecs` feature drives the same session over a transport with the plain structs of
+//! [`driver`] (ADR-16167).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -25,6 +27,8 @@ use crate::handshake::PeerRole;
 
 pub mod bans;
 pub mod conditioner;
+pub mod driver;
+mod endpoint;
 pub mod hub;
 pub mod lifecycle;
 pub mod manifest;
@@ -34,6 +38,7 @@ pub mod net_session;
 #[cfg(feature = "ecs")]
 pub mod players;
 pub mod proto;
+pub mod rules_transfer;
 pub mod streams;
 #[cfg(feature = "ecs")]
 pub mod travel;
@@ -50,14 +55,14 @@ pub use conditioner::{SessionConditioner, ShaperSettings};
 pub use hub::{LoopbackClients, SessionHub, SimInput};
 pub use lifecycle::{
     AuthRequestId, AuthResult, ClientSessionEvent, ClientSessionState, HostOptions, JoinDecision,
-    JoinSnapshot, LinkId, PeerState, ServerSessionEvent, SessionAuthenticator, SessionClient, SessionServer,
-    SessionSettings,
+    JoinSnapshot, JoinWaveStats, LinkId, PeerState, ServerSessionEvent, SessionAuthenticator, SessionClient,
+    SessionServer, SessionSettings, SessionTables,
 };
 pub use manifest::{ContentManifest, ManifestAsset, ManifestDiffItem, ManifestMod};
 #[cfg(feature = "ecs")]
 pub use net_session::{
     ConnectOptions, ConnectTarget, MAX_DEFERRED_RELIABLE_BYTES, NET_MANIFEST_ENV, NetManifestFile,
-    NetSession, SessionError, SessionRules, SocketOpener, udp_socket_opener,
+    NetSession, NetTables, SessionError, SessionRules, SocketOpener, udp_socket_opener,
 };
 #[cfg(feature = "ecs")]
 pub use players::{
@@ -66,6 +71,12 @@ pub use players::{
 };
 pub use proto::TravelKeep;
 pub use proto::{DisconnectReason, Hello, SessionMsg, Welcome};
+pub use rules_transfer::{
+    DEFAULT_RULES_TRANSFER_MAX_BYTES, HELLO_RULES_EXT_TAG, MAX_RULES_CHUNK_BYTES,
+    MAX_RULES_TRANSFER_CAP_BYTES, PendingRulesActivation, RULES_TRANSFER_WIRE_VERSION, RulesApplyResult,
+    RulesMismatchEvent, RulesPayload, RulesSyncState, RulesTransferError, RulesTransferStatus,
+    rules_bytes_hash, rules_payload_digest,
+};
 pub use streams::{StreamEvent, StreamId};
 #[cfg(feature = "ecs")]
 pub use travel::{
@@ -146,6 +157,58 @@ impl TimeoutPolicy {
     pub fn expired(self, now_ms: u64, joined_ms: u64, last_seen_ms: u64, started: bool) -> bool {
         now_ms.saturating_sub(last_seen_ms) >= self.timeout_ms
             && (started || now_ms.saturating_sub(joined_ms) >= self.start_grace_ms)
+    }
+}
+
+/// A per-link override of the silence timeout (ADR-16453).
+///
+/// Set by the process that owns the endpoint, never by anything a remote peer sends: a server sets
+/// it for one peer ([`Session::set_peer_timeout`], `NetServer::set_peer_timeout`,
+/// `NetLink::set_peer_timeout`), a client for its link to the server
+/// (`NetClient::set_server_timeout`, `NetLink::set_server_timeout`). Its use is the link from a
+/// listen server to its own in-process player: a long host frame (a level load) stalls both ends of
+/// that link at once, and the default policy would end it although nothing is wrong with it.
+///
+/// The override replaces only the silence rules. A goodbye, a kick, a ban, an explicit
+/// removal and a protocol failure still end the link, and the override is forgotten when the peer
+/// leaves, so a later peer issued the same id starts at [`PeerTimeout::Default`].
+/// UDP cannot reliably report remote process death; use [`PeerTimeout::Never`] only when both
+/// endpoints share a process, and explicitly remove a local player destroyed without a goodbye.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "timeout_ms", rename_all = "snake_case")]
+pub enum PeerTimeout {
+    /// The endpoint's own [`TimeoutPolicy`].
+    #[default]
+    Default,
+    /// The endpoint's policy with this `timeout_ms` (clamped by [`TimeoutPolicy::sanitized`], so
+    /// the interruption threshold stays below it). The startup grace is unchanged.
+    Ms(u64),
+    /// Silence never ends the link and never marks it interrupted.
+    Never,
+}
+
+impl PeerTimeout {
+    /// The policy that judges a link's silence under this override, from the endpoint's `base`
+    /// policy: `base` sanitized for [`PeerTimeout::Default`], `base` with `timeout_ms` replaced
+    /// and sanitized for [`PeerTimeout::Ms`], `None` for [`PeerTimeout::Never`] (silence never
+    /// expires).
+    #[must_use]
+    pub fn apply(self, base: TimeoutPolicy) -> Option<TimeoutPolicy> {
+        match self {
+            Self::Default => Some(base.sanitized()),
+            Self::Ms(timeout_ms) => Some(TimeoutPolicy { timeout_ms, ..base }.sanitized()),
+            Self::Never => None,
+        }
+    }
+
+    /// Stable name for reports: `default`, `ms` or `never`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Ms(_) => "ms",
+            Self::Never => "never",
+        }
     }
 }
 
@@ -269,6 +332,11 @@ pub struct BanEntry {
     pub exact: bool,
 }
 
+/// The address [`Session::add_local_seat`] gives the in-process player: unspecified, port 0, a
+/// source no datagram carries.
+pub const LOCAL_SEAT_ADDR: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
+
 /// Peers and bans of one session.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -290,6 +358,11 @@ pub struct Session {
     reserved_spectators: BTreeSet<PeerId>,
     /// Spectator slots of their own (wire 7 N-27, ADR-11576); `None` keeps one shared pool.
     max_spectators: Option<usize>,
+    /// The in-process player of a listen server ([`Self::add_local_seat`], ADR-16182): a peer
+    /// with no connection and no address, counted against [`Self::max_peers`] like any player.
+    local_seat: Option<PeerId>,
+    /// Per-peer silence overrides (ADR-16453). Only live peers have an entry; leaving removes it.
+    timeouts: BTreeMap<PeerId, PeerTimeout>,
 }
 
 impl Session {
@@ -306,6 +379,8 @@ impl Session {
             reserved: BTreeSet::new(),
             reserved_spectators: BTreeSet::new(),
             max_spectators: None,
+            local_seat: None,
+            timeouts: BTreeMap::new(),
         }
     }
 
@@ -355,9 +430,23 @@ impl Session {
         &self.policy
     }
 
+    /// Replaces the health policy: the flag thresholds and the silence timeouts apply from the
+    /// next [`Self::health`] or expiry check, to peers already admitted too.
+    pub fn set_policy(&mut self, policy: HealthPolicy) {
+        self.policy = policy;
+    }
+
     /// Peer capacity.
     pub fn max_peers(&self) -> usize {
         self.max_peers
+    }
+
+    /// Replaces the peer capacity for joins from now on, clamped as at construction so a free id
+    /// always exists. Peers and holds already over a lower cap stay; [`Self::is_full`] holds
+    /// until they fall under it.
+    pub fn set_max_peers(&mut self, max_peers: usize) {
+        let room = (usize::from(u16::MAX) - 1).saturating_sub(self.max_spectators.unwrap_or(0));
+        self.max_peers = max_peers.min(room);
     }
 
     /// True when no slot is free in the shared pool (every peer and hold against
@@ -464,13 +553,81 @@ impl Session {
         Some(PeerId(u32::from(id)))
     }
 
+    /// Adds the in-process player of a listen server under `id` (ADR-16182): a player peer at
+    /// [`LOCAL_SEAT_ADDR`], not in the address index, so no datagram ever finds it, and never
+    /// timed out ([`Self::timed_out`]). It takes a player slot like a remote join, so one
+    /// `max_peers` means the same match size on a listen server and a dedicated one. `id` is
+    /// [`PeerId::SERVER`] (an id joins never get) or an id held with [`Self::reserve`] (a
+    /// migrated host keeping its own player's id), whose held slot it takes over. `false` when a
+    /// seat exists, `id` is live, or no player slot is free.
+    pub fn add_local_seat(&mut self, id: PeerId, name: String, now_ms: u64) -> bool {
+        if self.local_seat.is_some() || self.peers.contains_key(&id) {
+            return false;
+        }
+        let held = self.reserved.contains(&id) && !self.reserved_spectators.contains(&id);
+        if !held && self.is_full_for(PeerRole::Player) {
+            return false;
+        }
+        self.reserved.remove(&id);
+        self.reserved_spectators.remove(&id);
+        self.peers
+            .insert(id, Peer::new(id, LOCAL_SEAT_ADDR, name, PeerRole::Player, now_ms));
+        self.local_seat = Some(id);
+        true
+    }
+
+    /// The listen server's in-process player ([`Self::add_local_seat`]), if any.
+    pub fn local_seat(&self) -> Option<PeerId> {
+        self.local_seat
+    }
+
+    /// True when `id` is the in-process player ([`Self::add_local_seat`]).
+    pub fn is_local(&self, id: PeerId) -> bool {
+        self.local_seat == Some(id)
+    }
+
     /// Removes a peer.
     pub fn remove_peer(&mut self, id: PeerId) -> Option<Peer> {
         let peer = self.peers.remove(&id)?;
+        if self.local_seat == Some(id) {
+            self.local_seat = None;
+            return Some(peer);
+        }
         if self.by_addr.get(&peer.addr) == Some(&id) {
             self.by_addr.remove(&peer.addr);
         }
+        // A later peer under this id (a reuse or a resume) starts at the default policy.
+        self.timeouts.remove(&id);
         Some(peer)
+    }
+
+    /// Overrides the silence timeout of the live peer `id` (ADR-16453); [`PeerTimeout::Default`]
+    /// clears the override. `false` when no such peer is live (a dormant id cannot take one). The
+    /// override lasts until the peer leaves.
+    pub fn set_peer_timeout(&mut self, id: PeerId, timeout: PeerTimeout) -> bool {
+        if !self.peers.contains_key(&id) {
+            return false;
+        }
+        if timeout == PeerTimeout::Default {
+            self.timeouts.remove(&id);
+        } else {
+            self.timeouts.insert(id, timeout);
+        }
+        true
+    }
+
+    /// The silence override of `id`: [`PeerTimeout::Default`] for a peer without one or an
+    /// unknown id.
+    #[must_use]
+    pub fn peer_timeout(&self, id: PeerId) -> PeerTimeout {
+        self.timeouts.get(&id).copied().unwrap_or_default()
+    }
+
+    /// The policy that judges `id`'s silence: the session policy under the peer's override
+    /// ([`PeerTimeout::apply`]); `None` when silence never expires for it.
+    #[must_use]
+    pub fn peer_silence_policy(&self, id: PeerId) -> Option<TimeoutPolicy> {
+        self.peer_timeout(id).apply(self.policy.timeouts())
     }
 
     /// Moves a peer to a new address (a validated rebind, ADR-8299) and keeps the address index
@@ -478,6 +635,9 @@ impl Session {
     /// the index pointing at the old address, and [`Self::peer_by_addr`] then misses the peer.
     /// `false` when no such peer exists.
     pub fn set_peer_addr(&mut self, id: PeerId, addr: SocketAddr) -> bool {
+        if self.local_seat == Some(id) {
+            return false;
+        }
         let Some(peer) = self.peers.get_mut(&id) else {
             return false;
         };
@@ -543,12 +703,22 @@ impl Session {
         }
     }
 
-    /// Peers silent for at least the policy timeout.
+    /// Peers silent for at least the policy timeout, each judged under its own override
+    /// ([`Self::set_peer_timeout`]); the local seat ([`Self::add_local_seat`]) and any
+    /// [`PeerTimeout::Never`] peer are never listed.
     pub fn timed_out(&self, now_ms: u64) -> Vec<PeerId> {
-        let policy = self.policy.timeouts().sanitized();
+        let base = self.policy.timeouts();
+        let policy = base.sanitized();
         self.peers
             .values()
-            .filter(|p| policy.expired(now_ms, p.joined_ms, p.last_seen_ms, p.started))
+            .filter(|p| self.local_seat != Some(p.id))
+            .filter(|p| {
+                let own = match self.timeouts.get(&p.id) {
+                    None => Some(policy),
+                    Some(t) => t.apply(base),
+                };
+                own.is_some_and(|own| own.expired(now_ms, p.joined_ms, p.last_seen_ms, p.started))
+            })
             .map(|p| p.id)
             .collect()
     }

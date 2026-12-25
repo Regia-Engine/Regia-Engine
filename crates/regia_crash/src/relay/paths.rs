@@ -19,10 +19,19 @@ pub const LOG_DIRS_ENV: &str = "REGIA_LOG_SHARING_DIRS";
 
 /// The user's Regia config folder: `REGIA_CONFIG_DIR`, then `REGIA_EDITOR_CONFIG_DIR`, then
 /// `%APPDATA%\regia` on Windows and `$XDG_CONFIG_HOME/regia` or `~/.config/regia` elsewhere (the
-/// editor's `user_config_dir`). `None` when none of those is known: sharing then stays off.
+/// editor's `user_config_dir`). `None` when none of those is known: sharing then stays off. A cargo
+/// test process with neither override set uses its own temporary folder
+/// ([`regia_core::user_config::test_harness_config_dir`]), never the user's.
 #[must_use]
 pub fn config_dir() -> Option<PathBuf> {
-    config_dir_from(|key| std::env::var_os(key), cfg!(windows))
+    let env = |key: &str| std::env::var_os(key);
+    let overridden = [CONFIG_DIR_ENV, EDITOR_CONFIG_DIR_ENV]
+        .iter()
+        .any(|key| env(key).is_some_and(|value| !value.is_empty()));
+    match regia_core::user_config::test_harness_config_dir() {
+        Some(dir) if !overridden => Some(dir),
+        _ => config_dir_from(env, cfg!(windows)),
+    }
 }
 
 /// [`config_dir`] over an explicit environment lookup (tests). A set but empty variable counts as unset.

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Project browser (`docs/specs/19-editor.md` § 6).
 //!
-//! Launching the editor without a project shows recent projects, **New project** with a template
-//! picker (Blank, First Person, Third Person, Top Down; ADR-7234) and **Open folder**. Creating a
-//! project calls `scaffold::create`, the editor's copy of `regia new` (the two Tools crates cannot
-//! depend on each other).
+//! Launching the editor without a project shows the Projects screen: a toolbar (New project,
+//! Import, Scan folder, search, Sort, Settings), the project list with the selected project's
+//! actions beside it (`recent_meta`), and the **New project** dialog with template cards (Blank,
+//! First Person, Third Person, Top Down; ADR-7234). Creating a project calls `scaffold::create`,
+//! the editor's copy of `regia new` (the two Tools crates cannot depend on each other).
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,13 @@ use regia_ecs::prelude::World;
 
 thread_local! {
     /// Per-thread override so tests do not write the user's recent-projects file.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static RECENT_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -36,7 +44,8 @@ pub struct ProjectBrowserState {
     pub name: String,
     /// Directory the project folder is created in.
     pub parent: String,
-    /// The last error or warning, shown under the form.
+    /// The last error or warning: a banner in the New project dialog when it is open, else above
+    /// the project list.
     pub status: String,
     /// The template id New project creates from (one of [`BROWSER_TEMPLATES`]).
     pub template: String,
@@ -76,6 +85,8 @@ pub enum BrowserAction {
     Open(PathBuf),
     /// Create a project from [`ProjectBrowserState`]'s name, parent and template.
     Create,
+    /// Open this project and run it as a desktop build (the selected project's Run).
+    Run(PathBuf),
 }
 
 /// A project the editor just opened.
@@ -92,9 +103,10 @@ pub fn browser_panel(ui: &mut egui::Ui, state: &mut ProjectBrowserState) -> Opti
     draw_browser(ui, state, None)
 }
 
-/// Draws the browser with the editor world, as the shell does: adds the Quick settings section
+/// Draws the browser with the editor world, as the shell does: adds the toolbar's Settings dialog
 /// (language, theme, UI scale, default layout; [`crate::quick_settings`]), which writes the user
-/// preferences in `world`. Returns the button the user pressed this frame.
+/// preferences in `world` and opens by itself on a first run. Returns the button the user pressed
+/// this frame.
 pub fn browser_panel_with_world(
     ui: &mut egui::Ui,
     state: &mut ProjectBrowserState,
@@ -103,85 +115,482 @@ pub fn browser_panel_with_world(
     draw_browser(ui, state, Some(world))
 }
 
+/// The browser's dialogs and first-run check, kept in egui's memory so the public state is
+/// unchanged.
+#[derive(Debug, Clone, Copy, Default)]
+struct ScreenUi {
+    new_open: bool,
+    settings_open: bool,
+    /// The first-run Settings dialog was opened (or found unneeded) once this run.
+    first_run_seen: bool,
+}
+
+fn screen_id() -> egui::Id {
+    egui::Id::new("project-browser-screen")
+}
+
+/// Checks the New project form before Create project: the name makes a valid crate name, the
+/// folder exists and holds no project of that name yet. Returns the folder the project would be
+/// created in.
+///
+/// # Errors
+///
+/// A sentence for the dialog's error banner.
+pub fn validate_new_project(name: &str, parent: &str) -> Result<PathBuf, String> {
+    if name.trim().is_empty() {
+        return Err(tr!("ed-project-name-required", "Give the project a name."));
+    }
+    let Ok(crate_name) = crate::scaffold::crate_name_for(name) else {
+        return Err(tr!(
+            "ed-project-name-invalid",
+            "Use letters, digits, spaces, dashes or underscores, starting with a letter."
+        ));
+    };
+    let parent = if parent.trim().is_empty() {
+        std::env::current_dir().unwrap_or_default()
+    } else {
+        PathBuf::from(parent.trim())
+    };
+    if !parent.is_dir() {
+        return Err(tr!(
+            "ed-project-folder-missing",
+            "The folder { $path } does not exist.",
+            path = parent.display().to_string()
+        ));
+    }
+    let root = parent.join(crate_name);
+    if !regia_templates::project_dir_is_free(&root) {
+        return Err(tr!(
+            "ed-project-folder-taken",
+            "{ $path } already exists and is not empty.",
+            path = root.display().to_string()
+        ));
+    }
+    Ok(root)
+}
+
+/// The product mark: the app icon, decoded once per egui context.
+fn product_mark(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    #[derive(Clone)]
+    struct Mark(Option<egui::TextureHandle>);
+    let id = egui::Id::new("project-browser-mark");
+    if let Some(Mark(mark)) = ctx.data(|d| d.get_temp::<Mark>(id)) {
+        return mark;
+    }
+    let mark = image::load_from_memory(crate::app_icon::ICON_128_PNG)
+        .ok()
+        .map(|decoded| {
+            let rgba = decoded.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            ctx.load_texture("project-browser-mark", image, egui::TextureOptions::LINEAR)
+        });
+    ctx.data_mut(|d| d.insert_temp(id, Mark(mark.clone())));
+    mark
+}
+
+/// Import: picks a folder and opens it when it is a project; otherwise says why in the list's
+/// status banner.
+fn import_folder(ctx: &egui::Context) -> Option<BrowserAction> {
+    let dir = crate::file_dialog::FileDialog::new().pick_folder()?;
+    if regia_core::brand::is_project_root(&dir) {
+        return Some(BrowserAction::Open(dir));
+    }
+    crate::recent_meta::set_list_status(
+        ctx,
+        crate::controls::BannerKind::Warning,
+        tr!(
+            "ed-project-not-a-project",
+            "{ $path } holds no project. Use Scan folder to find the projects inside it.",
+            path = dir.display().to_string()
+        ),
+    );
+    None
+}
+
+/// Scan folder: picks a folder and adds the projects in it and below to the list.
+fn scan_folder(ctx: &egui::Context) {
+    use crate::controls::BannerKind;
+    let Some(dir) = crate::file_dialog::FileDialog::new().pick_folder() else {
+        return;
+    };
+    let (kind, text) = match crate::recent_meta::add_scanned(&dir) {
+        Ok(added) if added.is_empty() => (
+            BannerKind::Info,
+            tr!(
+                "ed-project-scan-found-none",
+                "No new projects in { $path }.",
+                path = dir.display().to_string()
+            ),
+        ),
+        Ok(added) => (
+            BannerKind::Success,
+            tr!(
+                "ed-project-scan-added",
+                "Projects added from { $path }: { $count }.",
+                count = added.len(),
+                path = dir.display().to_string()
+            ),
+        ),
+        Err(err) => (BannerKind::Error, err.message),
+    };
+    crate::recent_meta::set_list_status(ctx, kind, text);
+}
+
 fn draw_browser(
     ui: &mut egui::Ui,
     state: &mut ProjectBrowserState,
     world: Option<&mut World>,
 ) -> Option<BrowserAction> {
+    let _span = tracing::debug_span!("project_browser").entered();
+    let ctx = ui.ctx().clone();
+    let tokens = crate::theme::ui_tokens(&ctx);
+    let mut screen = ctx
+        .data(|d| d.get_temp::<ScreenUi>(screen_id()))
+        .unwrap_or_default();
+    if !screen.first_run_seen
+        && let Some(world) = world.as_deref()
+    {
+        screen.first_run_seen = true;
+        screen.settings_open = crate::quick_settings::first_run(&ctx, world);
+    }
     let mut action = None;
-    egui::CentralPanel::default().show(ui, |ui| {
-        ui.heading(tr!("ed-project-projects", "Projects"));
-        ui.label(tr!(
-            "ed-project-open-a-project-or-create",
-            "Open a project, or create one from a template."
-        ));
-        if let Some(world) = world {
-            crate::quick_settings::quick_settings_section(ui, world);
-        }
-        ui.separator();
-        // Thumbnails, tags, search and per-project actions (`recent_meta`).
-        if let Some(path) = crate::recent_meta::recent_section(ui) {
-            action = Some(BrowserAction::Open(path));
-        }
-        ui.separator();
-        ui.label(tr!("ed-project-new-project", "New project"));
-        ui.horizontal(|ui| {
-            ui.label(tr!("ed-project-name", "Name"));
-            let field = ui.text_edit_singleline(&mut state.name);
-            crate::a11y_audit::name(
-                field,
-                egui::WidgetType::TextEdit,
-                &tr!("ed-project-project-name", "Project name"),
-            );
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(tokens.ground))
+        .show(ui, |ui| {
+            egui::Panel::top("project-browser-toolbar")
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(tokens.raised)
+                        .inner_margin(egui::Margin::symmetric(16, 10)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(mark) = product_mark(&ctx) {
+                            ui.add(
+                                egui::Image::from_texture(&mark).fit_to_exact_size(egui::vec2(24.0, 24.0)),
+                            );
+                        }
+                        let title = egui::TextStyle::Name(crate::theme::TITLE_STYLE.into());
+                        let title = if ui.style().text_styles.contains_key(&title) {
+                            title
+                        } else {
+                            egui::TextStyle::Heading
+                        };
+                        ui.label(
+                            egui::RichText::new(tr!("ed-project-projects", "Projects"))
+                                .text_style(title)
+                                .color(tokens.strong),
+                        );
+                        ui.add_space(16.0);
+                        let kind = crate::controls::ButtonKind::Primary;
+                        let new_label = tr!("ed-project-new-project", "New project");
+                        if crate::icons::icon_button(ui, kind, crate::icons::Icon::Plus, &new_label).clicked()
+                        {
+                            screen.new_open = true;
+                            state.status.clear();
+                        }
+                        let kind = crate::controls::ButtonKind::Secondary;
+                        let import = tr!("ed-project-import", "Import");
+                        if crate::icons::icon_button(ui, kind, crate::icons::Icon::Import, &import).clicked()
+                            && let Some(open) = import_folder(&ctx)
+                        {
+                            action = Some(open);
+                        }
+                        let scan = tr!("ed-project-scan-folder", "Scan folder");
+                        if crate::icons::icon_button(ui, kind, crate::icons::Icon::Scan, &scan).clicked() {
+                            scan_folder(&ctx);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if world.is_some() {
+                                let settings = tr!("ed-project-settings", "Settings");
+                                let kind = crate::controls::ButtonKind::Ghost;
+                                let icon = crate::icons::Icon::Settings;
+                                if crate::icons::icon_button(ui, kind, icon, &settings).clicked() {
+                                    screen.settings_open = true;
+                                }
+                            }
+                            crate::recent_meta::search_bar(ui);
+                        });
+                    });
+                });
+            // The list, its notices and the empty state sit inside the toolbar's side margin, so
+            // rows and chips do not touch the window edge.
+            let body = egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 0));
+            body.show(ui, |ui| {
+                ui.add_space(12.0);
+                if !state.status.is_empty() && !screen.new_open {
+                    crate::controls::banner(ui, crate::controls::BannerKind::Error, &state.status);
+                    ui.add_space(8.0);
+                }
+                // Thumbnails, tags, search and per-project actions (`recent_meta`).
+                match crate::recent_meta::recent_section(ui) {
+                    Some(crate::recent_meta::RecentAction::Open(path)) => {
+                        action = Some(BrowserAction::Open(path))
+                    }
+                    Some(crate::recent_meta::RecentAction::Run(path)) => {
+                        action = Some(BrowserAction::Run(path))
+                    }
+                    Some(crate::recent_meta::RecentAction::NewProject) => {
+                        screen.new_open = true;
+                        state.status.clear();
+                    }
+                    Some(crate::recent_meta::RecentAction::Import) => {
+                        if let Some(open) = import_folder(&ctx) {
+                            action = Some(open);
+                        }
+                    }
+                    None => {}
+                }
+            });
         });
-        ui.horizontal(|ui| {
-            ui.label(tr!("ed-project-folder", "Folder"));
-            let field = ui.text_edit_singleline(&mut state.parent);
-            crate::a11y_audit::name(
-                field,
-                egui::WidgetType::TextEdit,
-                &tr!("ed-project-project-folder", "Project folder"),
-            );
-            if ui.button(tr!("ed-project-browse", "Browse…")).clicked()
-                && let Some(dir) = crate::file_dialog::FileDialog::new().pick_folder()
-            {
-                state.parent = dir.display().to_string();
+    if screen.new_open {
+        let modal = egui::Modal::new(egui::Id::new("project-browser-new-dialog"))
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.raised)
+                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .corner_radius(egui::CornerRadius::same(tokens.metrics.control_radius))
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(&ctx, |ui| new_project_dialog(ui, state));
+        match modal.inner {
+            Some(NewDialog::Create) => {
+                screen.new_open = false;
+                action = Some(BrowserAction::Create);
             }
-        });
+            Some(NewDialog::Cancel) => screen.new_open = false,
+            None if modal.should_close() => screen.new_open = false,
+            None => {}
+        }
+    }
+    if screen.settings_open
+        && let Some(world) = world
+    {
+        let modal = egui::Modal::new(egui::Id::new("project-browser-settings-dialog"))
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.raised)
+                    .stroke(egui::Stroke::new(1.0, tokens.line))
+                    .corner_radius(egui::CornerRadius::same(tokens.metrics.control_radius))
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(&ctx, |ui| {
+                crate::quick_settings::quick_settings_section(ui, world);
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    crate::controls::button(
+                        ui,
+                        crate::controls::ButtonKind::Primary,
+                        &tr!("ed-project-done", "Done"),
+                    )
+                    .clicked()
+                })
+                .inner
+            });
+        if modal.inner || modal.should_close() {
+            screen.settings_open = false;
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(screen_id(), screen));
+    action
+}
+
+/// What the New project dialog's buttons asked for.
+enum NewDialog {
+    Create,
+    Cancel,
+}
+
+/// One template card: its icon and the line under its name.
+fn template_card_text(id: &str) -> (crate::icons::Icon, String) {
+    use crate::icons::Icon;
+    match id {
+        "first_person" => (
+            Icon::Camera,
+            tr!(
+                "ed-project-template-first-person",
+                "Walk a level through the player's eyes."
+            ),
+        ),
+        "third_person" => (
+            Icon::User,
+            tr!(
+                "ed-project-template-third-person",
+                "A character with a camera that follows behind."
+            ),
+        ),
+        "top_down" => (
+            Icon::Grid,
+            tr!(
+                "ed-project-template-top-down",
+                "A view from above for tactics and arenas."
+            ),
+        ),
+        _ => (
+            Icon::File,
+            tr!(
+                "ed-project-template-blank",
+                "An empty level and the game crate, nothing else."
+            ),
+        ),
+    }
+}
+
+/// A template card: a selectable tile with the template's icon, name and one-line description.
+fn template_card(ui: &mut egui::Ui, id: &str, label: &str, selected: bool, width: f32) -> egui::Response {
+    let tokens = crate::theme::ui_tokens(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 72.0), egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label));
+    if ui.is_rect_visible(rect) {
+        let radius = egui::CornerRadius::same(tokens.metrics.control_radius);
+        let painter = ui.painter_at(rect);
+        let fill = if selected {
+            tokens.signal.linear_multiply(0.18)
+        } else if response.hovered() {
+            tokens.widgets.hover
+        } else {
+            tokens.well
+        };
+        painter.rect_filled(rect, radius, fill);
+        let edge = if selected { tokens.signal } else { tokens.line };
+        painter.rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(1.0, edge),
+            egui::StrokeKind::Inside,
+        );
+        let (icon, line) = template_card_text(id);
+        let icon_rect = egui::Rect::from_min_size(rect.min + egui::vec2(12.0, 12.0), egui::vec2(20.0, 20.0));
+        let tint = if selected { tokens.signal } else { tokens.muted };
+        if let Some(texture) = crate::icons::texture(ui.ctx(), icon, 20.0, tint) {
+            painter.image(
+                texture.id(),
+                icon_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        painter.text(
+            egui::pos2(icon_rect.right() + 10.0, icon_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            body,
+            tokens.strong,
+        );
+        let small = egui::TextStyle::Small.resolve(ui.style());
+        let galley = painter.layout(line, small, tokens.muted, rect.width() - 24.0);
+        painter.galley(
+            egui::pos2(rect.left() + 12.0, icon_rect.bottom() + 8.0),
+            galley,
+            tokens.muted,
+        );
+    }
+    response
+}
+
+/// The New project dialog: name, folder with Browse, template cards, revision control, and the
+/// form's checks in an error banner. Returns the button pressed this frame.
+fn new_project_dialog(ui: &mut egui::Ui, state: &mut ProjectBrowserState) -> Option<NewDialog> {
+    use crate::controls::ButtonKind;
+    let tokens = crate::theme::ui_tokens(ui.ctx());
+    let mut pressed = None;
+    ui.set_width(520.0);
+    ui.label(
+        egui::RichText::new(tr!("ed-project-new-project", "New project"))
+            .text_style(egui::TextStyle::Heading)
+            .color(tokens.strong),
+    );
+    ui.add_space(12.0);
+    ui.label(egui::RichText::new(tr!("ed-project-name", "Name")).color(tokens.muted));
+    let field = crate::controls::text_field(
+        ui,
+        &mut state.name,
+        &tr!("ed-project-project-name", "Project name"),
+    );
+    crate::a11y_audit::name(
+        field,
+        egui::WidgetType::TextEdit,
+        &tr!("ed-project-project-name", "Project name"),
+    );
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(tr!("ed-project-folder", "Folder")).color(tokens.muted));
+    ui.horizontal(|ui| {
+        let browse = tr!("ed-project-browse", "Browse…");
+        let browse_width = 96.0;
+        let field_width = (ui.available_width() - browse_width - ui.spacing().item_spacing.x).max(120.0);
+        let field = ui.add_sized(
+            egui::vec2(field_width, ui.spacing().interact_size.y),
+            egui::TextEdit::singleline(&mut state.parent).font(egui::TextStyle::Monospace),
+        );
+        crate::a11y_audit::name(
+            field,
+            egui::WidgetType::TextEdit,
+            &tr!("ed-project-project-folder", "Project folder"),
+        );
+        if crate::icons::icon_button(ui, ButtonKind::Secondary, crate::icons::Icon::Folder, &browse).clicked()
+            && let Some(dir) = crate::file_dialog::FileDialog::new().pick_folder()
+        {
+            state.parent = dir.display().to_string();
+        }
+    });
+    ui.add_space(12.0);
+    ui.label(egui::RichText::new(tr!("ed-project-template", "Template")).color(tokens.muted));
+    let gap = ui.spacing().item_spacing.x;
+    let card_width = ((ui.available_width() - gap) / 2.0).floor();
+    for pair in BROWSER_TEMPLATES.chunks(2) {
         ui.horizontal(|ui| {
-            ui.label(tr!("ed-project-template", "Template"));
-            for (id, label) in BROWSER_TEMPLATES {
-                if ui.selectable_label(state.template == *id, *label).clicked() {
+            for (id, label) in pair {
+                if template_card(ui, id, label, state.template == *id, card_width).clicked() {
                     state.template = (*id).to_owned();
                 }
             }
         });
-        ui.checkbox(
-            &mut state.revision_control,
-            tr!("ed-project-set-up-revision-control", "Set up revision control (git)"),
-        )
-        .on_hover_text(tr!(
-            "ed-project-revision-control-hover",
-            "Create a git repository with ignore rules for build output and per-user editor state, store binary assets with git LFS (lockable), and commit the new project"
-        ));
-        ui.horizontal(|ui| {
-            if ui
-                .button(tr!("ed-project-create-project", "Create project"))
-                .clicked()
-            {
-                action = Some(BrowserAction::Create);
-            }
-            if ui.button(tr!("ed-project-open-folder", "Open folder…")).clicked()
-                && let Some(dir) = crate::file_dialog::FileDialog::new().pick_folder()
-            {
-                action = Some(BrowserAction::Open(dir));
-            }
-        });
-        if !state.status.is_empty() {
-            ui.colored_label(ui.visuals().error_fg_color, &state.status);
+    }
+    ui.add_space(8.0);
+    ui.checkbox(
+        &mut state.revision_control,
+        tr!("ed-project-set-up-revision-control", "Set up revision control (git)"),
+    )
+    .on_hover_text(tr!(
+        "ed-project-revision-control-hover",
+        "Create a git repository with ignore rules for build output and per-user editor state, store binary assets with git LFS (lockable), and commit the new project"
+    ));
+    let check = validate_new_project(&state.name, &state.parent);
+    // The form's own check, or what the last Create project reported. An empty name only keeps
+    // Create disabled: the dialog does not open on an error.
+    let problem = match &check {
+        Err(_) if state.name.trim().is_empty() => None,
+        Err(text) => Some(text.clone()),
+        Ok(_) => (!state.status.is_empty()).then(|| state.status.clone()),
+    };
+    if let Some(problem) = problem {
+        ui.add_space(8.0);
+        crate::controls::banner(ui, crate::controls::BannerKind::Error, &problem);
+    }
+    ui.add_space(16.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let create = ui.add_enabled(
+            check.is_ok(),
+            crate::controls::styled_button(
+                ButtonKind::Primary,
+                egui::RichText::new(tr!("ed-project-create-project", "Create project"))
+                    .color(crate::controls::button_colors(ButtonKind::Primary, &tokens).text),
+                &tokens,
+            ),
+        );
+        if create.clicked() {
+            state.status.clear();
+            pressed = Some(NewDialog::Create);
+        }
+        if crate::controls::button(ui, ButtonKind::Ghost, &tr!("ed-project-cancel", "Cancel")).clicked() {
+            pressed = Some(NewDialog::Cancel);
         }
     });
-    action
+    pressed
 }
 
 /// Opens `root` as the editor project and, when `Regia.toml` names one, its startup level.
@@ -371,7 +780,9 @@ pub fn load_recent_list() -> Vec<PathBuf> {
     // Until this editor writes its own list, read the one kept before the rename (ADR-1429) or
     // before the recents file joined the shared config resolution; the next `remember_recent`
     // writes it to the new location.
-    let Some(text) = read_recents_text(&file, |key| regia_core::brand::env_var_os(key), cfg!(windows)) else {
+    // A test process never imports the user's list from the Windows launch-dependent bases.
+    let windows = cfg!(windows) && regia_core::user_config::test_harness_config_dir().is_none();
+    let Some(text) = read_recents_text(&file, |key| regia_core::brand::env_var_os(key), windows) else {
         return Vec::new();
     };
     let mut list: Vec<PathBuf> = Vec::new();
@@ -500,24 +911,24 @@ pub(crate) fn write_recents(list: &[PathBuf]) -> Result<(), String> {
 
 /// Where recent projects are stored: `recent_projects.txt` in the per-user editor config
 /// directory ([`crate::editor_prefs::user_config_dir`]), the same directory the prefs, keymap
-/// and layout resolve, so the list cannot drift to a launch-dependent location.
+/// and layout resolve, so the list cannot drift to a launch-dependent location. In a cargo test
+/// process that directory is the process's own temporary one
+/// ([`regia_core::user_config::test_harness_config_dir`]), so tests never touch the user's list.
 #[must_use]
 pub fn recent_file() -> PathBuf {
     recent_file_from(
         RECENT_OVERRIDE.with(|slot| slot.borrow().clone()),
         regia_core::brand::env_var_os("REGIA_RECENT_PROJECTS"),
-        |key| regia_core::brand::env_var_os(key),
-        cfg!(windows),
+        crate::editor_prefs::user_config_dir,
     )
 }
 
 /// Pure resolution of [`recent_file`]: the per-thread test override, then
-/// `$REGIA_RECENT_PROJECTS`, then the shared per-OS user-config resolver.
+/// `$REGIA_RECENT_PROJECTS`, then `config_dir` (the shared user-config resolver).
 fn recent_file_from(
     overridden: Option<PathBuf>,
     recent_env: Option<std::ffi::OsString>,
-    env: impl Fn(&str) -> Option<std::ffi::OsString>,
-    windows: bool,
+    config_dir: impl FnOnce() -> PathBuf,
 ) -> PathBuf {
     if let Some(path) = overridden {
         return path;
@@ -525,7 +936,7 @@ fn recent_file_from(
     if let Some(path) = recent_env {
         return PathBuf::from(path);
     }
-    crate::editor_prefs::user_config_dir_from(env, windows).join("recent_projects.txt")
+    config_dir().join("recent_projects.txt")
 }
 
 /// The recent-projects list the editor kept before the rename to Regia Engine: the same file under
@@ -746,13 +1157,17 @@ mod tests {
         // APPDATA keeps a Windows editor's recents (started from Git Bash) next to that shell's
         // HOME while prefs are in APPDATA. Both resolve through editor_prefs::user_config_dir.
         assert_eq!(
-            recent_file_from(None, None, recent_file_windows_env(), true),
+            recent_file_from(None, None, || {
+                crate::editor_prefs::user_config_dir_from(recent_file_windows_env(), true)
+            }),
             PathBuf::from(r"C:\Users\dev\AppData\Roaming")
                 .join("regia")
                 .join("recent_projects.txt")
         );
         // The same env elsewhere keeps the XDG order and agrees with user_config_dir.
-        let recent = recent_file_from(None, None, recent_file_xdg_env(), false);
+        let recent = recent_file_from(None, None, || {
+            crate::editor_prefs::user_config_dir_from(recent_file_xdg_env(), false)
+        });
         assert_eq!(recent, PathBuf::from("/home/dev/.xdg/regia/recent_projects.txt"));
         assert_eq!(
             recent,
@@ -760,22 +1175,21 @@ mod tests {
                 .join("recent_projects.txt")
         );
         // The per-thread test override and REGIA_RECENT_PROJECTS still win.
+        // A cargo test process resolves its own directory, never the user's.
+        assert!(
+            recent_file().starts_with(std::env::temp_dir())
+                || std::env::var_os("REGIA_RECENT_PROJECTS").is_some()
+        );
         assert_eq!(
-            recent_file_from(
-                Some(PathBuf::from("/tmp/override.txt")),
-                None,
-                |_: &str| None,
-                false
-            ),
+            recent_file_from(Some(PathBuf::from("/tmp/override.txt")), None, || {
+                PathBuf::from("/unused")
+            }),
             PathBuf::from("/tmp/override.txt")
         );
         assert_eq!(
-            recent_file_from(
-                None,
-                Some(std::ffi::OsString::from("/tmp/recent.txt")),
-                |_: &str| None,
-                false,
-            ),
+            recent_file_from(None, Some(std::ffi::OsString::from("/tmp/recent.txt")), || {
+                PathBuf::from("/unused")
+            }),
             PathBuf::from("/tmp/recent.txt")
         );
     }
@@ -1072,5 +1486,30 @@ mod tests {
         for dir in [&source, &dest, &empty] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn validate_new_project_checks_name_and_folder() {
+        let parent = unique_dir("validate");
+        std::fs::create_dir_all(&parent).expect("parent");
+        let parent_text = parent.display().to_string();
+        assert_eq!(
+            validate_new_project("My Game", &parent_text),
+            Ok(parent.join("my_game"))
+        );
+        assert!(validate_new_project("", &parent_text).is_err());
+        assert!(validate_new_project("   ", &parent_text).is_err());
+        assert!(validate_new_project("9lives", &parent_text).is_err());
+        assert!(validate_new_project("fn", &parent_text).is_err());
+        let missing = parent.join("absent").display().to_string();
+        let err = validate_new_project("My Game", &missing).expect_err("missing folder");
+        assert!(err.contains(&missing), "{err}");
+        // An empty folder of that name is reused; one holding files is refused.
+        std::fs::create_dir_all(parent.join("my_game")).expect("empty project dir");
+        assert!(validate_new_project("My Game", &parent_text).is_ok());
+        std::fs::write(parent.join("my_game/keep.txt"), "x").expect("file");
+        let err = validate_new_project("My Game", &parent_text).expect_err("taken");
+        assert!(err.contains("my_game"), "{err}");
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }

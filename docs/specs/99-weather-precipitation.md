@@ -903,7 +903,7 @@ Rows in `docs/provenance.md` (ADR-1847).
 
 Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
-- Lightning (bolts, flashes and the sky light they cast).
+- Lightning (bolts, flashes and the sky light they cast): built (ADR-16458), § 18.4.
 - Rain on the camera lens and screen droplets.
 - Rain streaks running down walls and windows.
 - Snow deformation (footprints, tire tracks) and snow geometry (displaced drifts).
@@ -1023,3 +1023,24 @@ Recorded by the v0.5.0 spec-conformance work, where the code already refined the
   `regia_render` surface-weather suites. A whole-app frame comparison is left to v0.5.x.
 - **§ 8.** `render.precipitation` `drawn.splashes` counts a splash as drawn only while the renderer reports an
   occlusion view (§ 5.5: the splash shader culls every splash without it); `wanted.splashes` keeps the weather's ask.
+
+### 18.4 Lightning (ADR-16458)
+
+A strike is off until something calls `Weather::strike` or `render.weather_strike`. There is no thunder.
+
+- **Bolt.** Midpoint displacement from the cloud base down to the ground point, then coarser branches. The seed is a SplitMix64 stream. The geometry uses IEEE-754 add, subtract, multiply, divide and square root only, so the same strike hashes the same on every platform (`bolt_geometry_hash`).
+- **Flash.** Up to eight return strokes. Each decays as `1 / (1 + (Δt / τ)²)`. The sum fades over the last quarter of `duration_s` and is exactly zero from then on. `drive_lightning` (PostUpdate, before transform propagation) writes `SkyFlash` and keeps one emissive bolt mesh and one point light per live strike (at most eight; the oldest ends early).
+- **Light.** The sky background (HDR path), the cloud ambient and the fog in-scatter add the flash radiance. Surfaces take a shadowless fill of `π × radiance` from the source, combined with the sky body's fill by illuminance. An airless level ignores the flash resource. The LDR sky path does not add the flash. The bolt casts no shadow and does not light rain or snow.
+- **Uniform.** `SkyGpu` gains two `vec4` rows (`flash`). With no flash those rows are zero, so the shaded sky matches the sky without the rows. `OutdoorParams` carries `sky_flash` (default none), and the outdoor debug cache key includes that field.
+- **Agent.** `render.weather_strike` starts one strike. `render.set_weather` accepts the same object as `strike` and changes nothing when that object is bad (`F0002`). `render.get_weather` lists live strikes under `lightning`.
+
+### 18.5 Dust and ash (ADR-16458)
+
+Dust, ash and `Custom(n)` are dry precipitation kinds. `Auto`, `Rain`, `Snow` and `Sleet` are unchanged and draw no motes.
+
+- **Loading.** For a particulate kind, `precipitation²` is the loading (`PrecipitationRates.particulate`, `0..1`) and the water rates stay zero. Extinction is `3.912 × precipitation² / visibility_m` of the look (Koschmieder). Surfaces stay dry.
+- **Looks.** `config/weather.ron` is format v2. `particulates.dust` defaults to visibility 500 m, tint `(0.55, 0.42, 0.28)`, fall 0.4 m/s, size 1.5 mm, opacity 0.6. `particulates.ash` defaults to 800 m, `(0.25, 0.25, 0.25)`, 0.8 m/s, 3.0 mm, 0.8. `Custom(n)` uses `particulates.custom[n]`. A handle past the list uses the dust look at run time. A preset that names `Custom(n)` past the list fails validation and the file is refused. A v1 file still loads; the migrator rewrites only `format_version` from 1 to 2.
+- **Draw.** Motes use the snow budget: `cap(budget.snow) × particulate × density_scale`. They are the instances after the flakes in the flake draw. The index is salted with `0x68e31da4` so a mote does not take a flake's place. Diameter is `size_mm × (0.6 + 0.8 × hash)`. The occlusion view uses the look's fall speed only when particulate is above 0 and no water is falling; rain, else snow, still wins when either is falling.
+- **Uniform.** `PrecipGpu` gains `motes` and `mote_tint` (32 bytes) at the end. When particulate is 0 the flake instance count is unchanged, so those bytes add no pixels. The fog tint stays the air's grey; a look's tint colors the motes only.
+- **Blend.** A volume blend keeps the look of the side that has a loading, and mixes the two looks when both do.
+- **Agent.** No new method. `render.get_weather` `rates` includes `particulate`, and `precipitation_kind` is the label (`custom:N`). `render.set_weather` rejects `custom:N` past `particulates.custom` with `F0002` and changes nothing. `render.precipitation` `drawn` and `wanted` include `particulates`. Hail stays rejected.

@@ -21,6 +21,7 @@
 
 use rapier3d::dynamics::{IntegrationParameters, RigidBodyBuilder};
 use rapier3d::geometry::ColliderBuilder;
+use regia_core::math::det::quat_rotate;
 use regia_core::math::{Quat, Vec3};
 use tracing::debug_span;
 
@@ -622,7 +623,7 @@ fn run_inner(
             run.zero_to_100_s = Some(time + share * PROVING_DT);
         }
         run.top_speed_kmh = run.top_speed_kmh.max(speed * 3.6);
-        let up = state.rotation * Vec3::Y;
+        let up = quat_rotate(state.rotation, Vec3::Y);
         let lateral_g = (state.angular_velocity.dot(up) * speed).abs() / PROVING_GRAVITY;
         let slot = step as usize % LATERAL_WINDOW;
         lateral[slot] = lateral_g;

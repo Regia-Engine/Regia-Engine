@@ -1,0 +1,16 @@
+[package]
+name = "beach_lab"
+description = "Pale sand beach with a swash strip, a rocky headland, loose pebbles and driftwood."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT-0"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+png = { workspace = true }
+regia_render = { workspace = true }
+regia_terrain = { workspace = true }

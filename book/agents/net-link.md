@@ -120,6 +120,30 @@ a growing `attempt`, `net.resume` on the server lists the peer under `dormant`; 
 the client's `state` is `connected` with the old `peer_id`, `reconnect` is gone, and `net.resume` shows `resumed: 1`. In
 `samples/net_game` the HUD node `link_banner` shows the same through `ui.*` methods.
 
+## Mid-match reconnect checks (ADR-16171)
+
+A restarted client process comes back to its seat with the ticket its predecessor saved:
+`NetLink::connect_resuming`, `connect_udp_resuming` or `connect_with_join_resuming` present it on the first join (a
+`NetSession` client: `set_reconnect_token` before a `resume: true` connect). No new method: check it with the ones
+above.
+
+1. Before the drop, read `net.status` on the client: note `peer_id`.
+2. Cut the client's network (or end its process) for longer than the timeout; `net.resume` on the server lists the peer
+   under `dormant`, and the other clients' `net.status` stay `connected` with no `reconnect` object.
+3. Restore it (or start the new process with the saved ticket). `play.wait_until` on the client's `net.status` `state`
+   equal to `connected`; then `play.expect` `peer_id` equal to the noted one and, on the server, `net.resume`
+   `resumed` one higher, `dormant` empty and `last_resume.peer` equal to it.
+4. A spent or garbage ticket shows up as `net.status` `resumes_refused` one higher on the server and a new `peer_id` on
+   the client; the seat holder's rows do not change.
+5. A drop across a host hand-off (`NetLinkMigration` inserted): cut one follower's network, then stop the host. The
+   other clients' `net.migration` `endpoints[0].handoff.state` reach `resumed` while the follower's reads `resuming`,
+   or `abandoned` between passes through the roster. Restore the follower within 60 s of the loss and
+   `play.wait_until` its `net.migration` `endpoints[0].handoff.state` equal to `resumed`. Then `play.expect` its
+   `net.status` `peer_id` equal to the noted one.
+
+`cargo test -p regia_net --test reconnect_midmatch` is the same matrix on the in-memory network; the heavy variant
+(2000 changing entities) is `cargo test -p regia_net --release --test reconnect_midmatch -- --ignored --nocapture`.
+
 ## Clock
 
 `LinkClock::Wall` reads the monotonic clock. `LinkClock::Manual { start_ms, step_us }` advances by

@@ -235,6 +235,37 @@ fn editor_panel_load(text: &str) -> Result<String, String> {
     Ok(def.to_text())
 }
 
+fn history_markers_fixture() -> String {
+    r#"(
+    format_version: 1,
+    markers: [
+        (
+            id: "m-1734700000000-1",
+            name: "Before lighting pass",
+            note: Some("Warm sun baseline"),
+            utc_unix_ms: 1734700000000,
+            undo_entry: Some(12),
+            author: (
+                kind: user,
+                client: None,
+                session: None,
+                turn: None,
+                participant: None,
+            ),
+            versions: [
+                "0123456789abcdef/1734700000000-000001-marker.version",
+            ],
+        ),
+    ],
+)"#
+    .to_owned()
+}
+
+fn history_markers_load(text: &str) -> Result<String, String> {
+    let file = crate::history_markers::parse_markers_text(text).map_err(|e| e.to_string())?;
+    crate::history_markers::markers_to_text(&file)
+}
+
 /// A round-trip text target.
 fn text_target(
     name: &'static str,
@@ -251,8 +282,8 @@ fn text_target(
     }
 }
 
-/// The twelve targets.
-pub fn targets() -> [FuzzTarget; 12] {
+/// The thirteen targets.
+pub fn targets() -> [FuzzTarget; 13] {
     [
         FuzzTarget {
             name: "editor.prefs",
@@ -337,6 +368,12 @@ pub fn targets() -> [FuzzTarget; 12] {
             crate::utility_panel::format::EDITOR_PANEL_FORMAT_VERSION,
             editor_panel_fixture,
             editor_panel_load,
+        ),
+        text_target(
+            "editor.history_markers",
+            crate::history_markers::HISTORY_MARKERS_FORMAT_VERSION,
+            history_markers_fixture,
+            history_markers_load,
         ),
     ]
 }

@@ -716,6 +716,8 @@ fn the_project_browser_template_picker_creates_a_third_person_project() {
                 action = Some(a);
             }
         };
+        // The templates are in the New project dialog.
+        ui.click("New project", &mut draw);
         for (_, label) in regia_editor::project::BROWSER_TEMPLATES {
             ui.settle(&mut draw);
             assert!(ui.find(label).is_some(), "{label} offered: {}", ui.all_text());

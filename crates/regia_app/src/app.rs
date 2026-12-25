@@ -107,7 +107,8 @@ impl App {
         world.init_resource::<FixedTime>();
         world.init_resource::<TimeUpdateStrategy>();
         world.init_resource::<FramePacing>();
-        // Single-threaded on Android, multi-threaded elsewhere (ADR-4933); applied by `update`.
+        // Desktop: deterministic parallel with a capped thread count. Android, iOS and a Steam Deck:
+        // single-threaded. `REGIA_SCHEDULE_EXECUTOR` overrides that (ADR-16525). Applied by `update`.
         world.init_resource::<crate::ScheduleExecutorSetting>();
         world.init_resource::<AppTypeRegistry>();
         world.init_resource::<TypeOwnership>();
@@ -138,10 +139,16 @@ impl App {
             )
                 .chain(),
         );
-        app.add_systems(Last, crate::loop_settings::update_loop_control);
+        app.add_systems(
+            Last,
+            crate::loop_settings::update_loop_control.in_set(crate::LastAnchor::UpdateLoopControl),
+        );
         // Per-state caps (ADR-7889): `PacingCaps` and `PacingState` are not built in (a resource is
         // an entity); absent, no state cap applies.
-        app.add_systems(Last, crate::state_pacing::sync_state_pacing);
+        app.add_systems(
+            Last,
+            crate::state_pacing::sync_state_pacing.in_set(crate::LastAnchor::SyncStatePacing),
+        );
         app.configure_sets(
             PostUpdate,
             (
@@ -165,8 +172,8 @@ impl App {
     }
 
     /// Requests the executor every schedule runs on ([`crate::ScheduleExecutor`], ADR-4933). The
-    /// next [`App::update`] installs it before its first schedule. The default is
-    /// [`crate::ScheduleExecutor::platform_default`].
+    /// next [`App::update`] installs it before its first schedule. A new app requests
+    /// [`crate::ScheduleExecutor::resolved_default`] (ADR-16525).
     pub fn set_schedule_executor(&mut self, executor: crate::ScheduleExecutor) -> &mut Self {
         self.world
             .get_resource_or_insert_with(crate::ScheduleExecutorSetting::default)

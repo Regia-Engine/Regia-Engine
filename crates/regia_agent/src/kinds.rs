@@ -97,7 +97,7 @@ struct LiveRegistryMemo {
 /// become notes (spec 101 § 2.3, ADR-5609). Memoised on the assets tree's fingerprint, so an
 /// agent script calling `kinds.list`/`kinds.of` in a loop pays one directory walk per change, not
 /// per call.
-fn live_registry(world: &mut World) -> KindRegistry {
+pub(crate) fn live_registry(world: &mut World) -> KindRegistry {
     let code = world.get_resource::<KindRegistry>().cloned().unwrap_or_default();
     let root = crate::req_path::project_root(world);
     let stamp = scan::assets_stamp(&root);

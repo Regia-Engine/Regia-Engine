@@ -68,21 +68,8 @@ why = "the deterministic physics core: Strict/Fast modes, the DetMath providers,
 path = "crates/regia_world_geom"
 why = "the world-geometry query a partner game's lockstep sim calls every tick: floor, ceiling, wall push, segments (spec 121 § 2 item 3; Stage A compat from W-01, ADR-8050)"
 
-# Plan row W-01 (ADR-8050): the one HashMap of a partner game's as-is tunnel code. ADR-8166 (review rev-b L1, L2) moved
-# its std trig, sqrt and float min/max/clamp onto `regia_detsim::math` and `regia_detsim::float::det_*`, so those
-# pins are gone.
-
-[[pin]]
-path = "crates/regia_world_geom/src/compat/pack.rs"
-text = "use std::collections::HashMap;"
-rule = "hash_iteration"
-why = "as-is partner copy (ADR-8050): `tunnel_mouth_issues` duplicate-id count; validation only, never sim state, but the issue order varies per process. Stage B issue: the bake checks of work item W-09 replace it"
-
-[[pin]]
-path = "crates/regia_world_geom/src/compat/pack.rs"
-text = "let mut seen: HashMap<&str, usize> = HashMap::new();"
-rule = "hash_iteration"
-why = "as-is partner copy (ADR-8050): `tunnel_mouth_issues` duplicate-id count; validation only, never sim state, but the issue order varies per process. Stage B issue: the bake checks of work item W-09 replace it"
+# Plan row W-01 (ADR-8050): the HashMap of `crates/regia_world_geom/src/compat/pack.rs` (`flag_duplicate_ids`) was
+# replaced with a BTreeMap under KI-WD-028 (ADR-16508), so its hash_iteration pins are retired.
 
 # ADR-8877 (review sprint-v06-absorb-rev-b R3): the deterministic navigation left `regia_nav` (it was the
 # `[[module]]` row `crates/regia_nav/src/det`) for its own crate, so it now gets the crate checks too: its
@@ -138,3 +125,8 @@ why = "the match rules core (objectives, CTF, KOTH, pause, ready-up, playlist; A
 [[module]]
 path = "crates/regia_animation/src/dynamics_layer"
 why = "Strict animation dynamics worlds, scalar FK and deterministic bake scheduling; animation quaternion storage converts components only (ADR-14419)"
+
+# ADR-16389: the dial registry the built-in dial packs of regia_detsim and regia_phys_core implement.
+[[exempt]]
+name = "regia_tune"
+why = "no step code calls it: an edit is snapped when it is queued (IEEE + - * / and round), apply_pending copies the queued bits at the tick boundary, and the wall clock reaches only journal rows; ln and powf convert slider positions, never a committed value a peer recomputes"

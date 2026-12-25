@@ -56,8 +56,13 @@ agent changes. Runtime actions such as advancing frames or quitting are not reve
 Golden images stay yours: only you accept one, with `regia golden accept` at a
 terminal. Switch modes at any time by saying so ("connect to my editor", "take over", "stop touching my project").
 
-Connecting (modes 2 and 3) writes one entry into your project's MCP file (for Claude Code, `<project>/.mcp.json`)
-and nothing into your assistant's own settings. Your assistant then asks you to start a new session in the project
+Connecting (modes 2 and 3) writes the `regia` server into the project file your client documents. Claude Code uses
+`<project>/.mcp.json` (absolute path of `regia`, args `mcp --project`). Codex CLI, Gemini CLI and VS Code / Copilot
+use the shapes from each client's public docs as of 2026-12-19: command `regia`, args `agent` and `--stdio`. Codex
+reads `<project>/.codex/config.toml` for a trusted project. Gemini CLI uses `<project>/.gemini/settings.json` and
+warns against underscores in server names (this server is `regia`). VS Code reads the workspace `.mcp.json` only
+when `chat.mcp.workspaceRootConfig.enabled` is on. A user-wide file is written only when you ask for it. Cursor is
+configured by hand per that client's docs. Your assistant then asks you to start a new session in the project
 folder and to approve the `regia` server there.
 
 ## What the assistant will and will not do

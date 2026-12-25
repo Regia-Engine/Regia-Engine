@@ -236,7 +236,7 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             Some("material"),
             regia_asset::MATERIAL_FORMAT_VERSION,
             true,
-            || include_str!("fixtures/material-v3.example.ron").into(),
+            || include_str!("fixtures/material-v9.example.ron").into(),
             |s| {
                 regia_asset::MaterialAssetRon::from_ron(s.as_bytes())
                     .and_then(|m| m.to_ron_string())
@@ -696,6 +696,26 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             || include_str!("fixtures/vfx-bounds.example.ron").into(),
             vfx_bounds_load,
         ),
+        // A v10 effect whose billboards draw with particle material graphs (`render.graph`,
+        // ADR-16099): the loader's graph checks, then a save and reload that must keep every graph.
+        text(
+            "vfx-graph",
+            Some("vfx"),
+            regia_vfx::VFX_FORMAT_VERSION,
+            true,
+            || include_str!("fixtures/vfx-graph.example.ron").into(),
+            vfx_graph_load,
+        ),
+        // A v10 ground shockwave (ADR-16077): `Ring` spawn shapes and `update.ground_follow`, the
+        // loader's ring and follow checks, then a save and reload that must keep both.
+        text(
+            "vfx-ground-ring",
+            Some("vfx"),
+            regia_vfx::VFX_FORMAT_VERSION,
+            true,
+            || include_str!("fixtures/vfx-ground-ring.example.ron").into(),
+            vfx_ground_ring_load,
+        ),
         text(
             "decal",
             Some("decal"),
@@ -950,6 +970,21 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
         ),
         // regia_terrain
         text(
+            "terrain-layer-rules",
+            Some("terrain-layer-rules"),
+            regia_terrain::rules::LAYER_RULES_FORMAT_VERSION,
+            true,
+            || {
+                include_str!("../../tests/fixtures/format-corpus/terrain-layer-rules/v1.layerrules.ron")
+                    .into()
+            },
+            |s| {
+                regia_terrain::rules::TerrainRuleSet::from_ron(s)
+                    .and_then(|r| r.to_ron())
+                    .map_err(e)
+            },
+        ),
+        text(
             "terrain-layers",
             Some("terrain-layers"),
             regia_terrain::TERRAIN_LAYERS_FORMAT_VERSION,
@@ -1037,6 +1072,16 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             regia_matgraph::MATGRAPH_FORMAT_VERSION,
             true,
             || include_str!("fixtures/matgraph-params.example.ron").into(),
+            matgraph_load,
+        ),
+        // A v8 particle graph (ADR-16099): top-level particle `Input` nodes, so mutations reach
+        // the particle domain's lowering, lit-only checks and `particle_material` emission.
+        text(
+            "matgraph-particle",
+            Some("matgraph"),
+            regia_matgraph::MATGRAPH_FORMAT_VERSION,
+            true,
+            || include_str!("fixtures/matgraph-particle.example.ron").into(),
             matgraph_load,
         ),
         text(
@@ -1665,6 +1710,85 @@ fn utility_load(s: &str) -> Result<String, String> {
     let reasoner = regia_ai::Reasoner::new(&def).map_err(e)?;
     let _ = reasoner.explain(&regia_ai::Blackboard::new(), 0.0);
     def.to_ron().map_err(e)
+}
+
+/// The `vfx-graph` target: load, save and reload (ADR-16099). An accepted graph emitter that
+/// also names a texture or material, or a graph the round trip drops, is a bug.
+fn vfx_graph_load(s: &str) -> Result<String, String> {
+    let def = regia_vfx::VfxSystemDef::from_ron(s).map_err(|err| err.to_string())?;
+    for emitter in &def.emitters {
+        let render = &emitter.render;
+        if render.graph.is_some() && (render.texture.is_some() || render.material.is_some()) {
+            return Err(format!(
+                "{}emitter '{}' accepted with a graph and a texture or material",
+                super::BUG_PREFIX,
+                emitter.name
+            ));
+        }
+    }
+    let text = def.to_ron().map_err(|err| err.to_string())?;
+    let again = regia_vfx::VfxSystemDef::from_ron(&text)
+        .map_err(|err| format!("{}saved effect does not reload: {err}", super::BUG_PREFIX))?;
+    let graphs = |d: &regia_vfx::VfxSystemDef| {
+        d.emitters
+            .iter()
+            .map(|e| e.render.graph.clone())
+            .collect::<Vec<_>>()
+    };
+    if graphs(&def) != graphs(&again) {
+        return Err(format!("{}render.graph changed across a save", super::BUG_PREFIX));
+    }
+    Ok(text)
+}
+
+/// The `vfx-ground-ring` target: load, save and reload (ADR-16077). An accepted ring with a
+/// negative, inverted or non-finite radius, an accepted ground follow with a reach that is not
+/// positive, a non-finite height, depth collision or a ribbon, or a ring or follow the round trip
+/// changes, is a bug.
+fn vfx_ground_ring_load(s: &str) -> Result<String, String> {
+    use regia_vfx::format::{RenderMode, ShapeDef};
+    let def = regia_vfx::VfxSystemDef::from_ron(s).map_err(|err| err.to_string())?;
+    for emitter in &def.emitters {
+        if let ShapeDef::Ring { radius } = &emitter.init.shape
+            && !(radius.min.is_finite()
+                && radius.max.is_finite()
+                && 0.0 <= radius.min
+                && radius.min <= radius.max)
+        {
+            return Err(format!(
+                "{}emitter '{}' accepted with ring radius {radius:?}",
+                super::BUG_PREFIX,
+                emitter.name
+            ));
+        }
+        if let Some(follow) = &emitter.update.ground_follow
+            && (!(follow.reach > 0.0 && follow.reach.is_finite() && follow.height.is_finite())
+                || emitter.update.depth_collision.is_some()
+                || emitter.render.mode == RenderMode::Ribbon)
+        {
+            return Err(format!(
+                "{}emitter '{}' accepted with ground follow {follow:?}",
+                super::BUG_PREFIX,
+                emitter.name
+            ));
+        }
+    }
+    let text = def.to_ron().map_err(|err| err.to_string())?;
+    let again = regia_vfx::VfxSystemDef::from_ron(&text)
+        .map_err(|err| format!("{}saved effect does not reload: {err}", super::BUG_PREFIX))?;
+    let kept = |d: &regia_vfx::VfxSystemDef| {
+        d.emitters
+            .iter()
+            .map(|e| (e.init.shape.clone(), e.update.ground_follow))
+            .collect::<Vec<_>>()
+    };
+    if kept(&def) != kept(&again) {
+        return Err(format!(
+            "{}ring shape or ground follow changed across a save",
+            super::BUG_PREFIX
+        ));
+    }
+    Ok(text)
 }
 
 /// The `vfx-bounds` target: load, then every bounds reading of the result (ADR-8355). A

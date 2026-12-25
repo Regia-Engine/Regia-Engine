@@ -356,6 +356,7 @@ fn ray_query_shadows_match_the_compute_fallback() {
             index_buffer: None,
             first_index: 0,
             opaque: true,
+            geometries: &[],
         },
         GpuAccelMesh {
             key: 2,
@@ -365,6 +366,7 @@ fn ray_query_shadows_match_the_compute_fallback() {
             index_buffer: Some(&dec_index_buffer),
             first_index: 0,
             opaque: true,
+            geometries: &[],
         },
     ];
     let identity = [

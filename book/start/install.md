@@ -125,6 +125,9 @@ tests):
 | `regia` | The command-line tool: create projects, cook, package, preview assets, run the MCP server, call the agent protocol ([CLI reference](../reference/cli.md)) |
 | `regia-editor` | The editor ([Editor tour](editor-tour.md)) |
 
+`regia-editor --version` (or `-V`) prints `regia-editor <version> (<commit>)` and exits without opening a window;
+`regia-editor --help` (or `-h`) lists the editor's command-line options the same way.
+
 Check that the engine folder is complete and unmodified against the release manifest
 (`regia-engine.release.ron`; a git checkout has none, so skip this there):
 

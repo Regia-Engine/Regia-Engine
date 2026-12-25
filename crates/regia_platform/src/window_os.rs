@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use regia_app::prelude::*;
 
-use crate::WindowFocused;
 use crate::cursor_grab::{
     CURSOR_GRAB_CONFINED_FALLBACK_LOCKED, CURSOR_GRAB_LOCKED_FALLBACK_CONFINED, CursorGrabApplied,
     CursorGrabState,
@@ -21,6 +20,7 @@ use crate::window::{
     CursorCalls, CursorGrab, CursorRelease, ImeCursorArea, MonitorExtent, PrimaryWindow, Window, WindowMode,
     WindowRefusal, WindowStatus, default_app_id, plan_window_size,
 };
+use crate::{FocusWindow, WindowFocused};
 
 /// OS window handles by entity, for the renderer (specs/11 § 1 `RawHandleWrapper`).
 #[derive(Resource, Default, Clone)]
@@ -217,6 +217,8 @@ pub(crate) fn creation_baseline(window: &Window, created: WindowMode) -> Window 
         cursor_visible: true,
         cursor_grab: CursorGrab::None,
         ime_enabled: false,
+        // Created as the default arrow. A component image differs from this and is queued.
+        cursor_image: None,
         mode: created,
         ..window.clone()
     }
@@ -321,7 +323,11 @@ pub(crate) fn apply_window_changes(
     mut memory: Local<(HashMap<Entity, Window>, HashSet<Entity>)>,
     mut grab_fallback_logged: Local<GrabFallbackLog>,
     release: Option<Res<CursorRelease>>,
-    mut calls: Option<ResMut<CursorCalls>>,
+    // The OS cursor call counts, and the cursor image changes the runner applies after the update.
+    (mut calls, mut images): (
+        Option<ResMut<CursorCalls>>,
+        Option<ResMut<crate::cursor_image::PendingCursorImages>>,
+    ),
 ) {
     // A system overlay holds the cursor (ADR-7349): the OS gets a free, visible cursor and the
     // components' own values wait until it lets go. A change of the hold re-checks every window.
@@ -366,6 +372,13 @@ pub(crate) fn apply_window_changes(
         }
         if window.ime_enabled != old.ime_enabled {
             os.set_ime_allowed(window.ime_enabled);
+        }
+        // Creating an OS cursor needs the active event loop: the runner applies the queue after
+        // the update.
+        if window.cursor_image != old.cursor_image
+            && let Some(images) = images.as_deref_mut()
+        {
+            images.0.push((entity, window.cursor_image.clone()));
         }
         let previous_grab = old.cursor_grab;
         let grab_final = if plan.set_grab {
@@ -831,6 +844,45 @@ pub(crate) fn exclusive_focus(
     }
 }
 
+/// Where [`focus_windows`] sends a focus request: winit's `focus_window` on the app's
+/// [`WindowHandles`], a recorder in tests.
+pub(crate) trait FocusOs: Resource {
+    /// Asks the OS to focus the window of `entity`; false when it has no OS window.
+    fn focus(&self, entity: Entity) -> bool;
+}
+
+impl FocusOs for WindowHandles {
+    fn focus(&self, entity: Entity) -> bool {
+        match self.get(entity) {
+            Some(window) => {
+                window.focus_window();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// `PostUpdate`: passes each [`FocusWindow`] to the OS, once per window per frame (repeated
+/// requests in one frame would only repeat the same OS call). A request for an entity without an
+/// OS window is dropped.
+pub(crate) fn focus_windows<O: FocusOs>(
+    _main: NonSendMarker,
+    mut requests: MessageReader<FocusWindow>,
+    os: Option<Res<O>>,
+) {
+    let Some(os) = os else {
+        requests.clear();
+        return;
+    };
+    let mut done = HashSet::new();
+    for request in requests.read() {
+        if done.insert(request.window) && !os.focus(request.window) {
+            tracing::debug!(target: "regia_platform", window = ?request.window, "focus request for an entity without an OS window");
+        }
+    }
+}
+
 /// The window's own logical size, `(0, 0)` until the OS reports one. It orients a panel the OS
 /// reports unrotated (the Steam Deck).
 fn current_logical_size(window: &Window) -> (f64, f64) {
@@ -917,13 +969,16 @@ fn refuse(window: &Window, status: &mut WindowStatus, code: &'static str) {
     });
 }
 
-/// What the OS is asked for: the component, with a free and visible cursor while a system overlay
-/// holds it ([`CursorRelease`]). The stored snapshot is this view, so letting go differs from it
-/// and re-applies the component's own grab and visibility.
+/// What the OS is asked for: the component, with a free and visible default cursor while a system
+/// overlay holds it ([`CursorRelease`]). The stored snapshot is this view, so letting go differs
+/// from it and re-applies the component's own grab, visibility and cursor image.
 fn os_view(component: &Window, hold: CursorRelease) -> Window {
     let mut window = component.clone();
     window.cursor_grab = hold.grab(component.cursor_grab);
     window.cursor_visible = hold.visible(component.cursor_visible);
+    if hold.0 {
+        window.cursor_image = None;
+    }
     window
 }
 
@@ -1195,6 +1250,51 @@ mod tests {
         let mut focus = IntoSystem::into_system(exclusive_focus);
         focus.initialize(&mut world);
         assert!(!focus.is_send());
+    }
+
+    /// Records the entities `focus_windows` asks the OS to focus.
+    #[derive(Resource, Default)]
+    struct FocusRecorder(std::sync::Mutex<Vec<Entity>>);
+
+    impl FocusOs for FocusRecorder {
+        fn focus(&self, entity: Entity) -> bool {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(entity);
+            true
+        }
+    }
+
+    /// One `FocusWindow` makes one OS focus call for its window; requests repeated in one frame
+    /// make one call, and a frame without requests makes none.
+    #[test]
+    fn a_focus_window_request_focuses_the_os_window_once() {
+        let mut world = World::new();
+        world.init_resource::<Messages<FocusWindow>>();
+        world.init_resource::<FocusRecorder>();
+        let mut system = IntoSystem::into_system(focus_windows::<FocusRecorder>);
+        system.initialize(&mut world);
+        assert!(!system.is_send(), "winit window calls stay on the main thread");
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+        world.write_message(FocusWindow { window: a });
+        system.run((), &mut world).expect("focus system runs");
+        let calls = |world: &World| {
+            world
+                .resource::<FocusRecorder>()
+                .0
+                .lock()
+                .map(|c| c.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(calls(&world), vec![a]);
+        system.run((), &mut world).expect("focus system runs");
+        assert_eq!(calls(&world), vec![a], "a read request is not repeated");
+        world.write_message(FocusWindow { window: b });
+        world.write_message(FocusWindow { window: b });
+        system.run((), &mut world).expect("focus system runs");
+        assert_eq!(calls(&world), vec![a, b], "one call per window per frame");
     }
 
     #[test]

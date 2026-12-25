@@ -33,8 +33,22 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 thread_local! {
     /// Registered cells the last [`StreamPlanner::plan`] or [`StreamPlanner::plan_views`] on this
     /// thread considered while looking for loads.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PLAN_CELLS_VISITED: Cell<u64> = const { Cell::new(0) };
     /// Times that plan summed the evictable ring. One plan sums it once.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PLAN_RING_SUMS: Cell<u64> = const { Cell::new(0) };
 }
 

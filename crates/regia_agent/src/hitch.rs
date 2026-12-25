@@ -4,7 +4,8 @@
 //! 2 × p50, the longest frame, CPU and GPU percentiles, the renderer's frame-path device
 //! calls (pipelines, bind groups, buffers, textures, blocking polls, inline sky bakes) and the
 //! § 2.4 streaming waits (texture streaming held/backing-off frames and the render gate's
-//! GPU-residency waits, in `streaming_waits`).
+//! GPU-residency waits, in `streaming_waits`). `shared_build_waits` is this thread's
+//! shared-object and compile-slot waits over the measured window (reported, not judged).
 //!
 //! The frame interval is [`RealTime::raw_delta`] (what a player sees, not clamped to
 //! `MAX_DELTA`), and the warm-up and window are wall-clock seconds summed from it. CPU and GPU
@@ -102,6 +103,24 @@ impl CreateTally {
                 .collect(),
         )
     }
+
+    /// Pipeline creates after warm-up, one object per label: the frame it was first seen and
+    /// the label the engine stored (never empty; a missing descriptor label is the call site,
+    /// ADR-16432). Bind groups, buffers and textures stay in [`Self::json`] only.
+    fn late_pipelines(&self) -> Value {
+        Value::Array(
+            self.rows
+                .iter()
+                .filter(|(kind, ..)| *kind == regia_render::FramePathKind::Pipeline)
+                .map(|(_, label, _, first, _)| {
+                    json!({
+                        "label": label,
+                        "frame": first,
+                    })
+                })
+                .collect(),
+        )
+    }
 }
 
 /// `blocking_poll_sites`: where the measured window's blocking polls were called, most first
@@ -163,6 +182,10 @@ struct Session {
     /// The stream render gate's wait counters when the run started (`None` without the render
     /// plugin): deltas over the window are the § 2.4 streaming waits.
     stream_residency_start: Option<(u64, u64)>,
+    /// This thread's [`regia_render::SharedBuildWaits`] when the warm-up ended (`None` while it
+    /// runs). `shared_build_waits` in the reply is the delta over the measured window. The
+    /// counters are thread-local, so the sample is the thread that advances the report.
+    shared_waits_start: Option<regia_render::SharedBuildWaits>,
     /// Measured-window frames texture streaming ran held / backing off (ADR-2317, the § 2.4
     /// "no frame waits on a load" row of the hitch table).
     texture_held_frames: u64,
@@ -178,6 +201,9 @@ struct Session {
     fg_rows: Vec<regia_render::frame_gen::FrameGenPacingRow>,
     /// The report switched GPU timing on and switches it off when done.
     timing_was_off: bool,
+    /// [`regia_render::FrameWaits::seq`] already copied onto a recorded frame. The same
+    /// publication again stores 0, not the previous acquire.
+    last_wait_seq: u64,
     id: Value,
     reply: Sender<Response>,
 }
@@ -364,6 +390,7 @@ pub(crate) fn start(
         gpu_newest: Vec::new(),
         residency_start,
         stream_residency_start,
+        shared_waits_start: None,
         texture_held_frames: 0,
         texture_backing_off_frames: 0,
         streaming_frames: 0,
@@ -371,6 +398,7 @@ pub(crate) fn start(
         fg_next_seq: None,
         fg_rows: Vec::new(),
         timing_was_off,
+        last_wait_seq: regia_render::frame_waits().seq,
         id,
         reply,
     });
@@ -443,9 +471,22 @@ pub fn advance_hitch_report(world: &mut World) {
     session.initial_elapsed = None;
     // Each publication once: a stale frame records 0 ("absent"), never the previous sample again.
     let (cpu_ms, gpu_ms) = session.timing.take(&cpu_now, &gpu_now);
-    session
-        .recorder
-        .frame(frame_ms, cpu_ms.unwrap_or(0.0), gpu_ms.unwrap_or(0.0));
+    // The render schedule runs after `Last`, so this interval closed on the previous window
+    // frame's acquire and present. A seq that did not move is not that frame.
+    let waits = regia_render::frame_waits();
+    let (acquire_ms, present_ms) = if waits.seq > session.last_wait_seq {
+        session.last_wait_seq = waits.seq;
+        (waits.acquire_ms, waits.present_ms)
+    } else {
+        (0.0, 0.0)
+    };
+    session.recorder.frame_with_surface(
+        frame_ms,
+        cpu_ms.unwrap_or(0.0),
+        gpu_ms.unwrap_or(0.0),
+        acquire_ms,
+        present_ms,
+    );
     // The pacer pushes a frame's row after the frame's update, so the newest row is the frame
     // whose interval `frame_ms` closes. A row already counted is not counted twice.
     let work = newest_row
@@ -484,6 +525,9 @@ pub fn advance_hitch_report(world: &mut World) {
         // The measured window starts here: the residency deltas must exclude the warm-up like
         // the texture-held counters do.
         session.stream_residency_start = stream_residency_now;
+        // Waits recorded on this thread during the warm-up, including this frame's render, stay
+        // in the baseline. Later measured frames render before their own advance.
+        session.shared_waits_start = Some(regia_render::shared_build_waits());
         // The pacing rows of the measured window start here too.
         session.fg_next_seq = fg_next_seq;
     }
@@ -508,6 +552,7 @@ pub fn advance_hitch_report(world: &mut World) {
     let creates = session.creates.as_ref();
     body["creates"] = creates.map_or_else(|| Value::Array(Vec::new()), CreateTally::json);
     body["creates_dropped"] = json!(creates.map_or(0, |c| c.dropped));
+    body["late_pipelines"] = creates.map_or_else(|| Value::Array(Vec::new()), CreateTally::late_pipelines);
     let polls = session
         .poll_sites
         .as_ref()
@@ -569,6 +614,11 @@ pub fn advance_hitch_report(world: &mut World) {
         session.stream_residency_start,
         world,
     );
+    let shared_waits = session
+        .shared_waits_start
+        .map(|start| regia_render::shared_build_waits().since(start))
+        .unwrap_or_default();
+    body["shared_build_waits"] = shared_build_waits_json(shared_waits);
     let _ = session.reply.send(Response::ok(session.id.clone(), body));
     if session.drive.is_some() {
         world.remove_resource::<HitchDrive>();
@@ -719,6 +769,18 @@ fn streaming_waits_json(
     body
 }
 
+/// This thread's shared-build waits over the measured window. Reported, not judged.
+/// `count`/`ms` are waits for an object another thread was building. `slot_count`/`slot_ms`
+/// are waits for a compile slot. A run that compiles nothing reads zeros.
+fn shared_build_waits_json(waits: regia_render::SharedBuildWaits) -> Value {
+    json!({
+        "count": waits.count,
+        "ms": waits.ms(),
+        "slot_count": waits.slot_count,
+        "slot_ms": waits.slot_ms(),
+    })
+}
+
 /// The keeper's work over the run: pages it found paged out and read back (each a major fault
 /// a frame did not take), what it covers and its sweep cost. `null` without a keeper.
 fn residency_json(
@@ -817,6 +879,25 @@ fn work_json(frames: &[regia_render::HitchFrame], cpu_work: &[Option<f32>], gpu_
     })
 }
 
+/// One spiked frame. `acquire_ms` is `get_current_texture` and `present_ms` is `Queue::present`
+/// for the window frame that closed the interval (0 when that frame published no fresh wait).
+fn spike_json(s: &regia_render::HitchSpike) -> Value {
+    json!({
+        "frame": s.frame,
+        "frame_ms": s.frame_ms,
+        "cpu_ms": s.cpu_ms,
+        "gpu_ms": s.gpu_ms,
+        "acquire_ms": s.acquire_ms,
+        "present_ms": s.present_ms,
+        "bound": regia_telemetry::FrameBound::classify(s.frame_ms, s.gpu_ms).name(),
+        "pipelines": s.counters.pipelines,
+        "bind_groups": s.counters.bind_groups,
+        "buffers": s.counters.buffers,
+        "textures": s.counters.textures,
+        "inline_sky_bakes": s.counters.inline_bakes,
+    })
+}
+
 fn report_json(report: &HitchReport, session: &Session) -> Value {
     let p50 = f64::from(report.p50_ms).max(1e-6);
     let c = report.counters;
@@ -858,18 +939,7 @@ fn report_json(report: &HitchReport, session: &Session) -> Value {
         },
         "submits_per_frame": c.submits as f64 / report.frames.max(1) as f64,
         "frames_with_creates": report.frames_with_creates,
-        "spikes": report.spikes.iter().map(|s| json!({
-            "frame": s.frame,
-            "frame_ms": s.frame_ms,
-            "cpu_ms": s.cpu_ms,
-            "gpu_ms": s.gpu_ms,
-            "bound": regia_telemetry::FrameBound::classify(s.frame_ms, s.gpu_ms).name(),
-            "pipelines": s.counters.pipelines,
-            "bind_groups": s.counters.bind_groups,
-            "buffers": s.counters.buffers,
-            "textures": s.counters.textures,
-            "inline_sky_bakes": s.counters.inline_bakes,
-        })).collect::<Vec<_>>(),
+        "spikes": report.spikes.iter().map(spike_json).collect::<Vec<_>>(),
         "targets": {
             "over_2x_p50_pct": report.targets.over_2x_fraction * 100.0,
             "p99_over_p50": report.targets.p99_ratio,
@@ -896,6 +966,26 @@ mod tests {
         app.init_resource::<HitchSessions>()
             .add_systems(Last, advance_hitch_report);
         app
+    }
+
+    #[test]
+    fn spike_json_names_surface_acquire_and_present() {
+        let spike = regia_render::HitchSpike {
+            frame: 40,
+            frame_ms: 304.0,
+            cpu_ms: 1.5,
+            gpu_ms: 6.0,
+            acquire_ms: 300.0,
+            present_ms: 0.5,
+            counters: Default::default(),
+        };
+        let row = spike_json(&spike);
+        assert_eq!(row["frame"], json!(40));
+        assert_eq!(row["acquire_ms"], json!(300.0));
+        assert_eq!(row["present_ms"], json!(0.5));
+        assert_eq!(row["cpu_ms"], json!(1.5));
+        assert_eq!(row["gpu_ms"], json!(6.0));
+        assert_eq!(row["bound"], json!("cpu_bound"));
     }
 
     #[test]
@@ -999,6 +1089,50 @@ mod tests {
             json!("no_render_plugin"),
             "{waits}"
         );
+    }
+
+    #[test]
+    fn shared_build_waits_json_names_counts_and_milliseconds() {
+        let waits = regia_render::SharedBuildWaits {
+            count: 2,
+            nanos: 3_500_000,
+            slot_count: 1,
+            slot_nanos: 12_500_000,
+        };
+        assert_eq!(
+            shared_build_waits_json(waits),
+            json!({ "count": 2, "ms": 3.5, "slot_count": 1, "slot_ms": 12.5 })
+        );
+    }
+
+    /// `shared_build_waits` is this thread's delta over the measured window. A headless app
+    /// that compiles nothing reports zeros.
+    #[test]
+    fn the_report_counts_shared_build_waits_over_the_measured_window() {
+        let mut app = app();
+        app.update();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        start(
+            app.world_mut(),
+            &json!({ "seconds": 0.5, "warmup_s": 0.1 }),
+            json!(13),
+            tx,
+        )
+        .expect("starts");
+        let mut answer = None;
+        for _ in 0..100 {
+            app.update();
+            if let Ok(response) = rx.try_recv() {
+                answer = Some(response);
+                break;
+            }
+        }
+        let body = serde_json::to_value(answer.expect("answers")).expect("json");
+        let waits = &body["result"]["shared_build_waits"];
+        assert_eq!(waits["count"], json!(0), "{waits}");
+        assert_eq!(waits["ms"], json!(0.0), "{waits}");
+        assert_eq!(waits["slot_count"], json!(0), "{waits}");
+        assert_eq!(waits["slot_ms"], json!(0.0), "{waits}");
     }
 
     /// Specs/27 § 2.4: `render_residency` reports the deltas of the stream render gate's
@@ -1111,6 +1245,7 @@ mod tests {
         tally.note(FramePathKind::BindGroup, "hist bg", 3);
         tally.note(FramePathKind::BindGroup, "post bg", 9);
         tally.note(FramePathKind::Texture, "post bg", 9);
+        tally.note(FramePathKind::Pipeline, "pipelines.rs:12", 4);
         let rows = tally.json();
         assert_eq!(
             rows,
@@ -1118,7 +1253,12 @@ mod tests {
                 { "kind": "bind_group", "label": "post bg", "count": 2, "first_frame": 3, "last_frame": 9 },
                 { "kind": "bind_group", "label": "hist bg", "count": 1, "first_frame": 3, "last_frame": 3 },
                 { "kind": "texture", "label": "post bg", "count": 1, "first_frame": 9, "last_frame": 9 },
+                { "kind": "pipeline", "label": "pipelines.rs:12", "count": 1, "first_frame": 4, "last_frame": 4 },
             ])
+        );
+        assert_eq!(
+            tally.late_pipelines(),
+            json!([{ "label": "pipelines.rs:12", "frame": 4 }])
         );
     }
 
@@ -1490,6 +1630,7 @@ mod tests {
             cpu_ms: 2.0,
             gpu_ms,
             counters: Default::default(),
+            ..Default::default()
         };
         let frames = [frame(6.0), frame(14.0), frame(0.0), frame(30.0)];
         let cpu = [Some(9.0), Some(8.0), Some(11.0), None];
@@ -1832,6 +1973,7 @@ mod tests {
             cpu_ms,
             gpu_ms,
             counters: Default::default(),
+            ..Default::default()
         };
         // Four fresh frames at 6 ms GPU, then a 30 ms sample and nine idle frames.
         let mut frames = vec![frame(2.0, 6.0); 4];

@@ -14,6 +14,7 @@
 //! (Apache-2.0); the drawing is original.
 
 use regia_core::math::Vec3;
+use regia_core::math::det::quat_rotate;
 use regia_ecs::prelude::*;
 use tracing::debug_span;
 
@@ -223,8 +224,8 @@ pub fn collect_lines(
             };
             let (ta, ra) = from_rapier_pose(a.position());
             let (tb, rb) = from_rapier_pose(b.position());
-            let anchor_a = ta + ra * to_vec(joint.data.local_anchor1());
-            let anchor_b = tb + rb * to_vec(joint.data.local_anchor2());
+            let anchor_a = ta + quat_rotate(ra, to_vec(joint.data.local_anchor1()));
+            let anchor_b = tb + quat_rotate(rb, to_vec(joint.data.local_anchor2()));
             push(lines, &mut dropped, ta, anchor_a, JOINT_COLOR);
             push(lines, &mut dropped, tb, anchor_b, JOINT_COLOR);
             push(lines, &mut dropped, anchor_a, anchor_b, JOINT_COLOR);
@@ -250,8 +251,16 @@ pub fn collect_lines(
     dropped
 }
 
-/// Rebuilds [`PhysicsDebugDraw`]'s lines (`PostUpdate`, only while the draw is on).
-pub fn collect_physics_debug(world: Res<PhysicsWorld>, mut draw: ResMut<PhysicsDebugDraw>) {
+/// Rebuilds [`PhysicsDebugDraw`]'s lines (`PostUpdate`). Returns before any write when the draw
+/// resource is absent or off (`physics_debug_on`). The check is in the body so `PostUpdate` is
+/// not gated by a run condition.
+pub fn collect_physics_debug(world: Res<PhysicsWorld>, draw: Option<ResMut<PhysicsDebugDraw>>) {
+    let Some(mut draw) = draw else {
+        return;
+    };
+    if !draw.on {
+        return;
+    }
     let _span = debug_span!(target: "regia_physics", "physics_debug_collect").entered();
     let draw = &mut *draw;
     let dropped = collect_lines(&world, draw.kinds, &mut draw.lines);

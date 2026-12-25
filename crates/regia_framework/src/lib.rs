@@ -474,3 +474,17 @@ pub mod wind_wakes;
 pub mod foliage_breaks;
 // Orders that set a named effect input. The drain that applies them needs the client feature (ADR-15107).
 pub mod effect_input_drive;
+// `[render] low_memory_step_down`: opt in to a one-step tier drop after repeated low-memory events (ADR-16401).
+#[cfg(feature = "client")]
+pub mod mobile_ram;
+// Playtest detectors and the key-track v1 writer (spec 41 §§ 14.1 and 14.3, ADR-16403).
+pub mod play_detect;
+// Navmesh player driver through input bindings (spec 41 § 14.2, ADR-16452).
+pub mod play_driver;
+// Built-in character and camera dials (ADR-16406).
+pub mod dials;
+// Chunked runtime terrain collider synchronization with height patches and impact craters (ADR-15936).
+#[cfg(feature = "client")]
+pub mod terrain_collider;
+// Vehicle rumble and the blast-shock law (ADR-16506).
+pub mod impact_dials;

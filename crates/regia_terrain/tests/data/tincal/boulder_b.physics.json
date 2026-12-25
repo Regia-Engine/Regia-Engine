@@ -1,0 +1,54 @@
+{
+  "bodies": {
+    "boulder_b": {
+      "center_of_mass": [
+        0.006651912413606053,
+        1.0488511792287487,
+        -0.0029480305763140303
+      ],
+      "density": 2650.0,
+      "hulls": [
+        {
+          "node": "collision_boulder_b",
+          "triangles": 122,
+          "vertices": 63,
+          "volume": 4.47324819557271
+        }
+      ],
+      "inertia": {
+        "xx": 4715.626067386005,
+        "xy": 69.58557042238996,
+        "xz": -21.774869894426097,
+        "yy": 5270.308023895106,
+        "yz": -15.553104337886532,
+        "zz": 5768.2858562929605
+      },
+      "inertia_frame": [
+        0.017838619000192735,
+        -0.010392049310459946,
+        -0.06094118025276197,
+        0.9979278338300297
+      ],
+      "mass": 12142.588131010303,
+      "mass_source": "density",
+      "material": "rock",
+      "motion": "dynamic",
+      "principal_inertia": [
+        4706.663794390519,
+        5278.236396826971,
+        5769.319756356589
+      ],
+      "slot": "rock",
+      "volume": 4.582108728683133,
+      "volume_source": "mesh"
+    }
+  },
+  "format": "tincal-physics/1",
+  "fracture": null,
+  "frame": "glTF: +Y up, right-handed, meters; each body's values are in its node's local frame",
+  "materials": {},
+  "units": {
+    "length": "m",
+    "mass": "kg"
+  }
+}

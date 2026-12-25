@@ -282,6 +282,7 @@ pub const BLANK: &[(&str, &str)] = &[
         "generators/.gitkeep",
         include_str!("../templates/blank/generators/.gitkeep"),
     ),
+    ("brief.md", include_str!("../templates/blank/brief.md")),
 ];
 
 /// Files of `templates/first_person/`, path relative to the project root and the source text.
@@ -390,6 +391,7 @@ pub const FIRST_PERSON: &[(&str, &str)] = &[
         "generators/.gitkeep",
         include_str!("../templates/first_person/generators/.gitkeep"),
     ),
+    ("brief.md", include_str!("../templates/first_person/brief.md")),
 ];
 
 /// Files of `templates/third_person/` (the M20 sample stripped to a playable starter).
@@ -514,6 +516,7 @@ pub const THIRD_PERSON: &[(&str, &str)] = &[
         "generators/.gitkeep",
         include_str!("../templates/third_person/generators/.gitkeep"),
     ),
+    ("brief.md", include_str!("../templates/third_person/brief.md")),
 ];
 
 /// Files of `templates/top_down/` (spec 91): overhead camera, screen-relative movement, quicksave.
@@ -615,6 +618,7 @@ pub const TOP_DOWN: &[(&str, &str)] = &[
         "generators/.gitkeep",
         include_str!("../templates/top_down/generators/.gitkeep"),
     ),
+    ("brief.md", include_str!("../templates/top_down/brief.md")),
 ];
 
 /// Files of `templates/quick/`: one crate, one `src/main.rs`.
@@ -629,6 +633,7 @@ pub const QUICK: &[(&str, &str)] = &[
     ("README.md", include_str!("../templates/quick/README.md")),
     ("src/main.rs", include_str!("../templates/quick/src/main.rs")),
     ("build.rs", WINDOWS_BUILD_SCRIPT),
+    ("brief.md", include_str!("../templates/quick/brief.md")),
 ];
 
 /// Files of `templates/net_game/` (ADR-2039): a dedicated server and a client of one shared
@@ -701,6 +706,7 @@ pub const NET_GAME: &[(&str, &str)] = &[
         include_str!("../templates/net_game/client/src/main.rs"),
     ),
     ("client/build.rs", WINDOWS_BUILD_SCRIPT),
+    ("brief.md", include_str!("../templates/net_game/brief.md")),
 ];
 
 /// The template ids `regia new` accepts, in the order help text lists them.
@@ -758,6 +764,32 @@ pub fn template_description(template: &str) -> Option<&'static str> {
         .iter()
         .find(|(k, _)| *k == id)
         .map(|(_, d)| *d)
+}
+
+/// Suggested `brief.md` for a new project. Each heading is followed by one line that includes
+/// `description`. The file is plain Markdown; the engine does not parse it for meaning.
+#[must_use]
+pub fn brief_markdown(description: &str) -> String {
+    const SECTIONS: &[(&str, &str)] = &[
+        ("Goal", ""),
+        ("How the player wins", " State how the player wins."),
+        ("How the player loses", " State how the player loses."),
+        ("Controls", " State the controls."),
+        ("Look and sound", " State the look and the sound."),
+        ("Platforms", " State the platforms."),
+        ("Limits", " For example: no online play; 60 fps on Mobile Low."),
+        ("Not now", " Ideas parked on purpose."),
+    ];
+    let mut text = String::new();
+    for (heading, rest) in SECTIONS {
+        text.push_str("## ");
+        text.push_str(heading);
+        text.push_str("\n\n");
+        text.push_str(description);
+        text.push_str(rest);
+        text.push_str("\n\n");
+    }
+    text
 }
 
 /// The files of a template, by template id (`blank`, `first_person`, `third_person`, `top_down`, `quick`,
@@ -2412,5 +2444,36 @@ mod tests {
             r"C:\\Users\\player",
             "a Windows home is escaped for a TOML basic string"
         );
+    }
+
+    /// Each template's brief.md is the suggested eight headings, one line from that template's description.
+    #[test]
+    fn every_template_brief_matches_brief_markdown() {
+        const HEADS: [&str; 8] = [
+            "## Goal",
+            "## How the player wins",
+            "## How the player loses",
+            "## Controls",
+            "## Look and sound",
+            "## Platforms",
+            "## Limits",
+            "## Not now",
+        ];
+        for (id, description) in TEMPLATE_DESCRIPTIONS {
+            let files = template_files(id).expect("template");
+            let brief = files
+                .iter()
+                .find(|(path, _)| *path == "brief.md")
+                .map(|(_, text)| *text)
+                .expect("brief.md");
+            assert_eq!(brief, brief_markdown(description), "{id}");
+            for heading in HEADS {
+                assert!(brief.contains(heading), "{id} missing {heading}");
+            }
+            assert!(
+                brief.contains("no online play") && brief.contains("60 fps on Mobile Low"),
+                "{id} limits line"
+            );
+        }
     }
 }

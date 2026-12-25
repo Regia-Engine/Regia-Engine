@@ -87,26 +87,38 @@ pub enum VersionSource {
     Save,
     /// The document's state just before a version was restored over it.
     BeforeRestore,
+    /// A snapshot recorded as part of a named project history marker (`editor.history_mark`).
+    Marker,
+    /// An unrecognized source name written by a newer editor; listed as-is.
+    Other,
 }
 
 impl VersionSource {
-    /// The name in file names and the agent protocol: `autosave`, `save`, `before_restore`.
+    /// The name in file names and the agent protocol: `autosave`, `save`, `before_restore`,
+    /// `marker`, or `other`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Autosave => "autosave",
             Self::Save => "save",
             Self::BeforeRestore => "before_restore",
+            Self::Marker => "marker",
+            Self::Other => "other",
         }
     }
 
-    /// Parses [`Self::as_str`].
+    /// Parses [`Self::as_str`]. Unknown ASCII identifier tokens map to [`Self::Other`] so newer
+    /// source tags remain listable instead of being dropped.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "autosave" => Some(Self::Autosave),
             "save" => Some(Self::Save),
             "before_restore" => Some(Self::BeforeRestore),
+            "marker" => Some(Self::Marker),
+            other if !other.is_empty() && other.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+                Some(Self::Other)
+            }
             _ => None,
         }
     }
@@ -118,6 +130,8 @@ impl VersionSource {
             Self::Autosave => "Autosave",
             Self::Save => "Save",
             Self::BeforeRestore => "Before restore",
+            Self::Marker => "Marker",
+            Self::Other => "Other",
         }
     }
 }
@@ -247,6 +261,7 @@ impl HistoryPolicy {
         match source {
             VersionSource::Autosave => self.keep_autosaves,
             VersionSource::Save | VersionSource::BeforeRestore => self.keep_saves,
+            VersionSource::Marker | VersionSource::Other => usize::MAX,
         }
     }
 }
@@ -260,12 +275,36 @@ pub struct Version {
     pub target: VersionTarget,
     /// What wrote it.
     pub source: VersionSource,
+    /// Raw source token from the file stem (equals `source.as_str()` for known sources, and keeps
+    /// unknown future source tokens verbatim).
+    pub source_name: String,
     /// When, Unix milliseconds.
     pub saved_unix_ms: u64,
     /// Bytes.
     pub size: u64,
     /// The file.
     pub file: PathBuf,
+}
+
+impl Version {
+    /// Source token for display or JSON output: preserves unknown future source tokens as-is.
+    #[must_use]
+    pub fn source_display(&self) -> &str {
+        match self.source {
+            VersionSource::Other => self.source_name.as_str(),
+            known => known.label(),
+        }
+    }
+
+    /// Source protocol string (`autosave`, `save`, `before_restore`, `marker`, or the raw token).
+    #[must_use]
+    pub fn source_token(&self) -> &str {
+        if self.source_name.is_empty() {
+            self.source.as_str()
+        } else {
+            self.source_name.as_str()
+        }
+    }
 }
 
 /// The bytes of one version to record: given, or read from a file by the writer.
@@ -300,7 +339,7 @@ fn is_target_id(id: &str) -> bool {
 }
 
 /// Parses a version file stem `<ms>-<seq>-<source>`.
-fn parse_stem(stem: &str) -> Option<(u64, u32, VersionSource)> {
+fn parse_stem(stem: &str) -> Option<(u64, u32, VersionSource, &str)> {
     let mut parts = stem.splitn(3, '-');
     let ms = parts.next()?;
     let seq = parts.next()?;
@@ -308,7 +347,12 @@ fn parse_stem(stem: &str) -> Option<(u64, u32, VersionSource)> {
     if ms.is_empty() || !ms.bytes().all(|b| b.is_ascii_digit()) || !seq.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some((ms.parse().ok()?, seq.parse().ok()?, VersionSource::parse(source)?))
+    Some((
+        ms.parse().ok()?,
+        seq.parse().ok()?,
+        VersionSource::parse(source)?,
+        source,
+    ))
 }
 
 /// The write sequence number in a version's file stem (0 when the name does not parse).
@@ -318,7 +362,7 @@ fn write_seq(version: &Version) -> u32 {
         .file_stem()
         .and_then(|s| s.to_str())
         .and_then(parse_stem)
-        .map_or(0, |(_, seq, _)| seq)
+        .map_or(0, |(_, seq, _, _)| seq)
 }
 
 /// Reads one target folder's `target.ron`.
@@ -338,7 +382,8 @@ fn versions_in(dir: &Path, target: &VersionTarget, target_id: &str) -> Vec<Versi
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some(VERSION_EXTENSION))
         .filter_map(|file| {
             let stem = file.file_stem()?.to_str()?.to_string();
-            let (ms, seq, source) = parse_stem(&stem)?;
+            let (ms, seq, source, source_name) = parse_stem(&stem)?;
+            let source_name = source_name.to_string();
             let size = std::fs::metadata(&file).ok()?.len();
             Some((
                 ms,
@@ -347,6 +392,7 @@ fn versions_in(dir: &Path, target: &VersionTarget, target_id: &str) -> Vec<Versi
                     id: format!("{target_id}/{stem}"),
                     target: target.clone(),
                     source,
+                    source_name,
                     saved_unix_ms: ms,
                     size,
                     file,
@@ -527,12 +573,87 @@ pub fn record(
         id: format!("{target_id}/{stem}"),
         target: write.target.clone(),
         source: write.source,
+        source_name: write.source.as_str().to_string(),
         saved_unix_ms: ms,
         size: bytes.len() as u64,
         file,
     };
     prune(project_root, policy, Some(&version.file));
     Ok(Some(version))
+}
+
+/// Records a `marker` version unconditionally (markers are kept until deleted and never skipped by
+/// per-target autosave/save counts or deduplication).
+///
+/// # Errors
+///
+/// The target metadata or version bytes could not be written.
+pub fn record_marker_version(
+    project_root: &Path,
+    target: &VersionTarget,
+    bytes: &[u8],
+    policy: &HistoryPolicy,
+) -> Result<Version, String> {
+    let target_id = target.id();
+    let dir = history_dir(project_root).join(&target_id);
+    if read_target(&dir).as_ref() != Some(target) {
+        let text = ron::ser::to_string_pretty(target, regia_core::ron_pretty())
+            .map_err(|e| format!("cannot encode the version target: {e}"))?;
+        write_atomic(&dir.join(TARGET_FILE), text.as_bytes())?;
+        bump_generation(project_root);
+    }
+    let ms = unix_ms(SystemTime::now());
+    let (stem, file) = loop {
+        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000;
+        let stem = format!("{ms:013}-{seq:06}-{}", VersionSource::Marker.as_str());
+        let file = dir.join(format!("{stem}.{VERSION_EXTENSION}"));
+        if !file.exists() {
+            break (stem, file);
+        }
+    };
+    write_atomic(&file, bytes)?;
+    bump_generation(project_root);
+    let version = Version {
+        id: format!("{target_id}/{stem}"),
+        target: target.clone(),
+        source: VersionSource::Marker,
+        source_name: VersionSource::Marker.as_str().to_string(),
+        saved_unix_ms: ms,
+        size: bytes.len() as u64,
+        file,
+    };
+    prune(project_root, policy, Some(&version.file));
+    Ok(version)
+}
+
+/// Validates and removes one `<target_id>/<stem>.version` file relative to `.regia/history/`.
+pub(crate) fn remove_version_rel_path(project_root: &Path, rel_path: &str) -> bool {
+    let Some(id) = rel_path.strip_suffix(&format!(".{VERSION_EXTENSION}")) else {
+        return false;
+    };
+    let Some((target_id, stem)) = id.split_once('/') else {
+        return false;
+    };
+    if !is_target_id(target_id) || parse_stem(stem).is_none() {
+        return false;
+    }
+    let dir = history_dir(project_root).join(target_id);
+    let file = dir.join(format!("{stem}.{VERSION_EXTENSION}"));
+    let removed = std::fs::remove_file(&file).is_ok();
+    if removed {
+        let empty = std::fs::read_dir(&dir).is_ok_and(|mut files| {
+            files.all(|f| {
+                f.ok()
+                    .is_some_and(|f| f.path().extension().and_then(|e| e.to_str()) != Some(VERSION_EXTENSION))
+            })
+        });
+        if empty {
+            let _ = std::fs::remove_file(dir.join(TARGET_FILE));
+            let _ = std::fs::remove_dir(&dir);
+        }
+        bump_generation(project_root);
+    }
+    removed
 }
 
 /// What [`prune`] removed.
@@ -572,6 +693,10 @@ pub fn prune(project_root: &Path, policy: &HistoryPolicy, keep: Option<&Path>) -
     for (id, target) in targets(project_root) {
         let mut counts = [0_usize; 2];
         for version in versions_in(&root.join(&id), &target, &id) {
+            if matches!(version.source, VersionSource::Marker | VersionSource::Other) {
+                left.push(version);
+                continue;
+            }
             let slot = usize::from(version.source != VersionSource::Autosave);
             counts[slot] += 1;
             if counts[slot] > policy.keep(version.source) && remove(&version, &mut report) {
@@ -581,11 +706,14 @@ pub fn prune(project_root: &Path, policy: &HistoryPolicy, keep: Option<&Path>) -
         }
     }
     if policy.max_bytes > 0 {
-        // Oldest first across targets: versions written in the same millisecond keep their write
-        // order through the stem's sequence number (the id alone would order them by target hash).
+        // Non-marker versions are pruned before marker versions (spec 146 § 2.5); within each
+        // tier, oldest first across targets with write-sequence tie-breaking.
         left.sort_by(|a, b| {
-            a.saved_unix_ms
-                .cmp(&b.saved_unix_ms)
+            let a_marker = a.source == VersionSource::Marker;
+            let b_marker = b.source == VersionSource::Marker;
+            a_marker
+                .cmp(&b_marker)
+                .then_with(|| a.saved_unix_ms.cmp(&b.saved_unix_ms))
                 .then_with(|| write_seq(a).cmp(&write_seq(b)))
                 .then_with(|| a.id.cmp(&b.id))
         });
@@ -830,10 +958,13 @@ fn level_entities(
         .collect()
 }
 
-/// Replaces the contents of the open level `level` with `contents`, keeping its id: older undo
-/// entries that name an entity whose guid is in both find the new entity ([`crate::command`]'s
-/// remap). The selection is cleared (its entities are gone).
-fn replace_level(world: &mut World, contents: &regia_scene::prelude::Level) -> Result<(), String> {
+/// Replaces the contents of one open level (host via `Replace`, or an extra beside-host level
+/// via `Additive`), keeping its id and recording entity respawn remaps.
+fn replace_level_with_mode(
+    world: &mut World,
+    contents: &regia_scene::prelude::Level,
+    mode: regia_scene::prelude::LoadMode,
+) -> Result<(), String> {
     let id = contents.id;
     let old = level_entities(world, id);
     world
@@ -841,8 +972,7 @@ fn replace_level(world: &mut World, contents: &regia_scene::prelude::Level) -> R
             regia_scene::prelude::LevelLibrary::new,
         )
         .insert(contents.clone());
-    regia_scene::level::open_level(world, id, regia_scene::prelude::LoadMode::Replace)
-        .map_err(|e| e.to_string())?;
+    regia_scene::level::open_level(world, id, mode).map_err(|e| e.to_string())?;
     let new: std::collections::HashMap<regia_core::id::Guid, Entity> =
         level_entities(world, id).into_iter().collect();
     for (guid, before) in old {
@@ -854,6 +984,46 @@ fn replace_level(world: &mut World, contents: &regia_scene::prelude::Level) -> R
         selection.clear();
     }
     Ok(())
+}
+
+/// Replaces the contents of the open level `level` with `contents`, keeping its id: older undo
+/// entries that name an entity whose guid is in both find the new entity ([`crate::command`]'s
+/// remap). The selection is cleared (its entities are gone).
+fn replace_level(world: &mut World, contents: &regia_scene::prelude::Level) -> Result<(), String> {
+    replace_level_with_mode(world, contents, regia_scene::prelude::LoadMode::Replace)
+}
+
+/// An additive (beside-host) level version restored in place without unloading the host level.
+struct RestoreAdditiveLevelVersion {
+    before: regia_scene::prelude::Level,
+    after: regia_scene::prelude::Level,
+    label: String,
+}
+
+impl crate::command::EditorCommand for RestoreAdditiveLevelVersion {
+    fn apply(&mut self, world: &mut World) {
+        if let Err(err) =
+            replace_level_with_mode(world, &self.after, regia_scene::prelude::LoadMode::Additive)
+        {
+            tracing::warn!(target: "regia_editor", "restore additive level version: {err}");
+        }
+    }
+
+    fn revert(&mut self, world: &mut World) {
+        if let Err(err) =
+            replace_level_with_mode(world, &self.before, regia_scene::prelude::LoadMode::Additive)
+        {
+            tracing::warn!(target: "regia_editor", "undo restore additive level version: {err}");
+        }
+    }
+
+    fn merge(&mut self, _next: &dyn crate::command::EditorCommand) -> bool {
+        false
+    }
+
+    fn description(&self) -> String {
+        self.label.clone()
+    }
 }
 
 /// A level version restored over the open level: one undo entry; undo puts the contents back.
@@ -938,6 +1108,131 @@ pub struct RestoreOutcome {
     pub undo: String,
     /// The `before_restore` copy of a document's state, when one was written.
     pub kept: bool,
+}
+
+/// Restores one version inside an already-open undo transaction (used by project history marker
+/// restore so multiple levels and asset documents collapse into one undo entry).
+///
+/// Unlike single-version [`restore`], this also matches extra levels open beside the host in
+/// [`crate::level_io::OpenLevels`] and preserves the pre-restore state of every restored level as
+/// a `before_restore` version.
+pub(crate) fn restore_in_transaction(
+    world: &mut World,
+    root: &Path,
+    version: &Version,
+) -> Result<RestoreOutcome, RestoreError> {
+    let bytes = std::fs::read(&version.file).map_err(|e| {
+        RestoreError::new(
+            "version_unreadable",
+            format!("cannot read {}: {e}", version.file.display()),
+        )
+    })?;
+    let when =
+        crate::content::rfc3339_from_unix(i64::try_from(version.saved_unix_ms / 1000).unwrap_or(i64::MAX));
+    let label = format!("Restore {} version of {}", when, version.target.label);
+    if version.target.kind == LEVEL_KIND {
+        restore_level_multi(world, root, version.clone(), &bytes, label)
+    } else {
+        restore_doc(world, root, version.clone(), bytes, label)
+    }
+}
+
+fn restore_level_multi(
+    world: &mut World,
+    root: &Path,
+    version: Version,
+    bytes: &[u8],
+    label: String,
+) -> Result<RestoreOutcome, RestoreError> {
+    if crate::prefab_edit::in_prefab_mode(world) {
+        return Err(RestoreError::new(
+            "prefab_open",
+            "Close the prefab editor first (editor.close_prefab) to restore a level version",
+        ));
+    }
+    crate::level_io::sync_open_levels(world);
+    let host_match = world
+        .get_resource::<crate::level_io::OpenLevel>()
+        .cloned()
+        .filter(|open| VersionTarget::level(root, open.path.as_deref()).id() == version.target.id());
+    let (level_id, additive) = if let Some(open) = host_match {
+        (open.id, false)
+    } else if let Some((id, _)) = world
+        .get_resource::<crate::level_io::OpenLevels>()
+        .and_then(|levels| {
+            levels
+                .extra
+                .iter()
+                .find(|(_, path)| {
+                    VersionTarget::level(root, Some(path.as_path())).id() == version.target.id()
+                })
+                .cloned()
+        })
+    {
+        (id, true)
+    } else {
+        return Err(RestoreError::new(
+            "version_level_not_open",
+            format!("open {} first (editor.open_level)", version.target.label),
+        ));
+    };
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| RestoreError::new("version_unreadable", "the level version is not text"))?;
+    let after = regia_scene::prelude::Level::from_ron_str(level_id, text).map_err(|e| {
+        RestoreError::new(
+            "version_unreadable",
+            format!("the level version does not parse: {e}"),
+        )
+    })?;
+    crate::level_io::adopt_runtime_spawns(world, level_id);
+    let mut before = crate::level_io::snapshot_saved_level(world, level_id).map_err(|e| {
+        RestoreError::new(
+            "version_unreadable",
+            format!("cannot snapshot the open level: {e}"),
+        )
+    })?;
+    crate::level_io::keep_layer_binding(world, level_id, &mut before.scene);
+    let kept = if let Ok(before_ron) = before.to_ron_string() {
+        let write = VersionWrite {
+            target: version.target.clone(),
+            source: VersionSource::BeforeRestore,
+            bytes: VersionBytes::Bytes(before_ron.into_bytes()),
+        };
+        record(root, &write, &HistoryPolicy::of_world(world))
+            .ok()
+            .flatten()
+            .is_some()
+    } else {
+        false
+    };
+    let mode = if additive {
+        regia_scene::prelude::LoadMode::Additive
+    } else {
+        regia_scene::prelude::LoadMode::Replace
+    };
+    replace_level_with_mode(world, &after, mode).map_err(|e| RestoreError::new("version_unreadable", e))?;
+    let command: Box<dyn crate::command::EditorCommand> = if additive {
+        Box::new(RestoreAdditiveLevelVersion {
+            before,
+            after,
+            label: label.clone(),
+        })
+    } else {
+        Box::new(RestoreLevelVersion {
+            before,
+            after,
+            label: label.clone(),
+        })
+    };
+    let mut stack =
+        world.get_resource_or_insert_with::<crate::command::UndoStack>(crate::command::UndoStack::new);
+    stack.push(command);
+    stack.seal();
+    Ok(RestoreOutcome {
+        version,
+        undo: label,
+        kept,
+    })
 }
 
 /// Restores version `id` as a new undoable change (never written over a file). A level version
@@ -1317,7 +1612,7 @@ pub fn panel_ui(
                 );
                 let text = format!(
                     "{when}   {}   {}",
-                    version.source.label(),
+                    version.source_display(),
                     crate::doc_autosave::human_size(version.size)
                 );
                 let selected = panel.selected.as_deref() == Some(version.id.as_str());
@@ -1487,7 +1782,7 @@ fn no_project() -> RpcError {
 fn version_json(version: &Version) -> Value {
     json!({
         "id": version.id,
-        "source": version.source.as_str(),
+        "source": version.source_token(),
         "saved_unix_ms": version.saved_unix_ms,
         "size": version.size,
     })
@@ -1689,7 +1984,7 @@ fn version_preview(world: &mut World, params: &Value) -> Result<Value, RpcError>
     Ok(json!({
         "id": version.id,
         "target": target_json(&version.target.id(), &version.target),
-        "source": version.source.as_str(),
+        "source": version.source_token(),
         "saved_unix_ms": version.saved_unix_ms,
         "size": version.size,
         "text": preview.text,

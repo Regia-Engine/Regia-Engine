@@ -17,6 +17,13 @@ use regia_terrain::{FftOcean, Swell, WaterBody, WaterClock, WaterLook, WaterSett
 struct Counting;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -88,11 +95,11 @@ fn query_allocations(world: &mut World, rounds: usize) -> (usize, f32) {
     let round = || {
         let mut sum = 0.0;
         for &(x, z) in &POINTS {
-            if let Some((_, s)) = query.surface(x, z) {
+            if let Some((_, s)) = query.surface(x, z, None) {
                 sum += s.height;
             }
             // Half weight: a moved level must not cancel between the height and the distance.
-            if let Some((_, hit)) = query.raycast([x, 60.0, z], [0.0, -1.0, 0.0], 200.0) {
+            if let Some((_, hit)) = query.raycast([x, 60.0, z], [0.0, -1.0, 0.0], 200.0, None) {
                 sum += 0.5 * hit.distance;
             }
         }

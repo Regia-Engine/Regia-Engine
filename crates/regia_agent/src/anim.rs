@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use regia_animation::{
     Animator, AnimatorSource, Gaze, GazeRig, GazeTarget, InstanceBindPose, ParamValue, RootMotionOutput,
-    SkinnedMesh, SpringBones,
+    SkinnedMesh, SpringBones, SpringJointLimit,
 };
 use regia_app::prelude::*;
 use regia_core::math::{Vec2, Vec3};
@@ -521,6 +521,15 @@ pub fn ragdoll_hit(world: &mut World, params: &Value) -> Result<Value, RpcError>
     Ok(out)
 }
 
+fn joint_limit_json(limit: &SpringJointLimit) -> Value {
+    json!({
+        "joint": limit.joint,
+        "cone_half_angle": limit.cone_half_angle,
+        "twist_min": limit.twist_min,
+        "twist_max": limit.twist_max,
+    })
+}
+
 fn spring_json(entity: Entity, springs: &SpringBones) -> Value {
     let setup = springs.setup();
     let chains: Vec<Value> = setup
@@ -532,6 +541,7 @@ fn spring_json(entity: Entity, springs: &SpringBones) -> Value {
                 .into_iter()
                 .map(vec3_json)
                 .collect();
+            let joint_limits: Vec<Value> = c.joint_limits.iter().map(joint_limit_json).collect();
             json!({
                 "name": c.name,
                 "joints": c.joints,
@@ -543,6 +553,7 @@ fn spring_json(entity: Entity, springs: &SpringBones) -> Value {
                 "gravity_power": c.gravity_power,
                 "hit_radius": c.hit_radius,
                 "colliders": c.colliders,
+                "joint_limits": joint_limits,
                 "positions": positions,
             })
         })
@@ -738,6 +749,203 @@ pub fn spring_reset(world: &mut World, params: &Value) -> Result<Value, RpcError
     let mut springs = springs_of(world, entity)?;
     springs.reset();
     Ok(json!({ "entity": entity.to_bits(), "reset": true }))
+}
+
+enum OptionalLimitPatch {
+    Unchanged,
+    Clear,
+    Set(f32),
+}
+
+fn opt_limit_angle(params: &Value, name: &str, min: f32, max: f32) -> Result<OptionalLimitPatch, RpcError> {
+    let Some(value) = params.get(name) else {
+        return Ok(OptionalLimitPatch::Unchanged);
+    };
+    if value.is_null() {
+        return Ok(OptionalLimitPatch::Clear);
+    }
+    let v = number(value, name)?;
+    if !(min..=max).contains(&v) {
+        return Err(RpcError::invalid_params(format!(
+            "`{name}` must be within {min}..={max} radians"
+        )));
+    }
+    Ok(OptionalLimitPatch::Set(v))
+}
+
+fn apply_limit_patch(current: Option<f32>, patch: OptionalLimitPatch) -> Option<f32> {
+    match patch {
+        OptionalLimitPatch::Unchanged => current,
+        OptionalLimitPatch::Clear => None,
+        OptionalLimitPatch::Set(v) => Some(v),
+    }
+}
+
+/// `anim.spring_limits_get`: read per-joint cone and twist angle limits (radians) on a rig's
+/// `SpringBones`, optionally filtered to one `chain` or one `(chain, joint)`.
+pub fn spring_limits_get(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let entity = crate::scene::entity_from(params)?;
+    let chain_name = crate::params::opt_str(params, "chain")?;
+    let joint_name = crate::params::opt_str(params, "joint")?;
+    if joint_name.is_some() && chain_name.is_none() {
+        return Err(RpcError::invalid_params("`joint` requires `chain`"));
+    }
+    let springs = springs_of(world, entity)?;
+    let setup = springs.setup();
+    if let Some(chain_name) = chain_name {
+        let Some(chain) = setup.chains.iter().find(|c| c.name == chain_name) else {
+            return Err(RpcError::not_found(
+                format!("no spring chain named {chain_name:?}"),
+                "chain names are in anim.spring_list",
+            ));
+        };
+        if let Some(joint_name) = joint_name {
+            if !chain.joints.iter().any(|j| j == joint_name) {
+                return Err(RpcError::not_found(
+                    format!("joint {joint_name:?} is not in spring chain {chain_name:?}"),
+                    "chain joints are in anim.spring_list",
+                ));
+            }
+            let limit = chain.joint_limits.iter().find(|l| l.joint == joint_name);
+            return Ok(json!({
+                "entity": entity.to_bits(),
+                "chain": chain.name,
+                "joint": joint_name,
+                "cone_half_angle": limit.and_then(|l| l.cone_half_angle),
+                "twist_min": limit.and_then(|l| l.twist_min),
+                "twist_max": limit.and_then(|l| l.twist_max),
+            }));
+        }
+        let limits: Vec<Value> = chain.joint_limits.iter().map(joint_limit_json).collect();
+        return Ok(json!({
+            "entity": entity.to_bits(),
+            "chains": [{
+                "name": chain.name,
+                "joints": chain.joints,
+                "joint_limits": limits,
+            }],
+        }));
+    }
+    let chains: Vec<Value> = setup
+        .chains
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name,
+                "joints": c.joints,
+                "joint_limits": c.joint_limits.iter().map(joint_limit_json).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "entity": entity.to_bits(),
+        "chains": chains,
+    }))
+}
+
+/// `anim.spring_limits_set`: set or clear per-joint cone and twist angle limits (radians) on one
+/// joint of a spring chain. All bounds are validated before mutating; simulation state is kept.
+pub fn spring_limits_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let entity = crate::scene::entity_from(params)?;
+    let chain_name = crate::params::opt_str(params, "chain")?
+        .ok_or_else(|| RpcError::invalid_params("`chain` is required"))?;
+    let joint_name = crate::params::opt_str(params, "joint")?
+        .ok_or_else(|| RpcError::invalid_params("`joint` is required"))?;
+    let clear = crate::params::opt_bool(params, "clear")?.unwrap_or(false);
+    let cone_patch = opt_limit_angle(params, "cone_half_angle", 0.0, std::f32::consts::PI)?;
+    let twist_min_patch = opt_limit_angle(params, "twist_min", -std::f32::consts::PI, std::f32::consts::PI)?;
+    let twist_max_patch = opt_limit_angle(params, "twist_max", -std::f32::consts::PI, std::f32::consts::PI)?;
+    let has_angle_patch = !matches!(cone_patch, OptionalLimitPatch::Unchanged)
+        || !matches!(twist_min_patch, OptionalLimitPatch::Unchanged)
+        || !matches!(twist_max_patch, OptionalLimitPatch::Unchanged);
+    if clear && has_angle_patch {
+        return Err(RpcError::invalid_params(
+            "`clear` cannot be combined with `cone_half_angle`, `twist_min`, or `twist_max`",
+        ));
+    }
+    if !clear && !has_angle_patch {
+        return Err(RpcError::invalid_params(
+            "nothing to set: pass at least one of `cone_half_angle`, `twist_min`, `twist_max`, or `clear: true`",
+        ));
+    }
+
+    let mut springs = springs_of(world, entity)?;
+    let Some(chain_index) = springs.setup().chains.iter().position(|c| c.name == chain_name) else {
+        return Err(RpcError::not_found(
+            format!("no spring chain named {chain_name:?}"),
+            "chain names are in anim.spring_list",
+        ));
+    };
+    if !springs.setup().chains[chain_index]
+        .joints
+        .iter()
+        .any(|j| j == joint_name)
+    {
+        return Err(RpcError::not_found(
+            format!("joint {joint_name:?} is not in spring chain {chain_name:?}"),
+            "chain joints are in anim.spring_list",
+        ));
+    }
+
+    let existing = springs.setup().chains[chain_index]
+        .joint_limits
+        .iter()
+        .find(|l| l.joint == joint_name)
+        .cloned()
+        .unwrap_or_else(|| SpringJointLimit {
+            joint: joint_name.to_owned(),
+            ..SpringJointLimit::default()
+        });
+    let candidate = if clear {
+        SpringJointLimit {
+            joint: joint_name.to_owned(),
+            cone_half_angle: None,
+            twist_min: None,
+            twist_max: None,
+        }
+    } else {
+        SpringJointLimit {
+            joint: joint_name.to_owned(),
+            cone_half_angle: apply_limit_patch(existing.cone_half_angle, cone_patch),
+            twist_min: apply_limit_patch(existing.twist_min, twist_min_patch),
+            twist_max: apply_limit_patch(existing.twist_max, twist_max_patch),
+        }
+    };
+    if let (Some(min), Some(max)) = (candidate.twist_min, candidate.twist_max)
+        && min > max
+    {
+        return Err(RpcError::invalid_params(format!(
+            "`twist_min` ({min}) exceeds `twist_max` ({max})"
+        )));
+    }
+
+    let chain = &mut springs.setup_mut().chains[chain_index];
+    let is_empty =
+        candidate.cone_half_angle.is_none() && candidate.twist_min.is_none() && candidate.twist_max.is_none();
+    if let Some(pos) = chain.joint_limits.iter().position(|l| l.joint == joint_name) {
+        if is_empty {
+            chain.joint_limits.remove(pos);
+        } else {
+            chain.joint_limits[pos] = candidate.clone();
+        }
+    } else if !is_empty {
+        chain.joint_limits.push(candidate.clone());
+    }
+
+    let joint_limits: Vec<Value> = springs.setup().chains[chain_index]
+        .joint_limits
+        .iter()
+        .map(joint_limit_json)
+        .collect();
+    Ok(json!({
+        "entity": entity.to_bits(),
+        "chain": chain_name,
+        "joint": joint_name,
+        "cone_half_angle": candidate.cone_half_angle,
+        "twist_min": candidate.twist_min,
+        "twist_max": candidate.twist_max,
+        "joint_limits": joint_limits,
+    }))
 }
 
 /// `anim.gaze_get`: the eye angles, limits state, channels and target of a rig's [`Gaze`].
@@ -1428,6 +1636,191 @@ mod tests {
         );
         let plain = world.spawn_empty().id();
         assert!(spring_reset(world, &json!({ "entity": plain.to_bits() })).is_err());
+    }
+
+    #[test]
+    fn spring_limits_get_set_clear_and_simulate() {
+        use regia_animation::skeleton::LocalBind;
+        use regia_animation::spring::{SpringBoneSetup, SpringChain};
+        use regia_animation::{AnimationPlugin, Skeleton};
+        use regia_core::math::det;
+
+        let mut app = App::new();
+        app.add_plugins((regia_app::MinimalPlugins, AnimationPlugin));
+        app.insert_resource(regia_app::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_micros(16_667),
+        ));
+        let skeleton = std::sync::Arc::new(
+            Skeleton::from_local_bind(
+                vec!["anchor".into(), "c0".into(), "c1".into(), "c2".into()],
+                vec![None, Some(0), Some(1), Some(2)],
+                vec![
+                    LocalBind::default(),
+                    LocalBind {
+                        translation: Vec3::X,
+                        ..LocalBind::default()
+                    },
+                    LocalBind {
+                        translation: Vec3::X,
+                        ..LocalBind::default()
+                    },
+                    LocalBind {
+                        translation: Vec3::X,
+                        ..LocalBind::default()
+                    },
+                ],
+            )
+            .expect("skeleton"),
+        );
+        let setup = SpringBoneSetup {
+            chains: vec![SpringChain {
+                name: "tail".into(),
+                joints: vec!["c0".into(), "c1".into(), "c2".into()],
+                stiffness: 0.05,
+                damping: 0.1,
+                gravity_power: 25.0,
+                ..SpringChain::default()
+            }],
+            ..SpringBoneSetup::default()
+        };
+        let rig = app.world_mut().spawn(regia_scene::Transform::default()).id();
+        let binding = regia_animation::components::spawn_skeleton(app.world_mut(), skeleton);
+        let joint_entities = binding.joints.clone();
+        app.world_mut().entity_mut(rig).insert((
+            binding,
+            Animator::single(regia_animation::AnimationClip::empty("hold", 1.0), true),
+            SpringBones::new(setup),
+        ));
+
+        // Initial read returns empty limits and null single-joint fields.
+        let all = spring_limits_get(app.world_mut(), &json!({ "entity": rig.to_bits() })).expect("get all");
+        assert_eq!(all["chains"][0]["joint_limits"], json!([]));
+        let one = spring_limits_get(
+            app.world_mut(),
+            &json!({ "entity": rig.to_bits(), "chain": "tail", "joint": "c0" }),
+        )
+        .expect("get joint");
+        assert_eq!(one["cone_half_angle"], Value::Null);
+
+        // Set cone and twist limits on c0 and cone limit on c1 via agent.
+        let set_c0 = spring_limits_set(
+            app.world_mut(),
+            &json!({
+                "entity": rig.to_bits(),
+                "chain": "tail",
+                "joint": "c0",
+                "cone_half_angle": 0.4,
+                "twist_min": -0.2,
+                "twist_max": 0.2,
+            }),
+        )
+        .expect("set c0");
+        assert!((set_c0["cone_half_angle"].as_f64().unwrap_or(0.0) - 0.4).abs() < 1e-6);
+        assert!((set_c0["twist_min"].as_f64().unwrap_or(0.0) + 0.2).abs() < 1e-6);
+        assert!((set_c0["twist_max"].as_f64().unwrap_or(0.0) - 0.2).abs() < 1e-6);
+
+        let _ = spring_limits_set(
+            app.world_mut(),
+            &json!({
+                "entity": rig.to_bits(),
+                "chain": "tail",
+                "joint": "c1",
+                "cone_half_angle": 0.3,
+            }),
+        )
+        .expect("set c1");
+
+        // `anim.spring_list` exposes the limits on the chain.
+        let listed = spring_list(app.world_mut()).expect("list");
+        assert_eq!(
+            listed["rigs"][0]["chains"][0]["joint_limits"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+
+        // Validation failures leave existing limits untouched.
+        assert!(
+            spring_limits_set(
+                app.world_mut(),
+                &json!({ "entity": rig.to_bits(), "chain": "tail", "joint": "c0", "cone_half_angle": 4.0 })
+            )
+            .is_err()
+        );
+        assert!(
+            spring_limits_set(
+                app.world_mut(),
+                &json!({ "entity": rig.to_bits(), "chain": "tail", "joint": "c0", "twist_min": 0.3, "twist_max": 0.1 })
+            )
+            .is_err()
+        );
+        assert!(
+            spring_limits_set(
+                app.world_mut(),
+                &json!({ "entity": rig.to_bits(), "chain": "tail", "joint": "nope", "cone_half_angle": 0.5 })
+            )
+            .is_err()
+        );
+        assert!(
+            spring_limits_set(
+                app.world_mut(),
+                &json!({ "entity": rig.to_bits(), "chain": "tail", "joint": "c0", "clear": true, "cone_half_angle": 0.5 })
+            )
+            .is_err()
+        );
+        assert!(
+            spring_limits_get(
+                app.world_mut(),
+                &json!({ "entity": rig.to_bits(), "joint": "c0" })
+            )
+            .is_err()
+        );
+
+        // Step 120 frames under strong gravity and verify the limits set through the agent hold.
+        for _ in 0..120 {
+            app.update();
+        }
+        let c0_rot = app
+            .world()
+            .get::<regia_scene::Transform>(joint_entities[1])
+            .expect("c0 transform")
+            .rotation;
+        let c0_angle = det::acos((c0_rot * Vec3::X).normalize().dot(Vec3::X).clamp(-1.0, 1.0));
+        assert!(
+            c0_angle <= 0.4 + 0.5_f32.to_radians(),
+            "c0 cone angle {:.3} deg exceeded 0.4 rad limit",
+            c0_angle.to_degrees()
+        );
+        assert!(c0_angle > 0.1, "c0 should have swung under gravity");
+
+        // Clear c0's twist via null, then clear all limits on c0 with clear: true.
+        let cleared_twist = spring_limits_set(
+            app.world_mut(),
+            &json!({
+                "entity": rig.to_bits(),
+                "chain": "tail",
+                "joint": "c0",
+                "twist_min": null,
+                "twist_max": null,
+            }),
+        )
+        .expect("clear twist");
+        assert_eq!(cleared_twist["twist_min"], Value::Null);
+        assert_eq!(cleared_twist["twist_max"], Value::Null);
+        assert!((cleared_twist["cone_half_angle"].as_f64().unwrap_or(0.0) - 0.4).abs() < 1e-6);
+
+        let cleared_all = spring_limits_set(
+            app.world_mut(),
+            &json!({
+                "entity": rig.to_bits(),
+                "chain": "tail",
+                "joint": "c0",
+                "clear": true,
+            }),
+        )
+        .expect("clear all");
+        assert_eq!(cleared_all["cone_half_angle"], Value::Null);
+        assert_eq!(cleared_all["joint_limits"].as_array().map(Vec::len), Some(1));
     }
 
     fn world_with_face() -> (App, Entity) {

@@ -313,6 +313,8 @@ pub(crate) fn new_state(limits: &LuaLimits) -> Result<Sandbox, ModError> {
     let string: mlua::Table = globals.raw_get("string").map_err(internal)?;
     string.raw_set("dump", Value::Nil).map_err(internal)?;
     crate::pattern::install(&lua, &string, &budget, limits.memory_limit_bytes).map_err(internal)?;
+    let math_table: mlua::Table = globals.raw_get("math").map_err(internal)?;
+    crate::math::install(&lua, &math_table).map_err(internal)?;
 
     let trip_budget = Arc::clone(&budget);
     let tripped = lua
@@ -351,6 +353,7 @@ pub(crate) fn new_state(limits: &LuaLimits) -> Result<Sandbox, ModError> {
         .set_mode(mlua::chunk::ChunkMode::Text)
         .call::<()>((tripped, log_line, mem_kib))
         .map_err(internal)?;
+    crate::host::install_stubs(&lua).map_err(internal)?;
 
     let hook_budget = Arc::clone(&budget);
     let interval = limits.hook_interval.max(1);

@@ -1,0 +1,14 @@
+[package]
+name = "handoff_demo"
+description = "Headless LAN bundle handoff sample: serve a synthetic bundle, show its QR, or receive one."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT-0"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+regia_handoff = { workspace = true }

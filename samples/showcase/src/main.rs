@@ -71,11 +71,27 @@ fn demo_scene(run: &RunArgs) -> Result<std::path::PathBuf, String> {
     Ok(dir)
 }
 
+fn attach_wall(
+    app: &mut regia::prelude::App,
+    run: &RunArgs,
+    started: Option<std::time::Instant>,
+    streams: bool,
+) {
+    let (Some(started), Some(out)) = (started, run.level_load_wall_out.clone()) else {
+        return;
+    };
+    showcase::level_load::install_level_load_wall(app, started, out, streams);
+}
+
 fn run_scene(run: &RunArgs) -> ExitCode {
     // The engine's logging (console plus the session log) for the headless runs too; the windowed
     // ones keep it through `regia::run_with` (v08-po-windows-log-flush, PO-410: a headless run
     // wrote no log at all).
     let _log = regia::init_logging();
+    if let Err(err) = showcase::measure::install_from_env() {
+        eprintln!("showcase: {err}");
+        return ExitCode::from(2);
+    }
     let mut run = run.clone();
     if run.demo {
         match demo_scene(&run) {
@@ -87,6 +103,16 @@ fn run_scene(run: &RunArgs) -> ExitCode {
         }
     }
     let run = &run;
+    if run.level_load_wall_out.is_some() && (run.window || run.check) {
+        eprintln!("level_load_wall_headless");
+        eprintln!("showcase: --level-load-wall-out runs headless, without --check");
+        return ExitCode::from(2);
+    }
+    // Captured before the load so the stamp includes scene parsing, not only the first frame.
+    let wall_started = run
+        .level_load_wall_out
+        .as_ref()
+        .map(|_| std::time::Instant::now());
     let scene = match load_scene_with(&run.scene, &FeatureOptions { grass: run.grass }) {
         Ok(scene) => Arc::new(scene),
         Err(err) => {
@@ -126,11 +152,13 @@ fn run_scene(run: &RunArgs) -> ExitCode {
             gate.requested.name()
         ))
     );
+    let measure = showcase::measure::current();
     let options = Options {
         profile: Some(choice.profile.preset()),
         tier: choice.profile.tier(),
         contact_ao: run.contact_ao,
-        size: run.size,
+        // The offscreen target is the pixel count the LOD viewport should match.
+        size: measure.offscreen.unwrap_or(run.size),
         plain: run.plain,
         scatter_lod: run.scatter_lod,
         exposure_ev: run.exposure_ev,
@@ -140,7 +168,44 @@ fn run_scene(run: &RunArgs) -> ExitCode {
         foliage_wind: run.foliage_wind,
         ambience: run.ambience,
         ambient_life: run.ambient_life,
+        foliage_dynamics: run.foliage_dynamics,
     };
+    let measured = showcase::app::render_settings(&options);
+    println!(
+        "showcase-measure {}",
+        showcase::measure::summary(&measure, &measured)
+    );
+    if let Some((width, height)) = measure.offscreen {
+        println!("showcase: offscreen measure {width}x{height}, no window");
+        let mut app = match build_headless_app(Arc::clone(&scene), options, run.project_dir.clone()) {
+            Ok(app) => app,
+            Err(err) => {
+                eprintln!("showcase: {err}");
+                return ExitCode::from(4);
+            }
+        };
+        let camera = scene.manifest.camera;
+        let report = match showcase::offscreen::run(
+            &mut app,
+            (width, height),
+            measure.warmup,
+            measure.frames,
+            [camera.position.0, camera.position.1, camera.position.2],
+            [camera.target.0, camera.target.1, camera.target.2],
+        ) {
+            Ok(report) => report,
+            Err(err) => {
+                eprintln!("showcase: {err}");
+                drop(app);
+                regia::platform::finish_exit(4, || {});
+                return ExitCode::from(4);
+            }
+        };
+        println!("{}", report.line());
+        drop(app);
+        regia::platform::finish_exit(0, || {});
+        return ExitCode::SUCCESS;
+    }
     if let Some(backend) = run.xr {
         println!(
             "showcase: xr walk ({}, preset {})",
@@ -148,6 +213,7 @@ fn run_scene(run: &RunArgs) -> ExitCode {
             run.xr_preset.name()
         );
     }
+    let wall_streams = scene.scatter.is_some() && !run.entity_scatter;
     let exit = if run.demo {
         let demo = showcase::demo::DemoOptions {
             out_dir: run
@@ -183,6 +249,7 @@ fn run_scene(run: &RunArgs) -> ExitCode {
             if run.exit_after_frames > 0 {
                 app.add_plugins(showcase::app::ExitAfter(run.exit_after_frames));
             }
+            attach_wall(&mut app, run, wall_started, wall_streams);
             showcase::app::run_headless(app)
         }
     } else if let (true, Some(backend)) = (run.window, run.xr) {
@@ -233,6 +300,7 @@ fn run_scene(run: &RunArgs) -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+        attach_wall(&mut app, run, wall_started, wall_streams);
         showcase::app::run_headless(app)
     };
     match exit {

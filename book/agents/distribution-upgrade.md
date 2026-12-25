@@ -63,22 +63,26 @@ them for content files either.
 ### The root `[patch.crates-io]` table
 
 Cargo applies `[patch]` only from the root manifest of a build, so the engine's own patch table never reaches a game.
-Every `regia new` template's root `Cargo.toml` therefore carries the engine's copies of `naga` and `wgpu-hal`
+Every `regia new` template's root `Cargo.toml` therefore carries the engine's patched copies of `egui`, `egui-wgpu`,
+`naga`, `wgpu-hal` and `winit`
 (`regia_cli::distribution::ENGINE_PATCHES`, ADR-12561):
 
 ```toml
 [patch.crates-io]
+egui = { path = "/abs/regia-engine-0.8.1/vendor/egui" }
+egui-wgpu = { path = "/abs/regia-engine-0.8.1/vendor/egui-wgpu" }
 naga = { path = "/abs/regia-engine-0.8.1/vendor/naga" }
 wgpu-hal = { path = "/abs/regia-engine-0.8.1/vendor/wgpu-hal" }
+winit = { path = "/abs/regia-engine-0.8.1/vendor/winit" }
 ```
 
 `--engine-source` rewrites those lines with the engine dependencies: a `path:` engine gives `<engine>/vendor/<crate>`
 (relative to the manifest, as above), a `git:` engine gives the same `git = "…", tag = "…"` as the dependencies (Cargo
 finds the crate by name in the repository), and a `registry:` engine, or a `path:` engine without that `vendor/`
-directory, removes the line. Only `naga` and `wgpu-hal` lines whose path ends in `vendor/<crate>`, or that name any
+directory, removes the line. Only lines for those crates whose path ends in `vendor/<crate>`, or that name any
 git source, are touched: a path patch to a copy of your own elsewhere stays, a git patch to a fork does not.
 
-`upgrade-project --write` adds the table, or its missing `naga` and `wgpu-hal` lines, to a game's root `Cargo.toml`
+`upgrade-project --write` adds the table, or its missing lines, to a game's root `Cargo.toml`
 that lacks them (ADR-14451). The source is `--engine` when given, else the project's own engine dependencies: a path
 engine gets `path = "<engine>/vendor/<crate>"` (relative to the project, and only for a `vendor/` copy that exists),
 a git engine gets `git = "…"` with the same `tag`, `branch` or `rev` as the dependencies, and a registry engine gets

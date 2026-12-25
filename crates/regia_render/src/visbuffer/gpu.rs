@@ -599,6 +599,8 @@ pub(crate) struct VisBufferPass {
     lod_view_copies: u64,
     /// Counted meshes' clusters from their upload and their pending vertex repacks (ADR-7462).
     counted: counted_vertices::CountedVertices,
+    /// This frame's geometry pass wrote the visibility ids. Cleared in [`Self::begin_frame`].
+    ids_ready: bool,
 }
 
 /// A persistent instance set as stored between frames.
@@ -1495,6 +1497,7 @@ impl VisBufferPass {
         self.counted.begin_frame();
         self.residency_begin_frame();
         self.prepared = false;
+        self.ids_ready = false;
         self.instances.clear();
         self.lod_keys.clear();
         self.prev_models.clear();
@@ -3154,8 +3157,35 @@ impl VisBufferPass {
     ) -> Result<bool, RenderError> {
         let before = CreateLedger::mark();
         let out = self.geometry_passes(device, queue, encoder, depth, camera);
+        self.ids_ready = matches!(&out, Ok(true));
         self.creates.charge(before);
         out
+    }
+
+    /// Visibility ids, cluster buffer and per-instance material keys for the mesh blend
+    /// (ADR-16524). `None` when this frame did not rasterize ids.
+    pub(crate) fn mesh_blend_sources(&self) -> Option<MeshBlendSources<'_>> {
+        if !self.ids_ready {
+            return None;
+        }
+        let targets = self.targets.as_ref()?;
+        let (clusters, _) = self.buffers.clusters.as_ref()?;
+        let mut material_keys = Vec::with_capacity(self.persistent.len() + self.instances.len());
+        for inst in self.persistent.iter().chain(self.instances.iter()) {
+            let slot = inst.info[3] as usize;
+            material_keys.push(self.material_slots.get(slot).copied().unwrap_or(0));
+        }
+        if material_keys.is_empty() {
+            return None;
+        }
+        Some(MeshBlendSources {
+            ids: &targets.ids_view,
+            clusters,
+            capacity: self.cluster_capacity(),
+            width: targets.width,
+            height: targets.height,
+            material_keys,
+        })
     }
 
     /// Names the window view the next main-view frames draw (ADR-7329): each keeps its own
@@ -3700,6 +3730,22 @@ impl VisBufferPass {
             masked_clusters: masked[0] + masked[1],
         }))
     }
+}
+
+/// What the mesh blend reads from a visibility frame (ADR-16524).
+pub(crate) struct MeshBlendSources<'a> {
+    /// The visibility id target.
+    pub ids: &'a wgpu::TextureView,
+    /// Cluster records. Instance index is `.x`.
+    pub clusters: &'a wgpu::Buffer,
+    /// Cluster-table stride (`(id >> 31) * capacity + ((id >> 7) & 0xffffff)`).
+    pub capacity: u32,
+    /// Id target width.
+    pub width: u32,
+    /// Id target height.
+    pub height: u32,
+    /// Material key of each GPU instance, persistent instances first.
+    pub material_keys: Vec<u64>,
 }
 
 /// One cull phase over the work items (ADR-2294): each item's lanes record their classes and

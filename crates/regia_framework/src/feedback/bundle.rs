@@ -1099,6 +1099,7 @@ pub fn hitch_report(frames: &[FrameSample]) -> HitchReport {
             cpu_ms: s.cpu_ms,
             gpu_ms: s.gpu_ms,
             counters: s.counters(),
+            ..Default::default()
         })
         .collect();
     let mut report = HitchReport::new(&hitch_frames, HitchTargets::SPEC);

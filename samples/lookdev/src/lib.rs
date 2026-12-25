@@ -58,6 +58,7 @@ pub mod soak_plot;
 pub mod spans;
 pub mod tsr_motion;
 pub mod ultrawide;
+pub mod unit_stress;
 pub mod vis_cooked;
 pub mod vis_stress;
 #[cfg(not(target_os = "android"))]

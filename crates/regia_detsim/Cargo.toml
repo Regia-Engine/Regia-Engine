@@ -28,6 +28,13 @@ tracing = { workspace = true }
 # `ai::UtilityCatalogue::from_ron_str` (gap AI-7): a game's utility catalogue as `.detutility.ron`, parsed with no
 # asset system so a headless sim loads it. Already a workspace dependency of every RON format crate.
 ron = { workspace = true }
+# `par`: the ordered parallel map and fold spawn their fixed chunks as scoped tasks on the engine's task pool
+# (ADR-16119). Already a workspace dependency (`regia_core`, and `regia_phys_core`'s optional `parallel` feature);
+# on wasm32 it is the single-threaded pool, which `par` runs serially.
+bevy_tasks = { workspace = true }
+# ECS-free dial packs for hulls, tracks, projectiles and aim (ADR-16406). No `ecs` feature:
+# this crate stays free of bevy.
+regia_tune = { workspace = true }
 
 [dev-dependencies]
 # The desync hash tests and `tests/ai_core.rs` (the agent rows serialize as JSON); the settings round

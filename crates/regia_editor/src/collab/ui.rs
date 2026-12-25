@@ -120,6 +120,13 @@ pub(super) fn panel(ui: &mut egui::Ui, world: &mut World) -> Vec<(String, egui::
         if response.clicked() {
             request = Some(("editor.collab_leave", json!({})));
         }
+        if crate::agent_presence::is_following(world) {
+            let response = agent_parity::action_button(ui, &agent_parity::VIEW_STOP_FOLLOWING);
+            controls.push(("Stop following".into(), response.id));
+            if response.clicked() {
+                request = Some(("editor.collab_follow", json!({"stop": true})));
+            }
+        }
         let participants = world
             .get_resource::<Session>()
             .map(Session::participants)
@@ -148,6 +155,15 @@ pub(super) fn panel(ui: &mut egui::Ui, world: &mut World) -> Vec<(String, egui::
                         controls.push((format!("Jump to {}", participant.id), response.id));
                         if response.clicked() {
                             request = Some(("editor.collab_jump", json!({"participant":participant.id})));
+                        }
+                        let response = agent_parity::action_button_text(
+                            ui,
+                            &agent_parity::VIEW_FOLLOW,
+                            format!("Follow {}", participant.name),
+                        );
+                        controls.push((format!("Follow {}", participant.id), response.id));
+                        if response.clicked() {
+                            request = Some(("editor.collab_follow", json!({"participant": participant.id})));
                         }
                     } else {
                         ui.label(tr!("ed-collab-you", "You"));
@@ -212,6 +228,8 @@ pub(super) fn panel(ui: &mut egui::Ui, world: &mut World) -> Vec<(String, egui::
             "editor.collab_host" => agent::host,
             "editor.collab_join" => agent::join,
             "editor.collab_leave" => agent::leave,
+            "editor.collab_jump" => agent::jump,
+            "editor.collab_follow" => crate::agent_presence::collab_follow,
             _ => agent::jump,
         };
         state.error = handler(world, &params).err().map(|e| e.message);

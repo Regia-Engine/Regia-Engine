@@ -126,6 +126,22 @@ pub fn plain_sources() -> Vec<(String, String)> {
             "grass_trample.wgsl",
             include_str!("../../crates/regia_terrain/src/gpu/grass_trample.wgsl"),
         ),
+        (
+            "sand_wet.wgsl",
+            include_str!("../../crates/regia_terrain/src/gpu/sand_wet.wgsl"),
+        ),
+        (
+            "wave_wet.wgsl",
+            include_str!("../../crates/regia_terrain/src/gpu/wave_wet.wgsl"),
+        ),
+        (
+            "water_swash.wgsl",
+            include_str!("../../crates/regia_terrain/src/water_body/water_swash.wgsl"),
+        ),
+        (
+            "water_swash_draw.wgsl",
+            include_str!("../../crates/regia_terrain/src/water_body/water_swash_draw.wgsl"),
+        ),
     ] {
         out.push((name.to_string(), source.to_string()));
     }

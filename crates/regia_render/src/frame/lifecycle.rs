@@ -13,8 +13,8 @@
 //! | `ensure_mesh` / `ensure_material` rebuild, key-0 (ephemeral) drop | collection, same key and draw | replaced in place before the draw is pushed |
 //! | morph deformed copy the last frame did not draw (`morph_draw_key`, one copy per mesh key) | collection, the object's first draw of the frame | **deferred** to the window's close when a window is open ([`EntryLifecycle::defer_mesh_removal`]) |
 //! | skin-palette growth | collection (`write_skin`) | nothing is removed: `ensure_object` rebinds each object on its next use |
-//! | eviction sweep (`evict`) | after the last encode, window closed | every entry drawn this frame has `last_used == now`; the sweep only takes entries idle before `now` |
-//! | anything else (a future site) | any | objects are rebuilt on demand after collection ([`FrameRenderer::repair_objects`]); a missing mesh or material skips the draw with a once-per-id warning and counts it ([`DrawIntegrity::skipped_draws`], the v0.1.13.1 last resort) |
+//! | object recycling and eviction sweep | after the last submit, window closed | entries used in this window stay keyed even when earlier views use the same frame clock |
+//! | anything else (a future site) | any | objects are rebuilt on demand after collection ([`FrameRenderer::repair_objects`]); a missing mesh or material skips the draw with bounded per-id warnings and counts it ([`DrawIntegrity::skipped_draws`], the v0.1.13.1 last resort) |
 //!
 //! A frame that returns early (an error) leaves the window open with its deferred removals; the
 //! next frame's open applies them first.
@@ -151,6 +151,7 @@ impl FrameRenderer {
     pub(super) fn open_draw_window(&mut self) {
         self.apply_deferred_removals();
         let e = &mut self.entries;
+        self.object_pool.begin();
         e.open = true;
         e.skips_at_open = e.skips.load(Ordering::Relaxed);
         e.rebuilt = 0;
@@ -163,8 +164,9 @@ impl FrameRenderer {
     /// publishes the frame's counts (main view only).
     pub(super) fn close_draw_window(&mut self, view_pass: bool) {
         self.apply_deferred_removals();
+        self.entries.open = false;
+        self.recycle_objects();
         let e = &mut self.entries;
-        e.open = false;
         e.rebuilt_total += e.rebuilt;
         e.cull_missed_total += e.cull_missed;
         e.deferred_total += e.deferred;
@@ -235,6 +237,8 @@ impl FrameRenderer {
         opaque_ix: &[usize],
         now: u64,
     ) {
+        let uniform_started = std::time::Instant::now();
+        let mut uniform_bytes = 0u64;
         for &index in opaque_ix {
             let Some(draw) = draws.get_mut(index) else {
                 continue;
@@ -249,6 +253,7 @@ impl FrameRenderer {
                 let object = draw.object_data();
                 if entry.uploaded != Some(object) {
                     q.write_buffer(&entry.buf, 0, bytemuck::bytes_of(&object));
+                    uniform_bytes += std::mem::size_of_val(&object) as u64;
                     entry.uploaded = Some(object);
                 }
                 entry.last_used = now;
@@ -264,6 +269,8 @@ impl FrameRenderer {
                 );
             });
         }
+        self.persist
+            .note_uniform(uniform_bytes, uniform_started.elapsed());
     }
 
     #[cfg(test)]
@@ -287,8 +294,8 @@ impl FrameRenderer {
     }
 }
 
-/// Counts a draw skipped because its `kind` entry is gone and warns once per id (the
-/// draw is skipped instead of panicking a render task).
+/// Counts every draw skipped because its `kind` entry is gone, even when that
+/// kind's per-ID warning budget is exhausted.
 pub(super) fn missing_draw_entry(skips: &AtomicU64, kind: &'static str, id: u64) {
     skips.fetch_add(1, Ordering::Relaxed);
     warn_once(kind, id, || {
@@ -296,16 +303,41 @@ pub(super) fn missing_draw_entry(skips: &AtomicU64, kind: &'static str, id: u64)
     });
 }
 
-/// Runs `warn` the first time `(kind, id)` is seen in this process.
+/// Each of the fixed draw error kinds has its own budget so a broken stream of
+/// object IDs cannot consume memory indefinitely or silence missing-material errors.
+const WARNING_IDS_PER_KIND: usize = 4096;
+
+#[derive(Default)]
+struct WarningIds {
+    counts: std::collections::HashMap<&'static str, usize>,
+    seen: std::collections::HashSet<(&'static str, u64)>,
+}
+
+impl WarningIds {
+    fn first(&mut self, kind: &'static str, id: u64) -> bool {
+        let count = self.counts.entry(kind).or_default();
+        if *count >= WARNING_IDS_PER_KIND || !self.seen.insert((kind, id)) {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
+/// Warns at most once per ID. Log outside the lock, including the saturation notice.
 fn warn_once(kind: &'static str, id: u64, warn: impl FnOnce()) {
-    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(&'static str, u64)>>> =
-        std::sync::Mutex::new(None);
-    let first = SEEN
-        .lock()
-        .map(|mut seen| seen.get_or_insert_with(Default::default).insert((kind, id)))
-        .unwrap_or(false);
-    if first {
+    static SEEN: std::sync::Mutex<Option<WarningIds>> = std::sync::Mutex::new(None);
+    let result = SEEN.lock().ok().and_then(|mut history| {
+        let warnings = history.get_or_insert_with(WarningIds::default);
+        warnings
+            .first(kind, id)
+            .then(|| warnings.counts.get(kind) == Some(&WARNING_IDS_PER_KIND))
+    });
+    if let Some(last) = result {
         warn();
+        if last {
+            tracing::warn!(target: "regia_render", kind, "draw warning limit reached, further occurrences are counted only");
+        }
     }
 }
 
@@ -316,6 +348,18 @@ mod tests {
         DirectionalLightUniform, FrameQuality, FrameRenderer, FrameScene, JointMatrix, LabMaterial, LabMesh,
         LabScene, LabVertex, RenderDevice,
     };
+
+    #[test]
+    fn draw_warning_history_is_bounded_across_generations() {
+        let mut warnings = super::WarningIds::default();
+        for id in 1..=32_768 {
+            warnings.first("object", id);
+            assert!(!warnings.first("object", id));
+        }
+        assert!(warnings.seen.len() <= 4096);
+        assert!(warnings.first("material", 7));
+        assert!(!warnings.first("material", 7));
+    }
 
     fn device() -> RenderDevice {
         crate::test_device()

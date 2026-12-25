@@ -652,6 +652,13 @@ impl CollisionQuery for RapierCharacterQuery {
             .get::<regia_physics::RigidBodyHandle>(entity)
             .map(|handle| handle.to_handle());
         let anchored = is_anchored(world, entity);
+        // Props the network push rule pushes instead of rapier (`net_body::predict`).
+        #[cfg(feature = "net")]
+        let by_rule = crate::net_body::predict::bodies_pushed_by_rule(world, entity);
+        #[cfg(feature = "net")]
+        let unpushed = by_rule.as_ref().map_or(&[][..], |bodies| bodies.as_slice());
+        #[cfg(not(feature = "net"))]
+        let unpushed = &[];
         // The physics borrow ends with this block, before the character body and the recorder
         // inbox are touched. `Mut` does not implement `Drop`, so the scope is what ends it.
         let result = {
@@ -671,12 +678,7 @@ impl CollisionQuery for RapierCharacterQuery {
                     ground_entity: None,
                 };
             };
-            let sweep = if anchored {
-                regia_physics::character::move_anchored_character
-            } else {
-                regia_physics::character::move_character
-            };
-            sweep(
+            regia_physics::character::move_character_unpushed(
                 &mut physics,
                 &settings,
                 radius,
@@ -689,6 +691,8 @@ impl CollisionQuery for RapierCharacterQuery {
                 own_body,
                 dt,
                 carry_dt,
+                anchored,
+                unpushed,
             )
         };
 
@@ -790,6 +794,7 @@ pub struct CharacterPlugin;
 
 impl Plugin for CharacterPlugin {
     fn build(&self, app: &mut App) {
+        crate::dials::install(app.world_mut());
         app.register_type::<Character>()
             .register_type::<CharacterMovement>()
             .register_type::<CharacterInput>()
@@ -808,9 +813,12 @@ impl Plugin for CharacterPlugin {
             // reads both.
             .add_systems(
                 FixedUpdate,
-                movement_step
-                    .after(regia_physics::PhysicsStep)
-                    .before(regia_scene::streaming::StreamSet::Sources),
+                (
+                    crate::dials::apply_framework_dials.before(movement_step),
+                    movement_step
+                        .after(regia_physics::PhysicsStep)
+                        .before(regia_scene::streaming::StreamSet::Sources),
+                ),
             )
             // Foot placement (ADR-8388, ADR-13676). The probe is installed only when the host has
             // not supplied one. Grounded is copied before both the graph pass (Update) and the
@@ -1461,6 +1469,16 @@ pub fn step_character(
         world
             .get::<regia_physics::RigidBody>(hit)
             .is_some_and(|body| body.kind == regia_physics::BodyKind::Dynamic)
+            || {
+                #[cfg(feature = "net")]
+                {
+                    crate::net_body::predict::is_opt_in_predicted_body(world, hit)
+                }
+                #[cfg(not(feature = "net"))]
+                {
+                    false
+                }
+            }
     });
     // The horizontal motion is compared with what a slope slide leaves of a horizontal move
     // (cos² of the ground angle), ADR-7417: comparing the 3D motion let a descent mask a blocked
@@ -2579,6 +2597,13 @@ mod tests {
         use super::*;
 
         thread_local! {
+            #[cfg_attr(
+                target_os = "android",
+                expect(
+                    clippy::missing_const_for_thread_local,
+                    reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+                )
+            )]
             static STACK: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
         }
 

@@ -20,16 +20,17 @@ libm = { workspace = true }
 serde = { workspace = true }
 # A warning when the FTZ/DAZ watch finds a changed environment, and trace spans on snapshot and restore.
 tracing = { workspace = true }
-# Optional scoped multi-threaded task pool for `Mode::Fast` (`parallel` feature, off by default so
-# lockstep crates never link any `bevy_*` dependency).
-bevy_tasks = { workspace = true, optional = true }
+# Track drivetrain dials (ADR-16406). No `ecs` feature: lockstep builds do not link bevy.
+regia_tune = { workspace = true }
 
 [features]
 # `fpu::set_flush_to_zero_for_tests`: plants FTZ on the calling thread so a test can prove a guard resets it
 # (ADR-8526). Dev-dependencies only; never a runtime feature.
 fp-test-hooks = []
-# Multi-threaded `Mode::Fast` execution using scoped `bevy_tasks::TaskPool` tasks (off by default).
-parallel = ["dep:bevy_tasks"]
+# Multi-threaded `Mode::Fast` execution on the executor the host registers with `set_default_executor` (off by
+# default). The crate links no task runtime with or without it: the host owns the threads, so the
+# lockstep closure stays free of `bevy_*` crates.
+parallel = []
 # Offline geometry baking; no runtime crate enables this feature.
 tools = []
 

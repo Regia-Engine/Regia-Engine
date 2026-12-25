@@ -534,6 +534,8 @@ fn set_button(state: &mut ExtendedGamepadState, button: GamepadButton, v: f32) {
         GamepadButton::DPadDown => state.dpad.1 = (state.dpad.1 - v).clamp(-1.0, 1.0),
         GamepadButton::DPadLeft => state.dpad.0 = (state.dpad.0 - v).clamp(-1.0, 1.0),
         GamepadButton::DPadRight => state.dpad.0 = (state.dpad.0 + v).clamp(-1.0, 1.0),
+        // The W3C standard layout has no slot for a native joystick code.
+        GamepadButton::Raw(_) => {}
     }
 }
 
@@ -548,6 +550,7 @@ fn set_axis(state: &mut ExtendedGamepadState, axis: GamepadAxis, v: f32) {
         GamepadAxis::RightTrigger => state.right_trigger = v.max(0.0),
         GamepadAxis::DPadX => state.dpad.0 = v,
         GamepadAxis::DPadY => state.dpad.1 = v,
+        GamepadAxis::Raw(_) => {}
     }
 }
 

@@ -18,13 +18,35 @@
 use std::cell::Cell;
 
 use crate::frame_stats::FrameDrawCounts;
+use crate::key_hash::KeySet;
 use crate::render_override::{
     OVERRIDE_ACTIVE, OVERRIDE_BLEND, OVERRIDE_EMISSIVE, OVERRIDE_UNLIT, OVERRIDE_XRAY,
 };
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TEXTURE_UPLOAD: Cell<u64> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MESH_UPLOAD: Cell<u64> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static BELT_UPLOAD: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -172,7 +194,7 @@ impl EncodeProbe {
         instances: impl Iterator<Item = (u64, u64, [u32; 2])>,
         keys: &mut EncodeKeys,
     ) -> EncodeCounters {
-        // Runs every main-view frame and sorts one key per visible instance twice.
+        // Runs every main-view frame, over every visible instance.
         let _span = tracing::info_span!("encode_counters").entered();
         let now = Self::start();
         let total = counts.total();
@@ -192,34 +214,20 @@ impl EncodeProbe {
         for (mesh, material, packed) in instances {
             out.instances += 1;
             out.overrides.note(packed);
-            keys.meshes.push(mesh);
-            keys.materials.push(material);
+            keys.meshes.insert(mesh);
+            keys.materials.insert(material);
         }
-        out.unique_meshes = distinct(&mut keys.meshes);
-        out.unique_materials = distinct(&mut keys.materials);
+        out.unique_meshes = keys.meshes.len() as u64;
+        out.unique_materials = keys.materials.len() as u64;
         out
     }
 }
 
-/// The scratch key lists [`EncodeProbe::finish`] sorts (kept by the renderer between frames).
+/// The distinct keys [`EncodeProbe::finish`] counts (kept by the renderer between frames).
 #[derive(Debug, Default)]
 pub(crate) struct EncodeKeys {
-    meshes: Vec<u64>,
-    materials: Vec<u64>,
-}
-
-/// Sorts `keys` and returns how many distinct values it holds.
-fn distinct(keys: &mut [u64]) -> u64 {
-    keys.sort_unstable();
-    let mut count = 0u64;
-    let mut last = None;
-    for key in keys.iter() {
-        if last != Some(*key) {
-            count += 1;
-            last = Some(*key);
-        }
-    }
-    count
+    meshes: KeySet<u64>,
+    materials: KeySet<u64>,
 }
 
 #[cfg(test)]
@@ -263,9 +271,21 @@ mod tests {
     }
 
     #[test]
-    fn distinct_counts_each_key_once() {
-        assert_eq!(distinct(&mut []), 0);
-        assert_eq!(distinct(&mut [5, 1, 5, 5, 2, 1]), 3);
+    fn finish_counts_each_key_once() {
+        let mut keys = EncodeKeys::default();
+        let mut count = |meshes: &[u64]| {
+            let out = EncodeProbe::start().finish(
+                &FrameDrawCounts::default(),
+                meshes.iter().map(|&mesh| (mesh, mesh / 4, [0, 0])),
+                &mut keys,
+            );
+            (out.instances, out.unique_meshes, out.unique_materials)
+        };
+        assert_eq!(count(&[]), (0, 0, 0));
+        assert_eq!(count(&[5, 1, 5, 5, 2, 1]), (6, 3, 2));
+        // The kept sets do not carry a frame's keys into the next one.
+        assert_eq!(count(&[7, 7]), (2, 1, 1));
+        assert_eq!(count(&[]), (0, 0, 0));
     }
 
     /// Records the name of every span created on the thread it is the default for.
@@ -287,7 +307,7 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
-    /// The per-frame count (two sorts over the visible draw list) shows up in a profile.
+    /// The per-frame count (one walk over the visible draw list) shows up in a profile.
     #[test]
     fn finish_runs_under_a_profiling_span() {
         let names = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

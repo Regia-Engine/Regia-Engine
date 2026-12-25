@@ -50,7 +50,7 @@ pub(crate) struct ViewState {
     ssao_pass: crate::ssao::SsaoPass,
     contact_pass: crate::contact_shadows::ContactShadowPass,
     taau_pass: crate::taau::TaauPass,
-    prev_models: crate::key_hash::KeyMap<u64, [[f32; 4]; 4]>,
+    prev_models: super::prev_models::PrevModels,
     prev_palettes: crate::key_hash::KeyMap<u64, (u32, u32)>,
     prev_joints: Vec<crate::JointMatrix>,
     prev_view_proj: [[f32; 4]; 4],
@@ -99,6 +99,7 @@ pub(crate) struct ViewState {
     translucent_maps: translucent_shadow::TranslucentMaps,
     translucent_view_gen: u64,
     cloud_map_view_gen: u64,
+    canopy_medium_view_gen: u64,
     ibl_view_gen: u64,
     frame_buf: Option<wgpu::Buffer>,
     frame_bytes: Vec<u8>,
@@ -214,6 +215,7 @@ impl ViewState {
             translucent_maps: Default::default(),
             translucent_view_gen: 0,
             cloud_map_view_gen: 0,
+            canopy_medium_view_gen: 0,
             ibl_view_gen: 0,
             frame_buf: None,
             frame_bytes: Vec::new(),
@@ -352,6 +354,7 @@ impl FrameRenderer {
         swap(&mut self.translucent_maps, &mut view.translucent_maps);
         swap(&mut self.translucent_view_gen, &mut view.translucent_view_gen);
         swap(&mut self.cloud_map_view_gen, &mut view.cloud_map_view_gen);
+        swap(&mut self.canopy_medium_view_gen, &mut view.canopy_medium_view_gen);
         swap(&mut self.ibl_view_gen, &mut view.ibl_view_gen);
         swap(&mut self.frame_buf, &mut view.frame_buf);
         swap(&mut self.frame_bytes, &mut view.frame_bytes);

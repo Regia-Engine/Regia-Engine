@@ -127,6 +127,18 @@ A scene without decals traces the base kernels, and its image is unchanged bit f
 composes the decal code into its own kernel set, cached like the material-graph sets
 (`PathTracer::graph_kernel_compiles` counts both). Probe and lightmap bakes do not apply decals.
 
+### The world-space grid (ADR-16295)
+
+When a scene with decals packs, the tracer bins each decal's axis-aligned bounds into a uniform
+world grid (2 m cells hashed into a power-of-two table), so a surface hit reads its one cell's
+short list instead of walking every packed decal. A decal whose bounds touch more than 64 cells
+(or fall outside the table's per-axis range) is "large" and is read everywhere (at most 8 large
+decals). The oriented-box test is unchanged, so a non-large decal applies exactly as the linear
+walk did and the traced image is bit-identical. One reordering: a large decal always applies
+beneath a cell decal, because the two lists are not merged by priority and a large decal is a
+base layer in practice. The grid is crate-internal to `regia_pt`; the forward raster path's own
+`FORWARD_DECAL_MAX` culling is unchanged until a later change lifts it.
+
 The frame is different. Its decal pass relights the composited colour after the forward pass, so the frame's
 normal and roughness AOV (`seeing.frame_aov`, [Frame AOVs](frame-aov.md)) holds the receiver's values on a decal's
 footprint, not the decal's. The spec 27 suite's `decal_aovs` row records this as a fail with the numbers

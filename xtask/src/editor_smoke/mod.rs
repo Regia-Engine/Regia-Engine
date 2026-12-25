@@ -421,6 +421,36 @@ fn nvidia_uuid(index: u32) -> Option<String> {
     })
 }
 
+/// Project roots under `dir`. Build output (`target`) and dot directories are not projects.
+///
+/// Used by the sample upgrade test. A nested manifest is its own project, so the walk
+/// records a root and still looks inside it.
+#[cfg(test)]
+fn sample_project_roots(dir: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        if regia_core::brand::is_project_root(dir) {
+            out.push(dir.to_path_buf());
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            if name == "target" || name.starts_with('.') {
+                continue;
+            }
+            walk(&path, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut out);
+    out
+}
+
 /// Copies the sample into the run folder (no `target`, no `.regia` state).
 fn copy_project(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
@@ -2074,20 +2104,60 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_project_copy_migrates_third_person_copy_without_modifying_sample() {
+    fn samples_do_not_report_upgrade_required() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let projects = sample_project_roots(&workspace.join("samples"));
+        assert!(!projects.is_empty(), "samples/ has no Regia project");
+        let mut behind = Vec::new();
+        for project in &projects {
+            match regia_cli::upgrade_project::inspect_project(project) {
+                Ok(plan) if plan.required => behind.push(format!(
+                    "{}: upgrade_required ({} file(s) still need migration)",
+                    project.display(),
+                    plan.files
+                )),
+                Ok(_) => {}
+                Err(err) => behind.push(format!("{}: {err}", project.display())),
+            }
+        }
+        assert!(
+            behind.is_empty(),
+            "a sample in the repo must not need an upgrade:\n{}",
+            behind.join("\n")
+        );
+    }
+
+    #[test]
+    fn upgrade_project_copy_migrates_an_older_pin_without_modifying_sample() {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("workspace root");
         let sample = workspace.join("samples/third_person");
         let sample_manifest_before =
             std::fs::read_to_string(sample.join("Regia.toml")).expect("sample manifest");
+        let committed = regia_cli::upgrade_project::inspect_project(&sample).expect("inspect sample");
+        assert!(
+            !committed.required,
+            "samples/third_person is in the repo and must open without upgrade_required: {committed:?}"
+        );
         let copy = regia_test_utils::unique_temp_dir("editor-smoke-upgrade-third-person");
         copy_project(&sample, &copy).expect("copy sample");
+        let manifest_path = copy.join("Regia.toml");
+        let current_pin = format!("engine = \"{}\"", regia_core::engine_version::CURRENT.line());
+        let copied = std::fs::read_to_string(&manifest_path).expect("copy manifest");
+        assert!(
+            copied.contains(&current_pin),
+            "the sample copy must start on the current line `{current_pin}`"
+        );
+        let rewound = copied.replacen(&current_pin, "engine = \"0.1\"", 1);
+        std::fs::write(&manifest_path, rewound).expect("rewind pin");
 
         let before = regia_cli::upgrade_project::inspect_project(&copy).expect("inspect before");
         assert!(
             before.required,
-            "samples/third_person pins an older engine line and must require an upgrade before migration"
+            "an engine pin of 0.1 must require an upgrade before migration: {before:?}"
         );
 
         upgrade_project_copy(&copy).expect("upgrade project copy");
@@ -2097,11 +2167,10 @@ mod tests {
             !after.required && after.files == 0,
             "upgraded copy must open without another upgrade prompt: {after:?}"
         );
-        let copy_manifest = std::fs::read_to_string(copy.join("Regia.toml")).expect("upgraded manifest");
-        let expected_pin = format!("engine = \"{}\"", regia_core::engine_version::CURRENT.line());
+        let copy_manifest = std::fs::read_to_string(&manifest_path).expect("upgraded manifest");
         assert!(
-            copy_manifest.contains(&expected_pin),
-            "upgraded copy must pin current engine line `{expected_pin}`:\n{copy_manifest}"
+            copy_manifest.contains(&current_pin),
+            "upgraded copy must pin current engine line `{current_pin}`:\n{copy_manifest}"
         );
         assert_eq!(
             std::fs::read_to_string(sample.join("Regia.toml")).expect("sample manifest after"),

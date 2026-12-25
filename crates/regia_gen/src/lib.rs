@@ -33,12 +33,14 @@
 //! marching-squares contour helper ([`contours`], ADR-8044). Same determinism rules.
 //!
 //! Booleans of two overlapping closed solids ([`union`], [`difference`], [`intersection`], KI-WD-042)
-//! come from BSP trees; see the `csg` module's notes on tolerances. Bevels still cannot merge
-//! outlines, and ear clipping limits a ring to [`MAX_RING_POINTS`] points.
+//! use an exact-predicate mesh arrangement (ADR-16564); bevels merge and split outlines via a
+//! straight-skeleton wavefront; and triangulation scales to [`MAX_RING_POINTS`] points via
+//! O(n log n) sweep-line monotone decomposition.
 
 mod build;
 mod clip;
 mod csg;
+mod exact;
 mod extrude;
 mod lathe;
 mod recipe;
@@ -106,9 +108,9 @@ pub use meshkit::{
     rounded_box, sweep_rounded_rect, sweep_section, tube,
 };
 
-/// The most points a profile may have, all rings together (holes merge into one ring, and ear
-/// clipping is quadratic in the ring size).
-pub const MAX_RING_POINTS: usize = 4096;
+/// The most points a profile may have, all rings together (large rings use O(n log n) sweep-line
+/// monotone triangulation, ADR-16564).
+pub const MAX_RING_POINTS: usize = 65_536;
 
 /// The most segments a lathe or bevel may ask for.
 pub const MAX_SEGMENTS: u32 = 1024;
@@ -323,5 +325,341 @@ pub(crate) fn check_vertices(n: usize) -> Result<(), GenError> {
         })
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod kib_procgen_robust_csg_tests {
+    use super::*;
+
+    fn ngon(n: usize, r: f32) -> Vec<[f32; 2]> {
+        (0..n)
+            .map(|i| {
+                let (s, c) = regia_core::math::det::sin_cos(std::f32::consts::TAU * i as f32 / n as f32);
+                [r * c, r * s]
+            })
+            .collect()
+    }
+
+    fn prism(profile: Vec<[f32; 2]>, depth: f32) -> CpuMesh {
+        extrude(&Profile::new(profile), &ExtrudeOptions { depth, bevel: None }).expect("prism")
+    }
+
+    fn cuboid(sx: f32, sy: f32, sz: f32) -> CpuMesh {
+        prism(vec![[0.0, 0.0], [sx, 0.0], [sx, sy], [0.0, sy]], sz)
+    }
+
+    fn rotated_about_x(mesh: &CpuMesh, by: [f32; 3]) -> CpuMesh {
+        let mut out = mesh.clone();
+        for p in &mut out.positions {
+            *p = [p[0] + by[0], p[2] + by[1], -p[1] + by[2]];
+        }
+        for n in &mut out.normals {
+            *n = [n[0], n[2], -n[1]];
+        }
+        out
+    }
+
+    fn winding(mesh: &CpuMesh, p: [f64; 3]) -> f64 {
+        let at = |i: u32| -> [f64; 3] {
+            let v = mesh.positions[i as usize];
+            std::array::from_fn(|k| f64::from(v[k]) - p[k])
+        };
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let len = |a: [f64; 3]| dot(a, a).sqrt();
+        let (tris, _) = mesh.indices.as_chunks::<3>();
+        let mut total = 0.0;
+        for &[i, j, k] in tris {
+            let (a, b, c) = (at(i), at(j), at(k));
+            let cross = [
+                b[1] * c[2] - b[2] * c[1],
+                b[2] * c[0] - b[0] * c[2],
+                b[0] * c[1] - b[1] * c[0],
+            ];
+            let (la, lb, lc) = (len(a), len(b), len(c));
+            let den = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
+            total += 2.0 * dot(a, cross).atan2(den);
+        }
+        total / (4.0 * std::f64::consts::PI)
+    }
+
+    #[test]
+    fn kib_procgen_robust_csg_bevel_merges_short_edge_and_splits_neck() {
+        // 1. Short chamfered corner edge (length ~0.141 < 0.207 miter travel) collapses under bevel width 0.25.
+        let notched = Profile::new(vec![[0.0, 0.0], [3.90, 0.0], [4.0, 0.10], [4.0, 2.0], [0.0, 2.0]]);
+        let m = extrude(
+            &notched,
+            &ExtrudeOptions {
+                depth: 1.0,
+                bevel: Some(Bevel {
+                    width: 0.25,
+                    segments: 2,
+                }),
+            },
+        )
+        .expect("short-edge bevel must collapse cleanly");
+        m.validate().expect("valid mesh");
+        let s = mesh_stats(&m);
+        assert!(s.watertight, "short-edge bevel not watertight: {s:?}");
+        assert!(s.volume > 4.0 && s.volume < 8.0, "volume {}", s.volume);
+        assert_eq!(s.bounds, Some(([0.0, 0.0, 0.0], [4.0, 2.0, 1.0])));
+
+        // 2. Dumbbell with narrow waist (height 0.3) splits into two cap islands at bevel width 0.25.
+        let dumbbell = Profile::new(vec![
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 0.85],
+            [3.0, 0.85],
+            [3.0, 0.0],
+            [5.0, 0.0],
+            [5.0, 2.0],
+            [3.0, 2.0],
+            [3.0, 1.15],
+            [2.0, 1.15],
+            [2.0, 2.0],
+            [0.0, 2.0],
+        ]);
+        let dm = extrude(
+            &dumbbell,
+            &ExtrudeOptions {
+                depth: 1.0,
+                bevel: Some(Bevel {
+                    width: 0.25,
+                    segments: 2,
+                }),
+            },
+        )
+        .expect("dumbbell bevel must split waist cleanly");
+        dm.validate().expect("valid dumbbell");
+        let ds = mesh_stats(&dm);
+        assert!(ds.watertight, "dumbbell bevel not watertight: {ds:?}");
+        assert!(ds.volume > 5.0 && ds.volume < 8.3, "volume {}", ds.volume);
+        let front_cap: Vec<[f32; 3]> = dm
+            .positions
+            .iter()
+            .copied()
+            .filter(|p| (p[2] - 1.0).abs() < 1e-5)
+            .collect();
+        assert!(
+            front_cap.iter().any(|p| p[0] < 1.8) && front_cap.iter().any(|p| p[0] > 3.2),
+            "front cap must contain both split islands: {front_cap:?}"
+        );
+        assert!(
+            front_cap.iter().all(|p| p[0] <= 2.01 || p[0] >= 2.99),
+            "pinched waist must not remain on the z=1 cap"
+        );
+        // Pinched waist is strictly outside near the top cap (no self-intersecting bowtie).
+        assert!(winding(&dm, [2.5, 1.0, 0.99]).abs() < 1e-3);
+        assert!((winding(&dm, [1.0, 1.0, 0.5]) - 1.0).abs() < 1e-3);
+        assert!((winding(&dm, [4.0, 1.0, 0.5]) - 1.0).abs() < 1e-3);
+
+        // 3. Hole close to outer boundary merges into outer ring (U-shape cap).
+        let outer_hole_merge = Profile::new(vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]])
+            .with_hole(vec![[1.5, 0.15], [2.5, 0.15], [2.5, 1.15], [1.5, 1.15]]);
+        let hm = extrude(
+            &outer_hole_merge,
+            &ExtrudeOptions {
+                depth: 1.0,
+                bevel: Some(Bevel {
+                    width: 0.25,
+                    segments: 2,
+                }),
+            },
+        )
+        .expect("hole-to-outer bevel merge must succeed");
+        hm.validate().expect("valid hole-outer merge");
+        let hs = mesh_stats(&hm);
+        assert!(hs.watertight, "hole-outer merge not watertight: {hs:?}");
+        assert!(hs.volume > 8.0 && hs.volume < 15.0, "volume {}", hs.volume);
+        assert_eq!(hs.bounds, Some(([0.0, 0.0, 0.0], [4.0, 4.0, 1.0])));
+
+        // 4. Two nearby holes merge into one hole under bevel.
+        let two_holes_merge = Profile::new(vec![[0.0, 0.0], [6.0, 0.0], [6.0, 4.0], [0.0, 4.0]])
+            .with_hole(vec![[1.0, 1.0], [2.85, 1.0], [2.85, 3.0], [1.0, 3.0]])
+            .with_hole(vec![[3.15, 1.0], [5.0, 1.0], [5.0, 3.0], [3.15, 3.0]]);
+        let thm = extrude(
+            &two_holes_merge,
+            &ExtrudeOptions {
+                depth: 1.0,
+                bevel: Some(Bevel {
+                    width: 0.25,
+                    segments: 2,
+                }),
+            },
+        )
+        .expect("hole-to-hole bevel merge must succeed");
+        thm.validate().expect("valid hole-hole merge");
+        let ths = mesh_stats(&thm);
+        assert!(ths.watertight, "hole-hole merge not watertight: {ths:?}");
+        assert!(ths.volume > 8.0 && ths.volume < 17.0, "volume {}", ths.volume);
+
+        // 5. Producer-to-consumer via build_recipe (gen.mesh surface).
+        let recipe = Recipe {
+            shape: Shape::Extrude {
+                profile: dumbbell.outer,
+                holes: vec![],
+                depth: 1.0,
+                bevel: Some(Bevel {
+                    width: 0.25,
+                    segments: 2,
+                }),
+            },
+            ops: vec![],
+        };
+        let via_recipe =
+            build_recipe(&recipe, &RecipeLimits::default()).expect("dumbbell bevel via build_recipe");
+        assert!(mesh_stats(&via_recipe).watertight);
+
+        // 6. Explicit refusal when the bevel eliminates the entire profile.
+        let thin = Profile::new(vec![[0.0, 0.0], [4.0, 0.0], [4.0, 0.2], [0.0, 0.2]]);
+        let err = extrude(
+            &thin,
+            &ExtrudeOptions {
+                depth: 2.0,
+                bevel: Some(Bevel {
+                    width: 0.5,
+                    segments: 1,
+                }),
+            },
+        )
+        .expect_err("total collapse must still be BevelTooWide");
+        assert_eq!(err.code(), "gen_bevel_too_wide");
+    }
+
+    #[test]
+    fn kib_procgen_robust_csg_singular_curved_crossing_union_and_difference() {
+        // Equal-radius crossing cylinders (Steinmetz singular crossing).
+        let block = cuboid(4.0, 4.0, 4.0);
+        let along_z = translate(&prism(ngon(16, 0.7), 6.0), [2.0, 2.0, -1.0]);
+        let across_y = rotated_about_x(&prism(ngon(16, 0.7), 6.0), [2.0, -1.0, 2.0]);
+
+        let one = difference(&block, &along_z).expect("first cylinder hole");
+        let both =
+            difference(&one, &across_y).expect("singular equal-radius crossing difference must succeed");
+        both.validate().expect("valid crossing holes");
+        let s_both = mesh_stats(&both);
+        assert!(s_both.watertight, "crossing holes not watertight: {s_both:?}");
+
+        let cyl_u = union(&along_z, &across_y).expect("equal-radius cylinders union");
+        let cyl_i = intersection(&along_z, &across_y).expect("equal-radius cylinders intersection");
+        let cyl_d = difference(&along_z, &across_y).expect("equal-radius cylinders difference");
+        for (name, m) in [
+            ("cyl union", &cyl_u),
+            ("cyl intersection", &cyl_i),
+            ("cyl difference", &cyl_d),
+        ] {
+            m.validate().expect(name);
+            let st = mesh_stats(m);
+            assert!(st.watertight, "{name} not watertight: {st:?}");
+        }
+        let va = mesh_stats(&along_z).volume;
+        let vb = mesh_stats(&across_y).volume;
+        let vu = mesh_stats(&cyl_u).volume;
+        let vi = mesh_stats(&cyl_i).volume;
+        let vd = mesh_stats(&cyl_d).volume;
+        assert!(
+            (vu + vi - va - vb).abs() < 1e-3,
+            "inclusion-exclusion failed: {vu} + {vi} vs {va} + {vb}"
+        );
+        assert!(
+            (vd + vi - va).abs() < 1e-3,
+            "difference volume failed: {vd} + {vi} vs {va}"
+        );
+        // Point membership on the crossed block: inside corner stays inside, center of crossing is outside.
+        assert!((winding(&both, [0.5, 0.5, 0.5]) - 1.0).abs() < 1e-3);
+        assert!(winding(&both, [2.0, 2.0, 2.0]).abs() < 1e-3);
+        assert!(winding(&both, [2.0, 0.5, 2.0]).abs() < 1e-3);
+        assert!(winding(&both, [2.0, 2.0, 0.5]).abs() < 1e-3);
+
+        // Also verify 24-sided equal-radius crossing cylinders (higher curved tessellation).
+        let along_z24 = translate(&prism(ngon(24, 0.7), 6.0), [2.0, 2.0, -1.0]);
+        let across_y24 = rotated_about_x(&prism(ngon(24, 0.7), 6.0), [2.0, -1.0, 2.0]);
+        let u24 = union(&along_z24, &across_y24).expect("24-gon crossing union");
+        let i24 = intersection(&along_z24, &across_y24).expect("24-gon crossing intersection");
+        let d24 = difference(&along_z24, &across_y24).expect("24-gon crossing difference");
+        assert!(mesh_stats(&u24).watertight);
+        assert!(mesh_stats(&i24).watertight);
+        assert!(mesh_stats(&d24).watertight);
+        assert!(
+            (mesh_stats(&u24).volume + mesh_stats(&i24).volume
+                - mesh_stats(&along_z24).volume
+                - mesh_stats(&across_y24).volume)
+                .abs()
+                < 1e-3
+        );
+        assert!(
+            (mesh_stats(&d24).volume + mesh_stats(&i24).volume - mesh_stats(&along_z24).volume).abs() < 1e-3
+        );
+
+        // Near-degenerate shift (1e-5, smaller than the old 2e-5 weld tolerance).
+        let box_a = cuboid(2.0, 2.0, 2.0);
+        let box_b = translate(&cuboid(2.0, 2.0, 2.0), [1e-5, 1.0, 0.0]);
+        let near_u = union(&box_a, &box_b).expect("near-degenerate union");
+        let near_d = difference(&box_a, &box_b).expect("near-degenerate difference");
+        assert!(mesh_stats(&near_u).watertight, "near union not watertight");
+        assert!(mesh_stats(&near_d).watertight, "near difference not watertight");
+        assert!(
+            (mesh_stats(&near_u).volume - 12.0).abs() < 1e-3,
+            "near union volume {}",
+            mesh_stats(&near_u).volume
+        );
+        assert!(
+            (mesh_stats(&near_d).volume - 4.0).abs() < 1e-3,
+            "near difference volume {}",
+            mesh_stats(&near_d).volume
+        );
+    }
+
+    #[test]
+    fn kib_procgen_robust_csg_large_ring_and_bounded_exhaustion() {
+        // 5000 outer + 1000 hole = 6000 points (> old 4096 limit).
+        let outer = ngon(5000, 10.0);
+        let hole = ngon(1000, 2.0);
+        let tris = triangulate(&outer, std::slice::from_ref(&hole))
+            .expect("6000-point ring with hole must triangulate");
+        assert_eq!(tris.len(), 5000 + 1000 + 2 - 2);
+
+        // Extrude of a 5000-point ring is watertight.
+        let ext = extrude(
+            &Profile::new(outer.clone()),
+            &ExtrudeOptions {
+                depth: 1.0,
+                bevel: None,
+            },
+        )
+        .expect("5000-point extrude");
+        assert!(mesh_stats(&ext).watertight);
+
+        // Producer-to-consumer via build_recipe (gen.mesh default limits > old 1024 limit).
+        let recipe = Recipe {
+            shape: Shape::Extrude {
+                profile: ngon(2048, 5.0),
+                holes: vec![],
+                depth: 1.0,
+                bevel: None,
+            },
+            ops: vec![],
+        };
+        let built = build_recipe(&recipe, &RecipeLimits::default())
+            .expect("2048-point ring must pass default RecipeLimits");
+        assert!(mesh_stats(&built).watertight);
+
+        // Explicit bounded exhaustion refusal past MAX_RING_POINTS and RecipeLimits.
+        let over_max = ngon(MAX_RING_POINTS + 1, 10.0);
+        let err = triangulate(&over_max, &[]).expect_err("past MAX_RING_POINTS must fail");
+        assert_eq!(err.code(), "gen_too_large");
+
+        let over_recipe = Recipe {
+            shape: Shape::Extrude {
+                profile: ngon(RecipeLimits::default().ring_points + 1, 5.0),
+                holes: vec![],
+                depth: 1.0,
+                bevel: None,
+            },
+            ops: vec![],
+        };
+        let err = build_recipe(&over_recipe, &RecipeLimits::default())
+            .expect_err("past RecipeLimits::ring_points must fail");
+        assert_eq!(err.code(), "gen_too_large");
     }
 }

@@ -510,7 +510,10 @@ pub struct DependencyIntegrity {
 
 /// Checks the required edges of `shipped`, starting at `roots`, then covering any remaining
 /// shipped components. Optional edges may leave `shipped` only when the existing registry tag
-/// contract identifies the target. Unknown IDs cannot match a path-based optional declaration.
+/// contract identifies the target. A path glob, including `*`, does not hide an id that is absent
+/// from the registry. A `field:` token does: when [`optional_references`] recorded the edge
+/// because `reference_fields` names that id under a matching field, a missing id is not
+/// `unknown_registry_id`. An unknown root is still `unknown_registry_id`.
 /// `available`, when supplied, contains IDs with a cooked file that the package can write.
 ///
 /// This does not change assignment or the permissive graph walk. The queue and predecessor map
@@ -586,9 +589,10 @@ pub fn check_dependency_integrity(
             report.visited_assets += 1;
             for dep in &entry.dependencies {
                 report.examined_edges += 1;
-                if !index.contains_key(dep) {
+                if !index.contains_key(dep) && !optional.contains(&(id, *dep)) {
                     problem(*dep, "unknown_registry_id");
-                } else if !shipped.contains(dep) && !optional.contains(&(id, *dep)) {
+                } else if index.contains_key(dep) && !shipped.contains(dep) && !optional.contains(&(id, *dep))
+                {
                     problem(
                         *dep,
                         if available.is_some_and(|set| !set.contains(dep)) {
@@ -2739,5 +2743,89 @@ mod startup_level_tests {
             startup_level_in("[project]\nstartup_level = \"levels/a.level.ron\"\n").as_deref(),
             Some("levels/a.level.ron")
         );
+    }
+}
+
+#[cfg(test)]
+mod kib_asset_typed_integrity_tests {
+    use super::{
+        OPTIONAL_REFERENCE_TAG, REFERENCE_FIELDS_TAG, check_dependency_integrity, optional_references,
+    };
+    use regia_asset::AssetId;
+    use regia_asset::registry::{AssetRegistry, RegistryEntry};
+    use regia_core::id::Guid;
+    use std::collections::BTreeSet;
+
+    fn id(n: u128) -> AssetId {
+        AssetId(Guid::from_u128(n))
+    }
+
+    /// KIF-1646: a `field:` token plus a matching `reference_fields` entry makes a missing
+    /// registry id optional. A path glob, including `*`, does not. An unmarked missing id and an
+    /// unknown root stay `unknown_registry_id`.
+    #[test]
+    fn kib_asset_typed_integrity_optional_field_hides_only_a_matched_missing_id() {
+        let albedo = id(7);
+        let unmarked = id(8);
+        let materials = id(9);
+        let wildcard_dep = id(11);
+        let fields = format!("material.albedo={albedo}, mesh={unmarked}, materials.0={materials}");
+        let reg = AssetRegistry::from_entries([
+            RegistryEntry {
+                id: id(1),
+                path: "assets/levels/room.level.ron".into(),
+                type_path: "regia_asset::CpuMesh".into(),
+                dependencies: vec![albedo, unmarked, materials],
+                tags: [
+                    (OPTIONAL_REFERENCE_TAG.to_owned(), "field:material".into()),
+                    (REFERENCE_FIELDS_TAG.to_owned(), fields),
+                ]
+                .into(),
+                size: 0,
+            },
+            RegistryEntry {
+                id: id(2),
+                path: "assets/levels/wild.level.ron".into(),
+                type_path: "regia_asset::CpuMesh".into(),
+                dependencies: vec![wildcard_dep],
+                tags: [(OPTIONAL_REFERENCE_TAG.to_owned(), "*".into())].into(),
+                size: 0,
+            },
+        ]);
+        let optional = optional_references(&reg);
+        assert!(optional.contains(&(id(1), albedo)), "{optional:?}");
+        assert!(!optional.contains(&(id(1), unmarked)), "{optional:?}");
+        assert!(!optional.contains(&(id(1), materials)), "{optional:?}");
+        assert!(!optional.contains(&(id(2), wildcard_dep)), "{optional:?}");
+
+        let shipped = BTreeSet::from([id(1), id(2)]);
+        let report = check_dependency_integrity(&reg, &[id(1), id(2), id(99)], &shipped, &optional, None);
+        let unknown: BTreeSet<AssetId> = report
+            .problems
+            .iter()
+            .filter(|problem| problem.detail == Some("unknown_registry_id"))
+            .map(|problem| problem.target)
+            .collect();
+        assert!(
+            !unknown.contains(&albedo),
+            "a field-matched missing id is not unknown_registry_id: {unknown:?}"
+        );
+        assert!(
+            unknown.contains(&unmarked),
+            "no reference_fields match stays unknown: {unknown:?}"
+        );
+        assert!(
+            unknown.contains(&materials),
+            "materials.0 does not match field:material: {unknown:?}"
+        );
+        assert!(
+            unknown.contains(&wildcard_dep),
+            "a path glob cannot hide an unknown id: {unknown:?}"
+        );
+        assert!(
+            unknown.contains(&id(99)),
+            "an unknown root stays unknown: {unknown:?}"
+        );
+        assert_eq!(report.examined_edges, 4, "optional edges are still examined");
     }
 }

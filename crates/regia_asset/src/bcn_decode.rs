@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! CPU decoders for the block-compressed formats the cook writes on desktop (BC1, BC3, BC4, BC5,
-//! BC7), for adapters that cannot sample them (`docs/specs/12-assets.md` § 7.1; ADR "cooked
+//! BC7) and for BC2 maps a host loads from KTX2, for adapters that cannot sample them (`docs/specs/12-assets.md` § 7.1; ADR "cooked
 //! runtime"). The renderer decodes a cooked map to RGBA8 only when the device lacks
 //! `TEXTURE_COMPRESSION_BC`; every other device uploads the blocks as they are.
 //!
@@ -8,17 +8,23 @@
 //! decode): BC4 gives `(r, 0, 0, 255)` and BC5 `(r, g, 0, 255)`, like an `R`/`RG` texture.
 //!
 //! Sources (public): Khronos Data Format Specification 1.3, § "S3TC Compressed Texture Image
-//! Formats" (BC1/BC3), § "RGTC" (BC4/BC5) and § "BPTC" (BC7: mode table, bit layout, partition
+//! Formats" (BC1/BC2/BC3), § "RGTC" (BC4/BC5) and § "BPTC" (BC7: mode table, bit layout, partition
 //! tables 114–115, anchor tables 116–118, interpolation weights table 119). The partition and
 //! anchor tables below are transcribed from that specification.
 
 use thiserror::Error;
 
 /// A block-compressed format this module decodes.
+///
+/// Non-exhaustive: later formats may be added without a breaking change, so a `match` on it
+/// outside this crate needs a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum BcnKind {
     /// BC1 (DXT1), 8 bytes a block, 1-bit alpha in its 3-colour mode.
     Bc1,
+    /// BC2 (DXT3), 16 bytes: explicit 4-bit alpha per texel and a four-color BC1 block.
+    Bc2,
     /// BC3 (DXT5), 16 bytes: an interpolated alpha block and a 4-colour BC1 block.
     Bc3,
     /// BC4 unsigned, 8 bytes, one channel.
@@ -35,7 +41,7 @@ impl BcnKind {
     pub const fn block_bytes(self) -> usize {
         match self {
             Self::Bc1 | Self::Bc4 => 8,
-            Self::Bc3 | Self::Bc5 | Self::Bc7 => 16,
+            Self::Bc2 | Self::Bc3 | Self::Bc5 | Self::Bc7 => 16,
         }
     }
 }
@@ -115,6 +121,19 @@ pub fn decode_block(kind: BcnKind, block: &[u8]) -> [[u8; 4]; 16] {
     };
     match kind {
         BcnKind::Bc1 => bc1_block(block, true),
+        BcnKind::Bc2 => {
+            // Bytes 0..8 hold one 4-bit alpha per texel, texel 0 in the low nibble of byte 0;
+            // a nibble `a` widens to 8 bits as `a * 17` (= `a << 4 | a`).
+            let mut px = bc1_block(&block[8..16], false);
+            let mut bits = 0u64;
+            for (i, byte) in block[0..8].iter().enumerate() {
+                bits |= u64::from(*byte) << (8 * i);
+            }
+            for (i, p) in px.iter_mut().enumerate() {
+                p[3] = (((bits >> (4 * i)) & 0xF) * 17) as u8;
+            }
+            px
+        }
         BcnKind::Bc3 => {
             let mut px = bc1_block(&block[8..16], false);
             let a = bc4_channel(&block[0..8]);
@@ -138,8 +157,8 @@ fn rgb565(c: u16) -> [u32; 3] {
     [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]
 }
 
-/// BC1 colour block. `three_colour_mode` allows the `c0 <= c1` palette (BC1 only; BC3's colour
-/// block always uses four colours).
+/// BC1 colour block. `three_colour_mode` allows the `c0 <= c1` palette (BC1 only; the colour
+/// blocks of BC2 and BC3 always use four colours).
 fn bc1_block(b: &[u8], three_colour_mode: bool) -> [[u8; 4]; 16] {
     let c0 = u16::from_le_bytes([b[0], b[1]]);
     let c1 = u16::from_le_bytes([b[2], b[3]]);
@@ -509,7 +528,7 @@ mod tests {
 
     #[test]
     fn overflowing_level_size_is_truncated_not_a_panic() {
-        for kind in [BcnKind::Bc3, BcnKind::Bc5, BcnKind::Bc7] {
+        for kind in [BcnKind::Bc2, BcnKind::Bc3, BcnKind::Bc5, BcnKind::Bc7] {
             let e = decode_bcn(kind, u32::MAX, u32::MAX, &[]);
             assert!(matches!(e, Err(BcnDecodeError::Truncated { .. })));
         }
@@ -593,6 +612,35 @@ mod tests {
     fn reserved_bc7_mode_is_transparent_black() {
         let px = decode_block(BcnKind::Bc7, &[0u8; 16]);
         assert!(px.iter().all(|p| *p == [0; 4]));
+    }
+
+    /// BC2: texel `i`'s alpha is nibble `i` of the first 8 bytes (low nibble first) times 17, and
+    /// the color block always uses the four-color palette, even when `c0 <= c1` (where BC1 would
+    /// switch to three colors and transparent black).
+    #[test]
+    fn bc2_explicit_alpha_and_four_color_mode() {
+        let mut block = [0u8; 16];
+        // Alpha nibbles of texels 0..4: 0x0, 0xF, 0x8, 0x1.
+        block[0] = 0xF0;
+        block[1] = 0x18;
+        // c0 = blue (0x001F) <= c1 = red (0xF800); indices 0, 1, 2, 3 on the first row.
+        block[8..12].copy_from_slice(&[0x1F, 0x00, 0x00, 0xF8]);
+        block[12] = 0b1110_0100;
+        let px = decode_block(BcnKind::Bc2, &block);
+        assert_eq!(px[0], [0, 0, 255, 0]);
+        assert_eq!(px[1], [255, 0, 0, 255]);
+        assert_eq!(px[2], [85, 0, 170, 136]);
+        assert_eq!(px[3], [170, 0, 85, 17]);
+        // The rest: index 0 (blue), alpha nibble 0.
+        assert!(px[4..].iter().all(|p| *p == [0, 0, 255, 0]), "{:?}", &px[4..]);
+        assert_eq!(BcnKind::Bc2.block_bytes(), 16);
+        let level = decode_bcn(BcnKind::Bc2, 4, 4, &block).expect("one block");
+        assert_eq!(&level[4..8], &[255, 0, 0, 255]);
+        assert!(matches!(
+            decode_bcn(BcnKind::Bc2, 8, 4, &block),
+            Err(BcnDecodeError::Truncated { need: 32, .. })
+        ));
+        let _ = decode_block(BcnKind::Bc2, &[1, 2, 3]);
     }
 
     #[test]

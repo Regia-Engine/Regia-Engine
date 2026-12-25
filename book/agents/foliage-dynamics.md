@@ -154,11 +154,13 @@ Read-only, no parameters.
 | `tier`, `device_tier` | the tier in effect (a forced tier or the device's) and the device's own |
 | `budgets` | the tier's row: `t1_plants`, `t1_modes`, `bones`, `t2_plants`, `pushers`, `grass_blades`, `trample_texels`, `trample_texel_m`, `wind_volume`, `wind_cell_m`, `wind_every_second_tick`, `gpu_ms` |
 | `counts` | `t0`, `t1`, `t2`, `pushers`, `contacts`, `dropped_pushers`, `dropped_contacts`, `dropped_ticks` (total), `pass_through`, `overflow_t1`, `promoted`, `demoted`, `fading` (this frame) |
-| `gpu_ms` | `wind`, `pushers`, `modal`, `bones`, `trample`, `bounds` (0 until the passes report timestamps) |
+| `gpu_ms` | `measured`, then `wind`, `pushers`, `modal`, `bones`, `trample`, `bounds` in ms; each is `null` while `measured` is false (no GPU timestamps for the passes on this device or run): unmeasured, not a zero cost |
 | `shadow` | `foliage_moving`, `foliage_still`, `foliage_pages` (filled by the render-bounds lane) |
 | `settings` | `tier`, `forced_tier`, `budgets`, `t1_distance_m`, `t0_modes`, `field_drives_sway` |
+| `field_sway` | `null` without the plugin; else `{ wind, sampled_at, tick }`: the field's mean wind `[x, z]` in m/s that `FoliageSway` materials read this frame (`null` while `field_drives_sway` is off or the app has no `WindField`), the point it was sampled at (the first camera's eye, else the field's focus) and the tick it was taken |
+| `passes` | `null` without `FoliageDynamicsPlugin`; else the per-pass frame probe `{ frame, completed, update_cpu_ms, trample_cpu_ms, wind, pushers, modal, bones, contact, trample, bounds }`; `update_cpu_ms` and `trample_cpu_ms` are the CPU wall times of the last foliage update and grass trample update (the frame runs these passes on the CPU, so `gpu_ms` stays unmeasured, ADR-14860). Each pass is `{ ran, runs, items, changed }`: `completed` is the last frame whose foliage update finished (a request is served mid-frame, before the passes run, so it is usually `frame - 1`), `ran` is true when the pass ran in that frame, `runs` counts the frames it has run in, `items` is its work in its last frame (wind samples, pushers kept, modal steps, palettes posed, contact pairs, trample stamps, shadow tracks bounded) and `changed` how many changed what is drawn (palettes that differ from the drawn one, contact records, stamps, tracks with a non-zero motion bound). `trample` runs only with the terrain grass trample system |
 
-### `foliage.set_dynamics { tier?, budgets?, t1_distance_m?, t0_modes? }`
+### `foliage.set_dynamics { tier?, budgets?, t1_distance_m?, t0_modes?, field_drives_sway? }`
 
 Edits the settings and answers `{ before, after, inserted }` (`after` has the keys of `settings` above). Inserts the
 state when the app has none.
@@ -169,10 +171,12 @@ state when the app has none.
 | `budgets` | the tier's row | an object of `t1_plants` (≤ 4194304), `t1_modes` (≤ 16), `bones` (≤ 16777216), `t2_plants` (≤ 65536), `pushers` (≤ 1024), `grass_blades` (≤ 67108864), `trample_texels` (≤ 4096); the project row of the tier in effect is written |
 | `t1_distance_m` | 120 | 0..=10000 |
 | `t0_modes` | 4 | 0..=4 |
+| `field_drives_sway` | false | `true` feeds every `FoliageSway` material the wind field's mean at the view (10 m above the eye's ground, with shelter) instead of the scene wind |
 
 Edits take effect on the next frame: a new tier or `t1_modes` rebuilds the T1 tables of plants already running
 (the modes both counts share keep their state), and `t0_modes` caps the modes every T0 plant evaluates (0 draws
-them at rest).
+them at rest). A plant that has `FoliageDynamics` loses its `FoliageSway` stage (`FoliageSway::still`) whatever the
+setting, so the modal and bone passes are the only thing that bends it.
 
 ```json
 { "method": "foliage.set_dynamics", "params": { "tier": "steam_deck", "budgets": { "t1_plants": 4096 } } }
@@ -363,6 +367,36 @@ Checks:
 4. `foliage.set_dynamics { budgets: { t2_plants: 0 } }` and the same walk: the contacts read `tier: 1` and
    `counts.dropped_contacts` counts them; with `t1_plants: 0` too they read `tier: 0` (impulse events), and the plants
    still move.
+
+### The showcase stand (`--foliage-dynamics`)
+
+The showcase sample adopts the run time behind an opt-in switch: `showcase --foliage-dynamics` (or
+`Options { foliage_dynamics: true, .. }` on `build_headless_app`) adds `FoliageDynamicsPlugin` and
+`FoliageContactPlugin` and stands six five-stem shrubs in a row along x at the manifest camera's target, on the
+terrain. The entities carry `StandShrub { index }` and are named `stand-0` to `stand-5`; each is the exact rigid-stem
+model (`rigid_stem_plant`), so the scene needs no cooked `.plantdyn.bin`. Off (the default), the showcase is unchanged:
+no foliage run time, no grass trample and no stand.
+
+The grass trample field is centered on the first camera (a ±32 m window at the desktop tier), so a script that checks
+`foliage.trample` along a walk first moves the camera beside the stand:
+
+```json
+{ "method": "scene.query_entities", "params": { "component": "StandShrub" } }
+{ "method": "scene.query_entities", "params": { "component": "Camera" } }
+{ "method": "scene.set_property", "params": { "entity": 4294967301, "component": "Transform",
+  "path": "translation.z", "value": -107.0 } }
+{ "method": "foliage.push", "params": { "position": [0.67, 37.9, -102.0], "radius": 0.3, "half_height": 0.6,
+  "velocity": [0.0, 0.0, 1.5], "mass": 70.0, "ticks": 160 } }
+{ "method": "play.step", "params": { "frames": 4 } }
+{ "method": "foliage.contacts", "params": { "debug": true } }
+{ "method": "foliage.trample", "params": { "center": [0.67, -100.0], "radius": 0.5, "class": "lawn" } }
+```
+
+The entity id, the heights and the x of the path come from the script's own reads (the camera entity, `stand-2`'s
+`Transform` and the ground under it); the values above are only an example.
+`samples/showcase/tests/foliage_dynamics_agent.rs` runs this walk through `stand-2` and checks the bend (joint
+corrections), the 1 cm residual, the release (no contacts, no synthetic pusher) and the trail (a lawn recovers within
+4 s, a tall grass still lies bent, the stamp's tick persists until `foliage.clear_trample`).
 
 ## Motion vectors and no popping
 

@@ -19,19 +19,27 @@ Runs the modes 2 and 3 part of `AGENTS.md` ("Setting Regia up", the paragraph on
 
 ## 2. Consent and write
 
-**(Consent · connect)** Tell the user the exact file first. For Claude Code it is `<project>/.mcp.json`: add only
-a `regia` entry in the shape of `dist/mcp/regia.mcp.json.example`, with the absolute path of `regia` (your
-environment may not have the user's `PATH`) and the absolute project path; keep any other servers in that file as
-they are. For mode 3, add `--headless` to `args` when the user does not want to keep the editor open: the server
-then starts a windowless editor when none answers. Any other client: give the user the same command line for its
-MCP settings,
+**(Consent · connect)** Tell the user the exact file first. Shapes match each client's public docs as of 2026-12-19.
 
-```sh
-/absolute/path/to/regia mcp --project /absolute/path/to/my_game
-```
+- Claude Code: `<project>/.mcp.json`. Add only a `regia` entry in the shape of `dist/mcp/regia.mcp.json.example`, with
+  the absolute path of `regia` and the absolute project path. Keep every other server. For mode 3, add `--headless`
+  to `args` when the user does not want the editor open.
+- TOML client (table `[mcp_servers.regia]` in that client's project `config.toml`; the client id is the second row of
+  the table in `book/agents/onboarding.md`): command `regia`, args `agent` and `--stdio`. The project file is read for
+  a trusted project only. A user file is written only with `--scope user`.
+- Gemini CLI: `<project>/.gemini/settings.json`, object `mcpServers`. The docs warn against underscores; the name is
+  `regia`. User file `~/.gemini/settings.json` only with `--scope user`.
+- VS Code / Copilot: `<project>/.mcp.json`, object `mcpServers`, `type` `stdio`, command `regia`, args `agent` and
+  `--stdio`. The workspace file is read only when `chat.mcp.workspaceRootConfig.enabled` is on. User file
+  `$COPILOT_HOME/mcp-config.json` (or `~/.copilot/mcp-config.json`) only with `--scope user`. The older
+  `.vscode/mcp.json` file is written only with `--vscode-legacy` and is deprecated (removal announced for 2027-02).
+- Cursor: configure by hand per the client's docs. This command does not write a Cursor file.
+- The last row of that onboarding table is not written by this command.
 
-or, for a client that cannot start processes, `regia mcp --project DIR --http` (the URL and bearer token are
-written to `<project>/.regia/agent/mcp_http.json`). Write nothing outside the project.
+`regia agent --stdio` is the stdio server and does not open an editor window. `generic-stdio` prints the command
+line. `generic-http` prints `regia mcp --project DIR --http` (the URL and bearer token are written to
+`<project>/.regia/agent/mcp_http.json`). User-wide files are written only when the user asks for `--scope user`.
+Do not write any other file outside the project.
 
 ## 3. Hand off
 

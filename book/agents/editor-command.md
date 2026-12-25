@@ -106,7 +106,8 @@ known sites keep their class, new ones are added as `gap` for review. A `gap` ro
 unless the test's `KNOWN_GAPS` list names it with its follow-up (ADR-7452): classify a refreshed row
 (`method` or `command` with the real `via`, `view_only`, `confirm`, `os_dialog`), add its agent path, or
 list it. The scan also counts the call sites of the accessible-name helpers `glyph_button(` and
-`bare_checkbox(`. `editor.actions { class: "gap" }` lists what is left.
+`bare_checkbox(` and of the themed controls `icon_button(`, `icon_only_button(`, `styled_button(`,
+`controls::button(` and `controls::text_field(`. `editor.actions { class: "gap" }` lists what is left.
 
 ### Value editors (ADR-7747)
 

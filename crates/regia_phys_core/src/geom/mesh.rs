@@ -544,7 +544,7 @@ impl Mesh {
         let mut node_idx = 0usize;
 
         loop {
-            let node = nodes[node_idx];
+            let node = &nodes[node_idx];
             if node.is_leaf() {
                 let tri_count = node.triangle_count();
                 let tri_offset = node.triangle_offset as usize;

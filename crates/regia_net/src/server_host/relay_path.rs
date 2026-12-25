@@ -31,7 +31,7 @@
 //!
 //! Everything is sans-clock: [`JoinPath::update`] takes the caller's milliseconds.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -43,7 +43,8 @@ use crate::nat::{
 };
 use crate::relay::{
     RELAY_ALLOCATION_KEY_BYTES, RELAY_BIND_KEY_BYTES, RELAY_COOKIE_BYTES, RELAY_INTRO_MIN_VERSION,
-    RelayReply, encode_allocate, encode_introduce, encode_lookup, encode_refresh, relay_version, versioned,
+    RelayReply, encode_allocate, encode_introduce, encode_lookup, encode_refresh, is_probe_hello,
+    relay_version, versioned,
 };
 use crate::server_host::join::{
     JOIN_LOOKUP_ATTEMPTS, JOIN_RETRY_MS, JoinError, JoinTicket, relay_error_name,
@@ -88,12 +89,47 @@ pub struct RelaySplitStats {
     pub dropped: u64,
 }
 
+/// Per-relay-port game datagram counters `(tx, rx)` observed on a [`relay_split`] socket.
+///
+/// Handed from [`RelayControlPort::port_activity`] to [`super::join::RelayRegistrar::with_port_activity`]
+/// so the host can detect a one-way silence after a host-side NAT rebind and refresh its relay
+/// allocation permissions without waiting for a client to rejoin.
+#[derive(Debug, Clone, Default)]
+pub struct RelayPortActivity {
+    ports: Arc<Mutex<HashMap<u16, (u64, u64)>>>,
+}
+
+impl RelayPortActivity {
+    /// Returns `(tx_packets, rx_packets)` of game traffic exchanged with `port` on the relay's IP.
+    #[must_use]
+    pub fn counts(&self, port: u16) -> (u64, u64) {
+        lock(&self.ports).get(&port).copied().unwrap_or((0, 0))
+    }
+
+    fn record_tx(&self, port: u16) {
+        let mut map = lock(&self.ports);
+        if map.len() < 4096 || map.contains_key(&port) {
+            let entry = map.entry(port).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+        }
+    }
+
+    fn record_rx(&self, port: u16) {
+        let mut map = lock(&self.ports);
+        if map.len() < 4096 || map.contains_key(&port) {
+            let entry = map.entry(port).or_insert((0, 0));
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
+}
+
 struct SplitInner<S> {
     socket: S,
     relay_ip: IpAddr,
     control: VecDeque<(Vec<u8>, SocketAddr)>,
     game: VecDeque<(Vec<u8>, SocketAddr)>,
     stats: RelaySplitStats,
+    activity: RelayPortActivity,
 }
 
 impl<S: DatagramSocket> SplitInner<S> {
@@ -105,10 +141,13 @@ impl<S: DatagramSocket> SplitInner<S> {
                 break;
             };
             let bytes = &buf[..n];
-            // Relay control from the relay's IP, and connectivity checks (`RGNC`) from anyone: the
-            // checks of NAT traversal leave and arrive on the game socket (spec 120 § 10.7).
-            let control =
-                (from.ip() == self.relay_ip && relay_version(bytes).is_some()) || crate::nat::is_check(bytes);
+            // Relay control from the relay's IP, port-forward probes (`ProbeHello`, which may
+            // arrive from a secondary relay IP per RFC 5780 § 4.4), and connectivity checks
+            // (`RGNC`) from anyone: NAT traversal and host checks share the game socket
+            // (spec 120 § 10.7).
+            let control = (from.ip() == self.relay_ip && relay_version(bytes).is_some())
+                || is_probe_hello(bytes)
+                || crate::nat::is_check(bytes);
             let queue = if control {
                 &mut self.control
             } else {
@@ -123,6 +162,9 @@ impl<S: DatagramSocket> SplitInner<S> {
                 self.stats.control_in += 1;
             } else {
                 self.stats.game_in += 1;
+                if from.ip() == self.relay_ip {
+                    self.activity.record_rx(from.port());
+                }
             }
         }
         Ok(())
@@ -180,15 +222,34 @@ impl<S: DatagramSocket> RelayControlPort<S> {
     pub fn stats(&self) -> RelaySplitStats {
         lock(&self.inner).stats
     }
+
+    /// A handle to this split socket's per-relay-port game traffic counters, for host-side NAT
+    /// rebind detection in [`super::join::RelayRegistrar::with_port_activity`].
+    pub fn port_activity(&self) -> RelayPortActivity {
+        lock(&self.inner).activity.clone()
+    }
 }
 
 impl<S: DatagramSocket> DatagramSocket for RelayGamePort<S> {
     fn send_to(&mut self, bytes: &[u8], dest: SocketAddr) -> io::Result<()> {
-        lock(&self.inner).socket.send_to(bytes, dest)
+        let mut inner = lock(&self.inner);
+        let res = inner.socket.send_to(bytes, dest);
+        if res.is_ok() && dest.ip() == inner.relay_ip {
+            inner.activity.record_tx(dest.port());
+        }
+        res
     }
 
     fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, SocketAddr)>> {
         lock(&self.inner).take(false, buf)
+    }
+
+    fn socket_report(&self) -> Option<crate::socket::SocketReport> {
+        lock(&self.inner).socket.socket_report()
+    }
+
+    fn raise_send_buffer(&mut self, bytes: usize) -> Option<crate::socket::SocketReport> {
+        lock(&self.inner).socket.raise_send_buffer(bytes)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -222,6 +283,7 @@ pub fn relay_split<S: DatagramSocket>(
         control: VecDeque::new(),
         game: VecDeque::new(),
         stats: RelaySplitStats::default(),
+        activity: RelayPortActivity::default(),
     }));
     (RelayGamePort { inner: inner.clone() }, RelayControlPort { inner })
 }
@@ -324,6 +386,14 @@ impl<S: DatagramSocket> DatagramSocket for JoinSocket<S> {
                 _ => return Ok(Some((n, from))),
             }
         }
+    }
+
+    fn socket_report(&self) -> Option<crate::socket::SocketReport> {
+        self.game.socket_report()
+    }
+
+    fn raise_send_buffer(&mut self, bytes: usize) -> Option<crate::socket::SocketReport> {
+        self.game.raise_send_buffer(bytes)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -504,6 +574,37 @@ impl<S: DatagramSocket> JoinPath<S> {
     /// This side's address as the relay saw it (its server-reflexive candidate).
     pub fn observed(&self) -> Option<SocketAddr> {
         self.observed
+    }
+
+    /// Marks the direct candidate pair `remote` as stale/failed (for example after a direct
+    /// handshake stalls on a stale mapped address), switching the route to the next valid pair if
+    /// one exists and replaying the last handshake datagram there. Returns `true` when `remote`
+    /// matched an active pair.
+    pub fn invalidate_direct_pair(&mut self, remote: SocketAddr) -> bool {
+        let Some(agent) = self.agent.as_mut() else {
+            return false;
+        };
+        if !agent.invalidate_pair(remote) {
+            return false;
+        }
+        let next = agent.best_valid().map(|p| p.remote.addr);
+        let replay = {
+            let mut route = lock(&self.route);
+            if route.heard_direct || route.via.is_some() {
+                None
+            } else if route.direct == Some(remote) {
+                route.direct = next;
+                next.and_then(|to| route.last_to_server.clone().map(|bytes| (bytes, to)))
+            } else {
+                None
+            }
+        };
+        if let Some((bytes, to)) = replay
+            && let Err(e) = self.control.send_to(&bytes, to)
+        {
+            tracing::debug!(error = %e, %to, "join path: fallback handshake replay send error");
+        }
+        true
     }
 
     /// The direct pair the endpoint's datagrams go to: the remote of the best checked pair, or
@@ -1049,5 +1150,207 @@ mod tests {
         }
         assert_eq!(unknown.error().map(JoinError::code), Some("join_refused"));
         assert_eq!(unknown.route().as_str(), "failed");
+    }
+
+    #[test]
+    fn kib_net_nat_config_stale_candidate_invalidation_falls_back_to_next_valid_pair() {
+        use crate::nat::{Candidate, CandidateKind, Check, decode_check, encode_check};
+        use crate::relay::{RelayConfig, RelayCore, encode_register_with_candidates};
+
+        let net = LoopbackNet::new();
+        let relay_addr = addr([192, 0, 2, 1], 7800);
+        let mut server = RelayServer::from_core(
+            net.bind(relay_addr).expect("relay"),
+            vec![net.bind(addr([192, 0, 2, 1], 50_000)).expect("pool")],
+            RelayCore::with_config(11, [6; 32], RelayConfig::default()),
+        );
+        // Host announces a higher-priority mapped candidate and a lower-priority srflx/host one.
+        let host_srflx = addr([198, 51, 100, 10], 7777);
+        let host_mapped = addr([198, 51, 100, 11], 7777);
+        let mut host_main = net.bind(host_srflx).expect("host");
+        let mut host_alt = net.bind(host_mapped).expect("host alt");
+        let token = JoinTicket::from_game_socket(None).encode();
+        let cands = vec![Candidate::new(CandidateKind::Mapped, host_mapped)];
+        host_main
+            .send_to(
+                &encode_register_with_candidates(600, &token, None, &cands).expect("reg"),
+                relay_addr,
+            )
+            .expect("send");
+        server.update(0);
+        let mut buf = [0u8; 2048];
+        let (n, _) = host_main.recv_from(&mut buf).expect("io").expect("challenge");
+        let Ok(Some(RelayReply::RegisterChallenge(cookie))) = RelayReply::decode(&buf[..n]) else {
+            panic!("challenge");
+        };
+        host_main
+            .send_to(
+                &encode_register_with_candidates(600, &token, Some(&cookie), &cands).expect("reg"),
+                relay_addr,
+            )
+            .expect("send");
+        server.update(10);
+        let (n, _) = host_main.recv_from(&mut buf).expect("io").expect("code");
+        let Ok(Some(RelayReply::JoinCode(code))) = RelayReply::decode(&buf[..n]) else {
+            panic!("code");
+        };
+
+        let mut path = JoinPath::new(
+            net.bind(addr([203, 0, 113, 5], 5000)).expect("client"),
+            relay_addr,
+            &code,
+            [9; 16],
+        )
+        .expect("path");
+        let mut now = 20u64;
+        for _ in 0..40 {
+            now += 50;
+            path.update(now);
+            server.update(now);
+            // Answer checks on both host_mapped and host_srflx so both pairs succeed.
+            for sock in [&mut host_alt, &mut host_main] {
+                while let Some((n, from)) = sock.recv_from(&mut buf).expect("io") {
+                    if let Some(Check::Request { session, txid, .. }) = decode_check(&buf[..n]) {
+                        let resp = encode_check(&Check::Response {
+                            session,
+                            txid,
+                            mapped: from,
+                        });
+                        sock.send_to(&resp, from).expect("resp");
+                    }
+                }
+            }
+            if path.checks().is_some_and(|a| {
+                a.pairs()
+                    .iter()
+                    .filter(|p| p.state == crate::nat::PairState::Succeeded)
+                    .count()
+                    >= 2
+            }) {
+                break;
+            }
+        }
+        let mut game = path.take_socket().expect("socket");
+        let ticket_addr = path.ticket().expect("ticket").addr;
+        // Initially routes to higher-priority `host_mapped`.
+        assert_eq!(path.direct_remote(), Some(host_mapped));
+        game.send_to(b"RGN1hello", ticket_addr).expect("handshake");
+        let (n, _) = host_alt.recv_from(&mut buf).expect("io").expect("on mapped");
+        assert_eq!(&buf[..n], b"RGN1hello");
+
+        // Invalidate the stale mapped pair: must fall back to `host_srflx` and replay handshake.
+        assert!(path.invalidate_direct_pair(host_mapped));
+        assert_eq!(path.direct_remote(), Some(host_srflx));
+        let (n, _) = host_main
+            .recv_from(&mut buf)
+            .expect("io")
+            .expect("replayed on fallback");
+        assert_eq!(&buf[..n], b"RGN1hello");
+    }
+
+    /// A 40-client session joins the way the engine's clients do, all from one address: every
+    /// client gets an allocation of its own (the 64 MiB/s-per-host path) and none takes the
+    /// protocol 1 bound flow, which carries one client per host.
+    #[test]
+    fn a_forty_client_session_takes_the_allocation_path() {
+        use crate::relay::{RelayConfig, RelayCore, RelayError, encode_bind, encode_register_with_cookie};
+        const CLIENTS: u16 = 40;
+
+        let net = LoopbackNet::new();
+        let relay = addr([192, 0, 2, 1], 7800);
+        let pool = (0..64)
+            .map(|i| net.bind(addr([192, 0, 2, 1], 50_000 + i)).expect("pool"))
+            .collect();
+        let mut server = RelayServer::from_core(
+            net.bind(relay).expect("relay"),
+            pool,
+            RelayCore::with_config(11, [6; 32], RelayConfig::default()),
+        );
+        let mut buf = [0u8; 2048];
+        let host_addr = addr([198, 51, 100, 10], 7777);
+        let mut host = net.bind(host_addr).expect("host");
+        let token = JoinTicket::from_game_socket(None).encode();
+        host.send_to(&encode_register(600, &token).expect("fits"), relay)
+            .expect("send");
+        server.update(0);
+        let (n, _) = host.recv_from(&mut buf).expect("io").expect("challenge");
+        let Ok(Some(RelayReply::RegisterChallenge(cookie))) = RelayReply::decode(&buf[..n]) else {
+            panic!("challenge");
+        };
+        host.send_to(
+            &encode_register_with_cookie(600, &token, &cookie).expect("fits"),
+            relay,
+        )
+        .expect("send");
+        server.update(1);
+        let (n, _) = host.recv_from(&mut buf).expect("io").expect("code");
+        let Ok(Some(RelayReply::JoinCode(code))) = RelayReply::decode(&buf[..n]) else {
+            panic!("code");
+        };
+
+        let mut paths: Vec<_> = (0..CLIENTS)
+            .map(|i| {
+                let socket = net
+                    .bind(addr([203, 0, 113, 5], 5000 + i))
+                    .expect("one address for every client");
+                let mut key = [0u8; RELAY_ALLOCATION_KEY_BYTES];
+                key[..2].copy_from_slice(&(i + 1).to_le_bytes());
+                JoinPath::new(socket, relay, &code, key)
+                    .expect("code")
+                    .relay_first()
+            })
+            .collect();
+        let mut now = 10;
+        while paths.iter().any(|p| !matches!(p.route(), JoinRoute::Relayed(_))) {
+            for path in &mut paths {
+                path.update(now);
+                assert_eq!(path.error().map(JoinError::code), None);
+            }
+            server.update(now);
+            now += 20;
+            assert!(now < 20_000, "every client reaches the relay path");
+        }
+        let status = server.status();
+        assert_eq!(status.allocations, usize::from(CLIENTS));
+        assert_eq!(status.flows, 0, "no client took the bound flow");
+        assert_eq!(
+            (status.full_refused, status.rate_limited),
+            (0, 0),
+            "one address, one wave"
+        );
+
+        // The bound flow still serves a protocol 1 client, one per host.
+        let mut asker = net.bind(addr([203, 0, 113, 9], 5999)).expect("client");
+        asker
+            .send_to(&encode_lookup(&code).expect("code"), relay)
+            .expect("send");
+        server.update(now);
+        let (n, _) = asker.recv_from(&mut buf).expect("io").expect("host info");
+        let Ok(Some(RelayReply::HostInfo { bind_key: key, .. })) = RelayReply::decode(&buf[..n]) else {
+            panic!("host info");
+        };
+        while host.recv_from(&mut buf).expect("io").is_some() {}
+        let traffic = b"traffic keeps the flow in use";
+        let mut old = [6000, 6001].map(|port| net.bind(addr([203, 0, 113, 9], port)).expect("client"));
+        for socket in &mut old {
+            socket
+                .send_to(&encode_bind(host_addr, &key), relay)
+                .expect("send");
+            socket.send_to(traffic, relay).expect("send");
+            server.update(now);
+        }
+        // A bind that succeeds is silent, and what follows it reaches the host.
+        assert!(old[0].recv_from(&mut buf).expect("io").is_none());
+        let mut forwarded = 0;
+        while let Some((n, _)) = host.recv_from(&mut buf).expect("io") {
+            forwarded += usize::from(&buf[..n] == traffic);
+        }
+        assert_eq!(forwarded, 1, "only the first client's traffic is forwarded");
+        let (n, _) = old[1].recv_from(&mut buf).expect("io").expect("answered");
+        assert_eq!(
+            RelayReply::decode(&buf[..n]),
+            Ok(Some(RelayReply::Error(RelayError::Busy)))
+        );
+        assert_eq!(server.status().flows, 1);
     }
 }

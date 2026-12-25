@@ -211,6 +211,18 @@ pub fn save_for_project(config_dir: &Path, root: &Path, record: WindowRecord) ->
     Ok(path)
 }
 
+/// The main window's scale and logical inner size (ADR-16562).
+///
+/// The on-disk record stays physical pixels. This resource is the logical size the host last
+/// applied, so `editor.window_state` can report it without changing the file.
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+pub struct WindowMetrics {
+    /// Physical pixels per logical point. Non-finite values are stored as 1.
+    pub scale: f64,
+    /// Inner width and height in logical points.
+    pub logical_size: (u32, u32),
+}
+
 /// The main window as the host last saw it (a resource the window host keeps current).
 #[derive(Resource, Debug, Clone, PartialEq, Eq)]
 pub struct ObservedWindow {
@@ -316,6 +328,240 @@ fn visible_on(monitor: &MonitorInfo, pos: (i32, i32), size: (u32, u32)) -> bool 
     };
     span(pos.0, size.0, monitor.position.0, monitor.size.0)
         && span(pos.1, size.1, monitor.position.1, monitor.size.1)
+}
+
+/// Logical points of the smallest inner size the default dock still lays out.
+///
+/// Width is 904. The default dock (`editor_layout::default_dock_for`) gives the viewport
+/// `(1 - 0.17) * 0.76` = 0.6308 of the window. Six collapsed overlay headers at 72, the Overlays
+/// menu at 90 and the six gaps of 8 between them need 570 points of viewport, so the window is
+/// `div_ceil(570 * 10000, 6308)`.
+///
+/// Height is 240. A chrome row is `target_compact` 24 plus `2 * (cluster margin 2 + 1)` = 30, and
+/// the menu, the play toolbar and the status bar are three rows (90). The bottom strip needs a tab
+/// and one row (48), which is 0.32 of the dock (`1 - 0.68`), so the dock is `div_ceil(48 * 100, 32)`
+/// = 150.
+///
+/// This is the resize floor ([`launch_window`] still opens at about 80% of the monitor, and at
+/// least 1280×800 when the monitor is that large). A monitor smaller than this floor clamps the
+/// floor down to the monitor so the host is not asked for a minimum the screen cannot hold.
+#[must_use]
+pub const fn min_inner_logical() -> (u32, u32) {
+    const VIEWPORT_NUM: u32 = 6308;
+    const VIEWPORT_DEN: u32 = 10000;
+    const HEADER: u32 = 72;
+    const MENU: u32 = 90;
+    const GAP: u32 = 8;
+    const GROUPS: u32 = 6;
+    const ROW: u32 = GROUPS * HEADER + MENU + GROUPS * GAP;
+    let width = ROW.saturating_mul(VIEWPORT_DEN).div_ceil(VIEWPORT_NUM);
+    const CHROME_ROW: u32 = 24 + 2 * (2 + 1);
+    const CHROME: u32 = 3 * CHROME_ROW;
+    const BOTTOM: u32 = 24 + 24;
+    let dock = BOTTOM.saturating_mul(100).div_ceil(32);
+    (width, CHROME + dock)
+}
+
+/// First-launch inner size when the window system has not named a monitor yet (logical points).
+pub const UNKNOWN_MONITOR_LOGICAL: (u32, u32) = (1440, 900);
+
+/// Smallest first-launch inner size when the monitor is at least this large (logical points).
+const FIRST_LAUNCH_FLOOR: (u32, u32) = (1280, 800);
+
+/// A saved window in the physical pixels `editor_window_state.ron` stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedPhysical {
+    /// Inner size, physical pixels.
+    pub size_px: (u32, u32),
+    /// Outer top-left, physical pixels. `None` leaves placement to the window system.
+    pub position_px: Option<(i32, i32)>,
+    /// Center on the monitor even when `position_px` would otherwise be kept.
+    pub force_center: bool,
+}
+
+/// Inputs of [`launch_window`]. Sizes are physical pixels; `scale` converts them to logical points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaunchInput {
+    /// Monitor size, physical pixels. `None` when no monitor is known yet.
+    pub monitor_px: Option<(u32, u32)>,
+    /// Monitor origin on the desktop, physical pixels.
+    pub monitor_origin_px: (i32, i32),
+    /// Physical pixels per logical point. Non-finite or non-positive values count as 1.
+    pub scale: f64,
+    /// Saved geometry. `None` is a first launch.
+    pub saved: Option<SavedPhysical>,
+}
+
+/// Logical inner size and outer position for the main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchOutput {
+    /// Inner width and height, logical points.
+    pub size: (u32, u32),
+    /// Outer top-left, logical points on the desktop. `None` leaves placement to the window system.
+    pub position: Option<(i32, i32)>,
+    /// Minimum inner size to apply, logical points, never larger than the monitor on either axis.
+    pub min_inner: (u32, u32),
+}
+
+/// Logical inner size and position for the main window (ADR-16562).
+///
+/// With no saved size the window is 80% of the monitor's logical size, at least 1280×800 and at
+/// most the monitor, then centered. A saved size is converted with `scale` (the file stores
+/// physical pixels) and kept when the whole window lies on the monitor. A saved size larger than
+/// the monitor, or a position that leaves the window partly off it, is clamped to the monitor and
+/// centered. No monitor yields [`UNKNOWN_MONITOR_LOGICAL`] and no position.
+#[must_use]
+pub fn launch_window(input: LaunchInput) -> LaunchOutput {
+    let scale = finite_scale(input.scale);
+    let layout_min = min_inner_logical();
+    let Some(monitor_px) = input.monitor_px else {
+        return launch_without_monitor(input.saved, scale, layout_min);
+    };
+    let monitor = (
+        logical_extent(monitor_px.0, scale).max(1),
+        logical_extent(monitor_px.1, scale).max(1),
+    );
+    let origin = (
+        logical_coord(input.monitor_origin_px.0, scale),
+        logical_coord(input.monitor_origin_px.1, scale),
+    );
+    let floor = (layout_min.0.min(monitor.0), layout_min.1.min(monitor.1));
+    let min_inner = floor;
+    let (size, position) = match input.saved {
+        None => {
+            let eighty = (percent_80(monitor.0), percent_80(monitor.1));
+            let size = (
+                eighty
+                    .0
+                    .clamp(FIRST_LAUNCH_FLOOR.0.min(monitor.0), monitor.0)
+                    .max(floor.0)
+                    .min(monitor.0),
+                eighty
+                    .1
+                    .clamp(FIRST_LAUNCH_FLOOR.1.min(monitor.1), monitor.1)
+                    .max(floor.1)
+                    .min(monitor.1),
+            );
+            (size, Some(center_in(origin, monitor, size)))
+        }
+        Some(saved) => {
+            let raw = (
+                logical_extent(saved.size_px.0, scale).max(1),
+                logical_extent(saved.size_px.1, scale).max(1),
+            );
+            let size = (raw.0.clamp(floor.0, monitor.0), raw.1.clamp(floor.1, monitor.1));
+            let position = if saved.force_center {
+                Some(center_in(origin, monitor, size))
+            } else if let Some((x, y)) = saved.position_px {
+                let pos = (logical_coord(x, scale), logical_coord(y, scale));
+                if fully_inside(origin, monitor, pos, size) {
+                    Some(pos)
+                } else {
+                    Some(center_in(origin, monitor, size))
+                }
+            } else {
+                None
+            };
+            (size, position)
+        }
+    };
+    LaunchOutput {
+        size,
+        position,
+        min_inner,
+    }
+}
+
+fn launch_without_monitor(saved: Option<SavedPhysical>, scale: f64, layout_min: (u32, u32)) -> LaunchOutput {
+    let Some(saved) = saved else {
+        return LaunchOutput {
+            size: UNKNOWN_MONITOR_LOGICAL,
+            position: None,
+            min_inner: layout_min,
+        };
+    };
+    let size = (
+        logical_extent(saved.size_px.0, scale).max(layout_min.0),
+        logical_extent(saved.size_px.1, scale).max(layout_min.1),
+    );
+    let position = if saved.force_center {
+        None
+    } else {
+        saved
+            .position_px
+            .map(|(x, y)| (logical_coord(x, scale), logical_coord(y, scale)))
+    };
+    LaunchOutput {
+        size,
+        position,
+        min_inner: layout_min,
+    }
+}
+
+fn finite_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Physical pixels divided by `scale`, rounded to logical points.
+#[must_use]
+pub fn logical_extent(physical: u32, scale: f64) -> u32 {
+    round_u32(f64::from(physical) / finite_scale(scale))
+}
+
+fn logical_coord(physical: i32, scale: f64) -> i32 {
+    round_i32(f64::from(physical) / finite_scale(scale))
+}
+
+fn percent_80(n: u32) -> u32 {
+    round_u32(f64::from(n) * 0.8)
+}
+
+fn round_u32(value: f64) -> u32 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    let rounded = value.round();
+    if rounded >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        rounded as u32
+    }
+}
+
+fn round_i32(value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let rounded = value.round();
+    if rounded >= f64::from(i32::MAX) {
+        i32::MAX
+    } else if rounded <= f64::from(i32::MIN) {
+        i32::MIN
+    } else {
+        rounded as i32
+    }
+}
+
+fn center_in(origin: (i32, i32), monitor: (u32, u32), size: (u32, u32)) -> (i32, i32) {
+    let dx = i32::try_from(monitor.0.saturating_sub(size.0) / 2).unwrap_or(0);
+    let dy = i32::try_from(monitor.1.saturating_sub(size.1) / 2).unwrap_or(0);
+    (origin.0.saturating_add(dx), origin.1.saturating_add(dy))
+}
+
+fn fully_inside(origin: (i32, i32), monitor: (u32, u32), pos: (i32, i32), size: (u32, u32)) -> bool {
+    let x0 = i64::from(pos.0);
+    let y0 = i64::from(pos.1);
+    let x1 = x0 + i64::from(size.0);
+    let y1 = y0 + i64::from(size.1);
+    let mx0 = i64::from(origin.0);
+    let my0 = i64::from(origin.1);
+    let mx1 = mx0 + i64::from(monitor.0);
+    let my1 = my0 + i64::from(monitor.1);
+    x0 >= mx0 && y0 >= my0 && x1 <= mx1 && y1 <= my1
 }
 
 /// Asset documents waiting to reopen, one per frame through the Content Browser's open route.
@@ -525,5 +771,136 @@ mod tests {
             Some("a/b.ron")
         );
         assert_eq!(relative(Path::new("/p"), Path::new("/q/a.ron")), None);
+    }
+
+    fn launch_on(px: (u32, u32), scale: f64, saved: Option<SavedPhysical>) -> LaunchOutput {
+        launch_window(LaunchInput {
+            monitor_px: Some(px),
+            monitor_origin_px: (0, 0),
+            scale,
+            saved,
+        })
+    }
+
+    #[test]
+    fn the_resize_floor_matches_the_dock_and_overlay_row() {
+        assert_eq!(min_inner_logical(), (904, 240));
+    }
+
+    #[test]
+    fn first_launch_uses_logical_monitor_size_not_physical_pixels() {
+        // 1080p at scale 1: 80% of 1920×1080, centered.
+        let hd = launch_on((1920, 1080), 1.0, None);
+        assert_eq!(hd.size, (1536, 864));
+        assert_eq!(hd.position, Some((192, 108)));
+        assert_eq!(hd.min_inner, min_inner_logical());
+
+        // 1440p at scale 1.
+        let qhd = launch_on((2560, 1440), 1.0, None);
+        assert_eq!(qhd.size, (2048, 1152));
+        assert_eq!(qhd.position, Some((256, 144)));
+
+        // 4K at 1.5 is the same logical monitor as 1440p, so the same logical window.
+        let uhd = launch_on((3840, 2160), 1.5, None);
+        assert_eq!((uhd.size, uhd.position), (qhd.size, qhd.position));
+
+        // 1512×982 logical at scale 2: 80% is below 1280×800, so the floor wins and still fits.
+        let retina = launch_on((3024, 1964), 2.0, None);
+        assert_eq!(retina.size, (1280, 800));
+        assert_eq!(retina.position, Some((116, 91)));
+        assert_eq!(retina.min_inner, (904, 240));
+
+        // A 1280×720 monitor cannot hold 800 points of height: the window fills it.
+        let tiny = launch_on((1280, 720), 1.0, None);
+        assert_eq!(tiny.size, (1280, 720));
+        assert_eq!(tiny.position, Some((0, 0)));
+        // 720 is above the 240-point layout floor, so the floor stays 904×240.
+        assert_eq!(tiny.min_inner, (904, 240));
+        let shorter = launch_on((800, 200), 1.0, None);
+        assert_eq!(shorter.size, (800, 200));
+        assert_eq!(shorter.min_inner, (800, 200));
+
+        // A non-finite scale is 1, so the logical size matches the physical monitor.
+        let bad_scale = launch_on((1920, 1080), f64::NAN, None);
+        assert_eq!((bad_scale.size, bad_scale.position), (hd.size, hd.position));
+    }
+
+    #[test]
+    fn an_unknown_monitor_opens_at_the_fallback_size() {
+        let unknown = launch_window(LaunchInput {
+            monitor_px: None,
+            monitor_origin_px: (0, 0),
+            scale: 2.0,
+            saved: None,
+        });
+        assert_eq!(unknown.size, UNKNOWN_MONITOR_LOGICAL);
+        assert_eq!(unknown.position, None);
+        assert_eq!(unknown.min_inner, (904, 240));
+    }
+
+    #[test]
+    fn a_saved_window_off_the_monitor_is_clamped_in_logical_points() {
+        let off = launch_on(
+            (1920, 1080),
+            1.0,
+            Some(SavedPhysical {
+                size_px: (1280, 720),
+                position_px: Some((5000, 50)),
+                force_center: false,
+            }),
+        );
+        assert_eq!(off.size, (1280, 720));
+        assert_eq!(off.position, Some((320, 180)));
+
+        let huge = launch_on(
+            (1920, 1080),
+            1.0,
+            Some(SavedPhysical {
+                size_px: (4000, 3000),
+                position_px: Some((0, 0)),
+                force_center: false,
+            }),
+        );
+        assert_eq!(huge.size, (1920, 1080));
+        assert_eq!(huge.position, Some((0, 0)));
+
+        // Physical pixels saved at scale 2 stay the same logical window on that monitor.
+        let kept = launch_on(
+            (3024, 1964),
+            2.0,
+            Some(SavedPhysical {
+                size_px: (2560, 1600),
+                position_px: Some((200, 100)),
+                force_center: false,
+            }),
+        );
+        assert_eq!(kept.size, (1280, 800));
+        assert_eq!(kept.position, Some((100, 50)));
+
+        // A saved size under the layout floor grows to it when the monitor can hold it.
+        let small = launch_on(
+            (1920, 1080),
+            1.0,
+            Some(SavedPhysical {
+                size_px: (400, 200),
+                position_px: Some((0, 0)),
+                force_center: false,
+            }),
+        );
+        assert_eq!(small.size, min_inner_logical());
+        assert_eq!(small.position, Some((0, 0)));
+
+        // No saved position on a known monitor stays unplaced (the window system chooses).
+        let wayland = launch_on(
+            (1920, 1080),
+            1.0,
+            Some(SavedPhysical {
+                size_px: (1400, 860),
+                position_px: None,
+                force_center: false,
+            }),
+        );
+        assert_eq!(wayland.size, (1400, 860));
+        assert_eq!(wayland.position, None);
     }
 }

@@ -1386,6 +1386,13 @@ mod tests {
 
     thread_local! {
         /// The object blocks the last draw laid out, with their name label's rect.
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         pub(super) static DRAWN: std::cell::RefCell<Vec<(Option<Entity>, egui::Rect)>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }

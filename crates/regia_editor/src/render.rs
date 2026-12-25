@@ -738,6 +738,17 @@ fn sync_terrain(world: &World, device: &RenderDevice, renderer: &mut FrameRender
                         tracing::warn!(target: "regia_editor", "terrain painted weights: {err}");
                         return;
                     }
+                    if let Some(maps) = world.get::<regia_terrain::cover::TerrainCoverMaps>(entity) {
+                        match maps
+                            .packed(&terrain.map)
+                            .map_err(|err| err.to_string())
+                            .and_then(|image| {
+                                draw.set_cover_maps(Some(&image)).map_err(|err| err.to_string())
+                            }) {
+                            Ok(()) => {}
+                            Err(err) => tracing::warn!(target: "regia_editor", "terrain cover: {err}"),
+                        }
+                    }
                     renderer.set_shared_draw(Some(Box::new(draw)));
                     installed.insert(address, key);
                 }
@@ -812,6 +823,10 @@ pub(crate) fn drawn_terrain(world: &World) -> Option<(u64, Entity)> {
         entity
             .get::<regia_terrain::TerrainEdits>()
             .map(regia_terrain::TerrainEdits::generation)
+            .hash(&mut key);
+        entity
+            .get_ref::<regia_terrain::cover::TerrainCoverMaps>()
+            .map(|maps| maps.last_changed().get())
             .hash(&mut key);
         regia_render::resolve_render_override(world, entity.id())
             .and_then(|over| over.tint)
@@ -1573,7 +1588,7 @@ fn render_pane_core(
     let display = *layout.display(request.pane);
     let pane_ev = pane_exposure_ev(world, display.exposure);
     let screen_percentage = display.screen_percentage();
-    let split: Vec<[f32; 4]> = match (possessed, window_views.len() > 1) {
+    let mut split: Vec<[f32; 4]> = match (possessed, window_views.len() > 1) {
         (true, true) => window_views.iter().map(|(_, view)| view.viewport).collect(),
         _ => Vec::new(),
     };
@@ -1599,7 +1614,16 @@ fn render_pane_core(
             post.auto_exposure = false;
             post.use_physical_camera = false;
             post.exposure_ev = ev;
+        } else if settings.is_none() {
+            post.auto_exposure = false;
+            post.use_physical_camera = false;
+            post.exposure_ev = VIEWPORT_EXPOSURE_EV;
         }
+        let profile = settings.as_ref().map_or_else(
+            || regia_render::RenderProfile::from_preset(regia_render::RenderProfilePreset::DesktopHigh),
+            |settings| settings.profile.clone(),
+        );
+        crate::inspector::grade::copy_volume_photo(world, view.eye.to_array(), &mut post, &profile);
         extracted.views = vec![ExtractedView {
             camera: ExtractedCamera {
                 eye: view.eye.to_array(),
@@ -1631,6 +1655,7 @@ fn render_pane_core(
     extracted.quality = quality;
     // View ▸ Color Vision: the viewport's views carry the filter's LUT (ADR-7838).
     crate::chrome_color_vision::apply_viewport_color_vision(world, &mut extracted);
+    crate::inspector::grade::apply_grade_split(world, &mut extracted, &mut split);
     let suppress_editor_look = editor_look_suppressed(layout, possessed);
     if settings.is_none() && !suppress_editor_look {
         // The editor profile: the M10 look (no aerial fog, studio exposure).
@@ -1757,7 +1782,11 @@ fn render_pane_core(
         ..regia_render::PostSettings::default()
     };
     let mut scene = extracted.frame_scene(0, width, height);
-    if settings.is_none() && !suppress_editor_look {
+    let grade_live = extracted.views.iter().any(|view| {
+        let photo = &view.post.grade.photo;
+        !photo.global_is_identity() || !photo.local_is_identity()
+    });
+    if settings.is_none() && !suppress_editor_look && !grade_live {
         scene.post = (screen_percentage != 100).then_some(&scaled_post);
         scene.exposure_ev = pane_ev.unwrap_or(VIEWPORT_EXPOSURE_EV);
     }
@@ -2574,7 +2603,16 @@ pub(crate) fn prepare_tiled_job(
         post.auto_exposure = false;
         post.use_physical_camera = false;
         post.exposure_ev = ev;
+    } else if settings.is_none() {
+        post.auto_exposure = false;
+        post.use_physical_camera = false;
+        post.exposure_ev = VIEWPORT_EXPOSURE_EV;
     }
+    let profile = settings.as_ref().map_or_else(
+        || regia_render::RenderProfile::from_preset(regia_render::RenderProfilePreset::DesktopHigh),
+        |settings| settings.profile.clone(),
+    );
+    crate::inspector::grade::copy_volume_photo(world, view.eye.to_array(), &mut post, &profile);
     extracted.views = vec![ExtractedView {
         camera: ExtractedCamera {
             eye: view.eye.to_array(),

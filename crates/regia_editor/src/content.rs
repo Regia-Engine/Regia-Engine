@@ -1765,7 +1765,11 @@ pub fn content_browser_panel(
             .set([picked]);
     }
     ui.horizontal(|ui| {
-        ui.strong(tr!("ed-content-content", "Content"));
+        crate::toolbar_chrome::panel_title(
+            ui,
+            crate::icons::Icon::Folder,
+            &tr!("ed-content-content", "Content"),
+        );
         match &state.project_root {
             // The root without the Windows verbatim prefix, cut in the middle to fit, full on
             // hover (bugs 19 and 27, ADR-8586).
@@ -1909,15 +1913,33 @@ pub fn content_browser_panel(
             // Import and New wrote files: the next frame rescans the index.
             crate::content_index::invalidate(world);
         }
-        if crate::a11y_audit::glyph_button(ui, "\u{21bb}", &tr!("ed-content-rescan-the-assets-folder", "Rescan the assets folder")).clicked() {
+        let rescan = tr!("ed-content-rescan-the-assets-folder", "Rescan the assets folder");
+        if crate::toolbar_chrome::tool_button(ui, true, crate::icons::Icon::Refresh, &rescan, crate::toolbar_chrome::Show::IconOnly, None, &rescan)
+            .on_hover_text(&rescan)
+            .clicked()
+        {
             // A full rescan reads every `.meta` again too (ADR-7759).
             crate::content_index::invalidate_all(world);
         }
         ui.separator();
-        ui.selectable_value(&mut view.grid, false, tr!("ed-content-list", "List"))
-            .on_hover_text(tr!("ed-content-one-row-per-asset", "One row per asset"));
-        ui.selectable_value(&mut view.grid, true, tr!("ed-content-grid", "Grid"))
-            .on_hover_text(tr!("ed-content-thumbnail-tiles-cached-in-regia", "Thumbnail tiles (cached in .regia/thumbs)"));
+        // The List and Grid views as one outlined pair of icon toggles (ADR-16180).
+        crate::toolbar_chrome::cluster(ui, |ui| {
+            use crate::toolbar_chrome::{Show, tool_button};
+            let list = tr!("ed-content-list", "List");
+            if tool_button(ui, true, crate::icons::Icon::List, &list, Show::IconAndLabel, Some(!view.grid), &list)
+                .on_hover_text(tr!("ed-content-one-row-per-asset", "One row per asset"))
+                .clicked()
+            {
+                view.grid = false;
+            }
+            let grid = tr!("ed-content-grid", "Grid");
+            if tool_button(ui, true, crate::icons::Icon::Grid, &grid, Show::IconAndLabel, Some(view.grid), &grid)
+                .on_hover_text(tr!("ed-content-thumbnail-tiles-cached-in-regia", "Thumbnail tiles (cached in .regia/thumbs)"))
+                .clicked()
+            {
+                view.grid = true;
+            }
+        });
         if view.grid {
             ui.add(
                 egui::Slider::new(&mut view.tile, crate::thumb_cache::TILE_RANGE)

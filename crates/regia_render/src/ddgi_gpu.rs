@@ -223,6 +223,9 @@ pub(crate) struct DdgiGpu {
     young_quiet: u32,
     /// `DdgiRuntime::young_passes_off` (tests).
     young_passes_off: bool,
+    /// Young probes traced this frame when the authored budget is off (ADR-16455). 0 uses
+    /// [`DdgiSettings::young_budget`].
+    young_budget_override: u32,
 }
 
 fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -790,6 +793,7 @@ impl DdgiGpu {
             clear_data: false,
             young_quiet: 0,
             young_passes_off: false,
+            young_budget_override: 0,
         }
     }
 
@@ -800,6 +804,8 @@ impl DdgiGpu {
             && self.settings.max_instances_per_cascade == settings.max_instances_per_cascade
             && self.settings.sdf_pool_values() == settings.sdf_pool_values()
             && self.settings.screen_region() == settings.screen_region()
+            // The moving-caster stamps (ADR-16364) are a region of the data buffer only while on.
+            && self.settings.moving_caster_words() == settings.moving_caster_words()
     }
 
     /// Queues this frame's uniform, instances, lists and new bricks, and the max pyramid's
@@ -1238,7 +1244,7 @@ impl DdgiGpu {
         // The young-probe budget's passes start from a zero state and histogram each frame.
         // Its passes run only while a probe may still be young (ADR-7994); with the state zeroed and the passes
         // skipped, `classify` queues as it does without a budget, the same probes once none is young.
-        let young_budget = self.settings.young_budget > 0;
+        let young_budget = self.young_budget_override > 0 || self.settings.young_budget > 0;
         if young_budget {
             // First frame with a budget: build its passes now (ADR-10204).
             self.pipes.young.get_or_init(|| {
@@ -1251,7 +1257,12 @@ impl DdgiGpu {
             });
             encoder.clear_buffer(&self.young, crate::ddgi::YOUNG_PARAM_WORDS * 4, None);
         }
-        let young_passes = !self.young_passes_off && self.settings.young_passes_due(self.young_quiet);
+        let young_passes = !self.young_passes_off
+            && if self.young_budget_override > 0 && self.settings.young_budget == 0 {
+                true
+            } else {
+                self.settings.young_passes_due(self.young_quiet)
+            };
         self.young_quiet = self.young_quiet.saturating_add(1);
         // One compute pass per stage when stage timestamps are requested (`timestamps`:
         // 8 queries from `base`: trace, relocate, irradiance blend, visibility blend) or on
@@ -1261,9 +1272,18 @@ impl DdgiGpu {
         let split_stages = split_ddgi_stage_passes(timestamps.is_some(), apple_metal);
         {
             let mut pass = if apple_metal {
-                stage_pass(encoder, None, 0)
+                stage_pass(
+                    encoder,
+                    None,
+                    0,
+                    if young_passes && self.pipes.young.get().is_some() {
+                        "ddgi update: young hist"
+                    } else {
+                        "ddgi update: classify"
+                    },
+                )
             } else {
-                stage_pass(encoder, timestamps, 0)
+                stage_pass(encoder, timestamps, 0, "ddgi update")
             };
             pass.counted_set_bind_group(0, &self.core_bg, &[]);
             pass.counted_set_bind_group(1, &self.args_bg, &[]);
@@ -1274,7 +1294,7 @@ impl DdgiGpu {
                 for digit in 0..4 {
                     if apple_metal && digit > 0 {
                         drop(pass);
-                        pass = stage_pass(encoder, None, 0);
+                        pass = stage_pass(encoder, None, 0, "ddgi update: young hist");
                         pass.counted_set_bind_group(0, &self.core_bg, &[]);
                         pass.counted_set_bind_group(1, &self.args_bg, &[]);
                     }
@@ -1282,7 +1302,7 @@ impl DdgiGpu {
                     pass.counted_dispatch(probes.div_ceil(64), 1, 1);
                     if apple_metal {
                         drop(pass);
-                        pass = stage_pass(encoder, None, 0);
+                        pass = stage_pass(encoder, None, 0, "ddgi update: young select");
                         pass.counted_set_bind_group(0, &self.core_bg, &[]);
                         pass.counted_set_bind_group(1, &self.args_bg, &[]);
                     }
@@ -1291,7 +1311,7 @@ impl DdgiGpu {
                 }
                 if apple_metal {
                     drop(pass);
-                    pass = stage_pass(encoder, None, 0);
+                    pass = stage_pass(encoder, None, 0, "ddgi update: classify");
                     pass.counted_set_bind_group(0, &self.core_bg, &[]);
                     pass.counted_set_bind_group(1, &self.args_bg, &[]);
                 }
@@ -1300,7 +1320,7 @@ impl DdgiGpu {
             pass.counted_dispatch(probes.div_ceil(64), 1, 1);
             if apple_metal {
                 drop(pass);
-                pass = stage_pass(encoder, timestamps, 0);
+                pass = stage_pass(encoder, timestamps, 0, "ddgi update: trace");
                 pass.counted_set_bind_group(0, &self.core_bg, &[]);
             }
             pass.counted_set_pipeline(&self.pipes.trace);
@@ -1310,7 +1330,7 @@ impl DdgiGpu {
             pass.counted_dispatch_indirect(&self.args, 0);
             if split_stages {
                 drop(pass);
-                pass = stage_pass(encoder, timestamps, 1);
+                pass = stage_pass(encoder, timestamps, 1, "ddgi update: relocate");
             }
             pass.counted_set_pipeline(&self.pipes.relocate);
             pass.counted_set_bind_group(0, &self.core_bg, &[]);
@@ -1321,14 +1341,14 @@ impl DdgiGpu {
             pass.counted_dispatch(relocate_threads.div_ceil(64), 1, 1);
             if split_stages {
                 drop(pass);
-                pass = stage_pass(encoder, timestamps, 2);
+                pass = stage_pass(encoder, timestamps, 2, "ddgi update: blend irr");
             }
             pass.counted_set_pipeline(&self.pipes.blend_irr);
             pass.counted_set_bind_group(0, &self.core_bg, &[]);
             pass.counted_dispatch_indirect(&self.args, 0);
             if split_stages {
                 drop(pass);
-                pass = stage_pass(encoder, timestamps, 3);
+                pass = stage_pass(encoder, timestamps, 3, "ddgi update: blend vis");
                 pass.counted_set_bind_group(0, &self.core_bg, &[]);
             }
             pass.counted_set_pipeline(&self.pipes.blend_vis);
@@ -1352,9 +1372,10 @@ fn stage_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     timestamps: Option<(&wgpu::QuerySet, u32)>,
     k: u32,
+    label: &'static str,
 ) -> wgpu::ComputePass<'e> {
     encoder.counted_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("ddgi update"),
+        label: Some(label),
         timestamp_writes: timestamps.map(|(set, base)| wgpu::ComputePassTimestampWrites {
             query_set: set,
             beginning_of_pass_write_index: Some(base + 2 * k),
@@ -1404,6 +1425,8 @@ pub(crate) struct DdgiRuntime {
     /// Where counted meshes' bricks read their geometry (ADR-7721; `None`: no uploader, counted
     /// meshes are not traced).
     counted: Option<crate::asset_upload::CountedGiSource>,
+    /// Settled probes per frame (ADR-16455). `None` is the Apple-GPU hint.
+    pub(crate) probe_updates_per_frame: Option<u32>,
 }
 
 impl Default for DdgiRuntime {
@@ -1429,6 +1452,7 @@ impl Default for DdgiRuntime {
             sky_identity: None,
             heights_generation: None,
             counted: None,
+            probe_updates_per_frame: None,
         }
     }
 }
@@ -1478,7 +1502,27 @@ fn read_buffer_range(
     Ok(bytes)
 }
 
+/// Maximum young probes traced per frame on integrated / unified-memory GPUs when the active
+/// settings leave [`DdgiSettings::young_budget`] uncapped (`0`) on a full-size probe grid
+/// (ADR-16465). The radix young-probe pass keeps nearest in-view probes updating every frame
+/// while bounding scrolling-camera trace work and enabling the compact ray scratch buffer.
+pub(crate) const INTEGRATED_HIGH_YOUNG_BUDGET: u32 = 1536;
+
 impl DdgiRuntime {
+    /// Effective probe settings for this adapter: on an integrated GPU, caps an uncapped
+    /// (`young_budget == 0`) full-size grid to [`INTEGRATED_HIGH_YOUNG_BUDGET`] without
+    /// altering the caller-visible [`Self::settings`] or small custom test grids.
+    pub(crate) fn effective_settings(&self, integrated_gpu: bool) -> DdgiSettings {
+        let mut effective = self.settings.clone();
+        if integrated_gpu
+            && effective.young_budget == 0
+            && effective.probe_count() > u64::from(INTEGRATED_HIGH_YOUNG_BUDGET)
+        {
+            effective.young_budget = INTEGRATED_HIGH_YOUNG_BUDGET;
+        }
+        effective
+    }
+
     /// Gives the probes the counted meshes' geometry source (ADR-7721): a counted mesh's brick is
     /// baked from a GPU readback of its upload. `None` leaves counted meshes untraced.
     pub(crate) fn set_counted(&mut self, source: Option<crate::asset_upload::CountedGiSource>) {
@@ -1490,6 +1534,7 @@ impl DdgiRuntime {
 
     /// CPU work and uploads for one frame. Returns whether the probes run.
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip_all)]
     pub(crate) fn begin(
         &mut self,
         d: &wgpu::Device,
@@ -1503,31 +1548,47 @@ impl DdgiRuntime {
         hf: Option<&HeightfieldInfo>,
         screen: Option<ScreenParamsGpu>,
         lookup: crate::ddgi::GiLookupResolution,
+        integrated_gpu: bool,
     ) -> bool {
         // No probes on Android (`GiLook::depth_available`), whatever the override says.
         self.active = self.enabled.unwrap_or(profile_wants) && linear_hdr && crate::GiLook::depth_available();
         if !self.active {
+            self.clear_probe_budget();
             return false;
         }
+        let effective = self.effective_settings(integrated_gpu);
         // `matches` includes the brick-pool value count, so a new `sdf_pool_bytes`
         // drops the CPU state with the GPU buffer. The "does not fit" memo dies there.
-        if self.gpu.as_ref().is_none_or(|g| !g.matches(&self.settings)) {
-            self.gpu = Some(DdgiGpu::new(d, shared, &self.settings));
-            let mut state = DdgiState::new(self.settings.clone());
+        if self.gpu.as_ref().is_none_or(|g| !g.matches(&effective)) {
+            self.gpu = Some(DdgiGpu::new(d, shared, &effective));
+            let mut state = DdgiState::new(effective.clone());
             state.counted = self.counted.clone();
             self.state = Some(state);
         }
         let epoch = self.hf_epoch;
         self.set_heights_generation(hf.map(|h| h.generation));
+        let info = d.adapter_info();
+        let apple =
+            crate::dynamic_gi::apple_low_bandwidth_gpu(info.backend == wgpu::Backend::Metal, info.vendor);
+        let (settled, young) = crate::dynamic_gi::effective_probe_budgets(
+            self.probe_updates_per_frame,
+            apple,
+            self.settings.young_budget,
+        );
+        let settled_divisor = settled
+            .map(|budget| crate::dynamic_gi::settled_divisor_for_budget(&self.settings, budget))
+            .unwrap_or(0);
         let (Some(state), Some(gpu)) = (self.state.as_mut(), self.gpu.as_mut()) else {
             return false;
         };
-        state.settings = self.settings.clone();
+        state.settings = effective.clone();
         state.set_gi_proxy_off(self.gi_proxy_off.iter().copied());
         // Trace tunables (cone, coarse surface) change without a rebuild.
-        gpu.settings = self.settings.clone();
-        gpu.fit_rays(d, &self.settings);
+        gpu.settings = effective.clone();
+        gpu.fit_rays(d, &effective);
         gpu.young_passes_off = self.young_passes_off;
+        state.settled_divisor = settled_divisor;
+        gpu.young_budget_override = young;
         state.prepare_with_sets(
             eye,
             light,
@@ -1550,12 +1611,23 @@ impl DdgiRuntime {
         // The frame's view for the young-probe budget's order (ADR-7870): the inverse of the screen lookup's.
         let view_proj =
             screen.map(|s| regia_core::glam::Mat4::from_cols_array_2d(&s.inv_view_proj).inverse());
-        gpu.upload_young(
-            belt,
-            d,
-            &crate::ddgi::YoungParamsGpu::of(&self.settings, eye, view_proj),
-        );
+        let young_override = gpu.young_budget_override;
+        let young_params = if young_override > 0 {
+            crate::ddgi::YoungParamsGpu::with_budget(&effective, young_override, eye, view_proj)
+        } else {
+            crate::ddgi::YoungParamsGpu::of(&effective, eye, view_proj)
+        };
+        gpu.upload_young(belt, d, &young_params);
         true
+    }
+
+    fn clear_probe_budget(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            state.settled_divisor = 0;
+        }
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.young_budget_override = 0;
+        }
     }
 
     /// Records the screen lookup (after the depth prepass, when [`Self::begin`] enabled it).
@@ -1679,7 +1751,9 @@ impl DdgiRuntime {
     /// Frames of an unchanged traced scene after which the probe update stops
     /// (`DdgiSettings::freeze_frames`, ADR-5001).
     pub(crate) fn freeze_frames(&self) -> u32 {
-        self.settings.freeze_frames()
+        self.gpu
+            .as_ref()
+            .map_or_else(|| self.settings.freeze_frames(), |g| g.settings.freeze_frames())
     }
 
     /// The heightfield max pyramid's rebuild counters (ADR-7659).
@@ -2670,5 +2744,34 @@ mod tests {
         assert!(split_ddgi_stage_passes(true, true));
         assert!(!split_pyramid_level_passes(false));
         assert!(split_pyramid_level_passes(true));
+    }
+
+    #[test]
+    fn integrated_gpu_caps_uncapped_high_young_budget() {
+        let mut rt = DdgiRuntime::default();
+        assert_eq!(rt.settings.young_budget, 0);
+        // Discrete / CPU adapters keep uncapped High settings untouched.
+        assert_eq!(rt.effective_settings(false).young_budget, 0);
+        // Integrated GPUs cap uncapped full-size grids without mutating `rt.settings`.
+        let eff = rt.effective_settings(true);
+        assert_eq!(eff.young_budget, INTEGRATED_HIGH_YOUNG_BUDGET);
+        assert!(eff.ray_rows() < eff.probe_count());
+        assert_eq!(rt.settings.young_budget, 0);
+
+        // Explicit non-zero budgets (such as Low/Medium) are preserved as-is.
+        rt.settings = crate::DynamicGiTier::Low.settings();
+        assert_eq!(
+            rt.effective_settings(true).young_budget,
+            crate::dynamic_gi::LOW_YOUNG_BUDGET
+        );
+
+        // Small custom test grids stay uncapped even on integrated GPUs.
+        rt.settings = DdgiSettings {
+            cascades: 2,
+            dims: [6, 4, 6],
+            young_budget: 0,
+            ..DdgiSettings::default()
+        };
+        assert_eq!(rt.effective_settings(true).young_budget, 0);
     }
 }

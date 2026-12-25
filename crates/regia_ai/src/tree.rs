@@ -30,6 +30,13 @@ thread_local! {
     /// first. A bridge compile (a `state_tree` node's asset, a state tree's `bt:` task) runs to
     /// completion inside the enclosing `compile_with`, so this stack is exactly the chain of
     /// enclosing trees — the recursion `tick` would build at run time.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COMPILE_HEIGHTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 

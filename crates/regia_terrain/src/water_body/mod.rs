@@ -69,7 +69,21 @@ use std::cell::RefCell;
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SPEED_BUILDS: Cell<u32> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static RIBBON_SCANS: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -84,6 +98,13 @@ struct SpeedSlot {
 const SPEED_CACHE_SLOTS: usize = 4;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SPEED_CACHE: RefCell<Vec<SpeedSlot>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -227,12 +248,15 @@ pub(crate) fn shaft_contract_rows() -> Vec<regia_render::ContractRow> {
 pub mod clock;
 pub mod cull;
 pub mod float;
+pub mod glitter;
 pub mod gpu;
 pub mod lava;
 pub mod mesh;
 pub mod normal_map;
 pub mod ocean;
+pub mod ocean_filter;
 pub mod ocean_foam;
+pub mod ocean_foam_look;
 mod ocean_gpu;
 pub mod outline;
 pub mod plugin;
@@ -240,19 +264,49 @@ pub mod query;
 pub mod sea_state;
 pub mod shore;
 pub mod swell;
+pub mod wake;
 // ADR-10495: the extra directional lights and their shadows on the water.
 pub mod receive;
 // ADR-14610: water shaped by an imported triangle mesh.
 pub mod mesh_shape;
+// Shore foam readings a host copies into the surf synthesizer (ADR-16501).
+pub mod surf_feed;
+// ADR-16505: shallow-water swash run-up solver and surf pass (look system).
+pub mod swash;
+pub mod swash_gpu;
+// ADR-16500: convex-hull water forces, and mass/density beside a collision set.
+pub mod hull_water;
+pub mod tincal_physics;
+// ADR-16548: render-only contact ripples. Not read by buoyancy.
+pub mod contact_ripples;
 
 pub use caustics::WaterCaustics;
 pub use caustics_gpu::{
     CausticStats, SHAFT_HISTORY_FRAMES, SHAFT_SHADOW_BIAS, WaterSunShadow, shaft_jitter_offset,
 };
 pub use clock::{WaterClock, flow_phases};
-pub use float::{FloatForces, FloatPoint, FloatPose, Floater, FloaterState, float_forces};
+pub use contact_ripples::{
+    CONTACT_HALF_M, CONTACT_MAP_SIZE, CONTACT_RIPPLE_CAPACITY, ContactRippleField, HULL_CONTACT_SPACING,
+    HULL_SPEED_MIN, RIPPLE_GROWTH_PER_SEC, RIPPLE_LIFETIME_SECS, RippleParamError, SPLASH_SPEED_MIN,
+    WADING_SPACING, Wading, WaterSplash, apply_contact_slope, blend_normal, hull_contact_emit,
+    put_water_ripple, splash_emit, sprite_slope, tick_contact_ripples, wading_emit,
+};
+pub use float::{
+    FloatForces, FloatPoint, FloatPose, Floater, FloaterState, SEA_WATER_DENSITY, float_forces,
+    with_world_displacement,
+};
+pub use glitter::{
+    SPARK_CHANGES, SPARK_DENSITY, SPARK_FACET, SUN_DISC_RADIUS, catching_share, cox_munk_total,
+    glitter_share, slope_covariance, slope_covariance_isotropic, spark_ratio, unresolved_variance,
+};
 pub use gpu::{WaterDebug, WaterFrameStats, WaterRenderer, WaterSky};
+pub use hull_water::{
+    HullFloatBody, HullFloatState, HullFloater, HullFloaterState, HullMesh, HullMeshError, HullPose,
+    HullWaterForces, HullWaterPlane, box_equilibrium_y, hull_float_step, hull_float_steps,
+    hull_force_cost_ns, hull_state_hash, hull_water_forces, solid_box_inv_inertia,
+};
 pub use lava::{LAVA_CYCLE_SECS, LavaLook, LavaPhases, lava_phases};
+pub use lava::{LavaCrustLight, LavaHooks};
 pub use mesh::{WaterMesh, WaterVertex, build_mesh};
 pub use mesh_shape::{MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, MeshSample, WaterMeshVertex, validate_mesh};
 pub use ocean::{FftOcean, OceanFrame, OceanSpectrum, OceanTables, WaveMode};
@@ -269,11 +323,33 @@ pub use query::{
     BodyRef, DrawnWaterCache, WaterDrawnOceans, WaterQuery, cache_drawn_water, drawn_cache_rebuilds,
     raycast_all, surface_at,
 };
+pub use query::{lava_raycast_all, lava_surface_at};
 pub use sea_state::{
     MIN_FETCH, SEA_TABLE, SeaRow, SeaState, SeaWind, WeatherSea, apply_weather_sea, quantize_wind,
 };
-pub use shore::{ShoreBakeDesc, ShoreError, ShoreField, ShoreSample, ShoreStats, WaterShore};
+pub use shore::{
+    ShoreBakeDesc, ShoreError, ShoreField, ShoreRefraction, ShoreSample, ShoreStats, ShoreTravel, WaterShore,
+};
+pub use swash::{
+    AnalyticBed, DeformedBed, HommaSolution, RIM_EDGE_ALL, RIM_EDGE_NEG_X, RIM_EDGE_NEG_Z, RIM_EDGE_POS_X,
+    RIM_EDGE_POS_Z, SWASH_DEFAULT_CALM, SWASH_DEFAULT_FOAM_GAIN, SWASH_DEFAULT_FOAM_LIFE,
+    SWASH_DEFAULT_MANNING, SWASH_DEFAULT_RIM, SWASH_DRIFT_PERIOD, SWASH_DRY, SWASH_MAX_CELL_SIZE,
+    SWASH_MAX_GRID_SIDE, SWASH_MAX_SUBSTEPS, SWASH_MIN_CELL_SIZE, SWASH_WETNESS_DRY_SECONDS,
+    SWASH_WETNESS_THRESHOLD, SwashBedSource, SwashConfig, SwashError, SwashSettings, SwashSim, SwashStats,
+    SwashWetnessMask, SwashWetnessSample, swash_strip_overlaps,
+};
+pub use swash_gpu::{
+    SWASH_DRAW_SHADER, SWASH_PASS_NAME, SWASH_SHADER, SwashCost, SwashDrawUniform, SwashGpu, SwashReadback,
+};
 pub use swell::{Swell, SwellWave};
+pub use tincal_physics::{
+    ImportWarning, ImportedBody, ImportedHull, ImportedPhysics, MASS_DENSITY_GAP, TincalError,
+    WARN_MASS_DENSITY, floats_in_sea, import_str, import_value,
+};
+pub use wake::{
+    MAX_WAKE_PATCHES, WAKE_AMPLITUDE, WAKE_DECAY_SECS, WAKE_MAX_AGE_SECS, WAKE_MAX_SPEED, WAKE_REF_SPEED,
+    WAKE_SPACING, WakeField, WakePatch, WakeSample, WakeTrail, should_inject,
+};
 
 use regia_app::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -504,6 +580,14 @@ pub struct WaterLook {
     pub foam: f32,
     /// Scale on the sun glint (1 is physical).
     pub glint: f32,
+    /// Sub-pixel sun glitter (ADR-16306, ADR-16318, ADR-16468): the Cox–Munk slope distribution
+    /// spreads the sun's reflection into the long glitter path, and Poisson sparks over
+    /// world-space cells add the discrete shimmer. 0 draws none. [`Self::ocean`] and
+    /// [`Self::lake`] start at 0.25; [`Self::clear_stream`] and [`Default`] stay at 0 (a stream
+    /// or a river). A strength scales the glitter's share, added to the GGX glint on the High
+    /// and Ultra tiers only (the Low tier skips it entirely). An explicit value, including 0,
+    /// is what is stored and drawn.
+    pub glitter: f32,
     /// Caustics on what lies below the surface and sun shafts under it (ADR-2432). Off by
     /// default and left out of a save while it is.
     #[serde(skip_serializing_if = "WaterCaustics::is_default")]
@@ -526,6 +610,41 @@ impl Default for WaterLook {
 }
 
 impl WaterLook {
+    /// Applies fitted spectral absorption and scattering (`regia_render::WaterOptics`) onto this
+    /// look so surface rendering, refraction, underside and underwater medium share the same water
+    /// color. Existing defaults (`WaterLook::default()`) are untouched unless this is called.
+    pub fn apply_optics(&mut self, optics: regia_render::WaterOptics) {
+        self.absorption = optics.absorption;
+        let peak = optics.scattering[0]
+            .max(optics.scattering[1])
+            .max(optics.scattering[2]);
+        self.scattering = peak.clamp(0.0, 4.0);
+        if peak > 1e-5 {
+            self.scatter_color = [
+                (optics.scattering[0] / peak).clamp(0.0, 1.0),
+                (optics.scattering[1] / peak).clamp(0.0, 1.0),
+                (optics.scattering[2] / peak).clamp(0.0, 1.0),
+            ];
+        } else {
+            self.scatter_color = [0.0; 3];
+        }
+    }
+
+    /// Builds a look from fitted spectral optics (Swash D2, ADR-16507), keeping surface roughness,
+    /// ripples and refraction at clean open-water defaults.
+    #[must_use]
+    pub fn from_optics(optics: regia_render::WaterOptics) -> Self {
+        let mut look = Self::clear_stream();
+        look.apply_optics(optics);
+        look
+    }
+
+    /// Builds a look from a fitted [`regia_render::WaterOpticsPreset`] and clarity (`0.0..=1.0`).
+    #[must_use]
+    pub fn from_optics_preset(preset: regia_render::WaterOpticsPreset, clarity: f32) -> Self {
+        Self::from_optics(regia_render::water_optics(preset, clarity))
+    }
+
     /// A clear mountain stream over pebbles: little scattering, a faint brown-green tint.
     #[must_use]
     pub fn clear_stream() -> Self {
@@ -544,13 +663,14 @@ impl WaterLook {
             wet_darkening: 0.45,
             foam: 1.0,
             glint: 1.0,
+            glitter: 0.0,
             low_refraction: false,
             caustics: WaterCaustics::default(),
             lava: None,
         }
     }
 
-    /// A lake: deeper green-blue body, broader ripples.
+    /// A lake: deeper green-blue body, broader ripples. Sun glitter starts at 0.25 (ADR-16468).
     #[must_use]
     pub fn lake() -> Self {
         Self {
@@ -566,13 +686,91 @@ impl WaterLook {
             wet_darkening: 0.4,
             foam: 0.5,
             glint: 1.0,
+            glitter: 0.25,
             low_refraction: false,
             caustics: WaterCaustics::default(),
             lava: None,
         }
     }
 
-    /// Open sea: blue body, longer ripples.
+    /// A sheltered sandy cove: turquoise over shallow sand, deep blue past the reef.
+    ///
+    /// The colour is the Beer–Lambert of [`Self::absorption`] and [`Self::scattering`], not a
+    /// painted tint. A thin column (centimetres deep) keeps the bed nearly unchanged; a path of
+    /// half a metre adds a light turquoise tint over sand; depths of 5 m and beyond swallow red
+    /// and reach deep cove blue. `wet_width` is kept narrow (`0.8` m) so shoreline foam stays near
+    /// the waterline instead of blanketing shallow flats. [`Self::clear_stream`], [`Self::lake`]
+    /// and [`Self::ocean`] are unchanged.
+    #[must_use]
+    pub fn cove() -> Self {
+        Self {
+            absorption: [0.45, 0.06, 0.02],
+            scattering: 0.04,
+            scatter_color: [0.05, 0.38, 0.45],
+            roughness: 0.05,
+            ripple_scale: 12.0,
+            wet_width: 0.8,
+            foam: 0.7,
+            ..Self::ocean()
+        }
+    }
+
+    /// Two-way optical path (m) through a water column `depth_m` deep viewed at surface cosine
+    /// `cos_view`, mirroring `water_body.wgsl` (`path = depth / max(cos_t, 0.2) + depth`, capped
+    /// at `1e4`, zero at non-positive depth).
+    #[must_use]
+    pub fn optical_path(&self, depth_m: f32, cos_view: f32) -> f32 {
+        let d = if depth_m.is_finite() {
+            depth_m.max(0.0)
+        } else {
+            0.0
+        };
+        if d <= 0.0 {
+            return 0.0;
+        }
+        let cos_v = if cos_view.is_finite() {
+            cos_view.clamp(1.0e-3, 1.0)
+        } else {
+            1.0
+        };
+        let ior = crate::water::WATER_IOR;
+        let cos_t = (1.0 - (1.0 - cos_v * cos_v) / (ior * ior)).max(0.0).sqrt();
+        (d / cos_t.max(0.2) + d).min(1.0e4)
+    }
+
+    /// Per-channel Beer–Lambert transmittance `exp(-(absorption + scattering) * path)` through a
+    /// water column `depth_m` deep viewed at cosine `cos_view`, mirroring `water_body.wgsl`.
+    #[must_use]
+    pub fn transmittance(&self, depth_m: f32, cos_view: f32) -> [f32; 3] {
+        let path = self.optical_path(depth_m, cos_view);
+        let s = self.scattering.max(0.0);
+        [0, 1, 2].map(|c| (-((self.absorption[c].max(0.0) + s) * path)).exp())
+    }
+
+    /// Homogeneous single-scattering reflectance of the water column (`scatter_color * (sigma_s /
+    /// sigma_t) * (1 - transmittance)`), scaling with optical thickness so zero depth adds zero
+    /// veil (ADR-16552).
+    #[must_use]
+    pub fn column_inscatter(&self, depth_m: f32, cos_view: f32) -> [f32; 3] {
+        let trans = self.transmittance(depth_m, cos_view);
+        let s = self.scattering.max(0.0);
+        [0, 1, 2].map(|c| {
+            let sigma_t = (self.absorption[c].max(0.0) + s).max(1.0e-4);
+            self.scatter_color[c] * (s / sigma_t) * (1.0 - trans[c])
+        })
+    }
+
+    /// Transmitted bed colour plus column in-scatter (`bed_albedo * transmittance + inscatter`)
+    /// for unit surface irradiance, matching the `(1 - f)` underwater term of `water_body.wgsl`
+    /// without sediment tint (ADR-16552).
+    #[must_use]
+    pub fn transmitted_bed(&self, bed_albedo: [f32; 3], depth_m: f32, cos_view: f32) -> [f32; 3] {
+        let trans = self.transmittance(depth_m, cos_view);
+        let inscatter = self.column_inscatter(depth_m, cos_view);
+        [0, 1, 2].map(|c| bed_albedo[c] * trans[c] + inscatter[c])
+    }
+
+    /// Open sea: blue body, longer ripples. Sun glitter starts at 0.25 (ADR-16468).
     #[must_use]
     pub fn ocean() -> Self {
         Self {
@@ -588,6 +786,7 @@ impl WaterLook {
             wet_darkening: 0.4,
             foam: 0.5,
             glint: 1.0,
+            glitter: 0.25,
             low_refraction: false,
             caustics: WaterCaustics::default(),
             lava: None,
@@ -634,6 +833,7 @@ impl WaterLook {
         range("look.wet_darkening", self.wet_darkening, 0.0, 1.0)?;
         range("look.foam", self.foam, 0.0, 4.0)?;
         range("look.glint", self.glint, 0.0, 8.0)?;
+        range("look.glitter", self.glitter, 0.0, 8.0)?;
         self.caustics.validate()?;
         if let Some(lava) = &self.lava {
             lava.validate()?;
@@ -759,6 +959,13 @@ thread_local! {
     /// purpose: the harness runs the binary's tests in parallel, and a process-wide counter also
     /// counted the calls of every test beside the one that reads it (it read 11 for 1 once in a
     /// loaded run).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     pub(crate) static SURFACE_ON_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1067,7 +1274,7 @@ impl WaterBody {
                 return None;
             }
             let instant = swell.instant(clock.seconds(), [f64::from(x), f64::from(z)], usize::MAX);
-            let (rest, miss) = instant.rest_point_on(x, z, |r| bed(r).map(|b| b.depth));
+            let (rest, miss) = instant.rest_point_on(x, z, |r| bed(r).map(|b| b.depth), |_| None);
             let inside = (rest[0] - center[0]).abs() <= half_extent[0]
                 && (rest[1] - center[2]).abs() <= half_extent[1];
             if !inside {
@@ -1077,7 +1284,7 @@ impl WaterBody {
             if under.is_some_and(|b| b.depth <= 0.0) {
                 return None;
             }
-            let (sample, ratio) = instant.sample_on(rest, under.map(|b| b.depth));
+            let (sample, ratio) = instant.sample_on(rest, under.map(|b| b.depth), None);
             let v = sample.velocity;
             return Some(WaterSurface {
                 height: center[1] + sample.offset[1],
@@ -1130,7 +1337,7 @@ impl WaterBody {
                 shore_foam: 0.0,
             });
         }
-        let p = self.probe(x, z)?;
+        let p = self.column_at(x, z)?;
         let under = bed([x, z]);
         if under.is_some_and(|b| b.depth <= 0.0) {
             return None;
@@ -1454,9 +1661,27 @@ impl WaterBody {
             .sum()
     }
 
-    /// What the water is at `(x, z)`: `None` when the point is outside this body.
+    /// What the water is at `(x, z)`: `None` when the point is outside this body, and `None` when
+    /// the body is lava ([`Self::lava_probe`] answers lava).
     #[must_use]
     pub fn probe(&self, x: f32, z: f32) -> Option<WaterPoint> {
+        if self.look.is_lava() {
+            return None;
+        }
+        self.column_at(x, z)
+    }
+
+    /// What the lava is at `(x, z)`: `None` when this body is water or the point is outside it.
+    #[must_use]
+    pub fn lava_probe(&self, x: f32, z: f32) -> Option<WaterPoint> {
+        if !self.look.is_lava() {
+            return None;
+        }
+        self.column_at(x, z)
+    }
+
+    /// The geometric column at `(x, z)`, including a lava body. Water queries use [`Self::probe`].
+    fn column_at(&self, x: f32, z: f32) -> Option<WaterPoint> {
         match &self.shape {
             WaterShape::Plane {
                 center,
@@ -1828,6 +2053,40 @@ mod tests {
             })
             .collect();
         WaterBody::ribbon(points, WaterLook::clear_stream())
+    }
+
+    /// An ocean and a lake start at sun glitter 0.25. A stream (and [`WaterLook::default`],
+    /// which is the stream, also the look a river is built with) stays at 0. An explicit 0
+    /// on an ocean or a lake is stored and reloads as 0 (ADR-16468).
+    #[test]
+    fn ocean_and_lake_start_at_glitter_025_and_a_stream_stays_off() {
+        assert_eq!(WaterLook::ocean().glitter, 0.25);
+        assert_eq!(WaterLook::lake().glitter, 0.25);
+        assert_eq!(WaterLook::clear_stream().glitter, 0.0);
+        assert_eq!(WaterLook::default().glitter, 0.0);
+        let stream = WaterBody::ribbon(stream_points(), WaterLook::clear_stream());
+        assert_eq!(stream.look.glitter, 0.0);
+        // A shoreline plane spreads `..ocean()`, so it takes the ocean strength.
+        assert_eq!(
+            crate::water_body::plugin::look_from_plane(&crate::WaterPlane::default()).glitter,
+            0.25
+        );
+        for make in [WaterLook::ocean, WaterLook::lake] {
+            let mut look = make();
+            look.glitter = 0.0;
+            let text = ron::to_string(&look).expect("serialize");
+            assert!(text.contains("glitter:"), "{text}");
+            let back: WaterLook = ron::from_str(&text).expect("parse");
+            assert_eq!(back.glitter, 0.0);
+            let body = WaterBody::plane([0.0, 1.0, 0.0], [10.0, 10.0], look);
+            let saved = ron::to_string(&body).expect("serialize body");
+            let loaded: WaterBody = ron::from_str(&saved).expect("parse body");
+            assert_eq!(loaded.look.glitter, 0.0);
+        }
+        // A saved look that omits the field keeps the serde default, which is the stream's 0.
+        let omitted: WaterLook = ron::from_str("(roughness: 0.2)").expect("parse");
+        assert_eq!(omitted.glitter, 0.0);
+        assert!((omitted.roughness - 0.2).abs() < 1.0e-6);
     }
 
     /// The showcase stream (1.4 m wide, 12 cm deep, 2.5 % fall) runs at under 1 m/s: a riffle,

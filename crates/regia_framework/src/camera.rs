@@ -509,6 +509,16 @@ pub struct CameraDirector {
 }
 
 impl CameraDirector {
+    /// Copies committed shake dials onto every shake that is already running.
+    ///
+    /// A shake added after this copy keeps the numbers it was given until the next generation
+    /// change. The transient FOV kick is not a dial.
+    pub fn apply_shake_dials(&mut self, set: &regia_tune::TuneSet) {
+        for (shake, _, _) in &mut self.shakes {
+            regia_tune::Tunable::apply(shake, set);
+        }
+    }
+
     /// Adds a shake.
     pub fn shake(&mut self, params: Shake) {
         // Kept below 2^20 so the seed stays an exact `f32`; 2^20 shakes never run at once.
@@ -692,6 +702,7 @@ pub struct CameraPlugin;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
+        crate::dials::install(app.world_mut());
         app.register_type::<CameraRig>()
             .register_type::<CameraFollow>()
             .register_type::<CameraMode>()
@@ -711,10 +722,15 @@ impl Plugin for CameraPlugin {
             )
             .add_systems(
                 PostUpdate,
-                update_rigs
-                    .in_set(CameraSet::Update)
-                    .after(PostUpdateSet::LateScripts)
-                    .before(PostUpdateSet::TransformPropagate),
+                (
+                    crate::dials::apply_framework_dials
+                        .before(update_rigs)
+                        .in_set(CameraSet::Update),
+                    update_rigs
+                        .in_set(CameraSet::Update)
+                        .after(PostUpdateSet::LateScripts)
+                        .before(PostUpdateSet::TransformPropagate),
+                ),
             )
             .register_type::<blend::PlayerCamera>()
             .add_systems(

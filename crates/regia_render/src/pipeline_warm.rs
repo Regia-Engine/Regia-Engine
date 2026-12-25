@@ -978,7 +978,7 @@ impl<P: Send + Sync + 'static> DeferredPipeline<P> {
     /// The pipeline, built now if neither a frame nor the background built it yet (another
     /// thread building it is waited for, never duplicated).
     pub fn get(&self) -> &P {
-        self.0.cell.get_or_init(|| (self.0.build)())
+        crate::frame_stats::init_or_wait(&self.0.cell, self.0.label, || (self.0.build)())
     }
 
     /// The pipeline if it is built, or built now where this thread may wait for a compile
@@ -2963,6 +2963,11 @@ impl crate::FrameRenderer {
             (format, scene.quality.msaa_samples),
             std::slice::from_ref(&small),
         )?;
+        // Post and gizmo variants the warm frame's settings left off.
+        optional_warm_step(
+            "prewarm_display_variants",
+            self.prewarm_display_variants(device, format, scene.quality.msaa_samples > 1),
+        )?;
         // Variants the shared draw (terrain) can switch to mid-play (a hole cut).
         self.warm_shared_draw();
         self.prewarm_double_sided_sets(device)?;
@@ -3066,6 +3071,9 @@ impl crate::FrameRenderer {
             ));
         }
         let default_settings = crate::TextureViewSettings::default();
+        // The same extra-light rows the live frame uploads, before any view is drawn, so the
+        // warm compiles the forward set those lights select (ADR-16432).
+        self.set_lights_views(&frame.lights_views);
         // Twice, as the window warm: the passes that need a temporal history are built too.
         for _ in 0..2 {
             for (view_index, view) in &views {
@@ -3211,6 +3219,10 @@ impl crate::FrameRenderer {
         self.set_gi_proxy_disabled(frame.gi_proxy_disabled_keys());
         // Morphed instances: the warm builds the morph pre-pass pipeline.
         self.set_morph_instances(&frame.morphs);
+        // Extra lights before the warm frames render, so the forward set matches a live frame
+        // of the same `ExtractedFrame` (ADR-16432). Setting them after `render_into` compiles
+        // the set for no extra lights.
+        self.set_lights_views(&frame.lights_views);
         let views = frame.window_views();
         if views.is_empty() {
             return Err(crate::RenderError::Encode("frame has no window view".into()));
@@ -3289,6 +3301,12 @@ impl crate::FrameRenderer {
             // Optional: a failure here must not skip the window-size frame, the level graphs or
             // the camera cut, so the renderer never comes back with a warm frame's history.
             optional_warm_step("prewarm_mid_play", self.prewarm_mid_play(device))?;
+            // Post and gizmo variants the frame's settings left off: post switched on after a
+            // menu warm, bloom or auto exposure from a stage's post volume, the first gizmos.
+            optional_warm_step(
+                "prewarm_display_variants",
+                self.prewarm_display_variants(device, format, samples > 1),
+            )?;
             // The blended and transmission variants of every set the warm built (ADR-7885): the
             // first glass, blended or additive draw of play finds them built, instead of a warm
             // worker building them after warm-up while the frame skips the draw.
@@ -8676,6 +8694,13 @@ mod shutdown_context_tests {
             }
         }
         thread_local! {
+            #[cfg_attr(
+                target_os = "android",
+                expect(
+                    clippy::missing_const_for_thread_local,
+                    reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+                )
+            )]
             static EXIT: TlsExit = const { TlsExit };
         }
         std::thread::spawn(|| EXIT.with(|_| {}))

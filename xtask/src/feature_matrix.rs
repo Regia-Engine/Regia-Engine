@@ -323,6 +323,22 @@ pub const MATRIX: &[FeatureSet] = &[
         .bare()
         .tests()
         .why("regia_net without ecs: the ECS-free core a headless server links (spec 120 § 3.2, ADR-8032)"),
+    set("lua-core", "regia_script_lua", &[])
+        .bare()
+        .tests()
+        .why("regia_script_lua without ecs: Lua mods in a game-owned world, and their tests (ADR-16218)"),
+    set("net-core-quic", "regia_net", &["net-quic"])
+        .bare()
+        .tests()
+        .why("an ECS-free dedicated host on QUIC datagrams: the session drivers and HostRelay without ecs (ADR-16167)"),
+    set("net-core-web-gateway", "regia_net", &["web-gateway"])
+        .bare()
+        .tests()
+        .why("an ECS-free gateway host: the WebSocket endpoint without ecs (ADR-16167)"),
+    set("net-core-web-transport", "regia_net", &["web-gateway", "web-transport"])
+        .bare()
+        .tests()
+        .why("an ECS-free gateway host: the WebTransport endpoint without ecs (ADR-16167)"),
     set("ai-bare", "regia_ai", &[])
         .bare()
         .why("regia_ai without debug drawing (the server build)"),
@@ -500,6 +516,9 @@ pub const MATRIX: &[FeatureSet] = &[
     set("phys-core-tools", "regia_phys_core", &["tools"])
         .tests()
         .why("offline heightfield baking and its tests (ADR-15416); a default build leaves the feature off"),
+    set("tune-dev-ecs-lua", "regia_tune", &["dev", "ecs", "lua"])
+        .tests()
+        .why("live-editing release flag, ECS bindings and Lua registration helpers (ADR-16389); default builds verify the bare core"),
 ];
 
 /// Features deliberately not in [`MATRIX`], as `(package, feature, reason)`; `*` is every feature of

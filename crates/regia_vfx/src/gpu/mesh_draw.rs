@@ -33,6 +33,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use regia_core::math::Vec3;
 use regia_render::TrackedDevice;
 
 use crate::mesh_shape::VfxMesh;
@@ -123,7 +124,7 @@ const _: () = assert!(std::mem::offset_of!(EmitterGpu, events).is_multiple_of(16
 pub const MESH_BUCKET: &str = r#"
 override sort_n: u32 = 64u;
 // `mesh_draw::EMITTER_VEC4S` and `EMITTER_EVENTS_VEC4`: the emitter record as raw words.
-override emitter_vec4s: u32 = 17u;
+override emitter_vec4s: u32 = 18u;
 override emitter_events_vec4: u32 = 12u;
 
 const CHUNK: u32 = 256u;
@@ -603,9 +604,14 @@ impl RenderMeshes {
                 entry(7, &bound),
             ],
         });
-        let cube_vertices: Vec<[f32; 8]> = CUBE_CORNERS
+        let cube_vertices: Vec<MeshVertex> = CUBE_CORNERS
             .iter()
-            .map(|c| [c[0] * 0.5, c[1] * 0.5, c[2] * 0.5, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .map(|c| {
+                let mut v = [0.0; VERTEX_FLOATS];
+                v[..3].copy_from_slice(&[c[0] * 0.5, c[1] * 0.5, c[2] * 0.5]);
+                v[12..16].copy_from_slice(&[1.0; 4]);
+                v
+            })
             .collect();
         let cube = upload_vertices(device, queue, None, &cube_vertices);
         self.gpu = Some(BucketGpu {
@@ -734,22 +740,107 @@ impl RenderMeshes {
     }
 }
 
-/// One mesh-asset vertex: position and slot, then the corner's normal (`w` unused).
-pub(crate) const VERTEX_STRIDE: u64 = 32;
+/// Floats in one mesh-asset vertex ([`VERTEX_STRIDE`]).
+pub(crate) const VERTEX_FLOATS: usize = 18;
+
+/// One mesh-asset vertex: position and slot, the corner's normal (`w` unused), its tangent
+/// (bitangent sign in `w`), its colour (RGBA, 1 when the mesh has none) and its texture
+/// coordinate (v down the image, 0 when the mesh has none).
+pub(crate) const VERTEX_STRIDE: u64 = (VERTEX_FLOATS * 4) as u64;
+
+/// One vertex of the mesh-asset vertex buffer (see [`VERTEX_STRIDE`]).
+type MeshVertex = [f32; VERTEX_FLOATS];
 
 /// Each triangle's three vertices on their own: `[x, y, z, slot]`, `[nx, ny, nz, 0]`, the normal
-/// by the mesh's [`crate::mesh_shape::MeshNormals`] ([`VfxMesh::corner_normals`]).
-fn mesh_vertices(mesh: &VfxMesh, slot: u32) -> Vec<[f32; 8]> {
+/// by the mesh's [`crate::mesh_shape::MeshNormals`] ([`VfxMesh::corner_normals`]), then
+/// `[tx, ty, tz, sign]`, `[r, g, b, a]` and `[u, v]`. A mesh with texture coordinates but no
+/// tangents gets each triangle's tangent from its UVs ([`uv_tangent`]); a mesh without either
+/// gets a zero tangent, which the shader reads as "no normal map".
+fn mesh_vertices(mesh: &VfxMesh, slot: u32) -> Vec<MeshVertex> {
     let positions = mesh.positions();
     let normals = mesh.corner_normals();
+    let uvs = mesh.uvs();
+    let colors = mesh.colors();
+    let tangents = mesh.tangents();
     let mut out = Vec::with_capacity(mesh.triangles().len() * 3);
     for (tri, corner) in mesh.triangles().iter().zip(&normals) {
+        let corner_uv = |i: u32| uvs.and_then(|u| u.get(i as usize).copied()).unwrap_or([0.0; 2]);
+        let face = if tangents.is_none() && uvs.is_some() {
+            let p = |i: u32| positions.get(i as usize).copied().unwrap_or_default();
+            uv_tangent(
+                [p(tri[0]), p(tri[1]), p(tri[2])],
+                [corner_uv(tri[0]), corner_uv(tri[1]), corner_uv(tri[2])],
+            )
+        } else {
+            None
+        };
         for (i, n) in tri.iter().zip(corner) {
             let p = positions.get(*i as usize).copied().unwrap_or_default();
-            out.push([p.x, p.y, p.z, slot as f32, n.x, n.y, n.z, 0.0]);
+            let tangent = match (tangents, face) {
+                (Some(t), _) => t.get(*i as usize).copied().unwrap_or([0.0; 4]),
+                (None, Some((t, b))) => orthonormal_tangent(*n, t, b),
+                (None, None) => [0.0; 4],
+            };
+            let color = colors
+                .and_then(|c| c.get(*i as usize).copied())
+                .unwrap_or([1.0; 4]);
+            let uv = corner_uv(*i);
+            out.push([
+                p.x,
+                p.y,
+                p.z,
+                slot as f32,
+                n.x,
+                n.y,
+                n.z,
+                0.0,
+                tangent[0],
+                tangent[1],
+                tangent[2],
+                tangent[3],
+                color[0],
+                color[1],
+                color[2],
+                color[3],
+                uv[0],
+                uv[1],
+            ]);
         }
     }
     out
+}
+
+/// A triangle's tangent (direction of +u) and image-up bitangent (direction of −v, texture rows
+/// grow down) from its positions and UVs, by solving the edge equations
+/// `e1 = Δu1 T + Δv1 B`, `e2 = Δu2 T + Δv2 B` (Lengyel, "Computing Tangent Space Basis Vectors
+/// for an Arbitrary Mesh", 2001). `None` for a triangle whose UVs are degenerate.
+fn uv_tangent(p: [Vec3; 3], uv: [[f32; 2]; 3]) -> Option<(Vec3, Vec3)> {
+    let e1 = p[1] - p[0];
+    let e2 = p[2] - p[0];
+    let (du1, dv1) = (uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]);
+    let (du2, dv2) = (uv[2][0] - uv[0][0], uv[2][1] - uv[0][1]);
+    let det = du1 * dv2 - du2 * dv1;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let r = 1.0 / det;
+    let t = (e1 * dv2 - e2 * dv1) * r;
+    let b_down = (e2 * du1 - e1 * du2) * r;
+    (t.is_finite() && b_down.is_finite()).then_some((t, -b_down))
+}
+
+/// The tangent `t` made orthogonal to the corner normal `n` (Gram–Schmidt) and unit length, with
+/// the sign that turns `cross(n, t)` into the image-up bitangent `b` in `w` (the glTF
+/// convention). Zero when `t` is parallel to `n`.
+fn orthonormal_tangent(n: Vec3, t: Vec3, b: Vec3) -> [f32; 4] {
+    let ortho = t - n * n.dot(t);
+    let len = ortho.length();
+    if len.is_nan() || len <= 1e-8 {
+        return [0.0; 4];
+    }
+    let t = ortho / len;
+    let sign = if n.cross(t).dot(b) < 0.0 { -1.0 } else { 1.0 };
+    [t.x, t.y, t.z, sign]
 }
 
 /// Uploads `mesh` as slot `slot`: three vertices per triangle (position, slot, corner normal)
@@ -775,7 +866,7 @@ fn upload_vertices(
     device: &TrackedDevice,
     queue: &wgpu::Queue,
     source: Option<&Arc<VfxMesh>>,
-    vertices: &[[f32; 8]],
+    vertices: &[MeshVertex],
 ) -> RenderMeshGpu {
     let indices: Vec<u32> = (0..vertices.len() as u32).collect();
     let buffer = |label: &str, bytes: &[u8], usage: wgpu::BufferUsages| {
@@ -847,7 +938,13 @@ pub(crate) fn build_pipeline(
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: VERTEX_STRIDE,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x4,
+                    1 => Float32x4,
+                    2 => Float32x4,
+                    3 => Float32x4,
+                    4 => Float32x2
+                ],
             })],
             compilation_options: Default::default(),
         },
@@ -885,9 +982,9 @@ mod tests {
 
     #[test]
     fn the_bucket_kernel_reads_the_emitter_record_where_the_layout_puts_it() {
-        assert_eq!(EMITTER_VEC4S, 17);
+        assert_eq!(EMITTER_VEC4S, 18);
         assert_eq!(EMITTER_EVENTS_VEC4, 12);
-        assert!(MESH_BUCKET.contains("override emitter_vec4s: u32 = 17u;"));
+        assert!(MESH_BUCKET.contains("override emitter_vec4s: u32 = 18u;"));
         assert!(MESH_BUCKET.contains("override emitter_events_vec4: u32 = 12u;"));
         assert!(MESH_BUCKET.contains(&format!("const BUCKETS: u32 = {BUCKETS}u;")));
         assert!(MESH_BUCKET.contains(&format!("const CHUNK: u32 = {BUCKET_CHUNK}u;")));
@@ -945,10 +1042,64 @@ mod tests {
             assert_eq!(v[i][..3], p[..]);
             assert_eq!(v[i][3], 3.0, "slot in w");
             assert_eq!(
-                v[i][4..],
+                v[i][4..8],
                 [0.0, 0.0, 1.0, 0.0],
                 "counter-clockwise from +z faces +z"
             );
+            assert_eq!(v[i][8..12], [0.0; 4], "no UVs: no tangent");
+            assert_eq!(v[i][12..16], [1.0; 4], "no colours: white");
+            assert_eq!(v[i][16..], [0.0; 2], "no UVs: zero");
         }
+    }
+
+    #[test]
+    fn mesh_vertices_carry_uvs_colours_and_derived_tangents() {
+        // A quad in the xy plane facing +z, u along +x and v down the image (along −y).
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let mesh = VfxMesh::from_triangles(&positions, &[0, 1, 2, 0, 2, 3])
+            .expect("quad")
+            .with_uvs(&[[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]])
+            .expect("uvs")
+            .with_colors(&[
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0; 4],
+            ])
+            .expect("colours");
+        let v = mesh_vertices(&mesh, 2);
+        assert_eq!(v.len(), 6);
+        assert_eq!(v[1][16..], [1.0, 1.0], "corner 1's uv");
+        assert_eq!(v[1][12..16], [0.0, 1.0, 0.0, 1.0], "corner 1's colour");
+        for vertex in &v {
+            // Tangent +x (u grows along x); cross(+z, +x) = +y is up the image: sign +1.
+            let t = &vertex[8..12];
+            assert!(
+                (t[0] - 1.0).abs() < 1e-5 && t[1].abs() < 1e-5 && t[2].abs() < 1e-5,
+                "{t:?}"
+            );
+            assert_eq!(t[3], 1.0);
+        }
+        // Mirrored UVs (u along −x) flip the tangent and keep the bitangent: sign −1.
+        let mirrored = VfxMesh::from_triangles(&positions, &[0, 1, 2])
+            .expect("tri")
+            .with_uvs(&[[1.0, 1.0], [0.0, 1.0], [0.0, 0.0], [1.0, 0.0]])
+            .expect("uvs");
+        let m = mesh_vertices(&mirrored, 1);
+        assert!((m[0][8] + 1.0).abs() < 1e-5, "{:?}", &m[0][8..12]);
+        assert_eq!(m[0][11], -1.0);
+    }
+
+    #[test]
+    fn explicit_tangents_pass_through_and_degenerate_uvs_give_none() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let mesh = VfxMesh::from_triangles(&positions, &[0, 1, 2])
+            .expect("tri")
+            .with_uvs(&[[0.0; 2]; 3])
+            .expect("uvs");
+        assert!(mesh_vertices(&mesh, 1).iter().all(|v| v[8..12] == [0.0; 4]));
+        let tangent = [0.0, 1.0, 0.0, -1.0];
+        let explicit = mesh.with_tangents(&[tangent; 3]).expect("tangents");
+        assert!(mesh_vertices(&explicit, 1).iter().all(|v| v[8..12] == tangent));
     }
 }

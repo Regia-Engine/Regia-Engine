@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `config/weather.ron` (format v1, spec 99 § 7.1): which weather effects a project runs, its
+//! `config/weather.ron` (format v2, spec 99 § 7.1): which weather effects a project runs, its
 //! named weathers and the numbers of the model. A missing file means every default, and every
 //! effect off. Registered with `cargo xtask check-formats`; `docs/formats/weather-ron.md`.
+//!
+//! v2 adds the particulate kinds (`Dust`, `Ash`, `Custom(n)`) and the `particulates` block. A v1
+//! file is a v2 file without them, so it loads unchanged; [`migrate_weather_config_ron`] rewrites
+//! only its version number.
 
 use regia_app::prelude::*;
 use regia_platform::{MountPoint, Vfs, VfsError, VfsPath};
 use regia_scene::weather::SceneWindMode;
 use serde::{Deserialize, Serialize};
 
+use super::model::{ParticulateLook, VfxHandle};
 use super::{PrecipitationKind, WEATHER_PRESETS, WeatherState};
 
 /// Version of `config/weather.ron` this build reads and writes.
-pub const WEATHER_CONFIG_FORMAT_VERSION: u32 = 1;
+pub const WEATHER_CONFIG_FORMAT_VERSION: u32 = 2;
 /// Where the config lives, relative to the `config://` mount.
 pub const WEATHER_CONFIG_PATH: &str = "weather.ron";
 
@@ -205,6 +210,28 @@ impl Default for VisibilityConfig {
     }
 }
 
+/// The looks of the particulate kinds (format v2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ParticulateConfig {
+    /// [`PrecipitationKind::Dust`].
+    pub dust: ParticulateLook,
+    /// [`PrecipitationKind::Ash`].
+    pub ash: ParticulateLook,
+    /// The game's own looks: [`PrecipitationKind::Custom`]`(n)` uses entry `n`.
+    pub custom: Vec<ParticulateLook>,
+}
+
+impl Default for ParticulateConfig {
+    fn default() -> Self {
+        Self {
+            dust: ParticulateLook::DUST,
+            ash: ParticulateLook::ASH,
+            custom: Vec::new(),
+        }
+    }
+}
+
 /// The project's weather config: `config/weather.ron`, or the defaults without one.
 #[derive(Resource, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -225,6 +252,8 @@ pub struct WeatherConfig {
     pub surface: SurfaceConfig,
     /// The air.
     pub visibility: VisibilityConfig,
+    /// The looks of dust, ash and the game's own particulates (v2).
+    pub particulates: ParticulateConfig,
 }
 
 impl Default for WeatherConfig {
@@ -238,6 +267,7 @@ impl Default for WeatherConfig {
             wind: WindCoupling::default(),
             surface: SurfaceConfig::default(),
             visibility: VisibilityConfig::default(),
+            particulates: ParticulateConfig::default(),
         }
     }
 }
@@ -265,6 +295,25 @@ fn positive(name: &str, value: f32) -> Result<(), WeatherConfigError> {
     }
 }
 
+fn unit(name: &str, value: f32) -> Result<(), WeatherConfigError> {
+    if value.is_finite() && (0.0..=1.0).contains(&value) {
+        Ok(())
+    } else {
+        Err(invalid(format!("`{name}` must be in 0..=1, got {value}")))
+    }
+}
+
+fn look(name: &str, look: &ParticulateLook) -> Result<(), WeatherConfigError> {
+    positive(&format!("{name}.visibility_m"), look.visibility_m)?;
+    positive(&format!("{name}.fall_m_per_s"), look.fall_m_per_s)?;
+    positive(&format!("{name}.size_mm"), look.size_mm)?;
+    unit(&format!("{name}.opacity"), look.opacity)?;
+    for channel in look.tint {
+        unit(&format!("{name}.tint"), channel)?;
+    }
+    Ok(())
+}
+
 fn scale(name: &str, value: f32) -> Result<(), WeatherConfigError> {
     if value.is_finite() && (0.0..=4.0).contains(&value) {
         Ok(())
@@ -277,17 +326,22 @@ impl WeatherConfig {
     /// Parses `config/weather.ron` and validates it.
     ///
     /// # Errors
-    /// [`WeatherConfigError::Version`] for a newer file, [`WeatherConfigError::Invalid`] for a
-    /// parse failure, an unknown field, a preset name clash or a value out of range.
+    /// [`WeatherConfigError::Version`] for a newer file (or a version 0),
+    /// [`WeatherConfigError::Invalid`] for a parse failure, an unknown field, a preset name clash
+    /// or a value out of range.
+    ///
+    /// A v1 file reads as the same config at v2 (v1 has no field v2 lacks); the returned
+    /// `format_version` is always the current one, the version [`Self::to_ron`] writes.
     pub fn from_ron(text: &str) -> Result<Self, WeatherConfigError> {
         let probe: VersionProbe = ron::from_str(text).map_err(|e| invalid(e.to_string()))?;
-        if probe.format_version != WEATHER_CONFIG_FORMAT_VERSION {
+        if !(1..=WEATHER_CONFIG_FORMAT_VERSION).contains(&probe.format_version) {
             return Err(WeatherConfigError::Version {
                 found: probe.format_version,
                 supported: WEATHER_CONFIG_FORMAT_VERSION,
             });
         }
-        let config: Self = ron::from_str(text).map_err(|e| invalid(e.to_string()))?;
+        let mut config: Self = ron::from_str(text).map_err(|e| invalid(e.to_string()))?;
+        config.format_version = WEATHER_CONFIG_FORMAT_VERSION;
         config.validate()?;
         Ok(config)
     }
@@ -357,7 +411,20 @@ impl WeatherConfig {
         positive("surface.melt_scale", s.melt_scale)?;
         positive("visibility.rain_visibility_m", self.visibility.rain_visibility_m)?;
         positive("visibility.snow_visibility_m", self.visibility.snow_visibility_m)?;
+        look("particulates.dust", &self.particulates.dust)?;
+        look("particulates.ash", &self.particulates.ash)?;
+        for (index, custom) in self.particulates.custom.iter().enumerate() {
+            look(&format!("particulates.custom[{index}]"), custom)?;
+        }
         for (index, def) in self.presets.iter().enumerate() {
+            if let Some(PrecipitationKind::Custom(VfxHandle(n))) = def.precipitation_kind
+                && n as usize >= self.particulates.custom.len()
+            {
+                return Err(invalid(format!(
+                    "preset `{}`: `Custom({n})` has no entry in `particulates.custom`",
+                    def.name
+                )));
+            }
             if WEATHER_PRESETS.contains(&def.name.as_str()) {
                 return Err(invalid(format!(
                     "preset `{}` clashes with a built-in preset",
@@ -413,6 +480,19 @@ impl WeatherConfig {
             }
             .sanitized(),
         )
+    }
+
+    /// The look of a particulate kind: [`ParticulateConfig::dust`], [`ParticulateConfig::ash`]
+    /// or the [`ParticulateConfig::custom`] entry. A custom handle past the list, or a water kind,
+    /// gets the dust look.
+    #[must_use]
+    pub fn particulate_look(&self, kind: PrecipitationKind) -> ParticulateLook {
+        let p = &self.particulates;
+        match kind {
+            PrecipitationKind::Ash => p.ash,
+            PrecipitationKind::Custom(VfxHandle(n)) => p.custom.get(n as usize).copied().unwrap_or(p.dust),
+            _ => p.dust,
+        }
     }
 
     /// The built-in preset names, then the config's.
@@ -471,6 +551,7 @@ impl WeatherConfig {
         };
         let candidate = Self {
             presets,
+            particulates: self.particulates.clone(),
             ..Self::default()
         };
         // Only the preset list changes; names are only added or kept, so `start` stays valid.
@@ -517,11 +598,39 @@ pub struct WeatherConfigStatus {
     pub error: Option<(String, String)>,
 }
 
-/// The `from` versions of the `config/weather.ron` migration steps (none at v1), for
+/// The `from` versions of the `config/weather.ron` migration steps (v1 → v2), for
 /// `cargo xtask check-formats`.
 #[must_use]
 pub fn weather_config_migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
+}
+
+/// Brings `config/weather.ron` text to [`WEATHER_CONFIG_FORMAT_VERSION`]. v1 → v2 rewrites only
+/// the root `format_version` number and keeps every other byte; a file without one (read as the
+/// current version) or already current comes back unchanged.
+///
+/// # Errors
+/// A file that does not parse, a version newer than this build, or a version 0.
+pub fn migrate_weather_config_ron(source: &str) -> Result<String, String> {
+    let probe: VersionProbe = ron::from_str(source).map_err(|e| format!("weather.ron: {e}"))?;
+    let found = probe.format_version;
+    if found == WEATHER_CONFIG_FORMAT_VERSION {
+        return Ok(source.to_owned());
+    }
+    if found == 1 {
+        return regia_core::version::rewrite_ron_version(
+            source,
+            "format_version",
+            WEATHER_CONFIG_FORMAT_VERSION,
+        )
+        .ok_or_else(|| "weather.ron: no format_version field".to_owned());
+    }
+    if found > WEATHER_CONFIG_FORMAT_VERSION {
+        return Err(format!(
+            "weather.ron format_version {found} is newer than {WEATHER_CONFIG_FORMAT_VERSION}"
+        ));
+    }
+    Err(format!("no migrator from weather.ron v{found}"))
 }
 
 /// The serde shape fingerprint of `config/weather.ron` (hashed by `cargo xtask check-formats`):
@@ -537,6 +646,8 @@ pub fn weather_config_schema_fingerprint() -> String {
         serde_field_names::<WindCoupling>(),
         serde_field_names::<SurfaceConfig>(),
         serde_field_names::<VisibilityConfig>(),
+        serde_field_names::<ParticulateConfig>(),
+        serde_field_names::<ParticulateLook>(),
         serde_variant_names::<SceneWindMode>(),
         serde_variant_names::<PrecipitationKind>(),
     ])
@@ -561,6 +672,8 @@ mod tests {
             serde_field_names::<WindCoupling>(),
             serde_field_names::<SurfaceConfig>(),
             serde_field_names::<VisibilityConfig>(),
+            serde_field_names::<ParticulateConfig>(),
+            serde_field_names::<ParticulateLook>(),
         ];
         let fields: Vec<&str> = lists.iter().flatten().map(String::as_str).collect();
         assert!(fields.len() > 30, "{fields:?}");
@@ -581,7 +694,8 @@ mod tests {
         assert!(!keys.is_empty());
         for key in keys {
             assert!(
-                fields.contains(&key) || ["properties", "$defs", "items", "preset"].contains(&key),
+                fields.contains(&key)
+                    || ["properties", "$defs", "items", "preset", "look", "Custom"].contains(&key),
                 "the schema defines `{key}`, which is no field of the format"
             );
         }
@@ -637,8 +751,101 @@ mod tests {
 
     #[test]
     fn a_newer_version_is_a_version_error_even_with_unknown_fields() {
-        let err = WeatherConfig::from_ron("(format_version: 2, new_thing: 1)").expect_err("newer");
+        let err = WeatherConfig::from_ron("(format_version: 3, new_thing: 1)").expect_err("newer");
         assert_eq!(err.code(), "weather_config_version");
+        let err = WeatherConfig::from_ron("(format_version: 0)").expect_err("zero");
+        assert_eq!(err.code(), "weather_config_version");
+    }
+
+    /// The v1 example (the format-corpus file) as v1 wrote it.
+    const V1: &str =
+        include_str!("../../../../crates/regia_agent/tests/fixtures/format-corpus/weather/v1.ron");
+
+    /// A v1 file loads unchanged: every field it names keeps its value, every preset resolves to
+    /// the same weather, the particulate looks are the defaults, and only the version number moves.
+    #[test]
+    fn a_v1_file_loads_unchanged() {
+        let config = WeatherConfig::from_ron(V1).expect("v1 parses");
+        assert_eq!(config.format_version, WEATHER_CONFIG_FORMAT_VERSION);
+        assert_eq!(config.particulates, ParticulateConfig::default());
+        let migrated = migrate_weather_config_ron(V1).expect("migrates");
+        let from_migrated = WeatherConfig::from_ron(&migrated).expect("v2 parses");
+        assert_eq!(from_migrated, config, "the same config either way");
+        let old_line = V1
+            .lines()
+            .find(|line| line.contains("format_version"))
+            .expect("line");
+        assert!(old_line.contains('1'));
+        assert_eq!(
+            migrated,
+            V1.replacen(old_line, &old_line.replace('1', "2"), 1),
+            "only the version number moves"
+        );
+        for name in config.preset_names() {
+            let state = config.preset(&name).expect("resolves");
+            assert!(!state.precipitation_kind.is_particulate(), "{name}");
+        }
+        assert_eq!(migrate_weather_config_ron(&migrated).expect("current"), migrated);
+        assert_eq!(migrate_weather_config_ron("()").expect("no version"), "()");
+        assert!(migrate_weather_config_ron("(format_version: 3)").is_err());
+        assert!(migrate_weather_config_ron("(format_version: 0)").is_err());
+    }
+
+    /// v2: the particulate kinds in a preset, their looks, and a custom look by handle.
+    #[test]
+    fn particulate_presets_and_looks_parse_and_validate() {
+        let config = WeatherConfig::from_ron(
+            "(format_version: 2, presets: [\
+             (name: \"dust-storm\", base: \"storm\", precipitation_kind: Some(Dust)), \
+             (name: \"ashfall\", base: \"overcast\", precipitation_kind: Some(Ash)), \
+             (name: \"spores\", base: \"fair\", precipitation: Some(0.5), \
+              precipitation_kind: Some(Custom(0)))], \
+             particulates: (custom: [(visibility_m: 900.0, tint: (0.2, 0.6, 0.3), \
+              fall_m_per_s: 0.1, size_mm: 2.0, opacity: 0.5)]))",
+        )
+        .expect("parses");
+        let dust = config.preset("dust-storm").expect("dust");
+        assert_eq!(dust.precipitation_kind, PrecipitationKind::Dust);
+        assert_eq!(
+            config.preset("spores").expect("spores").precipitation_kind,
+            PrecipitationKind::Custom(VfxHandle(0))
+        );
+        let custom = config.particulate_look(PrecipitationKind::Custom(VfxHandle(0)));
+        assert_eq!(custom.tint, [0.2, 0.6, 0.3]);
+        assert_eq!(
+            config.particulate_look(PrecipitationKind::Custom(VfxHandle(9))),
+            config.particulates.dust,
+            "a handle past the list falls back to dust"
+        );
+        assert_eq!(
+            config.particulate_look(PrecipitationKind::Ash),
+            ParticulateLook::ASH
+        );
+        let back = WeatherConfig::from_ron(&config.to_ron().expect("ron")).expect("round trip");
+        assert_eq!(back, config);
+        for (text, needle) in [
+            (
+                "(presets: [(name: \"a\", base: \"fair\", precipitation_kind: Some(Custom(0)))])",
+                "Custom(0)",
+            ),
+            (
+                "(particulates: (dust: (visibility_m: 0.0)))",
+                "particulates.dust.visibility_m",
+            ),
+            (
+                "(particulates: (ash: (opacity: 2.0)))",
+                "particulates.ash.opacity",
+            ),
+            (
+                "(particulates: (dust: (tint: (1.5, 0.0, 0.0))))",
+                "particulates.dust.tint",
+            ),
+            ("(particulates: (dust: (glow: 1.0)))", "glow"),
+        ] {
+            let err = WeatherConfig::from_ron(text).expect_err(text);
+            assert_eq!(err.code(), "weather_config_invalid", "{text}");
+            assert!(err.to_string().contains(needle), "{text}: {err}");
+        }
     }
 
     #[test]
@@ -788,6 +995,29 @@ mod tests {
             assert!(err.to_string().contains(needle), "{needle}: {err}");
             assert_eq!(config, kept, "a refused preset leaves the config as it was");
         }
+        let past = WeatherPresetDef {
+            name: "spores".into(),
+            base: "fair".into(),
+            precipitation_kind: Some(PrecipitationKind::Custom(VfxHandle(0))),
+            ..WeatherPresetDef::default()
+        };
+        let err = config.insert_preset(past).expect_err("no custom look");
+        assert!(err.to_string().contains("Custom(0)"));
+        assert_eq!(config, kept);
+
+        config.particulates.custom.push(ParticulateLook::DUST);
+        config
+            .insert_preset(WeatherPresetDef {
+                name: "spores".into(),
+                base: "fair".into(),
+                precipitation_kind: Some(PrecipitationKind::Custom(VfxHandle(0))),
+                ..WeatherPresetDef::default()
+            })
+            .expect("the custom look is on the config");
+        assert_eq!(
+            config.preset("spores").map(|state| state.precipitation_kind),
+            Some(PrecipitationKind::Custom(VfxHandle(0)))
+        );
     }
 
     /// A missing file is the defaults, not an error; a bad file is the error.
@@ -811,6 +1041,8 @@ mod tests {
         let fingerprint = weather_config_schema_fingerprint();
         assert!(fingerprint.contains("max_rain_mm_per_h"));
         assert!(fingerprint.contains("Sleet"));
-        assert!(weather_config_migration_sources().is_empty());
+        assert!(fingerprint.contains("Dust") && fingerprint.contains("Custom"));
+        assert!(fingerprint.contains("fall_m_per_s"));
+        assert_eq!(weather_config_migration_sources(), vec![1]);
     }
 }

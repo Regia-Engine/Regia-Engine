@@ -154,3 +154,69 @@ fn invalid_voice_budget_commands_preserve_existing_speech_and_report_stable_erro
         );
     }
 }
+
+/// `audio.voice_budget` `stats` counts the voices, the positional plays culled as inaudible and
+/// the cue plays the per-tick start limit refused, and reports the default limit.
+#[test]
+fn voice_budget_stats_count_culled_and_rate_limited_plays() {
+    use regia_audio::{AudioEmitter, CueEntry, SoundCue};
+    use regia_core::math::Vec3;
+    let mut app = app();
+    let before = call(&mut app, "audio.voice_budget", json!({}));
+    assert_eq!(
+        before["stats"],
+        json!({"real": 0, "virtual": 0, "culled_inaudible": 0, "rate_limited": 0,
+               "budget_scans": 0, "cue_starts_per_tick": regia_audio::DEFAULT_CUE_STARTS_PER_TICK})
+    );
+    let emitter = AudioEmitter {
+        max_distance: 20.0,
+        looping: false,
+        autoplay: false,
+        ..AudioEmitter::default()
+    };
+    {
+        let mut audio = app.world_mut().resource_mut::<Audio>();
+        let clip = SoundClip::new(vec![0.1; 4_800], 48_000).expect("PCM");
+        audio.register_cue(SoundCue::new(
+            "shot",
+            vec![CueEntry {
+                asset: SoundAsset::from_clip(&clip),
+                weight: 1.0,
+            }],
+        ));
+        for seed in 0..3 {
+            let played = audio
+                .play_cue_seeded_at("shot", seed, Vec3::new(400.0, 0.0, 0.0), &emitter)
+                .expect("registered");
+            assert_eq!(played, None, "out of range");
+        }
+        audio.set_cue_starts_per_tick("shot", Some(1));
+        let near = Vec3::new(2.0, 0.0, 0.0);
+        assert!(
+            audio
+                .play_cue_seeded_at("shot", 7, near, &emitter)
+                .expect("registered")
+                .is_some()
+        );
+        assert_eq!(
+            audio
+                .play_cue_seeded_at("shot", 8, near, &emitter)
+                .expect("registered"),
+            None
+        );
+    }
+    let after = call(&mut app, "audio.voice_budget", json!({}));
+    let stats = &after["stats"];
+    assert_eq!(stats["culled_inaudible"], 3, "{after}");
+    assert_eq!(stats["rate_limited"], 1, "{after}");
+    assert_eq!(
+        stats["real"].as_u64().unwrap_or(0) + stats["virtual"].as_u64().unwrap_or(0),
+        1,
+        "{after}"
+    );
+    app.world_mut()
+        .resource_mut::<Audio>()
+        .set_default_cue_starts_per_tick(None);
+    let unlimited = call(&mut app, "audio.voice_budget", json!({}));
+    assert_eq!(unlimited["stats"]["cue_starts_per_tick"], Value::Null);
+}

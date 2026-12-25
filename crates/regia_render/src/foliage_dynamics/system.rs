@@ -37,6 +37,7 @@ use super::contact::{
 
 use super::bounds::{ClusterMotionTable, cull_radius, instance_mode_bounds};
 use super::pose::BonePose;
+use super::probe::FoliagePassProbe;
 use super::runtime::{
     BoneXform, ModalBank, PlantInput, RootFrame, SpeciesTable, TickClock, bone_transforms, quat_rotate, sub3,
 };
@@ -1710,7 +1711,8 @@ pub fn update_foliage_dynamics(
     mut state: ResMut<FoliageDynamicsState>,
     mut offered: ResMut<FoliagePushers>,
     mut synthetic: ResMut<FoliageSyntheticPushers>,
-    mut contact_state: ResMut<FoliageContactState>,
+    // Paired to stay within a system's 16 parameters.
+    (mut contact_state, probe): (ResMut<FoliageContactState>, Option<ResMut<FoliagePassProbe>>),
     field: Option<Res<WindField>>,
     scene: Option<Res<SceneWind>>,
     surface: Option<Res<SurfaceWeather>>,
@@ -1728,6 +1730,7 @@ pub fn update_foliage_dynamics(
     orphans: Query<Entity, (With<FoliageOwnedSkin>, Without<FoliageDynamics>)>,
 ) {
     let _span = tracing::info_span!("foliage_dynamics::update", plants = plants.iter().len()).entered();
+    let started = std::time::Instant::now();
     for e in &orphans {
         commands
             .entity(e)
@@ -1970,6 +1973,12 @@ pub fn update_foliage_dynamics(
     let now_s = t - (t - prev_t) * f64::from(1.0 - frac);
     let fade_s = f64::from(rt.tier_fade_s);
     let mut fading = 0u32;
+    // The per-pass probe's counts (spec 141 § 15).
+    let mut wind_samples = 0u32;
+    let mut modal_steps = 0u32;
+    let mut palettes = 0u32;
+    let mut palettes_changed = 0u32;
+    let mut tracks_moving = 0u32;
     for (i, (e, gt, bounds_info)) in entities.iter().enumerate() {
         let Some(run) = rt.plants.get_mut(e) else {
             continue;
@@ -2017,6 +2026,7 @@ pub fn update_foliage_dynamics(
         // A T1 plant that stays T1 needs none of it.
         let (stats, t0) = if !to_t1 || !run.t1 {
             let input = plant_input(sp, gt, field.as_deref(), scene.as_deref(), clock.tick);
+            wind_samples += 1;
             let stats = t0_statistics(sp, &input);
             let t0 = t0_modes_limited(sp, &stats, t0_limit);
             (stats, t0)
@@ -2121,6 +2131,8 @@ pub fn update_foliage_dynamics(
                 let tick = clock.tick + 1 - u64::from(ticks - k);
                 let back = (ticks - 1 - k) as f32 * dt;
                 let input = plant_input(sp, gt, field.as_deref(), scene.as_deref(), tick);
+                wind_samples += 1;
+                modal_steps += 1;
                 last_input = Some(input);
                 let to_object = gt.0.inverse();
                 let scale = gt.0.matrix3.determinant().abs().cbrt().max(1e-6);
@@ -2309,6 +2321,8 @@ pub fn update_foliage_dynamics(
                 if let Some(input) = step_t1_ticks(run, &env, &mut out) {
                     sampled = Some(t0_statistics(sp, &input));
                 }
+                wind_samples += ticks;
+                modal_steps += ticks;
                 let (p, c) = t1_pair(sp, &run.bank);
                 if run.shown {
                     old_palette = Some(interpolated_palette(sp, &p, &c, clock.fraction));
@@ -2393,6 +2407,7 @@ pub fn update_foliage_dynamics(
                     });
                 }
             }
+            modal_steps += 1;
             // This frame's ring, its new contact impulses included.
             let ring1: Vec<T0Event> = rt.t0_events.events_at(root[0], root[2]).to_vec();
             if let Some(T0Event::Handoff { tick, .. }) = run.handoff
@@ -2494,6 +2509,8 @@ pub fn update_foliage_dynamics(
             }
             r as f32
         });
+        palettes += 1;
+        tracks_moving += u32::from(radius_m.is_finite() && radius_m > 0.0);
         let shadow_track = FoliageShadowTrack {
             q: disp_q,
             mode_bounds: Arc::clone(mode_bounds),
@@ -2513,6 +2530,7 @@ pub fn update_foliage_dynamics(
                 let same: &[u8] = bytemuck::cast_slice(&skin.palette);
                 if same != bytemuck::cast_slice::<JointMatrix, u8>(&palette) {
                     skin.palette = palette;
+                    palettes_changed += 1;
                 }
                 match track {
                     Some(mut existing) => *existing = shadow_track,
@@ -2522,6 +2540,7 @@ pub fn update_foliage_dynamics(
                 }
             }
             Err(_) => {
+                palettes_changed += 1;
                 commands
                     .entity(*e)
                     .insert((SkinJoints { palette }, FoliageOwnedSkin, shadow_track));
@@ -2554,20 +2573,34 @@ pub fn update_foliage_dynamics(
     state.counts.dropped_contacts = dropped_pairs;
     state.counts.t2 = rt.plants.values().filter(|p| p.t2_slot).count() as u32;
     state.counts.pass_through = pass_through;
+    if let Some(mut probe) = probe {
+        let frame = probe.frame;
+        probe.wind.record(frame, wind_samples, wind_samples);
+        probe.pushers.record(frame, kept.len() as u32, kept.len() as u32);
+        probe.modal.record(frame, modal_steps, modal_steps);
+        probe.bones.record(frame, palettes, palettes_changed);
+        probe.contact.record(frame, pairs, records.len() as u32);
+        probe.bounds.record(frame, palettes, tracks_moving);
+        probe.update_cpu_ms = started.elapsed().as_secs_f32() * 1000.0;
+        probe.completed = frame;
+    }
     // A frame without a fixed tick (a paused game, a render rate above the tick rate) handles no
     // T1 or T2 contact: the state keeps the last tick's, as `FoliageContactState` states, so a
     // reader between ticks sees what that tick did instead of an empty list. The frame's T0
     // contact starts join them; the CPU mirror, the ranking and the reactions stay per frame (a
     // reaction is applied once, on the frame that produced it).
-    if ticks == 0 {
+    let tick = if ticks == 0 {
         records.extend(contact_state.contacts.iter().filter(|r| r.tier != 0).copied());
         debug = std::mem::take(&mut contact_state.debug);
-    }
+        contact_state.tick
+    } else {
+        clock.tick
+    };
     records.sort_by_key(|r| (r.plant, r.pusher));
     cpu_records.sort_by_key(|r| (r.plant, r.pusher));
     debug.sort_by_key(|d| d.plant);
     *contact_state = FoliageContactState {
-        tick: clock.tick,
+        tick,
         contacts: records,
         cpu_contacts: cpu_records,
         reactions: reactions.into_values().collect(),
@@ -2594,6 +2627,8 @@ impl regia_app::Plugin for FoliageDynamicsPlugin {
         app.init_resource::<FoliagePushers>();
         app.init_resource::<FoliageSyntheticPushers>();
         app.init_resource::<FoliageContactState>();
+        app.init_resource::<FoliagePassProbe>();
+        app.add_systems(regia_app::First, super::probe::begin_foliage_probe_frame);
         app.add_systems(regia_app::FixedUpdate, advance_foliage_clock);
         app.add_systems(
             regia_app::PostUpdate,
@@ -2604,6 +2639,16 @@ impl regia_app::Plugin for FoliageDynamicsPlugin {
         app.add_systems(
             regia_app::PostUpdate,
             update_foliage_dynamics.after(regia_scene::propagate::propagate_transforms),
+        );
+        // The field-driven legacy sway and the no-double-sway guard (spec 141 § 11, ADR-14802).
+        app.init_resource::<super::field_sway::FoliageFieldSway>();
+        app.add_systems(
+            regia_app::PostUpdate,
+            (
+                super::field_sway::update_field_sway,
+                super::field_sway::drop_legacy_sway,
+            )
+                .after(regia_scene::propagate::propagate_transforms),
         );
     }
 }

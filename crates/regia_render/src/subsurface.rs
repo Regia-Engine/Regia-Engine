@@ -245,6 +245,45 @@ impl SubsurfaceKernel {
     }
 }
 
+/// Which skin diffusion the frame uses (ADR-15479).
+///
+/// [`Self::PreIntegrated`] is the in-shader falloff (Penner & Borshukov 2011) and the blur, when
+/// a frame runs it, keeps the d'Eon & Luebke Gaussian row. [`Self::Screen`] uploads a separable
+/// kernel (Jimenez et al. 2015) fitted to Christensen and Burley's 2015 normalized diffusion on
+/// the skin row only. The foliage row does not change. The blur still runs only when
+/// [`crate::RenderProfile::subsurface_scattering`] is on and a material carries
+/// [`SubsurfaceFactors`]; presets leave that switch off, and [`Self::PreIntegrated`] is the
+/// renderer's default so those frames do not move.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SkinScatterPath {
+    /// Pre-integrated skin in the light loop. The blur's skin row stays the Gaussian mixture.
+    #[default]
+    PreIntegrated,
+    /// Screen-space separable blur. The skin row is the Christensen-Burley profile.
+    Screen,
+}
+
+impl SkinScatterPath {
+    /// Lower-case name (`pre_integrated`, `screen`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PreIntegrated => "pre_integrated",
+            Self::Screen => "screen",
+        }
+    }
+
+    /// The name's path, `None` for an unknown name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "pre_integrated" => Some(Self::PreIntegrated),
+            "screen" => Some(Self::Screen),
+            _ => None,
+        }
+    }
+}
+
 /// World length of the scattering surface one pixel spans along a pass's axis, the tangent-plane
 /// kernel's scale (`surface_step` in `subsurface_scatter.wgsl`). `lateral` is the world length one
 /// pixel spans across the view ray at the pixel's distance (distance / focal length in pixels,
@@ -460,15 +499,34 @@ impl SubsurfaceStats {
 /// sums to 1), w = offset in units of the reach.
 #[must_use]
 pub fn kernel_table() -> [[f32; 4]; SUBSURFACE_TAPS * SUBSURFACE_PROFILES] {
+    kernel_table_for(SkinScatterPath::PreIntegrated)
+}
+
+/// [`kernel_table`] for `path`. [`SkinScatterPath::Screen`] replaces the skin row with the
+/// Christensen-Burley fit; the foliage row and [`SkinScatterPath::PreIntegrated`] match
+/// [`kernel_table`]'s Gaussian rows.
+#[must_use]
+pub fn kernel_table_for(path: SkinScatterPath) -> [[f32; 4]; SUBSURFACE_TAPS * SUBSURFACE_PROFILES] {
     let mut out = [[0.0; 4]; SUBSURFACE_TAPS * SUBSURFACE_PROFILES];
     for (row, profile) in [SubsurfaceProfile::Skin, SubsurfaceProfile::Foliage]
         .into_iter()
         .enumerate()
     {
-        let taps = kernel_taps(profile);
+        let taps = if path == SkinScatterPath::Screen && profile == SubsurfaceProfile::Skin {
+            burley_skin_taps()
+        } else {
+            kernel_taps(profile)
+        };
         out[row * SUBSURFACE_TAPS..(row + 1) * SUBSURFACE_TAPS].copy_from_slice(&taps);
     }
     out
+}
+
+/// Offset of tap `i` in units of the profile reach: `t·|t|` with `t` evenly spaced on [−1, 1].
+fn tap_offset(i: usize) -> f32 {
+    let half = (SUBSURFACE_TAPS / 2) as f32;
+    let t = (i as f32 - half) / half;
+    t * t.abs()
 }
 
 /// The taps of `profile`, in order of offset: denser toward the center (offset `t·|t|`, `t` evenly
@@ -476,29 +534,142 @@ pub fn kernel_table() -> [[f32; 4]; SUBSURFACE_TAPS * SUBSURFACE_PROFILES] {
 /// run to infinity, so every channel sums to 1.
 #[must_use]
 pub fn kernel_taps(profile: SubsurfaceProfile) -> [[f32; 4]; SUBSURFACE_TAPS] {
-    let half = (SUBSURFACE_TAPS / 2) as f32;
-    let offset = |i: usize| {
-        let t = (i as f32 - half) / half;
-        t * t.abs()
-    };
     let reach = f64::from(profile.reach_mm().max(1e-6));
     let mut out = [[0.0; 4]; SUBSURFACE_TAPS];
     for (i, tap) in out.iter_mut().enumerate() {
-        let lower = if i == 0 {
-            f64::NEG_INFINITY
-        } else {
-            f64::from(offset(i - 1) + offset(i)) * 0.5
-        };
-        let upper = if i == SUBSURFACE_TAPS - 1 {
-            f64::INFINITY
-        } else {
-            f64::from(offset(i) + offset(i + 1)) * 0.5
-        };
+        let (lower, upper) = tap_span(i);
         for (ch, weight) in tap.iter_mut().take(3).enumerate() {
             *weight =
                 (marginal_cdf(profile, upper * reach, ch) - marginal_cdf(profile, lower * reach, ch)) as f32;
         }
-        tap[3] = offset(i);
+        tap[3] = tap_offset(i);
+    }
+    out
+}
+
+/// Lower and upper edges of tap `i`, in units of the reach. The outer spans run to infinity.
+fn tap_span(i: usize) -> (f64, f64) {
+    let lower = if i == 0 {
+        f64::NEG_INFINITY
+    } else {
+        f64::from(tap_offset(i - 1) + tap_offset(i)) * 0.5
+    };
+    let upper = if i + 1 == SUBSURFACE_TAPS {
+        f64::INFINITY
+    } else {
+        f64::from(tap_offset(i) + tap_offset(i + 1)) * 0.5
+    };
+    (lower, upper)
+}
+
+/// Christensen-Burley shape `d` in millimetres, one per channel, at the profile's own reach.
+/// `E[r²] = Σ wᵢ · 2 vᵢ / Σ wᵢ` of the Gaussian mixture, and Burley's profile has `E[r²] = 14 d²`.
+fn burley_d_mm(profile: SubsurfaceProfile) -> [f64; 3] {
+    let gaussians = profile.gaussians();
+    std::array::from_fn(|ch| {
+        let (mut moment, mut weight) = (0.0f64, 0.0f64);
+        for (variance, w) in gaussians {
+            moment += f64::from(w[ch]) * 2.0 * f64::from(*variance);
+            weight += f64::from(w[ch]);
+        }
+        if weight <= 0.0 {
+            0.0
+        } else {
+            (moment / weight / 14.0).sqrt()
+        }
+    })
+}
+
+/// Share of a circle of radius `r` whose axial coordinate is less than `x`.
+fn half_plane_fraction(r: f64, x: f64) -> f64 {
+    if r <= 1e-12 {
+        return if x > 0.0 {
+            1.0
+        } else if x < 0.0 {
+            0.0
+        } else {
+            0.5
+        };
+    }
+    let c = (x / r).clamp(-1.0, 1.0);
+    1.0 - c.acos() / std::f64::consts::PI
+}
+
+/// Marginal CDF of Christensen-Burley diffusion of shape `d_mm` at `x_mm`: the share of scattered
+/// light that lands before `x_mm` on an axis. The radial factor `1/r` cancels against the ring
+/// measure, so the integrand is `s (e^{−s r} + e^{−s r / 3}) / 4` times the lit fraction of the ring.
+fn burley_marginal_cdf(x_mm: f64, d_mm: f64) -> f64 {
+    if !x_mm.is_finite() {
+        return if x_mm > 0.0 { 1.0 } else { 0.0 };
+    }
+    if d_mm <= 0.0 {
+        return if x_mm >= 0.0 { 1.0 } else { 0.0 };
+    }
+    let s = 1.0 / d_mm;
+    let far = 36.0 * d_mm;
+    let steps = 512u32;
+    let mut sum = 0.0f64;
+    for i in 0..steps {
+        let r = far * (f64::from(i) + 0.5) / f64::from(steps);
+        let dr = far / f64::from(steps);
+        let density = s * ((-s * r).exp() + (-s * r / 3.0).exp()) / 4.0;
+        sum += density * half_plane_fraction(r, x_mm) * dr;
+    }
+    sum.clamp(0.0, 1.0)
+}
+
+/// Skin-row taps of the Christensen-Burley profile, on the same offset schedule as [`kernel_taps`]
+/// and the same reach (`SubsurfaceProfile::Skin`'s `reach_mm`), so a material's radius still scales
+/// the kernel. Each channel sums to 1. Built once: the quadrature does not depend on the frame.
+fn burley_skin_taps() -> [[f32; 4]; SUBSURFACE_TAPS] {
+    static CACHE: std::sync::OnceLock<[[f32; 4]; SUBSURFACE_TAPS]> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(burley_skin_taps_build)
+}
+
+fn burley_skin_taps_build() -> [[f32; 4]; SUBSURFACE_TAPS] {
+    let d = burley_d_mm(SubsurfaceProfile::Skin);
+    let reach = f64::from(SubsurfaceProfile::Skin.reach_mm().max(1e-6));
+    let mut out = [[0.0; 4]; SUBSURFACE_TAPS];
+    for (i, tap) in out.iter_mut().enumerate() {
+        let (lower, upper) = tap_span(i);
+        for ch in 0..3 {
+            let hi = if upper.is_finite() {
+                burley_marginal_cdf(upper * reach, d[ch])
+            } else {
+                1.0
+            };
+            let lo = if lower.is_finite() {
+                burley_marginal_cdf(lower * reach, d[ch])
+            } else {
+                0.0
+            };
+            tap[ch] = (hi - lo) as f32;
+        }
+        tap[3] = tap_offset(i);
+    }
+    for ch in 0..3 {
+        let sum: f32 = out.iter().map(|tap| tap[ch]).sum();
+        if sum > 1e-8 {
+            for tap in &mut out {
+                tap[ch] /= sum;
+            }
+        }
+    }
+    out
+}
+
+/// Straight-edge response of the Burley skin taps: the light reaching a pixel `x_px` inside the
+/// lit side (`reach_px` pixels per reach), read between pixel centers as the shader does.
+/// The frame uses the taps directly; this is the check that a hard edge stays monotonic.
+#[cfg(test)]
+fn burley_kernel_edge(x_px: i32, reach_px: f32) -> [f32; 3] {
+    let mut out = [0.0f32; 3];
+    for tap in burley_skin_taps() {
+        let position = x_px as f32 + tap[3] * reach_px;
+        let lit = (position + 1.0).clamp(0.0, 1.0);
+        for ch in 0..3 {
+            out[ch] += tap[ch] * lit;
+        }
     }
     out
 }
@@ -1042,5 +1213,65 @@ mod tests {
         let thick = slab_transmission(SubsurfaceProfile::Foliage, 3.0, 4.5);
         assert!((0..3).all(|ch| thick[ch] < leaf[ch]), "{thick:?} {leaf:?}");
         assert_eq!(slab_transmission(SubsurfaceProfile::Off, 1.0, 1.0), [0.0; 3]);
+    }
+
+    /// The screen path swaps only the skin row. Red stays wider than blue, the taps sum to 1,
+    /// and a straight edge is monotonic and close to the marginal.
+    #[test]
+    fn the_screen_path_fits_burley_on_the_skin_row_only() {
+        let gaussian = kernel_table();
+        assert_eq!(kernel_table_for(SkinScatterPath::PreIntegrated), gaussian);
+        let screen = kernel_table_for(SkinScatterPath::Screen);
+        let foliage = SUBSURFACE_TAPS..2 * SUBSURFACE_TAPS;
+        assert_eq!(screen[foliage.clone()], gaussian[foliage]);
+        assert_ne!(screen[..SUBSURFACE_TAPS], gaussian[..SUBSURFACE_TAPS]);
+        let row = &screen[..SUBSURFACE_TAPS];
+        for ch in 0..3 {
+            let sum: f32 = row.iter().map(|tap| tap[ch]).sum();
+            assert!((sum - 1.0).abs() < 1e-4, "channel {ch}: {sum}");
+        }
+        for i in 0..SUBSURFACE_TAPS {
+            let (a, b) = (row[i], row[SUBSURFACE_TAPS - 1 - i]);
+            assert!((a[3] + b[3]).abs() < 1e-5);
+            for ch in 0..3 {
+                assert!((a[ch] - b[ch]).abs() < 2e-3, "weights {a:?} {b:?}");
+            }
+        }
+        let d = burley_d_mm(SubsurfaceProfile::Skin);
+        assert!(d[0] > d[1] && d[1] > d[2], "{d:?}");
+        // The profile integrates to 1, and the edge is 0.5.
+        let (mut mass, steps) = (0.0f64, 512u32);
+        let far = 36.0 * d[0];
+        let s = 1.0 / d[0];
+        for i in 0..steps {
+            let r = far * (f64::from(i) + 0.5) / f64::from(steps);
+            let dr = far / f64::from(steps);
+            mass += s * ((-s * r).exp() + (-s * r / 3.0).exp()) / 4.0 * dr;
+        }
+        assert!((mass - 1.0).abs() < 2e-3, "{mass}");
+        assert!((burley_marginal_cdf(0.0, d[0]) - 0.5).abs() < 0.02);
+        // Wider red has less of its light gathered just inside the lit side, and more of it
+        // still in the shadow.
+        let red_in = burley_marginal_cdf(0.15, d[0]);
+        let blue_in = burley_marginal_cdf(0.15, d[2]);
+        assert!(red_in < blue_in, "{red_in} vs {blue_in}");
+        let red_out = burley_marginal_cdf(-0.15, d[0]);
+        let blue_out = burley_marginal_cdf(-0.15, d[2]);
+        assert!(red_out > blue_out, "{red_out} vs {blue_out}");
+        let mut prev = burley_kernel_edge(-40, 16.0);
+        assert!(prev.iter().all(|&c| c < 0.05), "{prev:?}");
+        for x in -39..=40 {
+            let next = burley_kernel_edge(x, 16.0);
+            for ch in 0..3 {
+                assert!(next[ch] + 1e-4 >= prev[ch], "x {x} ch {ch}: {prev:?} -> {next:?}");
+            }
+            prev = next;
+        }
+        assert!(prev.iter().all(|&c| c > 0.95), "{prev:?}");
+        assert_eq!(
+            SkinScatterPath::from_name(SkinScatterPath::Screen.name()),
+            Some(SkinScatterPath::Screen)
+        );
+        assert_eq!(SkinScatterPath::from_name("wax"), None);
     }
 }

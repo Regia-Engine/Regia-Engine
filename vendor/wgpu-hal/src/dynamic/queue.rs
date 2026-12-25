@@ -56,6 +56,8 @@ impl<Q: Queue + DynResource> DynQueue for Q {
     }
 
     unsafe fn wait_for_idle(&self) -> Result<(), DeviceError> {
-        unsafe { Q::wait_for_idle(self) }
+        crate::regia_exit::release_wait(crate::regia_exit::Stage::DeviceQueue, || unsafe {
+            Q::wait_for_idle(self)
+        })
     }
 }

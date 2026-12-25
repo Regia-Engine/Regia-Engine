@@ -2,6 +2,7 @@
 //! Renderer toggles on the agent protocol (`book/agents/contact-shadows.md`,
 //! `book/agents/translucent-shadows.md`, `book/agents/reflection-occlusion.md`):
 //! `render.set_contact_shadows` switches the screen-space contact shadows,
+//! `render.set_mesh_blend` the screen-space mesh blend (`book/agents/mesh-blend.md`),
 //! `render.set_translucent_shadows` the translucent (glass) shadow casters and
 //! `render.set_reflection_occlusion` the reflection occlusion of the active [`RenderSettings`]
 //! profile, `render.set_bent_normals` its bent normals (`book/agents/bent-normals.md`), and
@@ -35,6 +36,24 @@ fn enabled_param(params: &Value) -> Result<bool, RpcError> {
         .ok_or_else(|| RpcError::invalid_params("pass `enabled` (boolean)"))?
         .as_bool()
         .ok_or_else(|| RpcError::invalid_params("`enabled` must be a boolean"))
+}
+
+/// `enabled` plus whether the frame runs the pass: a single-sample colour target.
+fn mesh_blend_state(settings: &RenderSettings) -> Value {
+    let enabled = settings.profile.mesh_blend;
+    let samples = regia_render::FrameQuality::from_profile(&settings.profile).msaa_samples;
+    json!({ "enabled": enabled, "active": enabled && samples == 1 })
+}
+
+/// `render.set_mesh_blend {enabled}`: turns the screen-space mesh blend on or off. Returns the
+/// state before and after (`enabled`, `active`). `active` is false on a multisample frame.
+pub fn set_mesh_blend(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let enabled = enabled_param(params)?;
+    let mut settings = world.get_resource_mut::<RenderSettings>().ok_or_else(missing)?;
+    let before = mesh_blend_state(&settings);
+    settings.profile.mesh_blend = enabled;
+    let after = mesh_blend_state(&settings);
+    Ok(json!({ "before": before, "after": after }))
 }
 
 /// `render.set_contact_shadows {enabled}`: turns the contact shadows on or off. Returns the
@@ -217,6 +236,25 @@ mod tests {
         assert!(set_translucent_shadows(&mut world, &json!({ "cascades": -1 })).is_err());
         assert!(set_translucent_shadows(&mut world, &json!({ "local": 1 })).is_err());
         assert!(set_translucent_shadows(&mut World::new(), &json!({ "local": true })).is_err());
+    }
+
+    #[test]
+    fn mesh_blend_round_trip_and_msaa_stays_inactive() {
+        let mut world = World::new();
+        world.insert_resource(RenderSettings::from_profile(RenderProfilePreset::DesktopHigh));
+        let out = set_mesh_blend(&mut world, &json!({ "enabled": true })).expect("on");
+        assert_eq!(out["before"], json!({ "enabled": false, "active": false }));
+        assert_eq!(out["after"], json!({ "enabled": true, "active": true }));
+        assert!(world.resource::<RenderSettings>().profile.mesh_blend);
+        let out = set_mesh_blend(&mut world, &json!({ "enabled": false })).expect("off");
+        assert_eq!(out["after"], json!({ "enabled": false, "active": false }));
+        assert!(!world.resource::<RenderSettings>().profile.mesh_blend);
+        world.resource_mut::<RenderSettings>().profile.anti_aliasing = AntiAliasing::Msaa4x;
+        let out = set_mesh_blend(&mut world, &json!({ "enabled": true })).expect("msaa");
+        assert_eq!(out["after"], json!({ "enabled": true, "active": false }));
+        assert!(set_mesh_blend(&mut world, &json!({})).is_err());
+        assert!(set_mesh_blend(&mut world, &json!({ "enabled": "yes" })).is_err());
+        assert!(set_mesh_blend(&mut World::new(), &json!({ "enabled": true })).is_err());
     }
 
     #[test]

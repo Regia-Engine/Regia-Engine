@@ -1,14 +1,21 @@
-# `.spring.ron`: spring-bone setup (format v1)
+# `.spring.ron`: spring-bone setup (format v2)
 
 Loader: `regia_animation::SpringBoneSetup::from_ron_str` (validates names and ranges; newer versions are rejected).
 Put it next to the skeleton's source (`Fox.glb.spring.ron`) and give the rig
 `SpringBones::new(setup)`. Frozen like every content format (`docs/specs/12-assets.md` § 4a): `format_version`,
-a migrator table (none yet) and the `spring` entry in `docs/formats/format-hashes.ron`; `regia upgrade-project`
-knows the suffix. Every field except `name`, `joints` and `shape` has a default.
+a migrator (`regia_animation::migrate_spring`, v1 → v2) and the `spring` entry in `docs/formats/format-hashes.ron`;
+`regia upgrade-project` knows the suffix and migrates v1 to v2. Every field except `name`, `joints`, `joint` (inside
+`joint_limits`) and `shape` has a default.
+
+**v2 (ADR-15797)** adds optional per-joint angle limits on each chain (`joint_limits: Vec<SpringJointLimit>`, default
+empty). Each entry names a joint belonging to that chain's `joints` and carries optional radians bounds:
+`cone_half_angle` in `[0, π]`, `twist_min` in `[-π, π]`, and `twist_max` in `[-π, π]` (`twist_min <= twist_max` when
+both are set). Omitted fields leave that degree of freedom unconstrained. A v1 file has no `joint_limits` and loads
+as v2 unchanged.
 
 ```ron
 (
-    format_version: 1,
+    format_version: 2,
     step_hz: 60.0,                       // fixed internal step
     lod: (reduced_distance: 12.0, reduced_step_hz: 30.0, freeze_distance: 40.0),
     chains: [(
@@ -21,6 +28,10 @@ knows the suffix. Every field except `name`, `joints` and `shape` has a default.
         hit_radius: 0.02,
         colliders: ["head", "neck"],
         enabled: true,
+        joint_limits: [                  // v2, optional per-joint angle limits (radians)
+            (joint: "tail_0", cone_half_angle: Some(0.6), twist_min: Some(-0.25), twist_max: Some(0.25)),
+            (joint: "tail_1", cone_half_angle: Some(0.9)),
+        ],
     )],
     colliders: [
         (name: "head", joint: "head", offset: (0.0, 0.08, 0.0), shape: Sphere(radius: 0.11)),
@@ -30,4 +41,15 @@ knows the suffix. Every field except `name`, `joints` and `shape` has a default.
 ```
 
 The first joint of a chain keeps its animated position and is rotated to follow the second; every later joint is
-simulated. Only rotations are written. Details: `book/agents/spring-bones.md`, ADR-237.
+simulated. Only rotations are written. When `joint_limits` is present (ADR-15980), each limited joint's bone
+direction is clamped inside its `cone_half_angle` around the animated rest direction in the parent's simulated
+frame during the fixed Verlet constraint step, and its bone-axis twist relative to the bind pose is clamped to
+`[twist_min, twist_max]` while preserving bone lengths; chains with empty `joint_limits` (including all v1
+files) execute the unconstrained path bit-identically.
+
+**Pipeline cook (ADR-15980):** `regia cook` (`regia_asset_pipeline::spring_cook`) validates `.spring.ron` v1 and
+v2 files without panicking and cooks them as canonical v2 RON bytes under type path
+`regia_animation::SpringBoneSetup` (importer `"spring_ron"`).
+
+Details: `book/agents/spring-bones.md`, `book/how-to/create/spring-bones-authoring.md`, ADR-237, ADR-15797,
+ADR-15980.

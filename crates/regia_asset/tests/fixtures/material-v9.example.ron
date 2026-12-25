@@ -1,0 +1,27 @@
+(
+    format_version: 9,
+    name: "M_GrassCard",
+    shader: Standard,
+    base: (
+        base_color: (1.0, 1.0, 1.0, 1.0),
+        metallic: 0.0,
+        roughness: 0.55,
+        normal_map: "textures/grass_t1_normal.png",
+        base_color_map: "textures/grass_t0_albedo.png",
+        emissive: (0.0, 0.0, 0.0),
+        emissive_strength: 1.0,
+        orm_packed: true,
+        ior: 1.5,
+    ),
+    hard_surface: (
+        multi_scatter: true,
+        specular_occlusion: true,
+    ),
+    render_state: (alpha_mode: mask, cull_mode: none, queue_offset: 0, alpha_cutoff: 0.5),
+    real_size_mm: (180.0, 240.0),
+    card_maps: (
+        strand_map: "textures/grass_t2_strand.png",
+        flow_map: "textures/grass_t3_flow.png",
+    ),
+    mesh_blend_px: 8,
+)

@@ -14,6 +14,7 @@ use rapier3d::parry::query::ShapeCastOptions;
 use rapier3d::pipeline::{
     ActiveEvents, ActiveHooks, ContactModificationContext, PairFilterContext, PhysicsHooks, QueryFilterFlags,
 };
+use regia_core::math::det::{quat_mul, quat_rotate};
 use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::Entity;
 
@@ -169,7 +170,7 @@ pub(crate) fn build_rapier_collider(
         collider_material(collider);
     let offset = to_rapier_pose(
         collider.offset.translation,
-        collider.offset.rotation * shape_axis_rotation(&collider.shape),
+        quat_mul(collider.offset.rotation, shape_axis_rotation(&collider.shape)),
     );
     let mut events = ActiveEvents::empty();
     if collider.active_events.collision {
@@ -218,7 +219,7 @@ fn build_query_twin(
     let shared = shape_to_shared_shape(query_shape)?;
     let offset = to_rapier_pose(
         collider.offset.translation,
-        collider.offset.rotation * shape_axis_rotation(query_shape),
+        quat_mul(collider.offset.rotation, shape_axis_rotation(query_shape)),
     );
     let twin = rapier3d::geometry::ColliderBuilder::new(shared)
         .position(offset)
@@ -375,6 +376,7 @@ impl PhysicsWorld {
         StepOutcome {
             elapsed_secs: started.elapsed().as_secs_f64(),
             prediction_distance: integration.prediction_distance(),
+            times: crate::execution::PhysicsStepTimes::default(),
         }
     }
 
@@ -870,7 +872,12 @@ pub(crate) fn surface_normal_and_distance_at(
     let local = pose.inverse_transform_point(q);
     let feature_normal = shape
         .feature_normal_at_point(projection.subshape, feature, local)
-        .map(|n| from_rapier_vec3(pose.rotation * n))
+        .map(|n| {
+            quat_rotate(
+                crate::convert::from_rapier_rotation(pose.rotation),
+                from_rapier_vec3(n),
+            )
+        })
         .filter(|n| n.is_finite() && n.length_squared() > 0.0);
     let center = from_rapier_vec3(pose.translation);
     let normal = feature_normal
@@ -1053,7 +1060,10 @@ impl QueryOps for PhysicsWorld {
     ) -> Option<RayHitRecord> {
         #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
-            super::phys_v2_query::ray_closest(self, scope, origin, dir, max_distance)
+            use super::phys_v2_query as q;
+            q::with_query_index(self, |view| {
+                q::ray_closest(view, scope, origin, dir, max_distance)
+            })
         }
         #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
@@ -1112,7 +1122,8 @@ impl QueryOps for PhysicsWorld {
     ) -> Vec<RayHitRecord> {
         #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
-            super::phys_v2_query::ray_all(self, scope, origin, dir, max_distance)
+            use super::phys_v2_query as q;
+            q::with_query_index(self, |view| q::ray_all(view, scope, origin, dir, max_distance))
         }
         #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
@@ -1176,7 +1187,10 @@ impl QueryOps for PhysicsWorld {
     ) -> ShapeQuery<Option<ShapeHitRecord>> {
         #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
-            super::phys_v2_query::shape_cast(self, scope, shape, pose, dir, max_distance)
+            use super::phys_v2_query as q;
+            q::with_query_index(self, |view| {
+                q::shape_cast(view, scope, shape, pose, dir, max_distance)
+            })
         }
         #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
@@ -1213,7 +1227,8 @@ impl QueryOps for PhysicsWorld {
     ) -> ShapeQuery<Vec<(ColliderId, Entity)>> {
         #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
-            super::phys_v2_query::overlap_shape(self, scope, shape, pose)
+            use super::phys_v2_query as q;
+            q::with_query_index(self, |view| q::overlap_shape(view, scope, shape, pose))
         }
         #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
@@ -1237,7 +1252,8 @@ impl QueryOps for PhysicsWorld {
     fn overlap_box(&self, scope: &QueryScope<'_>, min: Vec3, max: Vec3) -> Vec<(ColliderId, Entity)> {
         #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
-            super::phys_v2_query::overlap_box(self, scope, min, max)
+            use super::phys_v2_query as q;
+            q::with_query_index(self, |view| q::overlap_box(view, scope, min, max))
         }
         #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {
@@ -1262,7 +1278,8 @@ impl QueryOps for PhysicsWorld {
     ) -> Option<PointHitRecord> {
         #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         {
-            super::phys_v2_query::closest_point(self, scope, point, max_distance)
+            use super::phys_v2_query as q;
+            q::with_query_index(self, |view| q::closest_point(view, scope, point, max_distance))
         }
         #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
         {

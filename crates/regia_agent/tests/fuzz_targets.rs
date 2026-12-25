@@ -190,6 +190,11 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "the_baseline_targets_run_clean",
     ),
     (
+        "history-markers",
+        "crates/regia_editor/src/baseline_fuzz.rs",
+        "the_baseline_targets_run_clean",
+    ),
+    (
         "inspector-pins",
         "crates/regia_editor/src/baseline_fuzz.rs",
         "the_baseline_targets_run_clean",
@@ -255,6 +260,13 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "crates/regia_net/src/capture.rs",
         "every_truncation_and_bit_flip_is_a_typed_error_or_a_clean_read",
     ),
+    // Playtest telemetry (`.rgnt`, ADR-16174): `regia_agent` links `regia_net`, but the reader's
+    // tolerant tail (a cut record reads as truncated, not an error) is checked where it lives.
+    (
+        "playtest-telemetry",
+        "crates/regia_net/src/playtest/format.rs",
+        "every_truncation_and_bit_flip_is_a_typed_error_or_a_clean_read",
+    ),
     // The release-manifest signature sidecar (ADR-8687): its reader is `regia_release_chunks`, a
     // pipeline crate the runtime registry must not link (ADR-10356). `tests/fuzz.rs` there runs the
     // registry's three properties for it: syntax mutations, value mutations and the round trip.
@@ -277,6 +289,13 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "crates/regia_update/tests/fuzz.rs",
         "update_manifest_verify_never_panics",
     ),
+    // The `.regiabundle` transfer container (ADR-16560): its reader takes a file path and streams the payload, so
+    // the crate's own test writes each mutant to disk.
+    (
+        "regiabundle",
+        "crates/regia_handoff/src/tests.rs",
+        "regiabundle_reader_never_panics",
+    ),
 ];
 
 /// Byte targets whose data starts with a free field, not a magic or length word, so a hostile leading word is
@@ -294,6 +313,11 @@ const HEADERLESS: &[&str] = &[
     "net.input_bundle_budget",
     // The next sequence is a free u32; u32::MAX denotes an exhausted command log.
     "phys_world_command_log",
+    // ADR-16183: a resumption hello starts with its free u32 flight, a link feedback record with its free u64
+    // server tick, and an external-replication ack with its free u32 baseline sequence.
+    "net.resume_hello",
+    "net.link_feedback",
+    "net.external_ack",
 ];
 
 /// Targets that drive a datagram handler rather than a decoder: the relay server answers malformed requests with an
@@ -329,6 +353,10 @@ const CUT_TOLERANT: &[&str] = &[
     "agent.golden_test_source",
     // `regia cook|package --json` output is a line stream too: a cancelled run is valid input (ADR-7217).
     "agent.cook_package_output",
+    // A recorded lockstep match is a list of payloads: a script cut short is a shorter match (ADR-16183).
+    "net.lockstep_session",
+    // A roster cut where its route tail starts is the older, direct-only roster (ADR-16153).
+    "net.handoff_route",
 ];
 
 /// How a format document's format is fuzzed.
@@ -430,6 +458,8 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("expected-ron", Doc::Target("expected-values")),
     // Saved Tests-panel presets (`config/test_presets.ron` v1, ADR-15233).
     ("test-presets-ron", Doc::Target("test-presets")),
+    // Spline cut-and-fill corridor profiles (`<name>.corridor.ron` v1, ADR-16089).
+    ("corridor-ron", Doc::Target("corridor")),
     ("extensions-ron", Doc::Target("extension.cooked")),
     // The bundle is read back through the stored-zip reader, which rejects garbage and CRC damage.
     (
@@ -524,6 +554,7 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("post-volume-v1", Doc::Target("post-volume")),
     ("post-volume-v2", Doc::Target("post-volume")),
     ("post-volume-v3", Doc::Target("post-volume")),
+    ("post-volume-v4", Doc::Target("post-volume")),
     ("prefab-variant-v1", Doc::Target("prefab-variant")),
     ("physical-camera-v1", Doc::Target("physical-camera")),
     ("lens-effects-v1", Doc::Target("lens-effects")),
@@ -575,6 +606,7 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("sync-ron", Doc::Target("sync")),
     ("tags-ron", Doc::Target("tags")),
     ("terrain", Doc::Target("terrain-layers")),
+    ("terrain-layer-rules", Doc::Target("terrain-layer-rules")),
     ("test-report", Doc::Target("test-report")),
     ("theme-ron", Doc::Target("theme")),
     ("tilemap-ron", Doc::Target("tilemap")),
@@ -634,6 +666,8 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("input-overrides-ron", Doc::Target("input.overrides")),
     ("lobby-keys", Doc::Target("net.lobby_keys")),
     ("version-probe", Doc::Target("net.version_probe")),
+    ("range-delta", Doc::Target("net.range_delta")),
+    ("compressed-payload", Doc::Target("net.compressed_payload")),
     (
         "session-ron",
         Doc::Test("crates/regia_cli/tests/fuzz.rs", "session_ron_never_panics"),
@@ -793,6 +827,13 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
         ),
     ),
     (
+        "history-markers-ron",
+        Doc::Test(
+            "crates/regia_editor/src/baseline_fuzz.rs",
+            "the_baseline_targets_run_clean",
+        ),
+    ),
+    (
         "inspector-pins-ron",
         Doc::Test(
             "crates/regia_editor/src/baseline_fuzz.rs",
@@ -882,6 +923,13 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
             "every_truncation_and_bit_flip_is_a_typed_error_or_a_clean_read",
         ),
     ),
+    (
+        "playtest-telemetry",
+        Doc::Test(
+            "crates/regia_net/src/playtest/format.rs",
+            "every_truncation_and_bit_flip_is_a_typed_error_or_a_clean_read",
+        ),
+    ),
     // Release manifest signature sidecars (`.json.sig`, ADR-8846). The reader belongs to the
     // pipeline crate `regia_release_chunks`, which `regia_agent` must not link (ADR-10356), so its
     // fuzz tests live there (`tests/fuzz.rs`) and the registry names them.
@@ -936,6 +984,18 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("feel-tolerance-v1", Doc::Target("feel_tolerance_parse")),
     // Physics capture files (`.physrec` v1, ADR-15324).
     ("physrec", Doc::Target("physrec")),
+    // Live dial overlay (`.tune.ron` v1, ADR-16389).
+    ("live-tuning-v1", Doc::Target("tune_parse")),
+    // Host hand-off route payloads (`handoff-route` v2, ADR-16153).
+    ("handoff-route", Doc::Target("net.handoff_route")),
+    // Single-file bundle container (`.regiabundle` v1, ADR-16560).
+    (
+        "regiabundle",
+        Doc::Test(
+            "crates/regia_handoff/src/tests.rs",
+            "regiabundle_reader_never_panics",
+        ),
+    ),
 ];
 
 /// Mutations per target through the time-boxed harness (one thread per call).
@@ -1211,6 +1271,7 @@ fn json_numbers_parse_correctly_rounded() {
 const COPIED_FIXTURES: &[(&str, &str)] = &[
     ("meta.example.ron", "docs/formats/meta.example.ron"),
     ("material-v3.example.ron", "docs/formats/material-v3.example.ron"),
+    ("material-v9.example.ron", "docs/formats/material-v9.example.ron"),
     ("glasscrack.example.ron", "docs/formats/glasscrack.example.ron"),
     (
         "opaque-blob.example.blob.ron",

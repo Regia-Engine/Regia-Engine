@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Block-compressed material maps: cooked KTX2 (BC1/BC3/BC4/BC5/BC7 on desktop, ASTC on
-//! Android, ETC2/EAC when a pak carries them) uploaded as they are, instead of the RGBA8
-//! [`crate::LabTexture`] path (4 bytes a texel; BC7 and ASTC 4×4 are 1).
+//! Android, ETC2/EAC when a pak carries them, BC2 from a host's KTX2) uploaded as they are,
+//! instead of the RGBA8 [`crate::LabTexture`] path (4 bytes a texel; BC7 and ASTC 4×4 are 1).
+//! The same type carries an uncompressed RGBA8 chain with its own mip levels (an
+//! `R8G8B8A8_UNORM`/`_SRGB` KTX2 file or [`CompressedTexture::from_rgba8_levels`]): every device
+//! samples it, and the levels are used as given instead of being generated.
 //!
 //! A [`LabMaterial`](crate::LabMaterial) may carry [`CompressedMaps`]. For each present slot:
 //!
@@ -51,10 +54,11 @@ impl NormalLayout {
     }
 }
 
-/// One cooked map: a block-compressed mip chain, level 0 first.
+/// One cooked map: a block-compressed (or explicit RGBA8) mip chain, level 0 first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompressedTexture {
-    /// Block-compressed format (sRGB variants for colour slots).
+    /// Block-compressed format, or `Rgba8Unorm`/`Rgba8UnormSrgb` for an explicit RGBA8 chain
+    /// (sRGB variants for colour slots).
     pub format: wgpu::TextureFormat,
     /// Level-0 width in texels.
     pub width: u32,
@@ -70,17 +74,20 @@ pub struct CompressedTexture {
     pub mip_stream: Option<regia_asset::MipStreamMeta>,
 }
 
-/// Errors from [`CompressedTexture::from_ktx2`].
+/// Errors from [`CompressedTexture::from_ktx2`] and [`CompressedTexture::from_rgba8_levels`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CompressedTextureError {
     /// The container did not parse, a parsed image is wider or taller than 32768 texels, or
-    /// the file lists more mip levels than that edge can have.
+    /// the file (or the level list) has more mip levels than that edge can have.
     #[error("ktx2: {0}")]
     Ktx2(String),
-    /// Supercompressed, undefined or not a block-compressed format the renderer samples.
+    /// Supercompressed, undefined, or neither a block-compressed format the renderer samples nor
+    /// RGBA8.
     #[error("unsupported texture format {0}")]
     Format(String),
-    /// A level is shorter than its block rows.
+    /// A level is shorter than its block rows, or (for
+    /// [`CompressedTexture::from_rgba8_levels`]) the chain is empty or a level is not the size
+    /// its index gives (`max(1, edge >> level)`) or holds fewer than `width * height * 4` bytes.
     #[error("level {0} is truncated")]
     Truncated(u32),
 }
@@ -96,7 +103,7 @@ fn mip_limit(width: u32, height: u32) -> u32 {
     32 - edge.leading_zeros()
 }
 
-/// The wgpu format of a KTX2 block-compressed format (2D LDR formats only).
+/// The wgpu format of a KTX2 block-compressed format (2D LDR formats only) or of RGBA8.
 fn block_format(format: ktx2::Format) -> Option<wgpu::TextureFormat> {
     use ktx2::Format as K;
     use wgpu::{AstcBlock as B, AstcChannel as C, TextureFormat as W};
@@ -107,6 +114,8 @@ fn block_format(format: ktx2::Format) -> Option<wgpu::TextureFormat> {
     Some(match format {
         K::BC1_RGBA_UNORM_BLOCK | K::BC1_RGB_UNORM_BLOCK => W::Bc1RgbaUnorm,
         K::BC1_RGBA_SRGB_BLOCK | K::BC1_RGB_SRGB_BLOCK => W::Bc1RgbaUnormSrgb,
+        K::BC2_UNORM_BLOCK => W::Bc2RgbaUnorm,
+        K::BC2_SRGB_BLOCK => W::Bc2RgbaUnormSrgb,
         K::BC3_UNORM_BLOCK => W::Bc3RgbaUnorm,
         K::BC3_SRGB_BLOCK => W::Bc3RgbaUnormSrgb,
         K::BC4_UNORM_BLOCK => W::Bc4RUnorm,
@@ -149,11 +158,14 @@ fn block_format(format: ktx2::Format) -> Option<wgpu::TextureFormat> {
         K::ASTC_12x10_SRGB_BLOCK => astc(B::B12x10, true),
         K::ASTC_12x12_UNORM_BLOCK => astc(B::B12x12, false),
         K::ASTC_12x12_SRGB_BLOCK => astc(B::B12x12, true),
+        K::R8G8B8A8_UNORM => W::Rgba8Unorm,
+        K::R8G8B8A8_SRGB => W::Rgba8UnormSrgb,
         _ => return None,
     })
 }
 
-/// Bytes of one block row and the block-row count of a `w`×`h` level of `format`.
+/// Bytes of one block row and the block-row count of a `w`×`h` level of `format` (RGBA8 is a
+/// 1×1 block of 4 bytes).
 fn block_layout(format: wgpu::TextureFormat, w: u32, h: u32) -> (u32, u32) {
     let (bw, bh) = format.block_dimensions();
     let block_bytes = format.block_copy_size(None).unwrap_or(16);
@@ -169,6 +181,8 @@ fn mip_dim(dim: u32, level: u32) -> u32 {
 /// A CPU decoder for a block format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CpuDecoder {
+    /// RGBA8 already: the level's texels are copied as they are.
+    Rgba8,
     /// `regia_asset::bcn_decode`.
     Bcn(regia_asset::bcn_decode::BcnKind),
     /// `regia_asset::astc_decode` (LDR), with the footprint and the sRGB endpoint expansion.
@@ -183,7 +197,9 @@ fn cpu_decoder(format: wgpu::TextureFormat) -> Option<CpuDecoder> {
     use regia_asset::etc2_decode::Etc2Format as E;
     use wgpu::TextureFormat as W;
     Some(match format {
+        W::Rgba8Unorm | W::Rgba8UnormSrgb => CpuDecoder::Rgba8,
         W::Bc1RgbaUnorm | W::Bc1RgbaUnormSrgb => CpuDecoder::Bcn(K::Bc1),
+        W::Bc2RgbaUnorm | W::Bc2RgbaUnormSrgb => CpuDecoder::Bcn(K::Bc2),
         W::Bc3RgbaUnorm | W::Bc3RgbaUnormSrgb => CpuDecoder::Bcn(K::Bc3),
         W::Bc4RUnorm => CpuDecoder::Bcn(K::Bc4),
         W::Bc5RgUnorm => CpuDecoder::Bcn(K::Bc5),
@@ -286,6 +302,19 @@ pub fn decode_blocks_rgba8(
     data: &[u8],
 ) -> Result<Vec<u8>, String> {
     match cpu_decoder(format).ok_or_else(|| format!("no CPU decoder for {format:?}"))? {
+        CpuDecoder::Rgba8 => {
+            let need = (width.max(1) as usize)
+                .checked_mul(height.max(1) as usize)
+                .and_then(|n| n.checked_mul(4));
+            match need {
+                Some(need) if data.len() >= need => Ok(data[..need].to_vec()),
+                _ => Err(format!(
+                    "{format:?} level {width}x{height} needs {} bytes, got {}",
+                    need.unwrap_or(usize::MAX),
+                    data.len()
+                )),
+            }
+        }
         CpuDecoder::Bcn(kind) => {
             regia_asset::bcn_decode::decode_bcn(kind, width, height, data).map_err(|e| e.to_string())
         }
@@ -299,15 +328,16 @@ pub fn decode_blocks_rgba8(
 }
 
 impl CompressedTexture {
-    /// Reads a KTX2 file (block-compressed 2D, not supercompressed). BC5 and EAC RG11 are
-    /// two-channel normals ([`NormalLayout::Xy`]); everything else reads as XYZ.
+    /// Reads a KTX2 file (block-compressed or `R8G8B8A8_UNORM`/`_SRGB` 2D, not supercompressed)
+    /// with every mip level it carries. BC5 and EAC RG11 are two-channel normals
+    /// ([`NormalLayout::Xy`]); everything else reads as XYZ.
     ///
     /// # Errors
     ///
     /// The container does not parse or carries a hostile data format descriptor, a parsed image
     /// edge is above 32768 texels, or the file lists more mip levels than that edge can have (all
-    /// [`CompressedTextureError::Ktx2`]), the format is not block-compressed, or a level is
-    /// truncated.
+    /// [`CompressedTextureError::Ktx2`]), the format is neither block-compressed nor RGBA8, or a
+    /// level is truncated.
     pub fn from_ktx2(bytes: &[u8]) -> Result<Self, CompressedTextureError> {
         Self::from_ktx2_shared(&regia_asset::PakPayload::from(bytes))
     }
@@ -395,6 +425,62 @@ impl CompressedTexture {
         })
     }
 
+    /// An RGBA8 chain from explicit levels, level 0 first: level `i` must be
+    /// `max(1, width >> i)` × `max(1, height >> i)` texels of level 0's size. The chain is
+    /// uploaded with these levels as its mips on every device (no generated mips), sampled as
+    /// `Rgba8UnormSrgb` when `srgb` and `Rgba8Unorm` otherwise. A chain may stop before 1×1.
+    ///
+    /// # Errors
+    ///
+    /// [`CompressedTextureError::Truncated`] with the level index when the list is empty (`0`)
+    /// or a level has the wrong size or too few bytes;
+    /// [`CompressedTextureError::Ktx2`] when level 0's edge is above 32768 texels or there are
+    /// more levels than that edge can have.
+    pub fn from_rgba8_levels(
+        levels: &[crate::LabTexture],
+        srgb: bool,
+    ) -> Result<Self, CompressedTextureError> {
+        let first = levels.first().ok_or(CompressedTextureError::Truncated(0))?;
+        let (width, height) = (first.width, first.height);
+        if width == 0 || height == 0 {
+            return Err(CompressedTextureError::Truncated(0));
+        }
+        if width > MAX_EDGE || height > MAX_EDGE {
+            return Err(CompressedTextureError::Ktx2(format!(
+                "{width}×{height} exceeds the {MAX_EDGE} texel edge limit"
+            )));
+        }
+        let max_levels = mip_limit(width, height);
+        if levels.len() > max_levels as usize {
+            return Err(CompressedTextureError::Ktx2(format!(
+                "{} mip levels for a {width}×{height} image (at most {max_levels})",
+                levels.len()
+            )));
+        }
+        let mut chain = Vec::with_capacity(levels.len());
+        for (i, level) in levels.iter().enumerate() {
+            let (w, h) = (mip_dim(width, i as u32), mip_dim(height, i as u32));
+            let need = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4))
+                .filter(|&n| level.width == w && level.height == h && level.rgba.len() >= n)
+                .ok_or(CompressedTextureError::Truncated(i as u32))?;
+            chain.push(level.rgba[..need].to_vec().into());
+        }
+        Ok(Self {
+            format: if srgb {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            },
+            width,
+            height,
+            levels: chain,
+            normal_layout: NormalLayout::Xyz,
+            mip_stream: None,
+        })
+    }
+
     /// Reads a cooked texture (`regia cook` output). The usage says how a normal map was
     /// encoded: the Android cook's ASTC normals are [`NormalLayout::XInRgbYInA`].
     ///
@@ -438,7 +524,8 @@ impl CompressedTexture {
     #[must_use]
     pub fn decode_chain_rgba8(&self) -> Option<Vec<crate::LabTexture>> {
         let _span = tracing::info_span!("compressed_texture_decode").entered();
-        if cpu_decoder(self.format).is_some() {
+        // An RGBA8 chain is copied, not decoded: it is not a texture cooked for another platform.
+        if cpu_decoder(self.format).is_some_and(|d| d != CpuDecoder::Rgba8) {
             regia_asset::cooked_pack::note_texture_cpu_decode();
         }
         (0..self.levels.len() as u32)
@@ -1136,7 +1223,9 @@ mod tests {
             (W::Bc6hRgbUfloat, phone, TexturePath::Unbound),
             (W::Bc1RgbaUnorm, F::empty(), TexturePath::CpuDecode),
             (W::Bc4RUnorm, F::empty(), TexturePath::CpuDecode),
-            (W::Bc2RgbaUnorm, F::empty(), TexturePath::Unbound),
+            (W::Bc2RgbaUnorm, F::empty(), TexturePath::CpuDecode),
+            (W::Bc2RgbaUnormSrgb, desktop, TexturePath::Native),
+            (W::Rgba8UnormSrgb, F::empty(), TexturePath::Native),
             (W::Bc4RSnorm, F::empty(), TexturePath::Unbound),
             (W::Bc5RgSnorm, F::empty(), TexturePath::Unbound),
         ] {
@@ -1223,6 +1312,203 @@ mod tests {
         };
         let decoded = t.decode_rgba8().expect("rg11 decodes");
         assert_eq!(&decoded.rgba[..4], &[128, 128, 255, 255]);
+    }
+
+    /// A 2D KTX2 file of `format` holding `levels` (level 0 first, stored in that order), no
+    /// supercompression.
+    fn ktx2_file(format: ktx2::Format, width: u32, height: u32, levels: &[Vec<u8>]) -> Vec<u8> {
+        use ktx2::dfd::{Basic, Block};
+        use ktx2::{Header, Index, LevelIndex};
+        let (basic, type_size) = Basic::from_format(format).expect("dfd");
+        let dfd_body = Block::Basic(basic).to_vec();
+        let dfd_total_len = 4u32 + dfd_body.len() as u32;
+        let dfd_offset = Header::LENGTH + levels.len() * LevelIndex::LENGTH;
+        let data_offset = dfd_offset + dfd_total_len as usize;
+        let mut at = data_offset as u64;
+        let index: Vec<LevelIndex> = levels
+            .iter()
+            .map(|level| {
+                let entry = LevelIndex {
+                    byte_offset: at,
+                    byte_length: level.len() as u64,
+                    uncompressed_byte_length: level.len() as u64,
+                };
+                at += level.len() as u64;
+                entry
+            })
+            .collect();
+        let header = Header {
+            format: Some(format),
+            type_size,
+            pixel_width: width,
+            pixel_height: height,
+            pixel_depth: 0,
+            layer_count: 0,
+            face_count: 1,
+            level_count: levels.len() as u32,
+            supercompression_scheme: None,
+            index: Index {
+                dfd_byte_offset: dfd_offset as u32,
+                dfd_byte_length: dfd_total_len,
+                kvd_byte_offset: data_offset as u32,
+                kvd_byte_length: 0,
+                sgd_byte_offset: 0,
+                sgd_byte_length: 0,
+            },
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(&header.as_bytes());
+        for level in &index {
+            out.extend_from_slice(&level.as_bytes());
+        }
+        out.extend_from_slice(&dfd_total_len.to_le_bytes());
+        out.extend_from_slice(&dfd_body);
+        for level in levels {
+            out.extend_from_slice(level);
+        }
+        out
+    }
+
+    /// An `edge`×`edge` RGBA8 chain, level `i` filled with `colors[i]`.
+    fn rgba8_chain(edge: u32, colors: &[[u8; 4]]) -> Vec<Vec<u8>> {
+        colors
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let e = (edge >> i).max(1) as usize;
+                c.repeat(e * e)
+            })
+            .collect()
+    }
+
+    const LEVEL_COLORS: [[u8; 4]; 4] = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    ];
+
+    /// An RGBA8 KTX2 file keeps its explicit mip chain: every level loads, samples natively on any
+    /// device, and decodes to its own texels for hosts that read levels on the CPU.
+    #[test]
+    fn an_rgba8_ktx2_mip_chain_loads_level_by_level() {
+        for (ktx, want) in [
+            (ktx2::Format::R8G8B8A8_SRGB, wgpu::TextureFormat::Rgba8UnormSrgb),
+            (ktx2::Format::R8G8B8A8_UNORM, wgpu::TextureFormat::Rgba8Unorm),
+        ] {
+            let file = ktx2_file(ktx, 8, 8, &rgba8_chain(8, &LEVEL_COLORS));
+            let t = CompressedTexture::from_ktx2(&file).unwrap_or_else(|e| panic!("{ktx:?}: {e}"));
+            assert_eq!((t.format, t.width, t.height), (want, 8, 8));
+            let sizes: Vec<usize> = t.levels.iter().map(|l| l.len()).collect();
+            assert_eq!(sizes, [256, 64, 16, 4]);
+            assert_eq!(t.normal_layout, NormalLayout::Xyz);
+            assert_eq!(
+                texture_path(t.format, wgpu::Features::empty()),
+                TexturePath::Native
+            );
+            assert_eq!(decoded_rgba8_format(t.format), Some(want));
+            for (level, color) in LEVEL_COLORS.iter().enumerate() {
+                let decoded = t.decode_level_rgba8(level as u32).expect("level decodes");
+                let e = 8 >> level;
+                assert_eq!((decoded.width, decoded.height), (e, e));
+                assert!(
+                    decoded.rgba.as_chunks::<4>().0.iter().all(|p| p == color),
+                    "level {level}"
+                );
+            }
+            assert_eq!(t.decode_chain_rgba8().map(|c| c.len()), Some(4));
+            assert_eq!(t.bytes_from(2), 20);
+        }
+        // A level shorter than its texels is truncated, as for a block format.
+        let mut short = rgba8_chain(8, &LEVEL_COLORS);
+        short[1].truncate(60);
+        assert_eq!(
+            CompressedTexture::from_ktx2(&ktx2_file(ktx2::Format::R8G8B8A8_SRGB, 8, 8, &short)),
+            Err(CompressedTextureError::Truncated(1))
+        );
+        assert!(decode_blocks_rgba8(wgpu::TextureFormat::Rgba8Unorm, 2, 2, &[0; 12]).is_err());
+    }
+
+    /// A chain of [`crate::LabTexture`] levels becomes an RGBA8 [`CompressedTexture`]; a level of
+    /// the wrong size or with too few bytes is refused.
+    #[test]
+    fn rgba8_levels_build_a_texture_with_their_own_mips() {
+        let levels: Vec<crate::LabTexture> = rgba8_chain(8, &LEVEL_COLORS)
+            .into_iter()
+            .enumerate()
+            .map(|(i, rgba)| crate::LabTexture {
+                width: 8 >> i,
+                height: 8 >> i,
+                rgba,
+            })
+            .collect();
+        let t = CompressedTexture::from_rgba8_levels(&levels, true).expect("chain");
+        assert_eq!(
+            (t.format, t.width, t.height, t.levels.len()),
+            (wgpu::TextureFormat::Rgba8UnormSrgb, 8, 8, 4)
+        );
+        assert_eq!(t.decode_level_rgba8(2).expect("level 2").rgba, levels[2].rgba);
+        let linear = CompressedTexture::from_rgba8_levels(&levels[..2], false).expect("two levels");
+        assert_eq!(linear.format, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(
+            CompressedTexture::from_rgba8_levels(&[], true),
+            Err(CompressedTextureError::Truncated(0))
+        );
+        let mut wrong_size = levels.clone();
+        wrong_size[2].width = 3;
+        assert_eq!(
+            CompressedTexture::from_rgba8_levels(&wrong_size, true),
+            Err(CompressedTextureError::Truncated(2))
+        );
+        let mut short = levels.clone();
+        short[3].rgba.clear();
+        assert_eq!(
+            CompressedTexture::from_rgba8_levels(&short, true),
+            Err(CompressedTextureError::Truncated(3))
+        );
+        let mut too_long = levels;
+        too_long.push(too_long[3].clone());
+        assert!(CompressedTexture::from_rgba8_levels(&too_long, true).is_err());
+    }
+
+    /// A BC2 KTX2 file loads, samples natively where the device has BC and decodes on the CPU
+    /// where it does not.
+    #[test]
+    fn a_bc2_ktx2_file_loads_and_decodes_without_bc() {
+        let mut block = vec![0xFFu8; 8];
+        block.extend_from_slice(&[0x00, 0xF8, 0x00, 0x00, 0, 0, 0, 0]);
+        for (ktx, want) in [
+            (ktx2::Format::BC2_UNORM_BLOCK, wgpu::TextureFormat::Bc2RgbaUnorm),
+            (
+                ktx2::Format::BC2_SRGB_BLOCK,
+                wgpu::TextureFormat::Bc2RgbaUnormSrgb,
+            ),
+        ] {
+            let file = ktx2_file(ktx, 4, 4, &[block.clone()]);
+            let t = CompressedTexture::from_ktx2(&file).unwrap_or_else(|e| panic!("{ktx:?}: {e}"));
+            assert_eq!(t.format, want);
+            assert_eq!(
+                texture_path(t.format, wgpu::Features::TEXTURE_COMPRESSION_BC),
+                TexturePath::Native
+            );
+            assert_eq!(
+                texture_path(t.format, wgpu::Features::empty()),
+                TexturePath::CpuDecode
+            );
+            let decoded = t.decode_rgba8().expect("bc2 decodes");
+            assert!(
+                decoded
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == [255, 0, 0, 255])
+            );
+        }
+        assert_eq!(
+            decoded_rgba8_format(wgpu::TextureFormat::Bc2RgbaUnormSrgb),
+            Some(wgpu::TextureFormat::Rgba8UnormSrgb)
+        );
     }
 
     #[test]

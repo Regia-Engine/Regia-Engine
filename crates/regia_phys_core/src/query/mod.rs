@@ -9,3 +9,6 @@ pub mod sphere_entry;
 pub mod terrain_ray;
 pub mod unified;
 pub mod world;
+
+/// Geometric contact queries and reusable batches.
+pub mod contacts;

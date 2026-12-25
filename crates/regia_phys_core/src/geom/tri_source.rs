@@ -1423,6 +1423,91 @@ impl HeightField {
         let wake = self.wake_aabb_for_dirty(&dirty, (0.0, 0.0), Some(prev_tick));
         (dirty, wake)
     }
+
+    /// Patch a world-ordered sample rectangle `[col_start, col_start + width) × [row_start,
+    /// row_start + height)` directly in integer millimeters (ADR-16495), updating only the
+    /// affected peak tiles and widening the collider's vertical AABB in `O(width * height)`.
+    ///
+    /// `heights_mm` is row-major (`row * width + col`) in millimeters. Returns the strictly
+    /// ascending [`DirtyCell`] list and local wake [`Aabb`] covering the pre- and post-edit
+    /// elevations of every touched cell. Out-of-bounds rectangles, length mismatches, or grids
+    /// with a zero/non-finite `height_scale` leave the field untouched and return empty results.
+    pub fn patch_heights_mm(
+        &mut self,
+        col_start: u32,
+        row_start: u32,
+        width: u32,
+        height: u32,
+        heights_mm: &[i32],
+    ) -> (Vec<DirtyCell>, Option<Aabb>) {
+        let cols = self.grid.cols();
+        let rows = self.grid.rows();
+        let scale = self.grid.frame().height_scale;
+        if width == 0
+            || height == 0
+            || !scale.is_finite()
+            || scale == 0.0
+            || heights_mm.len() != width as usize * height as usize
+        {
+            return (Vec::new(), None);
+        }
+        let c0 = col_start as usize;
+        let r0 = row_start as usize;
+        let c1 = c0.saturating_add(width as usize);
+        let r1 = r0.saturating_add(height as usize);
+        if c1 > cols || r1 > rows || cols < 2 || rows < 2 {
+            return (Vec::new(), None);
+        }
+        let mirror_x = self.grid.frame().mirror_x;
+        let mut lo_y = FLT_MAX;
+        let mut hi_y = -FLT_MAX;
+        let mut s_c0 = cols;
+        let mut s_c1 = 0usize;
+        for dr in 0..height as usize {
+            let wr = r0 + dr;
+            for dc in 0..width as usize {
+                let wc = c0 + dc;
+                let sc = if mirror_x { cols - 1 - wc } else { wc };
+                s_c0 = s_c0.min(sc);
+                s_c1 = s_c1.max(sc + 1);
+                let old_y = self.grid.sample(sc, wr);
+                let new_y = crate::debris::fixed::mm_to_m(heights_mm[dr * width as usize + dc]);
+                lo_y = det_min(lo_y, det_min(old_y, new_y));
+                hi_y = det_max(hi_y, det_max(old_y, new_y));
+                self.grid.set_raw_sample(sc, wr, new_y / scale);
+                self.bounds.lower.y = det_min(self.bounds.lower.y, new_y);
+                self.bounds.upper.y = det_max(self.bounds.upper.y, new_y);
+            }
+        }
+        self.grid.rebuild_peaks_rect(s_c0, s_c1, r0, r1);
+        let cell_c0 = c0.saturating_sub(1);
+        let cell_c1 = (c1 - 1).min(cols - 2);
+        let cell_r0 = r0.saturating_sub(1);
+        let cell_r1 = (r1 - 1).min(rows - 2);
+        let mut dirty = Vec::with_capacity((cell_c1 - cell_c0 + 1) * (cell_r1 - cell_r0 + 1));
+        for row in cell_r0..=cell_r1 {
+            for col in cell_c0..=cell_c1 {
+                dirty.push(DirtyCell {
+                    col: col as u32,
+                    row: row as u32,
+                });
+            }
+        }
+        let f = self.grid.frame();
+        let wake = Aabb {
+            lower: Vec3::new(
+                f.origin[0] + cell_c0 as f32 * f.spacing,
+                lo_y,
+                f.origin[1] + cell_r0 as f32 * f.spacing,
+            ),
+            upper: Vec3::new(
+                f.origin[0] + (cell_c1 + 1) as f32 * f.spacing,
+                hi_y,
+                f.origin[1] + (cell_r1 + 1) as f32 * f.spacing,
+            ),
+        };
+        (dirty, Some(wake))
+    }
 }
 
 impl TriangleSource for HeightField {

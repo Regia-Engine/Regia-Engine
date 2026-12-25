@@ -114,6 +114,7 @@ pub(in crate::frame) struct ModeInputs {
 impl FrameRenderer {
     /// Computes the frame's modes and matrices; renews the bind epoch on a new extent, records
     /// the extent, the texture LOD bias and the pre-exposure, and prepares the post exposure.
+    #[tracing::instrument(skip_all)]
     pub(in crate::frame) fn frame_modes(
         &mut self,
         device: &RenderDevice,
@@ -229,6 +230,7 @@ impl FrameRenderer {
             } else {
                 "bilinear"
             },
+            resolution_reason: self.resolution_reason.token(),
         });
         // Linear HDR (exposure deferred to post) whenever the post stack runs, or
         // TAAU has to upscale a scene-referred image before tonemap.
@@ -284,6 +286,8 @@ impl FrameRenderer {
         let post_exposure = match forced_post.as_ref() {
             Some(settings) => {
                 let post = self.post.get_or_insert_with(Default::default);
+                // A view's first chain draws with the pipelines the others built (ADR-16325).
+                post.seed_from(d, &self.post_shared);
                 post.set_wait_readbacks(self.wait_exposure_readback);
                 post.prepare_exposure(d, settings, (!view_pass).then_some(&mut self.exposure_zones))
             }
@@ -401,10 +405,12 @@ impl FrameRenderer {
         // The LUT sky replaces the procedural sky draw and the forward aerial
         // fog (aerial.wgsl): the outdoor composite adds aerial perspective and
         // froxel fog after SSR, so the forward pass must not haze the image too.
-        // A linear distance band (`FogMode::Linear`, ADR-11442) is the game's own fog, not the
-        // aerial perspective the composite replaces: it stays on in the forward pass.
-        let linear_fog = scene.fog.mode.linear_band().is_some();
-        let forward_fog = if (sky_pass || airless || planet_ldr) && !linear_fog {
+        // A linear distance band (`FogMode::Linear`, ADR-11442), an underwater medium, or an
+        // airless geometry-only fog (ADR-14253) stays on in the forward pass even when the LUT
+        // sky or an airless planet preset runs.
+        let keep_forward_fog =
+            scene.fog.mode.linear_band().is_some() || scene.fog.underwater.enabled || scene.fog.airless;
+        let forward_fog = if (sky_pass || airless || planet_ldr) && !keep_forward_fog {
             crate::FogSettings {
                 enabled: false,
                 ..scene.fog

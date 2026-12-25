@@ -43,9 +43,10 @@ use std::collections::BTreeMap;
 use regia_core::version::{self, VersionStep};
 use serde::{Deserialize, Serialize};
 
-/// Current `.matgraph.ron` version (v7: shared parameter sets, layer stack, named reroutes,
-/// and inline material function library metadata, ADR-14432).
-pub const MATGRAPH_FORMAT_VERSION: u32 = 7;
+/// Current `.matgraph.ron` version (v8: the output [`GraphDomain`], ADR-16099; v7: shared
+/// parameter sets, layer stack, named reroutes, and inline material function library metadata,
+/// ADR-14432).
+pub const MATGRAPH_FORMAT_VERSION: u32 = 8;
 
 /// Current `.matfunc.ron` version (v6: library metadata, optional inputs with defaults, shared
 /// parameter and named reroute node kinds, ADR-14432).
@@ -77,6 +78,27 @@ pub enum FormatError {
     Param(String),
 }
 
+/// What a graph's outputs drive (v8, ADR-16099).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GraphDomain {
+    /// A lit or unlit mesh surface: `material_surface` (every output slot).
+    #[default]
+    Surface,
+    /// An unlit particle sprite (`.vfx.ron` `render.material`): `particle_material`, driven by
+    /// `base_color`, `alpha` and `emissive` only. The graph reads the particle's inputs
+    /// ([`crate::PARTICLE_INPUTS`]) through `Input` nodes; nodes and outputs that need a lit
+    /// surface (a normal, a world position, the view) are compile errors.
+    Particle,
+}
+
+impl GraphDomain {
+    /// The default domain (left out of the file).
+    #[must_use]
+    pub fn is_surface(&self) -> bool {
+        *self == Self::Surface
+    }
+}
+
 /// A material graph: the asset an artist or agent authors.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +108,9 @@ pub struct MaterialGraph {
     /// Display name.
     #[serde(default)]
     pub name: String,
+    /// What the outputs drive (v8, ADR-16099). Left out when [`GraphDomain::Surface`].
+    #[serde(default, skip_serializing_if = "GraphDomain::is_surface")]
+    pub domain: GraphDomain,
     /// Parameters exposed to instances, in slot order (at most 15).
     #[serde(default)]
     pub params: Vec<ParamDecl>,
@@ -1379,6 +1404,7 @@ impl MaterialGraph {
         Self {
             format_version: MATGRAPH_FORMAT_VERSION,
             name: name.into(),
+            domain: GraphDomain::Surface,
             params: Vec::new(),
             textures: Vec::new(),
             switches: Vec::new(),
@@ -1600,6 +1626,12 @@ fn v6_to_v7(_graph: &mut MaterialGraph) -> Result<(), String> {
     Ok(())
 }
 
+/// v7 → v8 (ADR-16099): v8 only adds the optional `domain` (default `Surface`, the v7 meaning);
+/// a v7 file reads unchanged.
+fn v7_to_v8(_graph: &mut MaterialGraph) -> Result<(), String> {
+    Ok(())
+}
+
 /// The built-in migrator chain for `.matgraph.ron` (the matching rows live in
 /// `regia upgrade-project`).
 #[must_use]
@@ -1634,6 +1666,11 @@ pub fn builtin_migrations() -> &'static [VersionStep<MaterialGraph>] {
             from: 6,
             to: 7,
             migrate: v6_to_v7,
+        },
+        VersionStep {
+            from: 7,
+            to: 8,
+            migrate: v7_to_v8,
         },
     ]
 }
@@ -1675,6 +1712,7 @@ pub fn matgraph_schema_fingerprint() -> String {
         serde_variant_shapes::<Node>(),
         serde_variant_names::<NormalSpace>(),
         serde_variant_names::<GraphAlphaMode>(),
+        serde_variant_names::<GraphDomain>(),
     ])
 }
 
@@ -1904,10 +1942,13 @@ mod tests {
             "Parallax",
             "Whiteout",
             "Wind",
+            "domain",
+            "Particle",
         ] {
             assert!(fingerprint.contains(kind), "{kind} missing from {fingerprint}");
         }
-        assert_eq!(matgraph_migration_sources(), vec![1, 2, 3, 4, 5, 6]);
+        // v8 (ADR-16099) adds the identity v7 → v8 step.
+        assert_eq!(matgraph_migration_sources(), vec![1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(matfunc_migration_sources(), vec![1, 2, 3, 4, 5]);
         assert!(matfunc_schema_fingerprint().contains("Input"));
         assert!(
@@ -1923,7 +1964,7 @@ mod tests {
     /// versions, and a v4 graph with noise round-trips.
     #[test]
     fn v2_graphs_and_v1_functions_read_unchanged_and_noise_round_trips() {
-        assert_eq!(MATGRAPH_FORMAT_VERSION, 7);
+        assert_eq!(MATGRAPH_FORMAT_VERSION, 8);
         assert_eq!(MATFUNC_FORMAT_VERSION, 6);
         let v2 = MaterialGraph::from_ron(MINIMAL).expect("v2 parses");
         assert_eq!(v2.format_version, MATGRAPH_FORMAT_VERSION);

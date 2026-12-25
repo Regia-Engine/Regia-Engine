@@ -62,6 +62,7 @@ pub mod library;
 mod lower;
 pub mod material;
 pub mod param_set;
+pub mod particle;
 pub mod pins;
 pub mod runtime;
 pub mod shared_values;
@@ -82,7 +83,7 @@ pub use cooked::{
     CookedMaterialGraph,
 };
 pub use format::{
-    Channel, CodeInput, ColorSpace, FormatError, FunctionInput, FunctionSource, GraphAlphaMode,
+    Channel, CodeInput, ColorSpace, FormatError, FunctionInput, FunctionSource, GraphAlphaMode, GraphDomain,
     MATFUNC_FORMAT_VERSION, MATGRAPH_FORMAT_VERSION, MaterialFunction, MaterialGraph, Node, NormalBlend,
     NormalSpace, ParamDecl, ParamRange, ParamValue, Shading, SurfaceOutputs, SwitchDecl, TextureDecl,
     ValueType, matfunc_migration_sources, matfunc_schema_fingerprint, matgraph_migration_sources,
@@ -107,6 +108,10 @@ pub use material::{MaterialBuildError, instance_material, lab_material};
 pub use param_set::{
     MATPARAMS_FORMAT_VERSION, MAX_SHARED_PARAMS, MaterialParamSet, ParamSetError, SharedParamDecl,
     matparams_migration_sources, matparams_schema_fingerprint,
+};
+pub use particle::{
+    COOKED_PARTICLE_GRAPH_TYPE_PATH, COOKED_PARTICLE_GRAPH_VERSION, CookedParticleError, CookedParticleGraph,
+    PARTICLE_CONTRACT_WGSL, PARTICLE_INPUTS, particle_input, particle_param_wgsl, validate_particle_code,
 };
 pub use runtime::{
     GraphLoadError, GraphMaterials, MaterialGraphRef, apply_material_graphs, drive_material_clock,

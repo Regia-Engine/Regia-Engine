@@ -64,7 +64,7 @@ Override fields and accepted values:
 | `exposure_compensation` | EV, −16..16 |
 | `exposure_min_ev100`, `exposure_max_ev100` | EV100, −20..30 (the auto-exposure band) |
 | `meter_center_weight` | 0–1 (0 averages the frame, 1 weights its centre) |
-| `tonemap` | `agx`, `aces_fitted`, `neutral` |
+| `tonemap` | `agx`, `aces_fitted`, `neutral`, `none` |
 | `contrast` | 0.05–8 |
 | `saturation` | 0–8 |
 | `bloom_intensity` | 0–1 |
@@ -81,6 +81,17 @@ Override fields and accepted values:
 | `lens_flare_threshold` | 0–65 504, the exposed luminance (1 = display white) that casts ghosts (format v2) |
 | `lens_dirt_intensity` | 0–10, the lens dirt strength (format v2) |
 | `chromatic_aberration` | 0–0.05, lateral colour as a fraction of the radius (format v2) |
+| `curve_shadows`, `curve_darks`, `curve_lights`, `curve_highlights` | −100..100, parametric tone (format v4; [grade](grade-tools.md)) |
+| `split_shadows`, `split_darks`, `split_lights` | percent 0..100 (format v4) |
+| `curve_master`, `curve_red`, `curve_green`, `curve_blue` | eight Y values in 0..1 (format v4) |
+| `mixer_hue`, `mixer_sat`, `mixer_lum` | eight bands, −100..100 (format v4) |
+| `vibrance` | −100..100 (format v4) |
+| `wheel_shadows`, `wheel_midtones`, `wheel_highlights` | `[hue, saturation 0..100, luminance −100..100]` (format v4) |
+| `wheel_blending` | 0..100 (format v4) |
+| `wheel_balance` | −100..100 (format v4) |
+| `whites`, `blacks` | −100..100 (format v4) |
+| `local_highlights`, `local_shadows`, `clarity` | −100..100, local tone pass (format v4) |
+| `local_tone` | `true`, `false`, or `null` (follow the tier; format v4) |
 
 Result: `{ entity, created, before, after }` (`before` is `null` when the volume was created).
 

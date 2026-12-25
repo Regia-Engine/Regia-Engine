@@ -73,6 +73,13 @@ pub struct Frame2d {
 thread_local! {
     /// How many animation-frame durations the per-cell scan in [`animated_tile`] has read
     /// on this thread. The tilemap path uses the loaded prefix and does not increment this.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ANIM_DURATION_ADDS: Cell<u64> = const { Cell::new(0) };
 }
 

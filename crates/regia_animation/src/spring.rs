@@ -33,16 +33,18 @@
 //! Authoring: a `.spring.ron` document ([`SpringBoneSetup`], `docs/formats/spring-ron.md`).
 //! Joints are named, so one setup binds to any skeleton that has the joints.
 
-use regia_core::math::{Mat4, Quat, Vec3};
+use regia_core::math::{Mat4, Quat, Vec3, det};
 use regia_ecs::prelude::*;
 use regia_scene::Transform;
 use serde::{Deserialize, Serialize};
 
 use crate::pose::Pose;
-use crate::skeleton::Skeleton;
+use crate::skeleton::{LocalBind, Skeleton};
+use crate::twist::swing_twist;
 
-/// The `.spring.ron` format version. Version 1 is the first freeze.
-pub const SPRING_FORMAT_VERSION: u32 = 1;
+/// The `.spring.ron` format version. Version 1 is the first freeze. Version 2 adds optional
+/// per-joint angle limits ([`SpringChain::joint_limits`], ADR-15797).
+pub const SPRING_FORMAT_VERSION: u32 = 2;
 
 /// The most substeps one frame runs; the rest of a longer hitch stays in the accumulator and
 /// drains over later frames (clamped at one second or one step, whichever is longer).
@@ -104,6 +106,25 @@ pub struct SpringCollider {
     pub shape: ColliderShape,
 }
 
+/// Optional angle limits for one named joint of a [`SpringChain`] (format v2, ADR-15797).
+///
+/// All angles are in radians, measured relative to the joint's animated rest orientation. `None`
+/// leaves the corresponding degree of freedom unconstrained.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SpringJointLimit {
+    /// Name of the joint in the owning [`SpringChain::joints`].
+    pub joint: String,
+    /// Optional cone half-angle limit in radians (`0..=PI`). `None` leaves swing unconstrained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cone_half_angle: Option<f32>,
+    /// Optional minimum twist angle about the bone axis in radians (`-PI..=PI`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twist_min: Option<f32>,
+    /// Optional maximum twist angle about the bone axis in radians (`-PI..=PI`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twist_max: Option<f32>,
+}
+
 /// One spring chain: `joints` run root to tip, each the child of the one before. The root keeps
 /// its animated position (it hangs from the animated parent) and is rotated to follow the
 /// next joint; every later joint is simulated.
@@ -136,6 +157,9 @@ pub struct SpringChain {
     /// A disabled chain shows its animation.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional per-joint angle limits (format v2, ADR-15797). Empty by default (unconstrained).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint_limits: Vec<SpringJointLimit>,
 }
 
 impl Default for SpringChain {
@@ -150,6 +174,7 @@ impl Default for SpringChain {
             hit_radius: default_hit_radius(),
             colliders: Vec::new(),
             enabled: true,
+            joint_limits: Vec::new(),
         }
     }
 }
@@ -228,10 +253,21 @@ pub enum SpringError {
     Invalid(String),
 }
 
-/// `from` versions of the registered migrations (none: v1 is the first version).
+/// `from` versions of the registered migrations (v1 → v2, ADR-15797).
 #[must_use]
 pub fn spring_migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
+}
+
+/// Migrate `.spring.ron` text of any supported version to [`SPRING_FORMAT_VERSION`]
+/// (`regia upgrade-project`, ADR-15797). v1 files gain no `joint_limits` (unconstrained) and
+/// only move their `format_version` to 2.
+///
+/// # Errors
+///
+/// The errors of [`SpringBoneSetup::from_ron_str`] and [`SpringBoneSetup::to_ron_string`].
+pub fn migrate_spring(text: &str) -> Result<String, SpringError> {
+    SpringBoneSetup::from_ron_str(text)?.to_ron_string()
 }
 
 /// The serde field-list fingerprint of the format (for `cargo xtask check-formats`).
@@ -241,6 +277,7 @@ pub fn spring_schema_fingerprint() -> String {
     join_field_lists(&[
         serde_field_names::<SpringBoneSetup>(),
         serde_field_names::<SpringChain>(),
+        serde_field_names::<SpringJointLimit>(),
         serde_field_names::<SpringCollider>(),
         serde_field_names::<SpringLod>(),
         serde_variant_names::<ColliderShape>(),
@@ -248,18 +285,26 @@ pub fn spring_schema_fingerprint() -> String {
 }
 
 impl SpringBoneSetup {
-    /// Parses `.spring.ron` text: peeks the version (newer is rejected), validates.
+    /// Parses `.spring.ron` text: peeks the version (newer or zero is rejected), checks v1
+    /// documents do not carry v2 fields, migrates to [`SPRING_FORMAT_VERSION`], and validates.
     ///
     /// # Errors
     ///
-    /// Syntax errors, unknown versions, structurally invalid chains or colliders.
+    /// Syntax errors, unknown versions, structurally invalid chains, limits or colliders.
     pub fn from_ron_str(text: &str) -> Result<Self, SpringError> {
         let version = regia_core::version::peek_ron_version(text)
             .map_err(|e| SpringError::Invalid(format!("cannot read format_version: {e}")))?;
-        if version > SPRING_FORMAT_VERSION {
+        if version == 0 || version > SPRING_FORMAT_VERSION {
             return Err(SpringError::UnknownVersion(version));
         }
         let mut setup: SpringBoneSetup = ron::from_str(text)?;
+        if version < 2 && setup.chains.iter().any(|c| !c.joint_limits.is_empty()) {
+            return Err(SpringError::Invalid(
+                "a v1 spring document has `joint_limits`, which format version 2 added; \
+                 fix its `format_version`"
+                    .into(),
+            ));
+        }
         setup.format_version = SPRING_FORMAT_VERSION;
         setup.validate()?;
         Ok(setup)
@@ -290,23 +335,81 @@ impl SpringBoneSetup {
         if !positive(self.step_hz) || !positive(self.lod.reduced_step_hz) {
             return bad("step rates must be finite and positive".into());
         }
+        if !self.lod.reduced_distance.is_finite()
+            || self.lod.reduced_distance < 0.0
+            || !self.lod.freeze_distance.is_finite()
+            || self.lod.freeze_distance < 0.0
+        {
+            return bad("lod distances must be finite and non-negative".into());
+        }
         for (i, c) in self.colliders.iter().enumerate() {
             if c.name.is_empty() || self.colliders[..i].iter().any(|o| o.name == c.name) {
                 return bad(format!("collider name {:?} is empty or duplicated", c.name));
+            }
+            if c.joint.is_empty() {
+                return bad(format!("collider {:?} joint name must not be empty", c.name));
+            }
+            if !c.offset.is_finite() {
+                return bad(format!("collider {:?} offset must be finite", c.name));
+            }
+            match c.shape {
+                ColliderShape::Sphere { radius } => {
+                    if !radius.is_finite() || radius < 0.0 {
+                        return bad(format!(
+                            "collider {:?} sphere radius {radius} must be finite and non-negative",
+                            c.name
+                        ));
+                    }
+                }
+                ColliderShape::Capsule { radius, tail } => {
+                    if !radius.is_finite() || radius < 0.0 {
+                        return bad(format!(
+                            "collider {:?} capsule radius {radius} must be finite and non-negative",
+                            c.name
+                        ));
+                    }
+                    if !tail.is_finite() {
+                        return bad(format!("collider {:?} capsule tail must be finite", c.name));
+                    }
+                }
             }
         }
         for (i, chain) in self.chains.iter().enumerate() {
             if chain.name.is_empty() || self.chains[..i].iter().any(|o| o.name == chain.name) {
                 return bad(format!("chain name {:?} is empty or duplicated", chain.name));
             }
-            if !chain.stiffness.is_finite() || !chain.damping.is_finite() {
+            if !chain.stiffness.is_finite()
+                || !(0.0..=1.0).contains(&chain.stiffness)
+                || !chain.damping.is_finite()
+                || !(0.0..=1.0).contains(&chain.damping)
+            {
                 return bad(format!(
-                    "chain {:?} stiffness and damping must be finite",
+                    "chain {:?} stiffness and damping must be finite and in 0..=1",
                     chain.name
+                ));
+            }
+            if !chain.gravity_dir.is_finite() || !chain.gravity_power.is_finite() {
+                return bad(format!(
+                    "chain {:?} gravity_dir and gravity_power must be finite",
+                    chain.name
+                ));
+            }
+            if !chain.hit_radius.is_finite() || chain.hit_radius < 0.0 {
+                return bad(format!(
+                    "chain {:?} hit_radius {} must be finite and non-negative",
+                    chain.name, chain.hit_radius
                 ));
             }
             if chain.joints.len() < 2 {
                 return bad(format!("chain {:?} needs at least two joints", chain.name));
+            }
+            for (j, name) in chain.joints.iter().enumerate() {
+                if name.is_empty() || chain.joints[..j].iter().any(|o| o == name) {
+                    return bad(format!(
+                        "chain {:?} joint name {name:?} is empty or duplicated",
+                        chain.name
+                    ));
+                }
             }
             for name in &chain.colliders {
                 if !self.colliders.iter().any(|c| &c.name == name) {
@@ -316,8 +419,102 @@ impl SpringBoneSetup {
                     ));
                 }
             }
+            for (k, limit) in chain.joint_limits.iter().enumerate() {
+                if limit.joint.is_empty()
+                    || chain.joint_limits[..k]
+                        .iter()
+                        .any(|other| other.joint == limit.joint)
+                {
+                    return bad(format!(
+                        "chain {:?}: joint_limits joint {:?} is empty or duplicated",
+                        chain.name, limit.joint
+                    ));
+                }
+                if !chain.joints.iter().any(|j| j == &limit.joint) {
+                    return bad(format!(
+                        "chain {:?}: joint_limits refers to joint {:?}, which is not in chain joints",
+                        chain.name, limit.joint
+                    ));
+                }
+                if let Some(cone) = limit.cone_half_angle
+                    && !(0.0..=std::f32::consts::PI).contains(&cone)
+                {
+                    return bad(format!(
+                        "chain {:?} joint {:?}: cone_half_angle {cone} must be finite and in 0..=PI",
+                        chain.name, limit.joint
+                    ));
+                }
+                if let Some(min) = limit.twist_min
+                    && !(-std::f32::consts::PI..=std::f32::consts::PI).contains(&min)
+                {
+                    return bad(format!(
+                        "chain {:?} joint {:?}: twist_min {min} must be finite and in -PI..=PI",
+                        chain.name, limit.joint
+                    ));
+                }
+                if let Some(max) = limit.twist_max
+                    && !(-std::f32::consts::PI..=std::f32::consts::PI).contains(&max)
+                {
+                    return bad(format!(
+                        "chain {:?} joint {:?}: twist_max {max} must be finite and in -PI..=PI",
+                        chain.name, limit.joint
+                    ));
+                }
+                if let (Some(min), Some(max)) = (limit.twist_min, limit.twist_max)
+                    && min > max
+                {
+                    return bad(format!(
+                        "chain {:?} joint {:?}: twist_min ({min}) exceeds twist_max ({max})",
+                        chain.name, limit.joint
+                    ));
+                }
+            }
         }
         Ok(())
+    }
+}
+
+/// Sanitized per-joint angle limits resolved alongside [`ChainRuntime::joints`].
+#[derive(Clone, Copy, Debug, Default)]
+struct ResolvedJointLimit {
+    cone_half_angle: Option<f32>,
+    twist_min: Option<f32>,
+    twist_max: Option<f32>,
+}
+
+impl ResolvedJointLimit {
+    fn from_authored(limit: &SpringJointLimit) -> Self {
+        let cone_half_angle = limit
+            .cone_half_angle
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, std::f32::consts::PI));
+        let mut twist_min = limit
+            .twist_min
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-std::f32::consts::PI, std::f32::consts::PI));
+        let mut twist_max = limit
+            .twist_max
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-std::f32::consts::PI, std::f32::consts::PI));
+        if let (Some(min), Some(max)) = (twist_min, twist_max)
+            && min > max
+        {
+            twist_min = Some(max);
+            twist_max = Some(min);
+        }
+        Self {
+            cone_half_angle,
+            twist_min,
+            twist_max,
+        }
+    }
+
+    fn has_twist(self) -> bool {
+        self.twist_min.is_some() || self.twist_max.is_some()
+    }
+
+    fn is_active(self) -> bool {
+        self.cone_half_angle.is_some() || self.has_twist()
     }
 }
 
@@ -328,6 +525,8 @@ struct ChainRuntime {
     joints: Vec<u32>,
     /// Resolved collider indices into the setup.
     colliders: Vec<usize>,
+    /// Resolved per-joint angle limits parallel to `joints` (empty when the chain has no limits).
+    limits: Vec<ResolvedJointLimit>,
     /// Current and previous world positions of every chain joint (index 0 is the root and is
     /// overwritten by the animated position each frame).
     cur: Vec<Vec3>,
@@ -530,6 +729,22 @@ impl SpringBones {
             }
             if ok {
                 rt.joints = joints;
+                if !chain.joint_limits.is_empty() {
+                    let mut resolved = vec![ResolvedJointLimit::default(); rt.joints.len()];
+                    let mut any_active = false;
+                    for limit in &chain.joint_limits {
+                        if let Some(pos) = chain.joints.iter().position(|name| name == &limit.joint) {
+                            let r = ResolvedJointLimit::from_authored(limit);
+                            if r.is_active() {
+                                resolved[pos] = r;
+                                any_active = true;
+                            }
+                        }
+                    }
+                    if any_active {
+                        rt.limits = resolved;
+                    }
+                }
                 // Keep the state of a chain that kept its joints.
                 if let Some(previous) = old.iter().find(|o| o.joints == rt.joints && o.seeded) {
                     rt.cur.clone_from(&previous.cur);
@@ -692,6 +907,10 @@ impl SpringBones {
                 chain,
                 joints: &rt.joints,
                 world_pos: &world_pos,
+                world_rot: &world_rot,
+                bind_pose: &skeleton.bind_pose,
+                pose_translations: &pose.translations,
+                limits: &rt.limits,
                 parent_world_rot: match skeleton.parents[rt.joints[0] as usize] {
                     Some(p) => world_rot[p as usize],
                     None => rig_rotation,
@@ -788,6 +1007,11 @@ struct ChainContext<'a> {
     chain: &'a SpringChain,
     joints: &'a [u32],
     world_pos: &'a [Vec3],
+    world_rot: &'a [Quat],
+    bind_pose: &'a [LocalBind],
+    pose_translations: &'a [Vec3],
+    /// Resolved per-joint angle limits parallel to `joints` (empty when unconstrained).
+    limits: &'a [ResolvedJointLimit],
     /// World rotation of the animated parent of the chain root.
     parent_world_rot: Quat,
     /// Indexes into `colliders` for this chain.
@@ -796,6 +1020,29 @@ struct ChainContext<'a> {
 }
 
 impl ChainContext<'_> {
+    /// Unit bone axis in joint `k`'s local frame: direction toward its child `k + 1` (or the
+    /// incoming segment direction on the tip joint `k == n - 1`).
+    fn bone_axis_local(&self, k: usize) -> Vec3 {
+        let target_idx = if k + 1 < self.joints.len() {
+            self.joints[k + 1] as usize
+        } else {
+            self.joints[k] as usize
+        };
+        let t = self
+            .pose_translations
+            .get(target_idx)
+            .copied()
+            .filter(|v| v.is_finite() && v.length_squared() > 1e-12)
+            .or_else(|| {
+                self.bind_pose
+                    .get(target_idx)
+                    .map(|b| b.translation)
+                    .filter(|v| v.is_finite() && v.length_squared() > 1e-12)
+            })
+            .unwrap_or(Vec3::Y);
+        t.normalize()
+    }
+
     /// One pass down the chain. With `dt` it integrates every simulated point first; without it
     /// only measures. Writes the world swing `delta` of every joint into `deltas` (new world
     /// rotation = `delta * animated world rotation`).
@@ -807,7 +1054,9 @@ impl ChainContext<'_> {
         let gravity = self.chain.gravity_dir.normalize_or_zero() * self.chain.gravity_power;
         let stiffness = crate::num::unit_weight(self.chain.stiffness);
         let keep = 1.0 - crate::num::unit_weight(self.chain.damping);
+        let has_limits = !self.limits.is_empty();
         let mut inherited = Quat::IDENTITY;
+        let mut parent_new = self.parent_world_rot;
         for k in 0..n - 1 {
             let head = cur[k];
             let anim_head = self.world_pos[self.joints[k] as usize];
@@ -819,17 +1068,28 @@ impl ChainContext<'_> {
             } else {
                 Vec3::Y
             };
+            let limit = if has_limits {
+                self.limits.get(k).copied().unwrap_or_default()
+            } else {
+                ResolvedJointLimit::default()
+            };
             if let Some(dt) = dt {
                 let target = head + inherited * anim_dir * length;
                 let free = cur[k + 1] + (cur[k + 1] - prev[k + 1]) * keep + gravity * (dt * dt);
                 let mut next = free.lerp(target, stiffness);
                 next = constrain(head, next, length, target);
+                if let Some(half_angle) = limit.cone_half_angle {
+                    next = clamp_cone(head, next, inherited * anim_dir, length, half_angle);
+                }
                 for &index in self.collider_index {
                     if let Some(collider) = self.colliders.get(index).and_then(Option::as_ref) {
                         next = push_out(next, collider, self.chain.hit_radius);
                     }
                 }
                 next = constrain(head, next, length, target);
+                if let Some(half_angle) = limit.cone_half_angle {
+                    next = clamp_cone(head, next, inherited * anim_dir, length, half_angle);
+                }
                 prev[k + 1] = cur[k + 1];
                 cur[k + 1] = next;
             }
@@ -841,12 +1101,105 @@ impl ChainContext<'_> {
             };
             // Inherit the parent's swing, then swing the rest of the way to the simulated tail.
             let swing = Quat::from_rotation_arc(inherited * anim_dir, sim_dir);
-            let delta = (swing * inherited).normalize();
+            let mut delta = (swing * inherited).normalize();
+            if limit.has_twist() {
+                let joint_idx = self.joints[k] as usize;
+                let anim_world = self.world_rot[joint_idx];
+                let bind_local = self
+                    .bind_pose
+                    .get(joint_idx)
+                    .map(|b| unit_or(b.rotation, Quat::IDENTITY))
+                    .unwrap_or(Quat::IDENTITY);
+                let bone_axis = self.bone_axis_local(k);
+                delta = clamp_delta_twist(delta, anim_world, parent_new, bind_local, bone_axis, limit);
+            }
             deltas[k] = delta;
             inherited = delta;
+            if has_limits {
+                parent_new = (delta * self.world_rot[self.joints[k] as usize]).normalize();
+            }
         }
-        deltas[n - 1] = inherited;
+        let mut tip_delta = inherited;
+        if has_limits
+            && let Some(tip_limit) = self.limits.get(n - 1).copied()
+            && tip_limit.has_twist()
+        {
+            let joint_idx = self.joints[n - 1] as usize;
+            let anim_world = self.world_rot[joint_idx];
+            let bind_local = self
+                .bind_pose
+                .get(joint_idx)
+                .map(|b| unit_or(b.rotation, Quat::IDENTITY))
+                .unwrap_or(Quat::IDENTITY);
+            let bone_axis = self.bone_axis_local(n - 1);
+            tip_delta = clamp_delta_twist(
+                tip_delta, anim_world, parent_new, bind_local, bone_axis, tip_limit,
+            );
+        }
+        deltas[n - 1] = tip_delta;
     }
+}
+
+/// Clamp `p` (at distance `length` from `head`) into the cone around `rest_dir` with half-angle
+/// `half_angle` radians (`0..=PI`). Keeps `p` at distance `length` from `head`.
+fn clamp_cone(head: Vec3, p: Vec3, rest_dir: Vec3, length: f32, half_angle: f32) -> Vec3 {
+    if !half_angle.is_finite() || half_angle >= std::f32::consts::PI || length <= 1e-9 {
+        return p;
+    }
+    let rest = rest_dir.normalize_or_zero();
+    if rest.length_squared() <= 1e-12 {
+        return p;
+    }
+    if half_angle <= 0.0 {
+        return head + rest * length;
+    }
+    let d = p - head;
+    let l = d.length();
+    let dir = if l > 1e-9 { d / l } else { rest };
+    let cos_theta = dir.dot(rest).clamp(-1.0, 1.0);
+    let cos_max = det::cos(half_angle);
+    if cos_theta >= cos_max {
+        return p;
+    }
+    let perp = dir - rest * cos_theta;
+    let perp_len = perp.length();
+    let tangent = if perp_len > 1e-6 {
+        perp / perp_len
+    } else {
+        // Anti-parallel (180 deg): pick a deterministic unit vector orthogonal to `rest`.
+        let fallback_axis = if rest.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        rest.cross(fallback_axis).normalize()
+    };
+    let clamped_dir = (rest * cos_max + tangent * det::sin(half_angle)).normalize();
+    head + clamped_dir * length
+}
+
+/// Clamp the twist component of joint `k`'s local rotation (relative to `bind_local`) about
+/// `bone_axis` into `[limit.twist_min, limit.twist_max]`, returning the updated world-space
+/// delta. Leaves `bone_axis` invariant so the child joint's world position is unchanged.
+fn clamp_delta_twist(
+    delta: Quat,
+    anim_world: Quat,
+    parent_new: Quat,
+    bind_local: Quat,
+    bone_axis: Vec3,
+    limit: ResolvedJointLimit,
+) -> Quat {
+    let new_world = (delta * anim_world).normalize();
+    let local = (parent_new.inverse() * new_world).normalize();
+    let offset = (bind_local.inverse() * local).normalize();
+    let (swing_local, twist_angle) = swing_twist(offset, bone_axis);
+    let mut clamped = twist_angle;
+    if let Some(min) = limit.twist_min {
+        clamped = clamped.max(min);
+    }
+    if let Some(max) = limit.twist_max {
+        clamped = clamped.min(max);
+    }
+    let local_clamped =
+        (bind_local * swing_local * det::quat_from_axis_angle(bone_axis, clamped)).normalize();
+    let new_world_clamped = (parent_new * local_clamped).normalize();
+    unit_or(new_world_clamped * anim_world.inverse(), delta)
 }
 
 /// Place `p` at `length` from `head`, along `p - head` (or towards `fallback` when degenerate).
@@ -1277,14 +1630,87 @@ mod tests {
         assert_eq!(setup.chains[0].damping, 0.1);
         let again = SpringBoneSetup::from_ron_str(&setup.to_ron_string().expect("writes")).expect("reparses");
         assert_eq!(setup, again);
-        assert!(SpringBoneSetup::from_ron_str("(format_version: 2)").is_err());
+        assert!(
+            SpringBoneSetup::from_ron_str(&format!("(format_version: {})", SPRING_FORMAT_VERSION + 1))
+                .is_err()
+        );
         let bad = r#"(format_version: 1, chains: [(name: "x", joints: ["a"])])"#;
         assert!(SpringBoneSetup::from_ron_str(bad).is_err());
         let unknown = r#"(format_version: 1, chains: [(name: "x", joints: ["a", "b"], colliders: ["z"])])"#;
         assert!(SpringBoneSetup::from_ron_str(unknown).is_err());
         let fp = spring_schema_fingerprint();
-        for field in ["gravity_power", "hit_radius", "freeze_distance", "Capsule"] {
+        for field in [
+            "gravity_power",
+            "hit_radius",
+            "freeze_distance",
+            "Capsule",
+            "joint_limits",
+            "cone_half_angle",
+            "twist_min",
+            "twist_max",
+        ] {
             assert!(fp.contains(field), "{field} missing from {fp}");
+        }
+    }
+
+    #[test]
+    fn v1_document_migrates_to_v2_without_limits() {
+        assert_eq!(spring_migration_sources(), vec![1]);
+        let v1 = r#"(
+            format_version: 1,
+            chains: [(name: "hair", joints: ["a", "b"], stiffness: 0.5)],
+        )"#;
+        let setup = SpringBoneSetup::from_ron_str(v1).expect("v1 loads");
+        assert_eq!(setup.format_version, SPRING_FORMAT_VERSION);
+        assert!(setup.chains[0].joint_limits.is_empty());
+        let upgraded = migrate_spring(v1).expect("migrates");
+        assert!(upgraded.contains("format_version: 2"), "{upgraded}");
+        assert!(!upgraded.contains("joint_limits"), "{upgraded}");
+        assert_eq!(SpringBoneSetup::from_ron_str(&upgraded).expect("reparses"), setup);
+        // A mislabelled v1 file with v2 `joint_limits` is refused.
+        let mislabelled = r#"(
+            format_version: 1,
+            chains: [(name: "hair", joints: ["a", "b"], joint_limits: [(joint: "a", cone_half_angle: Some(0.5))])],
+        )"#;
+        assert!(SpringBoneSetup::from_ron_str(mislabelled).is_err());
+    }
+
+    #[test]
+    fn v2_joint_limits_round_trip_and_invalid_limits_are_rejected() {
+        let v2 = r#"(
+            format_version: 2,
+            chains: [(
+                name: "tail",
+                joints: ["t0", "t1", "t2"],
+                joint_limits: [
+                    (joint: "t0", cone_half_angle: Some(0.5), twist_min: Some(-0.2), twist_max: Some(0.2)),
+                    (joint: "t1", cone_half_angle: Some(1.0)),
+                ],
+            )],
+        )"#;
+        let setup = SpringBoneSetup::from_ron_str(v2).expect("v2 loads");
+        assert_eq!(setup.chains[0].joint_limits.len(), 2);
+        assert_eq!(setup.chains[0].joint_limits[0].cone_half_angle, Some(0.5));
+        assert_eq!(setup.chains[0].joint_limits[0].twist_min, Some(-0.2));
+        assert_eq!(setup.chains[0].joint_limits[0].twist_max, Some(0.2));
+        assert_eq!(setup.chains[0].joint_limits[1].twist_min, None);
+        let text = setup.to_ron_string().expect("writes");
+        assert_eq!(SpringBoneSetup::from_ron_str(&text).expect("reloads"), setup);
+        for bad in [
+            // Unknown joint.
+            r#"(format_version: 2, chains: [(name: "t", joints: ["a", "b"], joint_limits: [(joint: "nope", cone_half_angle: Some(0.5))])])"#,
+            // Duplicate joint.
+            r#"(format_version: 2, chains: [(name: "t", joints: ["a", "b"], joint_limits: [(joint: "a", cone_half_angle: Some(0.5)), (joint: "a", cone_half_angle: Some(0.6))])])"#,
+            // Negative cone half-angle.
+            r#"(format_version: 2, chains: [(name: "t", joints: ["a", "b"], joint_limits: [(joint: "a", cone_half_angle: Some(-0.1))])])"#,
+            // Cone half-angle > PI.
+            r#"(format_version: 2, chains: [(name: "t", joints: ["a", "b"], joint_limits: [(joint: "a", cone_half_angle: Some(4.0))])])"#,
+            // Inverted twist range.
+            r#"(format_version: 2, chains: [(name: "t", joints: ["a", "b"], joint_limits: [(joint: "a", twist_min: Some(0.4), twist_max: Some(-0.4))])])"#,
+            // Twist out of -PI..=PI.
+            r#"(format_version: 2, chains: [(name: "t", joints: ["a", "b"], joint_limits: [(joint: "a", twist_max: Some(4.0))])])"#,
+        ] {
+            assert!(SpringBoneSetup::from_ron_str(bad).is_err(), "must reject: {bad}");
         }
     }
 
@@ -1344,6 +1770,63 @@ mod tests {
             for (i, q) in pose.rotations.iter().enumerate() {
                 assert!(i == 1 || q.is_finite(), "frame {frame} joint {i}: {q:?}");
             }
+        }
+    }
+
+    #[test]
+    fn clamp_cone_handles_interior_boundary_zero_and_antiparallel() {
+        let head = Vec3::new(1.0, 2.0, 3.0);
+        let rest = Vec3::X;
+        let len = 2.0;
+        let half = 0.5_f32;
+        // Interior point stays unchanged.
+        let inside = head + Vec3::new(det::cos(0.2), det::sin(0.2), 0.0) * len;
+        assert_eq!(clamp_cone(head, inside, rest, len, half), inside);
+        // Outside point projects onto the cone boundary at exact length.
+        let outside = head + Vec3::Y * len;
+        let clamped = clamp_cone(head, outside, rest, len, half);
+        let d = clamped - head;
+        assert!((d.length() - len).abs() < 1e-5);
+        let angle = det::acos((d / len).dot(rest).clamp(-1.0, 1.0));
+        assert!((angle - half).abs() < 1e-5, "{angle} vs {half}");
+        // Zero half-angle locks onto rest direction.
+        let zero = clamp_cone(head, outside, rest, len, 0.0);
+        assert!((zero - (head + rest * len)).length() < 1e-5);
+        // Anti-parallel (180 deg) projects deterministically onto the cone rim.
+        let opposite = head - rest * len;
+        let anti = clamp_cone(head, opposite, rest, len, half);
+        let ad = anti - head;
+        assert!(ad.is_finite() && (ad.length() - len).abs() < 1e-5);
+        let anti_angle = det::acos((ad / len).dot(rest).clamp(-1.0, 1.0));
+        assert!((anti_angle - half).abs() < 1e-5, "{anti_angle} vs {half}");
+        // Full sphere (PI) leaves any point untouched.
+        assert_eq!(
+            clamp_cone(head, opposite, rest, len, std::f32::consts::PI),
+            opposite
+        );
+    }
+
+    #[test]
+    fn validate_rejects_malformed_external_fields() {
+        for bad in [
+            // Out-of-range stiffness.
+            r#"(format_version: 2, chains: [(name: "c", joints: ["a", "b"], stiffness: 1.5)])"#,
+            // Negative damping.
+            r#"(format_version: 2, chains: [(name: "c", joints: ["a", "b"], damping: -0.1)])"#,
+            // Negative hit_radius.
+            r#"(format_version: 2, chains: [(name: "c", joints: ["a", "b"], hit_radius: -0.05)])"#,
+            // Duplicate joint in one chain.
+            r#"(format_version: 2, chains: [(name: "c", joints: ["a", "a"])])"#,
+            // Empty joint name.
+            r#"(format_version: 2, chains: [(name: "c", joints: ["a", ""])])"#,
+            // Negative collider radius.
+            r#"(format_version: 2, colliders: [(name: "h", joint: "head", shape: Sphere(radius: -0.2))])"#,
+            // Empty collider joint.
+            r#"(format_version: 2, colliders: [(name: "h", joint: "", shape: Sphere(radius: 0.2))])"#,
+            // Negative LOD distance.
+            r#"(format_version: 2, lod: (reduced_distance: -1.0, reduced_step_hz: 30.0, freeze_distance: 0.0))"#,
+        ] {
+            assert!(SpringBoneSetup::from_ron_str(bad).is_err(), "must reject: {bad}");
         }
     }
 }

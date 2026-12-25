@@ -24,7 +24,9 @@ use regia_net::socket::MAX_DATAGRAM_BYTES;
 use crate::backend::{SteamError, SteamId};
 
 /// The first three 16-bit groups of every synthetic Steam peer address.
-pub const STEAM_ADDR_PREFIX: [u16; 3] = [0xfd52, 0x6567, 0x6961];
+/// `regia_net` takes each address under it as its own block ([`regia_net::addr_block`]), so one Steam
+/// user's bans and per-address limits never reach another.
+pub const STEAM_ADDR_PREFIX: [u16; 3] = regia_net::addr_block::SYNTHETIC_PEER_PREFIX;
 /// Messages taken from the platform per call. A [`SteamSocket`] asks again only once its queue is
 /// empty, so it never holds more than one batch; the rest wait in Steam's own session queue.
 pub const RECEIVE_BATCH: usize = 64;
@@ -381,6 +383,19 @@ mod tests {
             steam_id_of(steam_peer_addr(SteamId(0), 0)),
             None,
             "the invalid id"
+        );
+    }
+
+    /// Bans and per-address limits work on address blocks: one Steam user must not share a block
+    /// with the next one.
+    #[test]
+    fn every_steam_user_is_its_own_address_block() {
+        let block = |id| regia_net::addr_block::AddrBlock::of(steam_peer_addr(SteamId(id), 0).ip());
+        assert_ne!(block(76_561_190_000_000_001), block(76_561_190_000_000_002));
+        assert_eq!(
+            block(76_561_190_000_000_001),
+            regia_net::addr_block::AddrBlock::of(steam_peer_addr(SteamId(76_561_190_000_000_001), 7).ip()),
+            "one user on two channels is one block"
         );
     }
 

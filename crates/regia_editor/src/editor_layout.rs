@@ -160,6 +160,7 @@ pub const BUILT_IN_PANELS: &[Panel] = &[
     Panel::RenderQueue,
     Panel::TagManager,
     Panel::PhysicsRecorder,
+    Panel::LiveTuning,
 ];
 
 impl Panel {
@@ -257,6 +258,7 @@ impl Panel {
             Self::RenderQueue => "render_queue",
             Self::TagManager => "tag_manager",
             Self::PhysicsRecorder => "physics_recorder",
+            Self::LiveTuning => "live_tuning",
         }
     }
 
@@ -509,6 +511,13 @@ type RestoredRect = (Panel, (f32, f32, f32, f32));
 std::thread_local! {
     /// Saved rectangles of restored windows by each tab identity, retained until placement
     /// consumes that tab's entry (ADR-7821; at most one per panel).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static RESTORED_RECTS: std::cell::RefCell<Vec<RestoredRect>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }

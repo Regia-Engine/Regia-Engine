@@ -20,7 +20,7 @@ Regia has cargo unit tests, golden images, `play.expect` / `play.wait_until` dri
 1. **Functional tests that live in a level.** A test is an entity placed in a level with a lifecycle (setup, wait for ready, begin,
    conclude with a verdict), a frame limit, assertions, extra passes and automatic teardown. Playing the level runs it; a command runs
    every test of a level and reports pass or fail, so game teams test gameplay with the same level data the game ships, in CI,
-   without an outside script holding the connection. `regia test` sets `REGIA_SESSION_RENDER=0`; a desktop build still opens its window (§ 2.8).
+   without an outside script holding the connection. `regia test` sets `REGIA_SESSION_RENDER=0`. A game that starts through `regia::run_with` then opens no window (§ 2.8).
 2. **A session harness.** One command launches the processes of a whole playthrough (one game, or a server plus clients), gives each its
    own agent endpoint, drives or watches them, gathers verdicts and logs, and says whether the run was clean.
 
@@ -202,9 +202,12 @@ Session(
 )
 ```
 
-- **Launch.** For each role instance the harness spawns the build with `REGIA_SESSION_RENDER` set from the role's `render` (`1`/`0`;
-  advisory: the harness does not pick the renderer, so a desktop build opens its window either way unless the game reads the variable
-  or the role runs a `server`-feature build; CLI2 docs audit 1) and with its own **agent directory**: it sets `REGIA_AGENT_DIR=<session>/<role>-<n>/agent`, and the agent server writes
+- **Launch.** For each role instance the harness spawns the build with `REGIA_SESSION_RENDER` set from the role's `render` (`1`/`0`).
+  The value `0` is exact. A game that starts through `regia::run`, `regia::run_with`, `regia::run_stages`, `regia::run_android` or
+  `regia::run_android_stages` then runs with no window, no surface and no GPU device; the simulation and the agent server still run.
+  `run_stages` and `run_android_stages` run the first stage only in that case (later stage requests are ignored, as on a server build).
+  Unset, empty, or any other value keeps the window. A `server`-feature build has no window either way. The harness does not pick a
+  renderer. Each instance also gets its own **agent directory**: the harness sets `REGIA_AGENT_DIR=<session>/<role>-<n>/agent`, and the agent server writes
   `endpoint.json` and `token` there instead of under the project, and instead of the per-user data folder when no project resolves (a bare binary;
   ADR-10933, `regia_agent::endpoint::advertise_dir`) (new env override in `regia_agent::endpoint::agent_dir`;
   Decision ADR-1585: no `--agent-port-file`, since the server already binds a random port and publishes its endpoint). The harness polls
@@ -342,7 +345,7 @@ Harness:
 16. Recovery: a fake child that dies once is restarted and completed tests are skipped; exceeding `max_restarts` ends `too_many_restarts`.
 17. Drivers: hooks fire in order (`on_launch`, `before_level_load`, `after_level_load` with the new level readable, `on_step`, `finish` code becomes the result); two instances use different drivers.
 18. Agent directory override: `REGIA_AGENT_DIR` makes `endpoint::agent_dir` return that path; unset keeps today's behavior (unit test in `regia_agent`). With no project the running app still advertises there (ADR-10933: `regia_agent` test `agent_dir_without_project`).
-19. Real game (lead's rigs): the arena sample's smoke session on Linux and Windows. *Status (ADR-2755):* `samples/arena/smoke.session.ron` starts `arena --smoke`. `render` is unset, so the harness sets `REGIA_SESSION_RENDER=0`, and the desktop binary still opens a window (§ 2.8). The in-process test `samples/arena/tests/smoke_test.rs` uses `MinimalPlugins` and opens no window. The Linux command is `regia test session samples/arena/smoke.session.ron`; the Windows run is the same command on the Windows rig (lead).
+19. Real game (lead's rigs): the arena sample's smoke session on Linux and Windows. *Status (ADR-2755, ADR-16423):* `samples/arena/smoke.session.ron` starts `arena --smoke`. `render` is unset, so the harness sets `REGIA_SESSION_RENDER=0`. The binary calls `regia::run_with`, so that value runs it with no window, no surface and no GPU device (§ 2.8). The in-process test `samples/arena/tests/smoke_test.rs` uses `MinimalPlugins` and opens no window. The Linux command is `regia test session samples/arena/smoke.session.ron`; the Windows run is the same command on the Windows rig (lead).
 20. Android (needs a device): `regia test --platform android` over `adb` (agent port forwarded) runs the smoke level; commands recorded in the book page after the lead verifies.
 21. Server plus clients: not built: no session-harness test drives `regia_net`. `count: 4` of a non-networked role is what proves launch, directories and ordering.
 
@@ -426,3 +429,144 @@ The conformance audit of 2026-11-10 found the code refined § 5 in these places 
 - `functest.bless` takes `confirm: true` as the owner confirmation (ADR-1673 (6)); without it the answer is `needs_confirmation`.
 - `.session.ron` is v2 for the optional per-role `remote` (ADR-2137) and roles take an optional `env` list (ADR-1673 (7)).
 
+
+## 14. Playtest detectors, player driver, evidence frames and copies (ADR-16385)
+
+Status: proposed, not built. Lanes PLAYDETECT (§§ 14.1, 14.4), PLAYDRIVER (§§ 14.2–14.3), FLEETRUN (§ 14.5).
+
+Functional tests (§ 2) and the play-gate check what a test author wrote down. They do not notice a fault nobody
+asserted: a bound control that does nothing, a run that stops making progress, a script error the test did not look
+for, a sound that should play and does not. This section adds detectors that run during any play session, a driver
+that moves the player toward a goal through the real bindings, and one call for a frame at a replay tick. Goal lists
+and the self-playtest loop belong to the self-playtest spec work (IDEASSPARK, spec 23); this section supplies the
+detectors and the driver that loop uses.
+
+### 14.1 Detectors
+
+`playtest.detect { enable: [kind], params? }` (edit permission) arms detectors for the running play session;
+`playtest.findings { since_seq? }` (read) returns what they found; `playtest.detect {enable: []}` disarms.
+Detectors run on the fixed step and count frames, never wall time, so a replay gives the same findings.
+
+| Kind | Fires when | Default parameters |
+|---|---|---|
+| `dead_control` | An action that is bound in the project's input map is triggered (by injection or a real device) and, within `window_frames`, none of the watched state changes: the player entity's transform, velocity, animation state, the active UI focus, any component written by a system that reads the action. | `window_frames: 30`; watched set = the player entity plus the UI root |
+| `soft_lock` | Input is live (an action triggered in the last `input_frames`) and the progress metric has not changed for `stall_frames`. The default metric is the player position quantized to 0.5 m plus the set of open UI screens plus the level name; a project may name a component field instead (`params.metric: "Quest.stage"`). | `stall_frames: 1200` (20 s at 60 Hz), `input_frames: 120` |
+| `script_error` | A new entry in `lua.errors`, or an ERROR, panic or assert log line (the spec 28 markers). | none |
+| `silent_audio` | An emitter flagged expected (`params.expect_audio: [entity or tag]`, or every emitter whose `Play` was requested this session) reports zero voices, or a voice below `min_db`, for `window_frames` after the request. | `window_frames: 30`, `min_db: -60` |
+
+Each finding:
+
+```json
+{"seq": 12, "kind": "dead_control", "frame": 4410, "tick": 4410,
+ "subject": {"action": "interact", "entity": 77},
+ "text": "action interact triggered at frame 4380; no watched state changed in 30 frames",
+ "evidence": {"track_offset_ms": 73500, "screenshot": null}}
+```
+
+`subject` names the action, entity or emitter. `evidence.track_offset_ms` is set when a key track or the driver
+(§ 14.3) is recording, so the finding can be replayed; `evidence.screenshot` is a path when `params.capture: true`
+(one frame through `seeing.screenshot`, at most one per finding kind per 600 frames).
+
+A dead-control finding is a lead, not a verdict: an action that only changes state the watched set does not cover is
+a false positive. `params.ignore_actions` and `params.watch` (extra entities or components) tune it; the guide page says
+so. A functional test can arm detectors through its script (`detect` step) and fail on any finding
+(`fail_on_findings: true`).
+
+### 14.2 Player driver
+
+`playtest.drive { goal, actions?, timeout_frames?, record? }` (edit permission) moves the player toward a goal:
+
+- `goal`: `{entity}`, `{position: [x, y, z]}`, or `{tag}` (nearest entity with the tag).
+- Path: the navmesh path (`regia_nav` query, read side) from the player to the goal; without a navmesh the driver
+  refuses with `drive_no_navmesh` instead of walking a straight line.
+- Steering: the driver turns the path into presses of the project's **movement actions**, found from the input map
+  (`actions.move` names the forward, back, left, right, jump and interact actions when the map does not tag them).
+  Input goes through `play.inject_input` at action level, so bindings, contexts and UI routing apply exactly as for a
+  player. A project whose only movement action is an analog axis is driven with the axis at the eight compass
+  directions, which v1 key tracks can record as digital targets (§ 14.3).
+- Progress: the driver re-plans when the player is more than 1 m off the path for 30 frames, jumps once when blocked
+  for 30 frames, and gives up after `timeout_frames` (default 3600) with `drive_timeout`, or after three failed
+  re-plans with `drive_stuck`. Both errors carry the last position and a soft-lock finding when § 14.1 is armed.
+- Result: `{arrived, frames, distance_m, replans, jumps, track?}`. `playtest.drive_status` reports a drive in progress;
+  `playtest.drive_cancel` stops it and releases all held actions.
+
+The driver is game-agnostic. It knows only the input map and the navmesh; it does not know what a door or a key is.
+Interacting at the goal is one `interact` press, which the caller asks for (`then: "interact"`).
+
+### 14.3 Recording the driver as a key track
+
+With `record: "<path>.track.ron"`, the driver writes its edges as a key track v1 (`docs/formats/key-track-ron.md`):
+`Section` per goal, `Press`/`Release` with `Wait` between them, using action targets (`input.<action>`). `regia
+play-gate replay` replays it, so a finding with `track_offset_ms` reproduces without the driver. Analog input at
+intermediate stick angles cannot be written to v1; the driver therefore steers only with the eight digital directions
+while recording. An analog step type would need key track v2 and is not part of this section.
+
+### 14.4 Frame at a replay tick
+
+`demo.screenshot_at { tick, camera?, width?, height? }` (play permission, on a playing demo) seeks to `tick`
+(`demo.seek` rules: nearest keyframe, then steps), renders one frame, saves it like `seeing.screenshot` and returns
+`{path, tick, seek_ms}`. It replaces the `demo.seek` + `seeing.screenshot` pair and records the tick in the image
+metadata. Error `demo_tick_out_of_range` past the recording's end.
+
+### 14.5 Many copies on one host
+
+`regia test fleet --copies N [--level L] [--driver D] [--detect kinds] [--frames F]` is a shorthand that builds a
+one-role session (§ 3, `kind: Game`, `count: N`) with rendering off (`REGIA_SESSION_RENDER=0`), gives each copy its
+own agent directory as § 2.8 already does, runs it, and prints one line per copy plus the totals (verdict, findings
+per kind, peak RSS, CPU seconds). `--json` writes the session report. Nothing new runs in a copy; the command saves
+writing a `.session.ron` for the common case. A game that starts through `regia::run_with` is CPU-only at that
+value (§ 2.8). `--frames F` above 0 opens the `agent.hello` link even when `--detect` is empty, so
+`max_step_cpu_seconds` can be recorded. The watch counts F frames of advancement from the first
+hello in the watch, not an absolute frame, because every copy is started before the watch and a
+headless run can already be past F. The command help and the guide page say so.
+
+Two extra pieces:
+
+1. **Endpoint collision warning.** When a process starts its agent server and `endpoint.json` already names a live
+   process on the same project without `REGIA_AGENT_DIR`, it logs a WARN naming both PIDs and the variable, and
+   the `agent.hello` result gains `endpoint_conflict: {pid}`. Today the second writer wins
+   silently.
+2. **Measured count.** How many headless copies of the `third_person` template stay within 16.6 ms of CPU per step
+   is a measurement, not a bar. The table in `book/agents/functional-tests.md` is that recording (`regia test fleet
+   --copies N --frames 600`), labeled with the host. It is not a pass or fail bar for the command.
+
+### 14.6 Error codes, formats, guide
+
+New error codes: `drive_no_navmesh`, `drive_timeout`, `drive_stuck`, `drive_busy` (a drive already running),
+`detect_unknown_kind`, `demo_tick_out_of_range`. Result keys follow the agent result key checklist.
+
+Frozen format impact: none. The driver writes key track v1 unchanged; `.session.ron` (v2) is unchanged because
+`regia test fleet` builds the session in memory; the functional-test script gains `detect` and `fail_on_findings`
+as optional steps only if `.functest.ron` takes them without a version change, otherwise the lane leaves scripts
+calling the agent method and records the choice in its ADR.
+
+Agent-guide pages: new `book/agents/playtest-detectors.md` (detectors, findings, false positives, driver, recording);
+`book/agents/demo.md` gains `demo.screenshot_at`; `book/agents/functional-tests.md` gains `regia test fleet` and the
+measured count. COVERAGE rows for every new method.
+
+### 14.7 Tests and acceptance
+
+1. Fixture level with four planted faults: an `interact` binding whose system was removed, a door that never opens
+   (progress stalls), a Lua handler that errors on use, an emitter whose clip is missing. Agent protocol: arm all four
+   detectors, drive to each fault, and `playtest.findings` returns exactly one finding of each kind with the right
+   subject. The clean fixture returns none over the same drive.
+2. Determinism: the same drive twice with the same seed gives identical findings (frames, subjects) and an identical
+   recorded key track.
+3. Replay: `regia play-gate replay` of the recorded track reaches the same dead-control finding frame (play-gate log
+   check).
+4. Driver: on the `third_person` template, `playtest.drive {goal: {tag: "spawn_b"}}` arrives; with the navmesh
+   removed it returns `drive_no_navmesh`; with the goal walled off it returns `drive_stuck` within the bound.
+5. `demo.screenshot_at` at three ticks gives the same pixels as `demo.seek` + `seeing.screenshot` at those ticks
+   (golden compare, same card).
+6. `regia test fleet --copies 4` on fake children (the existing `session_harness.rs` helper) reports four verdicts;
+   a second process on the same project without `REGIA_AGENT_DIR` raises the collision warning.
+7. Bench task (spec 23, "Agent benchmark v2"): a capstone task passes only if the agent's own playtest finds and
+   fixes the planted dead control.
+
+### 14.8 Effort
+
+- PLAYDETECT: 6–9 h calendar, one work sessions, mini-pc or the test machine builds (detectors 3 h, findings and evidence 1 h,
+  `demo.screenshot_at` 1 h, fixtures and tests 2 h, build waits).
+- PLAYDRIVER: 8–12 h calendar, one work sessions, after PLAYDETECT (path to actions 3 h, re-plan and stuck handling 2 h,
+  key track writer 1 h, tests on the template 3 h, build waits).
+- FLEETRUN: 3–5 h calendar plus a 1 h measuring run on the build server CPU (command 1 h, warning 1 h, tests 1 h).

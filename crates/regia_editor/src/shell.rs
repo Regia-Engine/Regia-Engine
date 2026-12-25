@@ -229,6 +229,8 @@ pub enum Panel {
     TagManager,
     /// The Physics Recorder panel: record during play, scrub the capture, and open a `.physrec` file (ADR-15324).
     PhysicsRecorder,
+    /// The Live Tuning dock: dials on the running game (ADR-16404).
+    LiveTuning,
 }
 
 /// The highest instance number of an instanced panel (`outliner#7`): instance 0 and seven more.
@@ -487,6 +489,7 @@ impl Panel {
             Self::RenderQueue => "Render Queue",
             Self::TagManager => "Tag Manager",
             Self::PhysicsRecorder => "Physics Recorder",
+            Self::LiveTuning => "Live Tuning",
         }
     }
 
@@ -1849,11 +1852,15 @@ impl EditorShell {
         self.sync_preferences(ui.ctx(), world);
         // A pending language switch applies before any label is drawn (spec 126 § 7.1).
         crate::l10n::begin_pass(world);
+        // Poll watched `.tokens.ron` files for hot-reload before syncing visuals (ADR-15346).
+        crate::design_tokens::sync_hot_reload(world);
         // The theme tokens in the world style the egui context (a change shows next frame).
         crate::theme::sync(ui.ctx(), world);
         crate::radial_menu::frame(ui.ctx(), world);
         // Motion and density: instant state changes, the control and text floors (ADR-8705).
         crate::brand_motion::sync(ui.ctx(), world);
+        // Before the first window, so every dialog opens above the viewport toolbars.
+        crate::viewport_overlays::reserve_layers(ui.ctx());
         crate::safe_mode::banner(ui, world);
         crate::window_session::recovery_dialog(ui.ctx(), world);
         if let Some(status) = crate::window_session::take_notice(world) {
@@ -2118,6 +2125,7 @@ impl EditorShell {
                 rects: &self.window_rects,
             };
             let mut dock_style = crate::theme::dock_style(ui.style().as_ref());
+            crate::dock_chrome::apply(&mut dock_style, &crate::theme::ui_tokens(ui.ctx()));
             if dock_has_window(dock) {
                 // egui_dock 0.21 ids the tab-bar scroll handle by node index alone, so two surfaces
                 // with an overflowing group at the same index put one id on two layers (a panic
@@ -2263,6 +2271,8 @@ impl EditorShell {
         crate::material_editor::sync_shared_history(world, &mut self.material);
         // The panel may have changed this frame; the next agent call must see it.
         self.publish_material_status(world);
+        // Pinned over the dock so a checklist stays visible while Play is running.
+        crate::playtest_checklist::panel(&ctx, world);
     }
 
     /// Brings the Kit tab forward when a kit is opening (re-adding it when it was closed), and
@@ -2426,28 +2436,56 @@ impl EditorShell {
         self.toast = tr!("ed-shell-opened", "opened { $display }", display = root.display());
     }
 
-    /// Recent projects, Blank template, Open folder (`specs/19` § 6).
+    /// The Projects screen (`specs/19` § 6) over a status bar with the engine version and Open kit.
     fn draw_project_browser(&mut self, ui: &mut egui::Ui, world: &mut World) {
         // Kits open without a project (an outside modder viewing exported kits has none).
         let mut kit_dir = None;
-        egui::Panel::bottom("project-browser-kit").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if crate::agent_parity::action_button(ui, &crate::agent_parity::FILE_OPEN_KIT).clicked() {
-                    kit_dir = crate::file_dialog::FileDialog::new().pick_folder();
-                }
-                ui.weak(tr!(
-                    "ed-shell-view-an-exported-vehicle-prop",
-                    "View an exported vehicle, prop or character kit."
-                ));
+        let tokens = crate::theme::ui_tokens(ui.ctx());
+        egui::Panel::bottom("project-browser-kit")
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.raised)
+                    .inner_margin(egui::Margin::symmetric(16, 4)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr!(
+                            "ed-shell-regia-version",
+                            "Regia { $version }",
+                            version = regia_core::engine_version::CURRENT
+                        ))
+                        .monospace()
+                        .color(tokens.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::agent_parity::action_button(ui, &crate::agent_parity::FILE_OPEN_KIT)
+                            .clicked()
+                        {
+                            kit_dir = crate::file_dialog::FileDialog::new().pick_folder();
+                        }
+                        ui.label(
+                            egui::RichText::new(tr!(
+                                "ed-shell-view-an-exported-vehicle-prop",
+                                "View an exported vehicle, prop or character kit."
+                            ))
+                            .color(tokens.muted),
+                        );
+                    });
+                });
             });
-        });
         if let Some(dir) = kit_dir {
             self.browser.status = self.open_kit(world, &dir);
             return;
         }
         let action = crate::project::browser_panel_with_world(ui, &mut self.browser, world);
+        let mut run = false;
         let opened = match action {
             Some(crate::project::BrowserAction::Open(path)) => crate::project::open_project(world, &path),
+            Some(crate::project::BrowserAction::Run(path)) => {
+                run = true;
+                crate::project::open_project(world, &path)
+            }
             Some(crate::project::BrowserAction::Create) => {
                 let name = self.browser.name.clone();
                 let parent = std::path::PathBuf::from(&self.browser.parent);
@@ -2468,6 +2506,13 @@ impl EditorShell {
             Ok(opened) => {
                 self.browser.status = opened.warning.unwrap_or_default();
                 self.note_project_opened(opened.root);
+                if run
+                    && let Err(err) =
+                        crate::launch::launch(world, crate::launch::LaunchTarget::Standalone, None)
+                {
+                    // The project is open; the launch failure is the editor's toast.
+                    self.toast = err.message;
+                }
             }
             Err(err) => {
                 self.browser.status = if crate::project_upgrade::prompt(world).is_some() {
@@ -2527,6 +2572,7 @@ impl EditorShell {
         crate::go_to_position::window(ctx, world);
         // The default-level dialog of the play toolbar's Level menu (ADR-13224).
         crate::play_target::default_level_dialog(ctx, world);
+        crate::write_check::play_check_dialog(ctx, world);
         crate::delete_refs::window(ctx, world);
         crate::rename_many::window(ctx, world);
         let report = self.pending_reports.last().cloned();
@@ -2708,7 +2754,7 @@ impl EditorShell {
             // height (at least one row) the rows, the mode toolbar's included, scroll, so a small
             // window keeps its dock (ADR-8679, ADR-8705).
             let max_rows = (ui.ctx().content_rect().height() * 0.15)
-                .max(ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y);
+                .max(crate::toolbar_chrome::row_height(ui) + 2.0 * ui.spacing().item_spacing.y);
             egui::ScrollArea::vertical()
                 .id_salt("play-toolbar-rows")
                 .max_height(max_rows)
@@ -2716,137 +2762,250 @@ impl EditorShell {
                 // toolbar inside, text scale 2 passes 64 points on a large window (ADR-8705).
                 .min_scrolled_height(max_rows)
                 .show(ui, |ui| {
+                    // The row (ADR-16180): the transform cluster, the play cluster centered in
+                    // the row, the play state and Compile, the secondary controls (in the
+                    // overflow menu when the row is too narrow for them) and the workspace
+                    // switcher at the end. The plan reads the widths the last pass measured.
+                    let widths = crate::toolbar_chrome::load_widths(ui.ctx());
+                    let plan = crate::toolbar_chrome::plan(
+                        ui.available_width(),
+                        widths,
+                        ui.spacing().item_spacing.x,
+                    );
+                    let mut measured = widths;
                     crate::l10n::horizontal_wrapped(ui, |ui| {
-                        let paused = status.mode == Some(crate::pie::PlayMode::Paused);
-                        let playing = status.mode == Some(crate::pie::PlayMode::Playing);
-                        let active = playing || paused;
-                        let queue = |world: &mut World, request: crate::pie::PieRequest| {
-                            world
-                                .get_resource_or_insert_with::<crate::pie::PieRequests>(Default::default)
-                                .push(request);
-                        };
+                        measured.tools = crate::toolbar_chrome::transform_cluster(ui, world).rect.width();
+                        if plan.center_pad > 0.0 {
+                            ui.add_space(plan.center_pad);
+                        }
                         // Play, Simulate, Pause or Resume, Stop, Step (ADR-9810 E-1, ADR-7381).
                         // Play repeats the last play mode (ADR-13366).
                         let launch = crate::play_memory::button_launch(world);
-                        if let Some(request) = play_buttons_for(ui, status.mode, launch) {
+                        let play = ui.horizontal(|ui| play_buttons_for(ui, status.mode, launch));
+                        measured.play = play.response.rect.width();
+                        if let Some(request) = play.inner {
                             // A window start goes through the once-per-frame guard: egui runs the
                             // toolbar twice in some frames, and a second start would restart the
                             // session the first one opened.
                             if matches!(&request, crate::pie::PieRequest::PlayWith(o) if o.window) {
-                                crate::play_window::queue_play_in_window(world, ui.ctx().cumulative_frame_nr());
+                                crate::play_window::queue_play_in_window(
+                                    world,
+                                    ui.ctx().cumulative_frame_nr(),
+                                );
                             } else {
-                                queue(world, request);
+                                world
+                                    .get_resource_or_insert_with::<crate::pie::PieRequests>(Default::default)
+                                    .push(request);
                             }
                         }
-                        // Start option, speed and mute (ADR-7829); the network view switch with client worlds.
-                        crate::pie_controls::toolbar_controls(ui, world, &status);
-                        // The level play starts from: open, default or picked (ADR-13224).
-                        crate::play_target::toolbar_menu(ui, world);
-                        crate::pie_worlds::view_switch(ui, world);
-                        crate::loc_panel::preview::preview_locale_picker(ui, world);
-                        // The separate play window (ADR-7272), where the host has a window system.
-                        if world.contains_resource::<crate::play_window::PlayWindowSupport>()
-                            && ui
-                                .button(tr!("ed-shell-play-in-window", "🗗 Play in window"))
-                                .on_hover_text(
-                                    tr!("ed-shell-play-with-the-game-camera", "Play with the game camera in a separate window; closing it stops play (Shift+F1 frees the mouse)"),
-                                )
-                                .clicked()
-                        {
-                            crate::play_window::queue_play_in_window(world, ui.ctx().cumulative_frame_nr());
-                        }
-                        if world.contains_resource::<crate::play_window::PlayWindowSupport>() {
-                            play_resolution_menu(ui, world);
-                            // Device simulation in the play window (ADR-7829).
-                            crate::play_device::device_menu(ui, world);
-                        }
-                        // The most used settings in one menu, each its home control's op (ADR-7754).
-                        crate::shell_status::quick_settings_menu(ui, world);
-                        if ui
-                            .add_enabled(active, egui::Button::new(tr!("ed-shell-keep-changes", "⤓ Keep changes")))
-                            .on_hover_text(
-                                tr!("ed-shell-copy-the-selected-entities-play", "Copy the selected entities' play state back to the level (one undo step)"),
-                            )
-                            .clicked()
-                        {
-                            queue(world, crate::pie::PieRequest::KeepSimulationChanges(None));
-                        }
-                        // Toolbar actions extensions register (ADR-9850).
-                        if let Some(message) = crate::extension::actions::toolbar(ui, world) {
-                            self.toast = message;
-                        }
-                        match status.mode {
-                            Some(crate::pie::PlayMode::Playing) => {
-                                ui.strong(tr!("ed-shell-playing-frame", "▶ playing · frame { $frames }", frames = status.frames));
-                                if let Some(game) = &status.game {
-                                    ui.weak(tr!("ed-shell-game", "· game { $game }", game = game));
-                                }
-                            }
-                            Some(crate::pie::PlayMode::Paused) => {
-                                ui.strong(tr!("ed-shell-paused-frame", "⏸ paused · frame { $frames }", frames = status.frames));
-                            }
-                            None => {
-                                ui.weak(tr!("ed-shell-play-stopped-alt-p-to", "play stopped — Alt+P to play"));
-                            }
-                        }
-                        if let Some(line) = &status.xr {
-                            ui.weak(format!("· {line}"));
-                        }
-                        if let Some(panic) = &status.panic {
-                            ui.colored_label(
-                                crate::theme::ui_tokens(ui.ctx()).accents.error_text,
-                                tr!("ed-shell-last-play-ended-by", "· last play ended by: { $panic }", panic = panic),
-                            );
-                        }
-                        ui.separator();
-                        // Game code (specs/19 § 5): Compile + idle/compiling/error/reloaded.
-                        let code = world
-                            .get_resource::<crate::code_reload::CodeReloadStatus>()
-                            .cloned()
-                            .unwrap_or_default();
-                        let compiling =
-                            matches!(code.state, Some(crate::hot_reload::CompileState::Compiling(_)));
-                        let can_compile = code.game.is_some() && !compiling;
-                        if crate::agent_parity::action_enabled(
-                            ui,
-                            can_compile,
-                            &crate::agent_parity::PLAY_COMPILE,
-                            None,
-                        )
-                        .on_hover_text(crate::os_input::host_text(
-                            "Rebuild and hot-reload the game code (Ctrl+Alt+F11)",
-                        ))
-                        .clicked()
-                        {
-                            world.insert_resource(crate::code_reload::CompileRequest(true));
-                        }
-                        let label = code.display_label();
-                        match code.state {
-                            Some(crate::hot_reload::CompileState::Error(_)) => {
-                                ui.colored_label(crate::theme::ui_tokens(ui.ctx()).accents.error_text, label);
-                            }
-                            Some(crate::hot_reload::CompileState::Compiling(_)) => {
-                                ui.colored_label(crate::theme::ui_tokens(ui.ctx()).accents.unsaved, label);
-                                // The build's Cancel (ADR-9770; `editor.cancel_task { id: "game_build" }`).
-                                if crate::tasks::cancel_button(ui, world, crate::tasks::GAME_BUILD) {
-                                    self.toast = tr!("ed-shell-cancelling-the-game-build", "cancelling the game build");
-                                }
-                            }
-                            _ => {
-                                ui.weak(label);
+                        measured.status = ui
+                            .horizontal(|ui| self.play_toolbar_status(ui, world, &status))
+                            .response
+                            .rect
+                            .width();
+                        // The tail of the secondary controls overflows first, so the head
+                        // (start option, speed, target, net view, preview language) stays in
+                        // the row, and in the accessibility tree, as long as it fits.
+                        if plan.overflow {
+                            let more = tr!("ed-shell-toolbar-more", "More play options");
+                            measured.more = crate::toolbar_chrome::overflow_menu(ui, &more, |ui| {
+                                self.play_toolbar_secondary_head(ui, world, &status);
+                                self.play_toolbar_secondary_tail(ui, world, &status);
+                            })
+                            .rect
+                            .width();
+                        } else {
+                            measured.secondary = ui
+                                .horizontal(|ui| self.play_toolbar_secondary_head(ui, world, &status))
+                                .response
+                                .rect
+                                .width();
+                            if plan.overflow_tail {
+                                let more = tr!("ed-shell-toolbar-more", "More play options");
+                                measured.more = crate::toolbar_chrome::overflow_menu(ui, &more, |ui| {
+                                    self.play_toolbar_secondary_tail(ui, world, &status);
+                                })
+                                .rect
+                                .width();
+                            } else {
+                                measured.tail = ui
+                                    .horizontal(|ui| self.play_toolbar_secondary_tail(ui, world, &status))
+                                    .response
+                                    .rect
+                                    .width();
                             }
                         }
                         // The workspace switcher at the toolbar's right end (ADR-7753).
                         ui.with_layout(crate::l10n::trailing_layout(), |ui| {
-                            crate::workspaces::workspace_switcher(ui, world);
+                            measured.switcher = ui
+                                .horizontal(|ui| crate::workspaces::workspace_switcher(ui, world))
+                                .response
+                                .rect
+                                .width();
                         });
                     });
+                    crate::toolbar_chrome::store_widths(ui.ctx(), measured);
                     // The mode toolbar shares the cap: with 24-point controls (ADR-8705) its rows
                     // would otherwise leave a small window (the editor-smoke's 400 x 300 points)
                     // no dock.
                     crate::workspaces::mode_toolbar(ui, world);
                 });
         });
+    }
+
+    /// The head of the play toolbar's secondary controls: start option, speed and mute, the play
+    /// target, the network view switch and the preview locale. Drawn in the row, or in the
+    /// overflow menu when the row is too narrow even without the tail (ADR-16180).
+    fn play_toolbar_secondary_head(
+        &mut self,
+        ui: &mut egui::Ui,
+        world: &mut World,
+        status: &crate::pie::PieStatus,
+    ) {
+        // Start option, speed and mute (ADR-7829); the network view switch with client worlds.
+        crate::pie_controls::toolbar_controls(ui, world, status);
+        // The level play starts from: open, default or picked (ADR-13224).
+        crate::play_target::toolbar_menu(ui, world);
+        crate::pie_worlds::view_switch(ui, world);
+        crate::loc_panel::preview::preview_locale_picker(ui, world);
+    }
+
+    /// The tail of the play toolbar's secondary controls: the play window and its resolution and
+    /// device, Quick settings, Keep changes and the extensions' toolbar actions. Drawn in the row,
+    /// or in the overflow menu, which it enters before the head does (ADR-16180).
+    fn play_toolbar_secondary_tail(
+        &mut self,
+        ui: &mut egui::Ui,
+        world: &mut World,
+        status: &crate::pie::PieStatus,
+    ) {
+        use crate::toolbar_chrome::{Show, tool_button};
+        let active = status.mode.is_some();
+        // The separate play window (ADR-7272), where the host has a window system.
+        if world.contains_resource::<crate::play_window::PlayWindowSupport>() {
+            let label = tr!("ed-shell-play-in-window", "🗗 Play in window");
+            if tool_button(ui, true, crate::icons::Icon::External, &label, Show::IconAndLabel, None, &label)
+                .on_hover_text(tr!(
+                    "ed-shell-play-with-the-game-camera",
+                    "Play with the game camera in a separate window; closing it stops play (Shift+F1 frees the mouse)"
+                ))
+                .clicked()
+            {
+                crate::play_window::queue_play_in_window(world, ui.ctx().cumulative_frame_nr());
+            }
+            play_resolution_menu(ui, world);
+            // Device simulation in the play window (ADR-7829).
+            crate::play_device::device_menu(ui, world);
+        }
+        // The most used settings in one menu, each its home control's op (ADR-7754).
+        crate::shell_status::quick_settings_menu(ui, world);
+        let keep = tr!("ed-shell-keep-changes", "⤓ Keep changes");
+        if tool_button(
+            ui,
+            active,
+            crate::icons::Icon::Download,
+            &keep,
+            Show::IconAndLabel,
+            None,
+            &keep,
+        )
+        .on_hover_text(tr!(
+            "ed-shell-copy-the-selected-entities-play",
+            "Copy the selected entities' play state back to the level (one undo step)"
+        ))
+        .clicked()
+        {
+            world
+                .get_resource_or_insert_with::<crate::pie::PieRequests>(Default::default)
+                .push(crate::pie::PieRequest::KeepSimulationChanges(None));
+        }
+        // Toolbar actions extensions register (ADR-9850).
+        if let Some(message) = crate::extension::actions::toolbar(ui, world) {
+            self.toast = message;
+        }
+    }
+
+    /// The play toolbar's state text (playing or paused at a frame, or stopped), the XR line, the
+    /// last play's panic, and the game code's Compile with its state (`specs/19` § 5).
+    fn play_toolbar_status(&mut self, ui: &mut egui::Ui, world: &mut World, status: &crate::pie::PieStatus) {
+        let tokens = crate::theme::ui_tokens(ui.ctx());
+        match status.mode {
+            Some(crate::pie::PlayMode::Playing) => {
+                ui.strong(tr!(
+                    "ed-shell-playing-frame",
+                    "▶ playing · frame { $frames }",
+                    frames = status.frames
+                ));
+                if let Some(game) = &status.game {
+                    ui.weak(tr!("ed-shell-game", "· game { $game }", game = game));
+                }
+            }
+            Some(crate::pie::PlayMode::Paused) => {
+                ui.strong(tr!(
+                    "ed-shell-paused-frame",
+                    "⏸ paused · frame { $frames }",
+                    frames = status.frames
+                ));
+            }
+            None => {
+                ui.weak(tr!(
+                    "ed-shell-play-stopped-alt-p-to",
+                    "play stopped — Alt+P to play"
+                ));
+            }
+        }
+        if let Some(line) = &status.xr {
+            ui.weak(format!("· {line}"));
+        }
+        if let Some(panic) = &status.panic {
+            ui.colored_label(
+                tokens.accents.error_text,
+                tr!(
+                    "ed-shell-last-play-ended-by",
+                    "· last play ended by: { $panic }",
+                    panic = panic
+                ),
+            );
+        }
+        ui.separator();
+        // Game code (specs/19 § 5): Compile + idle/compiling/error/reloaded.
+        let code = world
+            .get_resource::<crate::code_reload::CodeReloadStatus>()
+            .cloned()
+            .unwrap_or_default();
+        let compiling = matches!(code.state, Some(crate::hot_reload::CompileState::Compiling(_)));
+        let can_compile = code.game.is_some() && !compiling;
+        if crate::agent_parity::action_tool_button(
+            ui,
+            can_compile,
+            &crate::agent_parity::PLAY_COMPILE,
+            crate::icons::Icon::Code,
+            crate::toolbar_chrome::Show::IconAndLabel,
+            None,
+        )
+        .on_hover_text(crate::os_input::host_text(
+            "Rebuild and hot-reload the game code (Ctrl+Alt+F11)",
+        ))
+        .clicked()
+        {
+            world.insert_resource(crate::code_reload::CompileRequest(true));
+        }
+        let label = code.display_label();
+        match code.state {
+            Some(crate::hot_reload::CompileState::Error(_)) => {
+                ui.colored_label(tokens.accents.error_text, label);
+            }
+            Some(crate::hot_reload::CompileState::Compiling(_)) => {
+                ui.colored_label(tokens.accents.unsaved, label);
+                // The build's Cancel (ADR-9770; `editor.cancel_task { id: "game_build" }`).
+                if crate::tasks::cancel_button(ui, world, crate::tasks::GAME_BUILD) {
+                    self.toast = tr!("ed-shell-cancelling-the-game-build", "cancelling the game build");
+                }
+            }
+            _ => {
+                ui.weak(label);
+            }
+        }
     }
 
     /// Switches the level at once when nothing is unsaved; otherwise opens the Save all dialog,
@@ -2910,7 +3069,11 @@ impl EditorShell {
         }
         egui::Panel::top("editor-menu").show(ui, |ui| {
             crate::l10n::horizontal(ui, |ui| {
+                // The brand mark, then the menus at the toolbar's control height (ADR-16180).
+                crate::toolbar_chrome::menu_bar_spacing(ui);
+                crate::toolbar_chrome::brand_mark(ui);
                 ui.strong(tr!("ed-shell-regia-engine", "Regia Engine"));
+                ui.add_space(crate::theme::ui_tokens(ui.ctx()).metrics.spacing_sm);
                 let mut toast = String::new();
                 // The File and Edit items shared with `editor.menu_invoke` (ADR-7204).
                 let menu = |world: &mut World, path: &str| match crate::viewport_ops::invoke_menu(world, path)
@@ -3891,17 +4054,18 @@ impl EditorShell {
                         "· no GPU device (viewport cleared, gizmos active)"
                     ));
                 }
-                ui.with_layout(
-                    crate::l10n::trailing_layout(),
-                    |ui| match crate::shell_status::indicators(ui, world) {
+                ui.with_layout(crate::l10n::trailing_layout(), |ui| {
+                    // The fps, frame time and memory meters sit at the far trailing edge.
+                    crate::status_chrome::meters(ui);
+                    match crate::shell_status::indicators(ui, world) {
                         Some(crate::shell_status::StatusClick::SaveAll) => save_all = true,
                         Some(crate::shell_status::StatusClick::Toast(toast)) => {
                             let level = crate::notifications::NotificationLevel::infer(&toast);
                             crate::notifications::post(world, level, "status_bar", &toast);
                         }
                         None => {}
-                    },
-                );
+                    }
+                });
                 // The revision-control slot (spec 19 § 1.6, ADR-7837): branch and changed files.
                 crate::vcs::status_bar_slot(ui, world);
             });
@@ -3918,6 +4082,7 @@ impl EditorShell {
     /// the autosave tick).
     pub fn frame_effects(&mut self, ctx: &egui::Context, world: &mut World) {
         crate::collab::frame_tick(world, ctx);
+        crate::agent_presence::tick(world);
         crate::extension_http::frame_tick(world, ctx);
         crate::generative_asset::tick(world);
         // Bookkeeping entities that appeared since the last frame (protocol, platform) join
@@ -4152,8 +4317,10 @@ pub fn play_buttons_for(
     launch: crate::play_memory::PlayLaunch,
 ) -> Option<crate::pie::PieRequest> {
     use crate::agent_parity::{
-        PLAY_PAUSE, PLAY_PLAY, PLAY_RESUME, PLAY_STEP, PLAY_STOP, action_button, action_enabled,
+        PLAY_PAUSE, PLAY_PLAY, PLAY_RESUME, PLAY_SIMULATE, PLAY_STEP, PLAY_STOP, action_tool_button,
     };
+    use crate::icons::Icon;
+    use crate::toolbar_chrome::Show;
     let active = mode.is_some();
     let paused = mode == Some(crate::pie::PlayMode::Paused);
     let mut pressed = None;
@@ -4163,38 +4330,66 @@ pub fn play_buttons_for(
             "Play the level in the editor (Alt+P)"
         )
     });
-    if action_button(ui, &PLAY_PLAY).on_hover_text(hover).clicked() {
-        pressed = Some(launch.request());
-    }
-    if launch != crate::play_memory::PlayLaunch::Viewport {
-        ui.weak(launch.label());
-    }
-    if crate::agent_parity::action_button(ui, &crate::agent_parity::PLAY_SIMULATE)
+    // One outlined cluster: Play and Simulate with their labels, then Pause or Resume, Stop and
+    // Step as icons (ADR-16180).
+    crate::toolbar_chrome::cluster(ui, |ui| {
+        if action_tool_button(ui, true, &PLAY_PLAY, Icon::Play, Show::IconAndLabel, None)
+            .on_hover_text(hover)
+            .clicked()
+        {
+            pressed = Some(launch.request());
+        }
+        if launch != crate::play_memory::PlayLaunch::Viewport {
+            ui.weak(launch.label());
+        }
+        if action_tool_button(
+            ui,
+            true,
+            &PLAY_SIMULATE,
+            Icon::PhysicsBody,
+            Show::IconAndLabel,
+            None,
+        )
         .on_hover_text(tr!(
             "ed-shell-run-physics-ai-and-scripts",
             "Run physics, AI and scripts with no player; the camera stays free"
         ))
         .clicked()
-    {
-        pressed = Some(crate::pie::PieRequest::PlayWith(crate::pie::PlayOptions {
-            kind: crate::pie::PlayKind::Simulate,
-            ..crate::pie::PlayOptions::default()
-        }));
-    }
-    let (_, request) = pause_button(mode);
-    let pause = if paused { &PLAY_RESUME } else { &PLAY_PAUSE };
-    if action_enabled(ui, active, pause, None).clicked() {
-        pressed = Some(request);
-    }
-    if action_enabled(ui, active, &PLAY_STOP, None)
-        .on_hover_text(tr!("ed-shell-stop-play-escape", "Stop play (Escape)"))
-        .clicked()
-    {
-        pressed = Some(crate::pie::PieRequest::Stop);
-    }
-    if paused && action_button(ui, &PLAY_STEP).clicked() {
-        pressed = Some(crate::pie::PieRequest::Step(1));
-    }
+        {
+            pressed = Some(crate::pie::PieRequest::PlayWith(crate::pie::PlayOptions {
+                kind: crate::pie::PlayKind::Simulate,
+                ..crate::pie::PlayOptions::default()
+            }));
+        }
+        ui.separator();
+        let (_, request) = pause_button(mode);
+        let (pause, pause_icon) = if paused {
+            (&PLAY_RESUME, Icon::Play)
+        } else {
+            (&PLAY_PAUSE, Icon::Pause)
+        };
+        let pause_tip = crate::toolbar_chrome::strip_glyph(&pause.label_text()).to_owned();
+        if action_tool_button(ui, active, pause, pause_icon, Show::IconOnly, None)
+            .on_hover_text(pause_tip)
+            .clicked()
+        {
+            pressed = Some(request);
+        }
+        if action_tool_button(ui, active, &PLAY_STOP, Icon::Stop, Show::IconOnly, None)
+            .on_hover_text(tr!("ed-shell-stop-play-escape", "Stop play (Escape)"))
+            .clicked()
+        {
+            pressed = Some(crate::pie::PieRequest::Stop);
+        }
+        // Step one frame while paused; drawn disabled otherwise, so the cluster keeps its width.
+        let step_tip = crate::toolbar_chrome::strip_glyph(&PLAY_STEP.label_text()).to_owned();
+        if action_tool_button(ui, paused, &PLAY_STEP, Icon::Step, Show::IconOnly, None)
+            .on_hover_text(step_tip)
+            .clicked()
+        {
+            pressed = Some(crate::pie::PieRequest::Step(1));
+        }
+    });
     pressed
 }
 
@@ -4417,6 +4612,7 @@ impl EditorShell {
                 rects: &self.window_rects,
             };
             let mut dock_style = crate::theme::dock_style(ui.style().as_ref());
+            crate::dock_chrome::apply(&mut dock_style, &crate::theme::ui_tokens(ui.ctx()));
             crate::workspaces::reserve_tab_buttons(&mut dock_style);
             let bar_height = dock_style.tab_bar.height;
             egui::CentralPanel::default().show(ui, |ui| {
@@ -4755,6 +4951,9 @@ impl TabViewer for PanelViewer<'_> {
                 node.set_description(phrase);
             });
         }
+        if self.tabs.is_active(panel) {
+            crate::dock_chrome::paint_indicator(response);
+        }
         if self.tabs.appearance.label == crate::tab_appearance::TabLabel::Icon {
             response.clone().on_hover_text(tab_title());
         }
@@ -5011,6 +5210,7 @@ impl PanelViewer<'_> {
             Panel::RenderQueue => crate::render_queue_panel::render_queue_panel(ui, self.world),
             Panel::TagManager => crate::tag_manager::tag_manager_panel(ui, self.world),
             Panel::PhysicsRecorder => crate::physics_recorder_panel::show(ui, self.world),
+            Panel::LiveTuning => crate::live_tuning::show(ui, self.world),
         }
     }
 }
@@ -5458,6 +5658,65 @@ mod tests {
             let mut output = ctx.run_ui(raw, |ui| shell.ui(ui, app.world_mut(), None));
             output.textures_delta.clear();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dialog that was already open when the first viewport pane appears stays above the pane's
+    /// toolbars: their layers are reserved under every window before the shell draws one.
+    #[test]
+    fn a_viewport_opened_under_an_open_dialog_keeps_its_toolbars_below_it() {
+        let dir = regia_test_utils::unique_temp_dir("editor_shell_dialog_order");
+        std::fs::create_dir_all(dir.join("assets")).expect("dir");
+        std::fs::write(
+            dir.join("Regia.toml"),
+            "[project]\nname = \"W\"\nid = \"com.example.w\"\n",
+        )
+        .expect("manifest");
+        let mut app = dirty_level_app("Rock");
+        let mut shell = EditorShell::new(None, Some(dir.clone()));
+        shell.dock = egui_dock::DockState::new(vec![Panel::OutputLog]);
+        crate::about::open_about(app.world_mut());
+        let ctx = egui::Context::default();
+        let run = |shell: &mut EditorShell, app: &mut regia_app::prelude::App| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| shell.ui(ui, app.world_mut(), None));
+            output.textures_delta.clear();
+            ctx.memory(|m| {
+                m.layer_ids()
+                    .filter(|layer| layer.order != egui::Order::Background)
+                    .filter(|layer| m.area_rect(layer.id).is_some())
+                    .map(|layer| layer.id)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let mut before = Vec::new();
+        for _ in 0..3 {
+            before = run(&mut shell, &mut app);
+        }
+        // The id `egui::Window::new` gives its window: the title's optional text.
+        let about = egui::Id::new(egui::IntoAtoms::into_atoms("About Regia Engine").text());
+        assert!(before.contains(&about), "the dialog is open first: {before:?}");
+        shell.dock = egui_dock::DockState::new(vec![Panel::Viewport]);
+        let mut after = Vec::new();
+        for _ in 0..3 {
+            after = run(&mut shell, &mut app);
+        }
+        let dialog = after.iter().position(|id| *id == about).expect("still open");
+        let toolbars: Vec<usize> = (0..after.len())
+            .filter(|at| !before.contains(&after[*at]))
+            .collect();
+        assert!(toolbars.len() >= 7, "the pane's toolbars are drawn: {after:?}");
+        assert!(
+            toolbars.iter().all(|at| *at < dialog),
+            "toolbars {toolbars:?} are under the dialog {dialog}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

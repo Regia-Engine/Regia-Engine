@@ -549,8 +549,7 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
         })
         .collect();
     let mut answer = None;
-    egui::Window::new(tr!("ed-delete-refs-title", "Delete referenced entities"))
-        .collapsible(false)
+    crate::dialog_chrome::dialog(tr!("ed-delete-refs-title", "Delete referenced entities"))
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
@@ -576,15 +575,36 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                         crate::a11y_audit::name(response, egui::WidgetType::Label, &text);
                     }
                 });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if crate::agent_parity::action_button(ui, &crate::agent_parity::DELETE_REFS_CLEAR).clicked() {
+            crate::dialog_chrome::footer(ui, |ui| {
+                use crate::controls::ButtonKind;
+                let styled = crate::agent_parity::action_button_styled;
+                if styled(
+                    ui,
+                    &crate::agent_parity::DELETE_REFS_CLEAR,
+                    ButtonKind::Danger,
+                    None,
+                )
+                .clicked()
+                {
                     answer = Some(WarningAnswer::DeleteAndClear);
                 }
-                if crate::agent_parity::action_button(ui, &crate::agent_parity::DELETE_REFS_KEEP).clicked() {
+                if styled(
+                    ui,
+                    &crate::agent_parity::DELETE_REFS_KEEP,
+                    ButtonKind::Secondary,
+                    None,
+                )
+                .clicked()
+                {
                     answer = Some(WarningAnswer::Delete);
                 }
-                if crate::agent_parity::action_button(ui, &crate::agent_parity::DELETE_REFS_CANCEL).clicked()
+                if styled(
+                    ui,
+                    &crate::agent_parity::DELETE_REFS_CANCEL,
+                    ButtonKind::Secondary,
+                    None,
+                )
+                .clicked()
                     || ui.input(|i| i.key_pressed(egui::Key::Escape))
                 {
                     answer = Some(WarningAnswer::Cancel);

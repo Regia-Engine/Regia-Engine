@@ -13,6 +13,14 @@ struct HistoryPanel {
     error: Option<String>,
     /// The entries and row labels of the last stack state drawn (ADR-10809).
     cache: Option<HistoryRows>,
+    /// Input field for creating a new history marker.
+    marker_name: String,
+    /// Marker id awaiting restore confirmation in the Undo History panel.
+    confirm_restore: Option<String>,
+    /// Marker id currently being renamed and its new name draft.
+    renaming: Option<(String, String)>,
+    /// Status message from the last marker operation.
+    marker_status: Option<String>,
 }
 
 /// The history as of one undo stack state: its entries and each row's label. Rebuilt only when
@@ -66,8 +74,22 @@ impl HistoryRows {
 
 thread_local! {
     /// How many times the panel rebuilt its rows on this thread (tests count it).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ROW_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many rows the last draw on this thread laid out.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ROWS_LAID_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -147,12 +169,23 @@ pub fn history_panel(ui: &mut egui::Ui, world: &mut World) {
             for index in range {
                 let response = ui
                     .push_id(index, |ui| {
-                        crate::agent_parity::action_enabled(
-                            ui,
-                            transaction.is_none(),
-                            &crate::agent_parity::HISTORY_JUMP,
-                            Some(labels[index].clone()),
-                        )
+                        ui.horizontal(|ui| {
+                            let button = crate::agent_parity::action_enabled(
+                                ui,
+                                transaction.is_none(),
+                                &crate::agent_parity::HISTORY_JUMP,
+                                Some(labels[index].clone()),
+                            );
+                            if let Some(entry) = index.checked_sub(1).and_then(|i| entries.get(i)) {
+                                ui.weak(format!(
+                                    "{} · {}",
+                                    entry.author.display_label(),
+                                    crate::history_author::format_utc_hms(entry.utc_unix_ms),
+                                ));
+                            }
+                            button
+                        })
+                        .inner
                     })
                     .inner;
                 if response.has_focus() || response.hovered() {
@@ -188,11 +221,183 @@ pub fn history_panel(ui: &mut egui::Ui, world: &mut World) {
     if let Some(error) = &panel.error {
         ui.label(error);
     }
+    if crate::matgraph_editor::project_root(world).is_some() {
+        markers_section(ui, world, &mut panel, frame);
+    }
     world.insert_resource(panel);
+}
+
+fn markers_section(ui: &mut egui::Ui, world: &mut World, panel: &mut HistoryPanel, frame: u64) {
+    ui.separator();
+    ui.heading(tr!("ed-history-panel-markers", "History markers"));
+    let mut pending_action: Option<serde_json::Value> = None;
+    let mut create_name: Option<String> = None;
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut panel.marker_name)
+                .hint_text(tr!("ed-history-panel-marker-name-hint", "Marker name"))
+                .id(egui::Id::new("history-marker-name")),
+        );
+        if crate::agent_parity::action_enabled(
+            ui,
+            !panel.marker_name.trim().is_empty(),
+            &crate::agent_parity::HISTORY_MARK,
+            None,
+        )
+        .clicked()
+        {
+            create_name = Some(panel.marker_name.clone());
+        }
+    });
+    if let Ok(list) =
+        crate::history_markers::editor_history_markers(world, &serde_json::json!({"action": "list"}))
+    {
+        if let Some(ver) = list["skipped_newer_version"].as_u64() {
+            ui.label(format!(
+                "History markers file is version {ver} (newer than this editor) and was skipped."
+            ));
+        }
+        if let Some(markers) = list["markers"].as_array() {
+            for marker in markers {
+                let Some(id) = marker["id"].as_str() else {
+                    continue;
+                };
+                let name = marker["name"].as_str().unwrap_or_default();
+                let ms = marker["utc_unix_ms"].as_u64().unwrap_or(0);
+                let incomplete = marker["incomplete"] == true;
+                let suffix = if incomplete { " (incomplete)" } else { "" };
+                ui.push_id(id, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{name}{suffix} · {}",
+                            crate::history_author::format_utc_hms(ms)
+                        ));
+                        if crate::agent_parity::action_enabled(
+                            ui,
+                            !incomplete,
+                            &crate::agent_parity::HISTORY_MARKER_RESTORE,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            panel.confirm_restore = Some(id.to_string());
+                        }
+                        if crate::agent_parity::action_button(ui, &crate::agent_parity::HISTORY_MARKER_RENAME)
+                            .clicked()
+                        {
+                            panel.renaming = Some((id.to_string(), name.to_string()));
+                        }
+                        if crate::agent_parity::action_button(ui, &crate::agent_parity::HISTORY_MARKER_DELETE)
+                            .clicked()
+                        {
+                            pending_action = Some(serde_json::json!({
+                                "action": "delete",
+                                "marker": id,
+                            }));
+                        }
+                    });
+                    if panel.confirm_restore.as_deref() == Some(id) {
+                        ui.horizontal(|ui| {
+                            ui.label("Restore replaces open documents (one Undo reverts all):");
+                            if ui.button("Confirm restore").clicked() {
+                                pending_action = Some(serde_json::json!({
+                                    "action": "restore",
+                                    "marker": id,
+                                    "confirm": true,
+                                }));
+                                panel.confirm_restore = None;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                panel.confirm_restore = None;
+                            }
+                        });
+                    }
+                    let mut clear_renaming = false;
+                    if let Some((renaming_id, draft)) = &mut panel.renaming
+                        && renaming_id == id
+                    {
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(draft);
+                            if ui.button("Save name").clicked() {
+                                pending_action = Some(serde_json::json!({
+                                    "action": "rename",
+                                    "marker": id,
+                                    "name": draft.clone(),
+                                }));
+                                clear_renaming = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                clear_renaming = true;
+                            }
+                        });
+                    }
+                    if clear_renaming {
+                        panel.renaming = None;
+                    }
+                });
+            }
+        }
+    }
+    if panel.acted_frame != Some(frame) {
+        if let Some(name) = create_name {
+            panel.acted_frame = Some(frame);
+            match crate::history_markers::create_marker(world, &name, None) {
+                Ok(record) => {
+                    panel.marker_name.clear();
+                    panel.marker_status = Some(format!(
+                        "Created marker \"{}\" ({} documents)",
+                        record.name,
+                        record.versions.len()
+                    ));
+                }
+                Err(err) => panel.marker_status = Some(err.message),
+            }
+        } else if let Some(req) = pending_action {
+            panel.acted_frame = Some(frame);
+            match crate::history_markers::editor_history_markers(world, &req) {
+                Ok(result) => {
+                    if req["action"] == "restore" {
+                        let skipped = result["not_in_marker"]
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(serde_json::Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        let mut msg = format!(
+                            "Restored marker \"{}\"",
+                            result["name"].as_str().unwrap_or_default()
+                        );
+                        if !skipped.is_empty() {
+                            msg.push_str(&format!(" (left untouched: {skipped})"));
+                        }
+                        if result["git_available"] == true {
+                            msg.push_str(". Code and raw files outside editor documents can be reverted via Git (editor.vcs_*).");
+                        }
+                        panel.marker_status = Some(msg);
+                    } else {
+                        panel.marker_status = None;
+                    }
+                }
+                Err(err) => panel.marker_status = Some(err.message),
+            }
+        }
+    }
+    if let Some(status) = &panel.marker_status {
+        ui.label(status);
+    }
 }
 
 fn details(ui: &mut egui::Ui, entry: &HistoryEntry) {
     ui.label(&entry.description);
+    ui.weak(format!(
+        "Author: {} · {}",
+        entry.author.display_label(),
+        crate::history_author::format_utc_hms(entry.utc_unix_ms)
+    ));
     if entry.touched.is_empty() {
         ui.label(tr!(
             "ed-history-panel-this-command-does-not-report",

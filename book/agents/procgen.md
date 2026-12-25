@@ -846,6 +846,14 @@ them, and warns `layer_missing` for a name the terrain lacks. `density.ground_la
 weight under each point into density (pins `in`, `ground`); a layer the ground item does not carry fails with
 `layer_missing`. Follow it with `filter.range` to filter by layer.
 
+`density.aspect { min_deg, max_deg, fade_deg, invert, mode }` (pins `in`, `ground`) thins density by the compass
+direction the terrain faces downhill at each point, degrees clockwise from +Z (north). The range wraps past 360
+(`min_deg: 350, max_deg: 10` selects north faces and drops south faces); `fade_deg` is the soft edge outside the range
+and `invert` takes the complement arc. Flat ground faces no direction, so an aspect selection releases as the slope
+flattens. `density.curvature { radius_m, min, max, fade, invert, mode }` (pins `in`, `ground`) thins by ridge/hollow
+curvature over `radius_m` metres (`+1` ridge, `-1` hollow, `0` on a plane or constant slope), a soft-edged band in
+`[-1, 1]` with `invert`. Both need an `in.ground` input and fail with `ground_missing` without one.
+
 `road.pieces { profile?, smooth_rows, forward_axis, segments_per_m, material, collision }` (pins `splines`, `ground`,
 `out`) places the road profile's `pieces` rows: each mesh repeats along the whole road, `round(length / mesh length)`
 copies stretched to fit, bent to the curve at `offset_m` on its `side` and laid on the road surface. Register the meshes

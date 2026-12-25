@@ -12,6 +12,7 @@ use glam::Vec3;
 use regia_app::prelude::*;
 
 use crate::Terrain;
+use crate::display_displacement::{DisplayDisplacement, TerrainDisplayDisplacement};
 use crate::holes::{HolesMask, TerrainHoles};
 use crate::sampler::TerrainMap;
 
@@ -29,6 +30,13 @@ pub struct TerrainRayHit {
 // March steps `raycast_with_holes` took on this thread. A rejected ray stays at 0.
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static RAYCAST_STEPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -52,7 +60,34 @@ pub fn raycast_with_holes(
 ) -> Option<Vec3> {
     let holes = holes.filter(|h| !h.is_empty());
     let cut = |x: f32, z: f32| holes.is_some_and(|h| h.contains(x, z));
-    raycast_with_cut(map, &cut, origin, direction, max_distance)
+    raycast_with_cut(map, &cut, None, origin, direction, max_distance)
+}
+
+/// [`raycast_with_holes`] against the displayed surface: the bilinear heightfield plus
+/// `displacement` at display time `time_s` ([`crate::displayed_height`], ADR-16086), the surface
+/// the terrain draw shows. The march also steps at a quarter of the shortest active wavelength so
+/// it does not skip a crest. With no active wave it is [`raycast_with_holes`] exactly. Physics, AI
+/// and simulation keep [`raycast_with_holes`]: the waves are a display effect.
+#[must_use]
+pub fn raycast_displayed(
+    map: &TerrainMap,
+    holes: Option<&HolesMask>,
+    displacement: &DisplayDisplacement,
+    time_s: f64,
+    origin: Vec3,
+    direction: Vec3,
+    max_distance: f32,
+) -> Option<Vec3> {
+    let holes = holes.filter(|h| !h.is_empty());
+    let cut = |x: f32, z: f32| holes.is_some_and(|h| h.contains(x, z));
+    raycast_with_cut(
+        map,
+        &cut,
+        Some((displacement, time_s)),
+        origin,
+        direction,
+        max_distance,
+    )
 }
 
 /// [`raycast_with_holes`] with the cut test as a function of world XZ (`true`: the ray goes on
@@ -60,6 +95,7 @@ pub fn raycast_with_holes(
 fn raycast_with_cut(
     map: &TerrainMap,
     cut: &dyn Fn(f32, f32) -> bool,
+    display: Option<(&DisplayDisplacement, f64)>,
     origin: Vec3,
     direction: Vec3,
     max_distance: f32,
@@ -70,9 +106,27 @@ fn raycast_with_cut(
     // square map on the world origin.
     let ([lo_x, lo_z], [hi_x, hi_z]) = (map.world_min(), map.world_max());
     let inside = |p: Vec3| lo_x <= p.x && p.x <= hi_x && lo_z <= p.z && p.z <= hi_z;
-    let above = |p: Vec3| p.y - map.sample_bilinear(p.x, p.z);
-    // Half the coarser spacing steps over a ridge that is only one fine-axis sample wide.
-    let step = (map.sample_spacing().min(map.sample_spacing_z()) * 0.5).max(1e-3);
+    // The displayed surface's waves (ADR-16086), when any is on: the exact surface otherwise.
+    let display = display.filter(|(d, _)| d.is_active());
+    let above = |p: Vec3| {
+        let h = map.sample_bilinear(p.x, p.z);
+        match display {
+            None => p.y - h,
+            Some((d, t)) => {
+                (f64::from(p.y) - f64::from(h) - d.offset(f64::from(p.x), f64::from(p.z), t)) as f32
+            }
+        }
+    };
+    // Half the coarser spacing steps over a ridge that is only one fine-axis sample wide; a
+    // quarter of the shortest wave keeps its crests.
+    let mut step = (map.sample_spacing().min(map.sample_spacing_z()) * 0.5).max(1e-3);
+    let mut amp = 0.0f32;
+    if let Some((d, _)) = display {
+        for w in d.waves.iter().filter(|w| w.amplitude_m != 0.0) {
+            step = step.min((w.wavelength_m * 0.25) as f32).max(1e-3);
+        }
+        amp = d.total_amplitude_m() as f32;
+    }
     let steps = ((max_distance / step).ceil() as u32).min(1 << 20);
     if steps == 0 {
         return None;
@@ -84,8 +138,8 @@ fn raycast_with_cut(
         origin,
         dir,
         max_distance,
-        [lo_x - pad, min_h - pad, lo_z - pad],
-        [hi_x + pad, max_h + pad, hi_z + pad],
+        [lo_x - pad, min_h - amp - pad, lo_z - pad],
+        [hi_x + pad, max_h + amp + pad, hi_z + pad],
     )?;
     // Same sample positions as a march from the origin (`i * step`). Skip the prefix
     // before the box and stop one step after leaving it.
@@ -221,7 +275,9 @@ pub fn terrain_holes<'a>(world: &World, terrain: &'a Terrain) -> Option<TerrainH
 
 /// Nearest hit of the ray with every [`Terrain`] in the world, passing through holes
 /// ([`terrain_holes`], [`raycast_with_holes`]); `None` when it hits none within
-/// `max_distance` metres. Terrains are world centred, per their maps.
+/// `max_distance` metres. Terrains are world centred, per their maps. With a
+/// [`TerrainDisplayDisplacement`] resource whose waves are on, the ray meets the displayed
+/// surface ([`raycast_displayed`]), as drawn; mouth bands are tested without the waves.
 #[must_use]
 pub fn pick_terrain(
     world: &World,
@@ -231,6 +287,11 @@ pub fn pick_terrain(
 ) -> Option<TerrainRayHit> {
     let _span = tracing::info_span!(target: "regia_terrain", "pick_terrain").entered();
     let dir = direction.try_normalize()?;
+    // The display displacement the terrain draw shows (ADR-16086): the pick meets the waves.
+    let display = world
+        .get_resource::<TerrainDisplayDisplacement>()
+        .map(TerrainDisplayDisplacement::get);
+    let display_ref = display.as_ref().map(|(d, t)| (d, *t));
     let mut best: Option<TerrainRayHit> = None;
     for entity_ref in world.iter_entities() {
         let Some(terrain) = entity_ref.get::<Terrain>() else {
@@ -242,12 +303,16 @@ pub fn pick_terrain(
         // bands (spec 26 § 2a.6 "Pick", ADR-8537); without layers the ray is the base's.
         let layers = entity_ref.get::<crate::mesh_layer::TerrainMeshLayers>();
         let found = match layers {
-            None => raycast_with_holes(&terrain.map, holes.as_deref(), origin, dir, limit),
+            None => {
+                let mask = holes.as_deref().filter(|h| !h.is_empty());
+                let cut = |x: f32, z: f32| mask.is_some_and(|h| h.contains(x, z));
+                raycast_with_cut(&terrain.map, &cut, display_ref, origin, dir, limit)
+            }
             Some(layers) => {
                 let lattice = layers.lattice_hole_cut(&terrain.map);
                 let mask = holes.as_deref().filter(|h| !h.is_empty());
                 let cut = |x: f32, z: f32| mask.is_some_and(|h| h.contains_drawn(x, z, lattice.as_ref()));
-                let ground = raycast_with_cut(&terrain.map, &cut, origin, dir, limit);
+                let ground = raycast_with_cut(&terrain.map, &cut, display_ref, origin, dir, limit);
                 let ground_t = ground.map(|p| (p - origin).length());
                 match layers.raycast_bands(origin.to_array(), dir.to_array(), ground_t.unwrap_or(limit)) {
                     Some(band) if ground_t.is_none_or(|g| band.distance < g) => {
@@ -475,6 +540,53 @@ mod tests {
         // An applied empty mask (holes removed) cuts nothing.
         handle.applied(None);
         assert!(pick_terrain(app.world(), origin, down, 500.0).is_some());
+    }
+
+    /// The visual pick meets the displayed surface (ADR-16086); the exact ray cast physics and AI
+    /// use does not move, and with the waves off the pick is the exact one again.
+    #[test]
+    fn pick_terrain_follows_the_display_waves_and_raycast_stays_exact() {
+        let mut app = App::new();
+        let terrain = sloped();
+        app.world_mut().spawn(terrain.clone());
+        let display = TerrainDisplayDisplacement::default();
+        app.world_mut().insert_resource(display.clone());
+        let origin = Vec3::new(10.0, 50.0, 0.0);
+        let down = Vec3::NEG_Y;
+        let exact = pick_terrain(app.world(), origin, down, 500.0).expect("hit");
+        assert!((exact.distance - 48.0).abs() < 1e-2, "{exact:?}");
+        let mut waves = DisplayDisplacement::default();
+        // Travelling along +X, λ = 40 m: at x = 10 m, a quarter wave in, the crest (+1 m).
+        waves.waves[0] = crate::DisplayWave {
+            amplitude_m: 1.0,
+            wavelength_m: 40.0,
+            direction_deg: 90.0,
+            speed_m_s: 0.0,
+            phase_turns: 0.0,
+        };
+        display.set(waves).expect("valid waves");
+        let shown = pick_terrain(app.world(), origin, down, 500.0).expect("hit");
+        assert!((shown.distance - 47.0).abs() < 1e-2, "{shown:?}");
+        // An oblique ray lands on the displayed surface: its height there is the mirror's.
+        let slant = Vec3::new(0.6, -1.0, 0.3);
+        let hit = pick_terrain(app.world(), Vec3::new(-40.0, 60.0, -20.0), slant, 500.0).expect("hit");
+        let mirror = crate::displayed_height(&terrain.map, &waves, hit.position.x, hit.position.z, 0.0);
+        assert!(
+            (f64::from(hit.position.y) - mirror).abs() < 2e-3,
+            "{hit:?} vs {mirror}"
+        );
+        // The exact cast (physics, AI) is unchanged by the resource.
+        let raw = raycast_with_holes(&terrain.map, None, origin, down, 500.0).expect("hit");
+        assert!((raw.y - 2.0).abs() < 1e-2, "{raw:?}");
+        // The display clock moves the crest: half a period later it is a trough (-1 m).
+        waves.waves[0].speed_m_s = 4.0;
+        display.set(waves).expect("valid waves");
+        display.set_time(5.0);
+        let later = pick_terrain(app.world(), origin, down, 500.0).expect("hit");
+        assert!((later.distance - 49.0).abs() < 1e-2, "{later:?}");
+        display.set(DisplayDisplacement::default()).expect("off");
+        let off = pick_terrain(app.world(), origin, down, 500.0).expect("hit");
+        assert_eq!(off, exact);
     }
 
     /// Review holes #3: the draw's mask reaches a pick shared, not copied per call.

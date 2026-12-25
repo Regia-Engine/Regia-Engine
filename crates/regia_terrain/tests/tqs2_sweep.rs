@@ -431,7 +431,7 @@ fn swell_grid_offset_matches_sample_without_fade() {
             (f64::from(rest[1]) - origin[1]) as f32,
         ];
         assert_eq!(inst.grid_offset_local(local, 0.0), g);
-        assert_eq!(inst.grid_offset_local_on(local, 0.0, None), g);
+        assert_eq!(inst.grid_offset_local_on(local, 0.0, None, None), g);
         assert_eq!(inst.grid_offset(rest, 1.0e6), [0.0; 3]);
     }
 }
@@ -443,13 +443,13 @@ fn swell_sample_on_shoals_in_shallow_water() {
     let swell = Swell::open_sea([0.0, 1.0], 2.0, 60.0, 4);
     let inst = swell.instant(0.0, [0.0, 0.0], 8);
     let rest = [3.0f32, 7.0];
-    let (deep, ratio) = inst.sample_on(rest, None);
+    let (deep, ratio) = inst.sample_on(rest, None, None);
     assert_eq!(deep, inst.sample(rest));
     assert_eq!(ratio, 0.0);
-    let (_, shallow_ratio) = inst.sample_on(rest, Some(0.2));
+    let (_, shallow_ratio) = inst.sample_on(rest, Some(0.2), None);
     assert!(shallow_ratio > 0.0, "{shallow_ratio}");
     // The rest-point inverse of the shoaled surface lands as closely as the deep one.
-    let (r, miss) = inst.rest_point_on(3.0, 7.0, |_| Some(5.0));
+    let (r, miss) = inst.rest_point_on(3.0, 7.0, |_| Some(5.0), |_| None);
     assert!(r.iter().all(|v| v.is_finite()));
     assert!(miss < 0.05, "{miss}");
 }

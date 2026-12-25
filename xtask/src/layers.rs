@@ -63,6 +63,8 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         "regia_voxel_core" => Layer::Foundation,
         // ADR-14443: feel recordings and tolerance comparison; serde and ron only, no ECS, GPU or platform crate.
         "regia_feel" => Layer::Foundation,
+        // Live dials. tracing only unless the ecs feature is on (ADR-16389).
+        "regia_tune" => Layer::Foundation,
         "regia_platform" | "regia_dlss" | "regia_xess" | "regia_web_bridge" => Layer::Platform,
         // Spec 141 § 4: the browser worker-job seam; no Regia crate, so any runtime layer may use it.
         "regia_web_jobs" => Layer::Platform,
@@ -70,7 +72,9 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         "regia_render" | "regia_physics" | "regia_audio" | "regia_animation" | "regia_ui"
         | "regia_terrain" | "regia_pick" | "regia_vfx" | "regia_nav" | "regia_matgraph" | "regia_pt"
         | "regia_2d" | "regia_net" | "regia_xr" | "regia_world" | "regia_fluid" | "regia_viewer"
-        | "regia_looks" | "regia_viewer_view" | "regia_viewer_pack" | "regia_gen" => Layer::Systems,
+        | "regia_looks" | "regia_viewer_view" | "regia_viewer_pack" | "regia_gen" | "regia_handoff" => {
+            Layer::Systems
+        }
         "regia_framework" | "regia_agent" | "regia_steam" | "regia_ai" | "regia_crash" | "regia_quick"
         | "regia_telemetry" | "regia_procgen" | "regia_media" | "regia_script_lua" | "regia_configurator"
         | "regia_web" | "regia_web_game" | "regia_update" => Layer::Gameplay,
@@ -78,7 +82,7 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         "regia_asset_pipeline" | "regia_templates" | "regia_release_chunks" | "render_lab" => Layer::Pipeline,
         "regia_cli" | "regia_editor" => Layer::Tools,
         "regia_project_upgrade" => Layer::Pipeline,
-        "regia_test_utils" | "regia_net_soak" => Layer::TestOnly,
+        "regia_test_utils" | "regia_net_soak" | "regia_perf_contract" => Layer::TestOnly,
         "xtask" => Layer::Automation,
         "hello_window"
         | "hello_window_android"
@@ -90,7 +94,9 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         | "ui_gallery_android"
         | "audio_lab"
         | "anim_lab"
+        | "army_bench"
         | "crowd_lab"
+        | "beach_lab"
         | "terrain_lab"
         | "procgen_common"
         | "procgen_roads"
@@ -121,7 +127,9 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         | "flight_lab"
         | "bike_lab"
         | "hud_draw2d"
-        | "lockstep_toy" => Layer::Sample,
+        | "lockstep_toy"
+        | "handoff_demo"
+        | "handoff_demo_android" => Layer::Sample,
         _ => return None,
     })
 }
@@ -150,6 +158,8 @@ const SAME_LAYER_ALLOWED: &[(&str, &str)] = &[
     ("regia_2d", "regia_render"),
     // Material graphs compile to the forward pass's surface hook (`regia_render::surface_graph`).
     ("regia_matgraph", "regia_render"),
+    // A particle emitter draws its billboards with a cooked particle-domain material graph (ADR-16099).
+    ("regia_vfx", "regia_matgraph"),
     // The reference path tracer reads the renderer's extracted frame and the terrain map (specs/27 § 1.1).
     ("regia_pt", "regia_render"),
     ("regia_pt", "regia_terrain"),
@@ -277,6 +287,8 @@ const ALLOWED_RUNTIME_EDGES: &[(&str, &str)] = &[
     // It links neither `regia_ui` nor `regia_render`; games still may not reach egui.
     ("product_viewer", "egui"),
     ("product_viewer", "egui-wgpu"),
+    // LAN bundle discovery is the fallback when no QR address answers (ADR-16512). Other runtime crates stay forbidden.
+    ("regia_handoff", "mdns-sd"),
 ];
 
 /// Crates that must resolve to a single version in the runtime graph (03 § 2 coupling groups).
@@ -582,6 +594,39 @@ pub fn check_net_core_tree(tree: &Graph) -> Vec<String> {
             errors.push(format!(
                 "the regia_net core (--no-default-features) reaches {}: {} (spec 120 § 3.2: only the `ecs` \
                  feature may)",
+                dep.name,
+                tree.path_string(&path)
+            ));
+        }
+    }
+    errors
+}
+
+/// Crates `regia_script_lua --no-default-features` never links (ADR-16218): the ECS library and the
+/// crates the `ecs` feature brings in, so a game that owns its simulation hosts Lua mods without them.
+pub const LUA_CORE_FORBIDDEN: &[&str] = &[
+    "regia_ecs",
+    "regia_app",
+    "regia_framework",
+    "regia_scene",
+    "regia_asset",
+    "regia_agent",
+    "bevy_ecs",
+];
+
+/// The package and `cargo tree` arguments of the ECS-free Lua host's tree (what
+/// [`check_lua_core_tree`] reads).
+pub const LUA_CORE_TREE: (&str, &[&str]) = ("regia_script_lua", &["--no-default-features"]);
+
+/// The resolved normal + build tree of `regia_script_lua --no-default-features` (root = package 0)
+/// reaches none of [`LUA_CORE_FORBIDDEN`].
+pub fn check_lua_core_tree(tree: &Graph) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (reached, path) in tree.reachable(0, |_, _| false) {
+        let dep = &tree.packages[reached];
+        if LUA_CORE_FORBIDDEN.contains(&dep.name.as_str()) {
+            errors.push(format!(
+                "regia_script_lua (--no-default-features) reaches {}: {} (ADR-16218: only the `ecs` feature may)",
                 dep.name,
                 tree.path_string(&path)
             ));
@@ -904,6 +949,38 @@ mod tests {
     }
 
     #[test]
+    fn the_lua_core_tree_may_not_reach_an_ecs_crate() {
+        let mut t = tree("regia_script_lua");
+        for (name, workspace) in [("regia_core", true), ("regia_phys_core", true), ("mlua", false)] {
+            let dep = t.add(name, "0.5.0", workspace);
+            t.link(0, dep, false);
+        }
+        assert!(
+            check_lua_core_tree(&t).is_empty(),
+            "{:?}",
+            check_lua_core_tree(&t)
+        );
+        assert_eq!(
+            LUA_CORE_TREE,
+            ("regia_script_lua", &["--no-default-features"][..])
+        );
+        // A path to the ECS library through a core dependency is a finding with its path.
+        let core = t.add("regia_core", "0.5.0", true);
+        let bevy = t.add("bevy_ecs", "0.20.0", false);
+        t.link(core, bevy, false);
+        let ecs = t.add("regia_ecs", "0.5.0", true);
+        t.link(0, ecs, false);
+        let errors = check_lua_core_tree(&t);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("regia_script_lua -> regia_core -> bevy_ecs")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn runtime_reaching_desktop_member_fails() {
         let mut t = tree("regia");
         let pipeline = t.add("regia_asset_pipeline", "0.1.0", true);
@@ -1156,5 +1233,19 @@ mod tests {
             check_versions(&versions),
             vec!["glam resolves to 2 versions in runtime crates: 0.32.1, 0.33.12"]
         );
+    }
+
+    #[test]
+    fn handoff_may_use_mdns_sd() {
+        // The pairing fallback is the one runtime edge (ADR-16512). Other roots stay forbidden.
+        let mut t = tree("regia_handoff");
+        let mdns = t.add("mdns-sd", "0.22.1", false);
+        t.link(0, mdns, false);
+        assert!(check_runtime_tree(&t).is_empty());
+
+        let mut other = tree("regia_scene");
+        let mdns = other.add("mdns-sd", "0.22.1", false);
+        other.link(0, mdns, false);
+        assert_eq!(check_runtime_tree(&other).len(), 1);
     }
 }

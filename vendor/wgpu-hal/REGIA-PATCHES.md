@@ -135,3 +135,22 @@ When a render pass attaches depth/stencil read-only (`depth_ops: None`), `wgpu-c
 ## Vulkan present id and present wait (ADR-14604)
 
 Upstream wgpu-hal exposes `VK_GOOGLE_display_timing` for present times but neither `VK_KHR_present_id` nor `VK_KHR_present_wait`, the only present-time interface desktop NVIDIA and Mesa drivers offer. `src/vulkan/regia_present_wait.rs` (original Regia code) holds a process-wide request, `vulkan::set_present_wait_wanted`, that `regia_render` turns on before it opens a windowed device. With it on, `Adapter::open_with_callback` (`src/vulkan/adapter.rs`) enables both extensions and chains `VkPhysicalDevicePresentIdFeaturesKHR` and `VkPhysicalDevicePresentWaitFeaturesKHR` when the device enables `VK_KHR_swapchain`, the adapter lists both extensions and `vkGetPhysicalDeviceFeatures2` reports both features. The native swapchain (`src/vulkan/swapchain/native.rs`) loads `vkWaitForPresentKHR` on such a device, chains a `VkPresentIdKHR` to a present the host tagged with `vulkan::Surface::regia_set_next_present_id`, and `vulkan::Surface::regia_wait_for_present` calls `vkWaitForPresentKHR` under the surface's swapchain lock, which acquire and present also take (the specification makes the swapchain externally synchronized for the call). `vulkan::Surface::regia_present_wait_enabled` tells the host whether a surface can be timed this way. The API level is 3. Portable tests: `cargo test -p regia_core --test vulkan_present_wait`. At the next wgpu bump: drop the patch if upstream wgpu exposes present id and present wait (or the newer `VK_EXT_present_timing`), otherwise re-apply it.
+
+## Shutdown-stage timing and the opt-in GPU leak (ADR-16433)
+
+`src/regia_exit.rs` (original Regia code) wraps every `DynDevice` destroy, `DynQueue::wait_for_idle`,
+`DynSurface::unconfigure` and `DynSurface::discard_texture`. Each call adds its driver time to one of
+four stages (`surface`, `pipelines`, `buffers/textures`, `device/queue`). When
+`regia_exit::set_skip_gpu_teardown(true)` is set, those calls `mem::forget` the native object and do
+not enter the driver. The engine forgets the whole device afterwards, because the device's allocator
+would otherwise free memory blocks that still back the leaked objects. The default is off: destroys
+run as upstream wrote them. Portable tests: `cargo test --manifest-path vendor/wgpu-hal/Cargo.toml --lib regia_exit`.
+Re-evaluate at the coupled wgpu bump; upstream has no equivalent skip, so re-apply the wrappers.
+
+## Linux Vulkan acquire poll (ADR-15942)
+
+API level 4 adds `vulkan::Surface::regia_poll_next_acquire` on Linux. The configured native
+swapchain consumes the request once. It uses zero nanoseconds for both the previous submission's
+fence and `vkAcquireNextImageKHR`. A busy image may return `VK_NOT_READY` for a zero timeout.
+The HAL reports a timeout and keeps the acquire semaphore index for the next attempt. Revisit
+this patch when wgpu exposes a per-call timeout on its safe surface API.

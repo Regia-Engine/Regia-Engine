@@ -1487,6 +1487,19 @@ fn validate_world_structure(world: &World) -> Result<(), DetStateError> {
                 c.local_index, c.set_index
             )));
         }
+        // The next step reads the narrow phase's own touch flag as the previous touch state and unlinks
+        // the contact from its island when it ends, so it has to agree with `touching`. The change
+        // flags live only inside one step.
+        if c.sim.touching() != c.touching {
+            return Err(DetStateError::bad_value(format_args!(
+                "contact {cid} touch flag disagrees with its touching state"
+            )));
+        }
+        if c.sim.flags & (SIM_DISJOINT | SIM_STARTED_TOUCHING | SIM_STOPPED_TOUCHING) != 0 {
+            return Err(DetStateError::bad_value(format_args!(
+                "contact {cid} carries a change flag between steps"
+            )));
+        }
         if c.touching {
             if c.sim.manifold_count == 0 || c.sim.manifolds().iter().any(|m| m.point_count == 0) {
                 return Err(DetStateError::bad_value(format_args!(
@@ -1852,6 +1865,8 @@ impl StateHash for World {
             reverse_ccd_order: _,
             // Local execution settings and solver scratch: never state (ADR-14730).
             exec: _,
+            stage_clock: _,
+            stage_times: _,
             solver_scratch: _,
             step_scratch: _,
             // Local output across a host frame's steps.
@@ -1871,10 +1886,12 @@ impl StateHash for World {
             c.hash_into(mix);
         }
         contact_ids.hash_into(mix);
-        mix.u64(pairs.len() as u64);
-        for &key in pairs {
-            hash_pair_key(key, mix);
-        }
+        pairs.with_sorted_keys(|sorted_pairs| {
+            mix.u64(sorted_pairs.len() as u64);
+            for &key in sorted_pairs {
+                hash_pair_key(key, mix);
+            }
+        });
         mix.u64(islands.len() as u64);
         for i in islands {
             i.hash_into(mix);
@@ -2294,6 +2311,8 @@ impl DetState for World {
             reverse_ccd_order: _,
             // Local execution settings and solver scratch: never state (ADR-14730).
             exec: _,
+            stage_clock: _,
+            stage_times: _,
             solver_scratch: _,
             step_scratch: _,
             // Local output across a host frame's steps.
@@ -2337,12 +2356,14 @@ impl DetState for World {
             contact_ids.save(w);
         });
         write_section(w, TAG_PAIRS, |w| {
-            w.length(pairs.len());
-            for &(body_a, child_a, body_b, child_b) in pairs {
-                for v in [body_a, child_a, body_b, child_b] {
-                    w.i32(v);
+            pairs.with_sorted_keys(|sorted_pairs| {
+                w.length(sorted_pairs.len());
+                for &(body_a, child_a, body_b, child_b) in sorted_pairs {
+                    for v in [body_a, child_a, body_b, child_b] {
+                        w.i32(v);
+                    }
                 }
-            }
+            });
         });
         write_section(w, TAG_ISLANDS, |w| {
             w.seq(islands, |w, i| i.save(w));
@@ -2478,7 +2499,7 @@ impl DetState for World {
         })?;
         let pairs = read_section(r, TAG_PAIRS, |r| {
             let count = r.length()?;
-            let mut set = BTreeSet::new();
+            let mut set = crate::world::PairKeySet::with_capacity(count);
             let mut prev: Option<PairKey> = None;
             for _ in 0..count {
                 let key: PairKey = (r.i32()?, r.i32()?, r.i32()?, r.i32()?);
@@ -2691,6 +2712,8 @@ impl DetState for World {
             reverse_ccd_order: false,
             broad: crate::pairs::TreeBroadPhase::new(),
             exec: crate::world::ExecConfig::default(),
+            stage_clock: None,
+            stage_times: crate::world::StageTimes::default(),
             solver_scratch: crate::solver::wide::dispatch::SolverScratch::default(),
             step_scratch,
             body_ids,
@@ -2711,13 +2734,23 @@ impl DetState for World {
         validate_displacement(&world)?;
         world.validate_schedule()?;
         // Verify pair set matches live contacts exactly.
-        let mut expected_pairs = BTreeSet::new();
+        let mut expected_pairs = crate::world::PairKeySet::with_capacity(world.pairs.len());
+        let mut live_count = 0usize;
         for c in &world.contacts {
-            if c.alive && !expected_pairs.insert(pair_key(c.body_a(), c.child_a, c.body_b(), c.child_b)) {
-                return Err(DetStateError::bad_value("duplicate live contact pair"));
+            if c.alive {
+                let key = pair_key(c.body_a(), c.child_a, c.body_b(), c.child_b);
+                if !expected_pairs.insert(key) {
+                    return Err(DetStateError::bad_value("duplicate live contact pair"));
+                }
+                if !world.pairs.contains(&key) {
+                    return Err(DetStateError::bad_value(
+                        "saved pair set differs from live contacts",
+                    ));
+                }
+                live_count += 1;
             }
         }
-        if world.pairs != expected_pairs {
+        if world.pairs.len() != live_count {
             return Err(DetStateError::bad_value(
                 "saved pair set differs from live contacts",
             ));
@@ -2760,6 +2793,7 @@ impl World {
         loaded.pre_solve = self.pre_solve.take();
         loaded.reverse_ccd_order = self.reverse_ccd_order;
         loaded.exec = self.exec;
+        loaded.stage_clock = self.stage_clock;
         // The frame list is local output: keep the setting and the allocation, drop the events of
         // the replaced timeline.
         loaded.frame = std::mem::take(&mut self.frame);
@@ -4188,5 +4222,68 @@ mod mesh_cache_tests {
         cache.query_pose = Some(Transform::new(Vec3::X, Quaternion::IDENTITY));
         assert_ne!(empty, at_origin);
         assert_ne!(at_origin, cache.state_hash());
+    }
+}
+
+#[cfg(test)]
+mod contact_flag_tests {
+    use super::*;
+    use crate::ShapeDef;
+
+    /// Two unit spheres `gap` meters apart, stepped once so that their contact exists.
+    fn sphere_pair(gap: f32) -> World {
+        let mut world = World::new(WorldDef {
+            enable_sleep: false,
+            gravity: Vec3::ZERO,
+            ..WorldDef::default()
+        });
+        for x in [0.0, 1.0 + gap] {
+            world
+                .create_body(&BodyDef::new(
+                    BodyType::Dynamic,
+                    Vec3::new(x, 0.0, 0.0),
+                    ShapeDef::new(Shape::sphere(Vec3::ZERO, 0.5)),
+                ))
+                .expect("valid test fixture");
+        }
+        world.step(1.0 / 60.0);
+        world
+    }
+
+    /// Flips `flags` on the pair's contact, saves, and reports whether the restore accepted the
+    /// snapshot.
+    fn restores_with_flipped(world: &World, flags: u32) -> bool {
+        let bytes = world.save_snapshot().expect("valid test fixture");
+        let mut edited = World::new(WorldDef::default());
+        edited
+            .restore_snapshot(&bytes)
+            .expect("unedited snapshot restores");
+        let contact = edited
+            .contacts
+            .iter_mut()
+            .find(|c| c.alive)
+            .expect("the spheres share a contact");
+        contact.sim.flags ^= flags;
+        let bytes = edited.save_snapshot().expect("valid test fixture");
+        World::new(WorldDef::default()).restore_snapshot(&bytes).is_ok()
+    }
+
+    #[test]
+    fn contact_flags_must_agree_with_the_touching_state() {
+        let apart = sphere_pair(0.05);
+        let overlapping = sphere_pair(-0.1);
+        for (world, touching) in [(&apart, false), (&overlapping, true)] {
+            let contact = world.contacts.iter().find(|c| c.alive);
+            assert_eq!(contact.map(|c| c.touching), Some(touching));
+            assert!(restores_with_flipped(world, 0));
+            for flag in [
+                SIM_TOUCHING,
+                SIM_DISJOINT,
+                SIM_STARTED_TOUCHING,
+                SIM_STOPPED_TOUCHING,
+            ] {
+                assert!(!restores_with_flipped(world, flag), "accepted flag {flag:#x}");
+            }
+        }
     }
 }

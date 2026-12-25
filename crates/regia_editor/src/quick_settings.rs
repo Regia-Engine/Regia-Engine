@@ -4,7 +4,8 @@
 //! stands for (`appearance.language`, `appearance.theme`, `appearance.ui_scale`, `layout.restore`),
 //! saves the preferences file and applies in the same frame, the same path the Preferences window
 //! and `editor.prefs_set` take. Preferences are settings, not document edits, so nothing reaches
-//! the undo stack. On a first run (no preferences file yet) the section starts open.
+//! the undo stack. The browser shows them in its Settings dialog, which opens by itself on a first
+//! run (no preferences file yet).
 
 use regia_ecs::prelude::World;
 
@@ -27,7 +28,7 @@ type Edit = (&'static str, Option<PrefValue>);
 
 /// Whether this run started with no preferences file, read once per egui context so a frame never
 /// touches the file system for it.
-fn first_run(ctx: &egui::Context, world: &World) -> bool {
+pub(crate) fn first_run(ctx: &egui::Context, world: &World) -> bool {
     let id = egui::Id::new("project-browser-quick-settings-first-run");
     if let Some(known) = ctx.data(|d| d.get_temp::<bool>(id)) {
         return known;
@@ -45,11 +46,11 @@ fn percent(scale: f64) -> String {
     format!("{}", (scale * 100.0).round() as i64)
 }
 
-/// Draws the Quick settings section of the project browser and applies a choice at once.
+/// Draws the Quick settings (the body of the project browser's Settings dialog: a title and one
+/// row per choice) and applies a choice at once.
 pub fn quick_settings_section(ui: &mut egui::Ui, world: &mut World) {
     let _span = tracing::debug_span!("quick_settings_section").entered();
     crate::editor_prefs::load_prefs(world);
-    let open_first = first_run(ui.ctx(), world);
     let prefs = world
         .get_resource::<EditorPreferences>()
         .cloned()
@@ -61,98 +62,98 @@ pub fn quick_settings_section(ui: &mut egui::Ui, world: &mut World) {
     let scale = prefs.float("appearance.ui_scale");
     let restore = prefs.bool(LAYOUT_PREF);
     let mut edits: Vec<Edit> = Vec::new();
-    egui::CollapsingHeader::new(tr!("ed-quick-settings-quick-settings", "Quick settings"))
-        .id_salt("project-browser-quick-settings")
-        .default_open(open_first)
+    ui.label(
+        egui::RichText::new(tr!("ed-quick-settings-quick-settings", "Quick settings"))
+            .text_style(egui::TextStyle::Heading),
+    );
+    ui.add_space(8.0);
+    egui::Grid::new("project-browser-quick-settings-grid")
+        .num_columns(2)
         .show(ui, |ui| {
-            egui::Grid::new("project-browser-quick-settings-grid")
-                .num_columns(2)
-                .show(ui, |ui| {
-                    ui.label(tr!("ed-quick-settings-language", "Language"));
-                    if let Some(next) = crate::prefs_panel::language_picker(
-                        ui,
-                        "project-browser-quick-language",
-                        &language,
-                        test_locales,
-                        &tr!("ed-quick-settings-editor-language", "Editor language"),
-                    ) {
-                        edits.push((crate::l10n::runtime::LANGUAGE_PREF, Some(PrefValue::Text(next))));
+            ui.label(tr!("ed-quick-settings-language", "Language"));
+            if let Some(next) = crate::prefs_panel::language_picker(
+                ui,
+                "project-browser-quick-language",
+                &language,
+                test_locales,
+                &tr!("ed-quick-settings-editor-language", "Editor language"),
+            ) {
+                edits.push((crate::l10n::runtime::LANGUAGE_PREF, Some(PrefValue::Text(next))));
+            }
+            ui.end_row();
+
+            ui.label(tr!("ed-quick-settings-theme", "Theme"));
+            ui.horizontal_wrapped(|ui| {
+                for choice in THEME_CHOICES {
+                    let on = custom.is_empty() && theme == *choice;
+                    let label = crate::theme::theme_display_name(choice);
+                    let chip = ui.selectable_label(on, &label);
+                    let chip = crate::a11y_audit::name(
+                        chip,
+                        egui::WidgetType::SelectableLabel,
+                        &tr!("ed-quick-settings-theme-choice", "Theme { $name }", name = label),
+                    );
+                    if chip.clicked() && !on {
+                        edits.push((THEME_PREF, Some(PrefValue::Text((*choice).to_owned()))));
+                        edits.push((CUSTOM_THEME_PREF, None));
                     }
-                    ui.end_row();
+                }
+            });
+            ui.end_row();
 
-                    ui.label(tr!("ed-quick-settings-theme", "Theme"));
-                    ui.horizontal_wrapped(|ui| {
-                        for choice in THEME_CHOICES {
-                            let on = custom.is_empty() && theme == *choice;
-                            let label = crate::theme::theme_display_name(choice);
-                            let chip = ui.selectable_label(on, &label);
-                            let chip = crate::a11y_audit::name(
-                                chip,
-                                egui::WidgetType::SelectableLabel,
-                                &tr!("ed-quick-settings-theme-choice", "Theme { $name }", name = label),
-                            );
-                            if chip.clicked() && !on {
-                                edits.push((THEME_PREF, Some(PrefValue::Text((*choice).to_owned()))));
-                                edits.push((CUSTOM_THEME_PREF, None));
-                            }
-                        }
-                    });
-                    ui.end_row();
+            ui.label(tr!("ed-quick-settings-ui-scale", "UI scale"));
+            ui.horizontal_wrapped(|ui| {
+                for choice in UI_SCALES {
+                    let on = (scale - choice).abs() < 1e-6;
+                    let shown = percent(choice);
+                    let chip = ui.selectable_label(
+                        on,
+                        tr!(
+                            "ed-quick-settings-scale-percent",
+                            "{ $percent }%",
+                            percent = shown
+                        ),
+                    );
+                    let chip = crate::a11y_audit::name(
+                        chip,
+                        egui::WidgetType::SelectableLabel,
+                        &tr!(
+                            "ed-quick-settings-scale-choice",
+                            "UI scale { $percent }%",
+                            percent = shown
+                        ),
+                    );
+                    if chip.clicked() && !on {
+                        edits.push(("appearance.ui_scale", Some(PrefValue::Float(choice))));
+                    }
+                }
+            });
+            ui.end_row();
 
-                    ui.label(tr!("ed-quick-settings-ui-scale", "UI scale"));
-                    ui.horizontal_wrapped(|ui| {
-                        for choice in UI_SCALES {
-                            let on = (scale - choice).abs() < 1e-6;
-                            let shown = percent(choice);
-                            let chip = ui.selectable_label(
-                                on,
-                                tr!(
-                                    "ed-quick-settings-scale-percent",
-                                    "{ $percent }%",
-                                    percent = shown
-                                ),
-                            );
-                            let chip = crate::a11y_audit::name(
-                                chip,
-                                egui::WidgetType::SelectableLabel,
-                                &tr!(
-                                    "ed-quick-settings-scale-choice",
-                                    "UI scale { $percent }%",
-                                    percent = shown
-                                ),
-                            );
-                            if chip.clicked() && !on {
-                                edits.push(("appearance.ui_scale", Some(PrefValue::Float(choice))));
-                            }
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label(tr!("ed-quick-settings-default-layout", "Default layout"));
-                    ui.horizontal_wrapped(|ui| {
-                        let choices = [
-                            (true, tr!("ed-quick-settings-saved-layout", "Saved layout")),
-                            (false, tr!("ed-quick-settings-built-in-layout", "Built-in layout")),
-                        ];
-                        for (value, label) in choices {
-                            let on = restore == value;
-                            let chip = ui.selectable_label(on, &label);
-                            let chip = crate::a11y_audit::name(
-                                chip,
-                                egui::WidgetType::SelectableLabel,
-                                &tr!(
-                                    "ed-quick-settings-layout-choice",
-                                    "Default layout { $choice }",
-                                    choice = label
-                                ),
-                            );
-                            if chip.clicked() && !on {
-                                edits.push((LAYOUT_PREF, Some(PrefValue::Bool(value))));
-                            }
-                        }
-                    });
-                    ui.end_row();
-                });
+            ui.label(tr!("ed-quick-settings-default-layout", "Default layout"));
+            ui.horizontal_wrapped(|ui| {
+                let choices = [
+                    (true, tr!("ed-quick-settings-saved-layout", "Saved layout")),
+                    (false, tr!("ed-quick-settings-built-in-layout", "Built-in layout")),
+                ];
+                for (value, label) in choices {
+                    let on = restore == value;
+                    let chip = ui.selectable_label(on, &label);
+                    let chip = crate::a11y_audit::name(
+                        chip,
+                        egui::WidgetType::SelectableLabel,
+                        &tr!(
+                            "ed-quick-settings-layout-choice",
+                            "Default layout { $choice }",
+                            choice = label
+                        ),
+                    );
+                    if chip.clicked() && !on {
+                        edits.push((LAYOUT_PREF, Some(PrefValue::Bool(value))));
+                    }
+                }
+            });
+            ui.end_row();
         });
     if !edits.is_empty() {
         write_and_apply(ui.ctx(), world, &edits);

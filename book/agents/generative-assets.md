@@ -54,6 +54,18 @@ The first slice generates static PNG textures; mesh/audio creation is not built.
    Only accepted entries of the current session can be revealed; any other `seq`
    fails with `generative_not_found`. Reveal is view state and never touches the
    undo stack.
+8. `{"action":"quote","prompt":"A rough stone surface","seed":17}` asks the
+   configured provider for an estimate before `start`. The tool call is
+   `{quote: true, prompt, model, seed}` with a 30-second timeout. It does not
+   start generation and it does not change what `start` sends. `start` still
+   sends exactly `{prompt, model, seed}` with a 120-second timeout. Status then
+   carries optional `estimate`: `{amount, currency, note?, text}`. `text` reads
+   `The provider estimates 0.042 USD.` when the provider returned that amount.
+   A provider that returns exactly `{path, license}` has no estimate; the quote
+   succeeds, no estimate is stored, and `start` works as before. A tool error
+   or an `estimate` that is not a decimal amount plus a 3-letter currency is
+   `generative_quote_failed`. Providers without a `quote` action are unchanged:
+   call `start` directly.
 
 ## The Generative assets window
 
@@ -81,7 +93,8 @@ Every control is reachable with Tab, has an accessible name, follows the theme
 colors and scales with `ui_scale`. Picker, review check, 1:1 view, digest copy
 and reveal are view state; only **Accept as new asset** adds an undo entry.
 
-The tool must return exactly `{"path":".regia/generative/result.png","license":"CC0-1.0"}`.
+For `start`, the tool must return exactly `{"path":".regia/generative/result.png","license":"CC0-1.0"}`.
+A `quote` call may instead return `{"estimate":{"amount":"0.042","currency":"USD"}}`.
 It writes that file before replying. The path must be a project-relative regular
 PNG under `.regia/generative/`, with no symbolic links. License is a provider
 label of 1–256 printable bytes, not an engine certification. PNG limit: 16 MiB,
@@ -106,6 +119,7 @@ Errors and recovery:
 | `generative_exists` | Pick a new asset name. |
 | `generative_io` | Check project write access; staged bytes remain available for retry. |
 | `generative_not_found` | Reveal only accepted entries from the current session's history. |
+| `generative_quote_failed` | The quote result had no usable estimate. Generation was not started. |
 
 `cargo test -p regia_editor --lib generative` drives a deferred test provider
 through the normal dispatcher, reviews and publishes its PNG, checks provenance,

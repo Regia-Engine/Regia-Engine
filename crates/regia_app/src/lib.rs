@@ -43,6 +43,8 @@
 
 mod app;
 pub mod caption;
+pub mod det_order;
+mod det_parallel;
 mod diagnostics;
 mod executor;
 mod loop_settings;
@@ -57,15 +59,20 @@ mod state_pacing;
 mod time;
 
 pub use app::{App, AppExit, PluginWrapper, run_headless};
+pub use det_order::{FixedAnchor, LastAnchor, PostAnchor, PreAnchor, StartupAnchor, UpdateAnchor};
+pub use det_parallel::{DetMode, DetStatus};
 pub use diagnostics::{
     Diagnostics, DiagnosticsConfig, DiagnosticsPlugin, MAX_WINDOW_FRAMES, update_diagnostics,
 };
-pub use executor::{ScheduleExecutor, ScheduleExecutorSetting};
+pub use executor::{
+    DetJobReport, DetRejection, DetScheduleReport, SCHEDULE_EXECUTOR_ENV, ScheduleExecutor,
+    ScheduleExecutorSetting,
+};
 pub use loop_settings::{
     DEFAULT_THROTTLED_FPS, LoopControl, LoopMode, LoopSettings, MAX_THROTTLED_FPS, MIN_THROTTLED_FPS,
 };
 pub use minimal::MinimalPlugins;
-pub use phases::{FramePhases, PHASE_COUNT, PHASE_NAMES, Phase, RunnerState};
+pub use phases::{FramePhases, PHASE_COUNT, PHASE_NAMES, Phase, RunnerState, SurfaceAccess};
 pub use plugin::{Plugin, Plugins};
 pub use residency::{Residency, ResidencyPlugin};
 pub use schedules::{

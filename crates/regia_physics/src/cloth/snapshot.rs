@@ -21,6 +21,7 @@
 
 use std::cell::RefCell;
 
+use regia_core::math::det::quat_rotate;
 use regia_core::math::{Isometry, Quat, Vec3};
 use regia_ecs::spawn_order::SpawnKey;
 
@@ -180,6 +181,13 @@ struct TriQuery {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TRI_QUERY: RefCell<TriQuery> = const {
         RefCell::new(TriQuery {
             generation: 1,
@@ -676,10 +684,10 @@ fn collide(
             if s >= thickness || s_prev < 0.0 || !projects_inside(t, n, local) {
                 return;
             }
-            let push = pose1.rotation * (n * (thickness - s));
+            let push = quat_rotate(pose1.rotation, n * (thickness - s));
             hit(SnapshotContact {
                 push,
-                normal: pose1.rotation * n,
+                normal: quat_rotate(pose1.rotation, n),
                 velocity: velocity_at(local),
                 friction: shape.friction,
             });
@@ -703,7 +711,7 @@ fn collide(
         return;
     };
     if d < thickness {
-        let normal = pose1.rotation * n;
+        let normal = quat_rotate(pose1.rotation, n);
         hit(SnapshotContact {
             push: normal * (thickness - d),
             normal,
@@ -711,7 +719,7 @@ fn collide(
             friction: shape.friction,
         });
     } else if let Some((out, n)) = swept_local(shape, x_prev, frame, local) {
-        let normal = pose1.rotation * n;
+        let normal = quat_rotate(pose1.rotation, n);
         hit(SnapshotContact {
             push: pose1.transform_point(out) - x,
             normal,

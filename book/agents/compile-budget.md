@@ -8,7 +8,7 @@ allowance is 625 MiB. Eight CPUs without that limit can fund six boot workers.
 | Field | Meaning |
 |---|---|
 | `effective_memory_bytes` | Smaller of detected physical RAM and the visible OS memory ceiling, or null if neither is available. |
-| `scratch_budget_bytes`, `max_workers` | Compile scratch allowance and resulting process-wide limit on concurrent compiles. Allow 256 MiB per compile, with a floor of one compile. |
+| `scratch_budget_bytes`, `max_workers` | Compile scratch allowance and resulting process-wide limit on concurrent compiles of warm threads. Allow 256 MiB per compile, with a floor of one compile. A frame-path compile takes one slot beyond the limit while warm threads hold every slot, so `peak_compiles` can read `max_workers + 1`. |
 | `queue_workers`, `graph_workers`, `fork_helpers` | Queue target, thread target per graph cache, and maximum additional helpers for a fork tree in this queue. |
 | `live_queue_workers`, `live_graph_workers` | Live workers in this queue and live graph threads across all renderers in the process. |
 | `active_fork_helpers`, `peak_fork_helpers` | Current and peak additional helpers shared across warm trees. A full allowance runs new branches inline. |

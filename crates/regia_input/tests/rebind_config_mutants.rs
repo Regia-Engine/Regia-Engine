@@ -53,10 +53,14 @@ fn the_overrides_shape_names_its_fields_and_variants() {
         "Chord",
         "GamepadGyro",
         "Local",
+        "MouseWheel",
+        "MouseWheelAxis",
+        "Positive",
+        "Raw",
     ] {
         assert!(fingerprint.contains(name), "the fingerprint names `{name}`");
     }
-    assert_eq!(input_overrides_migration_sources(), vec![1, 2]);
+    assert_eq!(input_overrides_migration_sources(), vec![1, 2, 3]);
 }
 
 #[test]

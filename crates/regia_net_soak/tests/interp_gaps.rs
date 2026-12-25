@@ -9,6 +9,12 @@
 //!   priority accumulator picks them): an entity without `NetVelocity` moving at constant speed is
 //!   never shown slower than 80 % of its speed.
 //! - `bad-wifi` (bursty loss): proxies with velocities extrapolate on at most 1 % of frames.
+//!
+//! `regia_net::interp` is part of regia_net's ECS half.
+#![cfg(feature = "ecs")]
+// The interpolation core is ECS-gated (feature `ecs`, on by default); the sibling
+// soak tests gate themselves the same way.
+#![cfg(feature = "ecs")]
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;

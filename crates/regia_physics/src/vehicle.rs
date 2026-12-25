@@ -59,6 +59,7 @@ use rapier3d::dynamics::{MassProperties, RigidBodyActivation, RigidBodyBuilder};
 use rapier3d::geometry::{ColliderBuilder, Group, InteractionGroups, InteractionTestMode};
 use rapier3d::pipeline::QueryFilter;
 use regia_app::prelude::*;
+use regia_core::math::det::{quat_mul, quat_rotate};
 use regia_core::math::{Quat, Vec3, det_atan2, det_quat_from_axis_angle};
 use regia_scene::Transform;
 use regia_scene::layers::LayerParked;
@@ -66,6 +67,7 @@ use regia_scene::streaming::{RebaseBlockers, RebaseHolds, VEHICLE_CONTACT_BLOCKE
 use thiserror::Error;
 use tracing::debug_span;
 
+use crate::ccd::unit_rotation;
 use crate::components::{ColliderHandle, RigidBodyHandle};
 use crate::convert::{from_rapier_pose, from_rapier_vec3, to_rapier_pose, to_rapier_vec3};
 use crate::layers::PhysicsLayers;
@@ -721,7 +723,7 @@ pub(crate) fn checked_pose(translation: Vec3, rotation: Quat) -> Result<(Vec3, Q
     if !translation.is_finite() || !rotation.is_finite() || rotation.length_squared() < 1.0e-12 {
         return Err(VehicleError::InvalidPose);
     }
-    Ok((translation, rotation.normalize()))
+    Ok((translation, unit_rotation(rotation)))
 }
 
 /// A fresh rapier controller for `chassis` with one wheel per configured wheel.
@@ -764,7 +766,7 @@ fn ground_velocity(
 /// A steered wheel's axle in chassis space. The deterministic rotation keeps the slip solver's
 /// inputs bit-stable across platform libms (ADR-4773).
 fn local_rotation_axle(steer_angle: f32) -> Vec3 {
-    det_quat_from_axis_angle(Vec3::Y, steer_angle) * AXLE
+    quat_rotate(det_quat_from_axis_angle(Vec3::Y, steer_angle), AXLE)
 }
 
 /// The slip angle of a contact moving at `velocity` against the ground (Pacejka): the angle
@@ -883,7 +885,7 @@ fn apply_slip_tires(
         .min(MAX_WHEELS)
         .min(wheels.len())
         .min(tires.len());
-    let up = body.position().rotation * to_rapier_vec3(Vec3::Y);
+    let up = to_rapier_vec3(quat_rotate(from_rapier_pose(body.position()).1, Vec3::Y));
     let com = body.mass_properties().world_com;
     let grounded = wheels
         .iter()
@@ -1149,6 +1151,31 @@ impl Vehicle {
     /// The configuration the vehicle was built with.
     pub fn config(&self) -> &VehicleConfig {
         &self.config
+    }
+
+    /// Copies committed vehicle and shared wheel dials onto this car.
+    ///
+    /// Engine force, brake, rolling resistance and steer lock are read from the stored config on
+    /// the next update. Shared suspension and tire scalars are also written onto the ray-cast
+    /// wheels. Chassis mass, extents and center of mass stay on the stored config until
+    /// [`Vehicle::set_config`], which is what retunes the rigid body.
+    pub fn apply_dials(&mut self, set: &regia_tune::TuneSet) {
+        regia_tune::Tunable::apply(&mut self.config, set);
+        for wheel in &mut self.config.wheels {
+            regia_tune::Tunable::apply(wheel, set);
+        }
+        for (wheel, wheel_config) in self.controller.wheels_mut().iter_mut().zip(&self.config.wheels) {
+            let tuning = wheel_config.tuning();
+            wheel.suspension_rest_length = wheel_config.suspension_rest_length;
+            wheel.radius = wheel_config.radius;
+            wheel.max_suspension_travel = tuning.max_suspension_travel;
+            wheel.suspension_stiffness = tuning.suspension_stiffness;
+            wheel.damping_compression = tuning.suspension_compression;
+            wheel.damping_relaxation = tuning.suspension_damping;
+            wheel.friction_slip = tuning.friction_slip;
+            wheel.side_friction_stiffness = tuning.side_friction_stiffness;
+            wheel.max_suspension_force = tuning.max_suspension_force;
+        }
     }
 
     /// How many times [`Vehicle::set_config`] changed the configuration since spawn or attach.
@@ -1598,7 +1625,7 @@ impl Vehicle {
         ) {
             let rotation = from_rapier_pose(body.position()).1;
             let mass = body.mass();
-            let forward_speed = from_rapier_vec3(body.linvel()).dot(rotation * FORWARD);
+            let forward_speed = from_rapier_vec3(body.linvel()).dot(quat_rotate(rotation, FORWARD));
             let mut contacts = [WheelContact::default(); MAX_WHEELS];
             let mut rolling = [Vec3::ZERO; MAX_WHEELS];
             for (index, (wheel, config)) in wheels.iter().zip(&self.config.wheels).enumerate().take(count) {
@@ -1667,8 +1694,8 @@ impl Vehicle {
             let (center, rotation) = from_rapier_pose(body.position());
             let velocity = from_rapier_vec3(body.linvel());
             body.apply_impulse(to_rapier_vec3(aero.drag_force(velocity) * dt), true);
-            let forward_speed = velocity.dot(rotation * FORWARD);
-            let down = rotation * Vec3::NEG_Y;
+            let forward_speed = velocity.dot(quat_rotate(rotation, FORWARD));
+            let down = quat_rotate(rotation, Vec3::NEG_Y);
             for (coefficient, point) in [
                 (aero.front_downforce, wheel_center(&self.config.wheels, true)),
                 (aero.rear_downforce, wheel_center(&self.config.wheels, false)),
@@ -1677,7 +1704,7 @@ impl Vehicle {
                 if force != 0.0 {
                     body.apply_impulse_at_point(
                         to_rapier_vec3(down * (force * dt)),
-                        to_rapier_vec3(center + rotation * point),
+                        to_rapier_vec3(center + quat_rotate(rotation, point)),
                         true,
                     );
                 }
@@ -1779,8 +1806,10 @@ impl Vehicle {
                     let local_translation = config.position + SUSPENSION_DIRECTION * suspension_length;
                     // Deterministic half-angle kernels, not platform sin/cos: the readout feeds
                     // snapshots and debug views that must agree across hosts (ADR-4773).
-                    let local_rotation = det_quat_from_axis_angle(Vec3::Y, steer_angle)
-                        * det_quat_from_axis_angle(Vec3::X, -spin_angle);
+                    let local_rotation = quat_mul(
+                        det_quat_from_axis_angle(Vec3::Y, steer_angle),
+                        det_quat_from_axis_angle(Vec3::X, -spin_angle),
+                    );
                     let ground_collider = if grounded { info.ground_object } else { None };
                     let contact_point =
                         grounded.then(|| from_rapier_vec3(info.contact_point_ws) - self.contact_shift);
@@ -1790,7 +1819,11 @@ impl Vehicle {
                             let at = to_rapier_vec3(point);
                             let velocity = from_rapier_vec3(body.velocity_at_point(at))
                                 - ground_velocity(&physics.bodies, &physics.colliders, ground_collider, at);
-                            contact_slip_angle(velocity, normal, chassis_r * local_rotation_axle(steer_angle))
+                            contact_slip_angle(
+                                velocity,
+                                normal,
+                                quat_rotate(chassis_r, local_rotation_axle(steer_angle)),
+                            )
                         }
                         _ => 0.0,
                     };
@@ -1798,8 +1831,8 @@ impl Vehicle {
                         index,
                         local_translation,
                         local_rotation,
-                        world_translation: chassis_t + chassis_r * local_translation,
-                        world_rotation: (chassis_r * local_rotation).normalize(),
+                        world_translation: chassis_t + quat_rotate(chassis_r, local_translation),
+                        world_rotation: unit_rotation(quat_mul(chassis_r, local_rotation)),
                         steer_angle,
                         spin_angle,
                         suspension_length,
@@ -1833,9 +1866,9 @@ impl Vehicle {
             return Err(VehicleError::ChassisMissing);
         };
         let (translation, rotation) = from_rapier_pose(body.position());
-        let forward = rotation * FORWARD;
+        let forward = quat_rotate(rotation, FORWARD);
         let linear_velocity = from_rapier_vec3(body.linvel());
-        let up = rotation * Vec3::Y;
+        let up = quat_rotate(rotation, Vec3::Y);
         let drivetrain = self.drivetrain.as_deref();
         Ok(VehicleState {
             translation,
@@ -2039,9 +2072,15 @@ pub struct VehiclePlugin;
 
 impl Plugin for VehiclePlugin {
     fn build(&self, app: &mut App) {
+        crate::dials::install(app.world_mut());
         app.register_type::<VehicleInput>().add_systems(
             FixedUpdate,
-            (drive_vehicles, crate::hover::drive_hovercraft)
+            (
+                crate::dials::apply_physics_dials
+                    .before(drive_vehicles)
+                    .before(crate::hover::drive_hovercraft),
+                (drive_vehicles, crate::hover::drive_hovercraft),
+            )
                 .after(sync_velocity_and_forces)
                 .before(step_physics)
                 .in_set(PhysicsStep),

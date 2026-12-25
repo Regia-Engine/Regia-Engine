@@ -2318,15 +2318,41 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
             ));
         }
     });
+    // The search icon sits inside the field's left margin (ADR-16181).
+    let search_icon = crate::tree_rows::icon_side(ui);
+    let field_margin = ui.spacing().button_padding;
     let search = ui.add(
         egui::TextEdit::singleline(&mut filter)
             .id(search_box)
+            .margin(egui::Margin {
+                left: (search_icon + 2.0 * field_margin.x).round() as i8,
+                right: field_margin.x.round() as i8,
+                top: field_margin.y.round() as i8,
+                bottom: field_margin.y.round() as i8,
+            })
             .hint_text(tr!(
                 "ed-outliner-search-name-kind-type-tag",
                 "Search: name, kind:, type:, tag:, has:, under:, Light.intensity>1000, and / or / not"
             ))
             .desired_width(f32::INFINITY),
     );
+    if let Some(texture) = crate::icons::texture(
+        ui.ctx(),
+        crate::icons::Icon::Search,
+        search_icon,
+        egui::Color32::WHITE,
+    ) {
+        let center = egui::pos2(
+            search.rect.left() + field_margin.x + search_icon * 0.5,
+            search.rect.center().y,
+        );
+        ui.painter().image(
+            texture.id(),
+            egui::Rect::from_center_size(center, egui::Vec2::splat(search_icon)),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            crate::theme::ui_tokens(ui.ctx()).muted,
+        );
+    }
     let search = crate::a11y_audit::name_lazy(search, egui::WidgetType::TextEdit, || {
         tr!(
             "ed-outliner-search-the-outliner-ctrl-f",
@@ -2439,10 +2465,14 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     // rows are back in the world, so the new selection is not overwritten by this frame's state.
     let mut quick_create: Option<String> = None;
     if view.tree.is_empty() && view.folders.is_empty() {
-        ui.weak(tr!(
-            "ed-outliner-empty-level-create-an-entity",
-            "(empty level — create an entity)"
-        ));
+        crate::dialog_chrome::empty_state(
+            ui,
+            crate::icons::Icon::Scene,
+            &tr!(
+                "ed-outliner-empty-level-create-an-entity",
+                "(empty level — create an entity)"
+            ),
+        );
         quick_create = quick_create_buttons(ui, world);
     } else if !view.rows.iter().any(|row| row.entity().is_some()) && state.filtering {
         ui.weak(tr!(
@@ -2784,7 +2814,11 @@ fn quick_create_buttons(ui: &mut egui::Ui, world: &World) -> Option<String> {
     ui.horizontal_wrapped(|ui| {
         crate::create_picks::for_each_quick_create_kind(world, |kind| {
             // The button's text is its accessible name.
-            let mut response = ui.button(crate::create_picks::kind_label(kind));
+            let mut response = crate::controls::button(
+                ui,
+                crate::controls::ButtonKind::Secondary,
+                &crate::create_picks::kind_label(kind),
+            );
             if crate::create_picks::has_kind_description(kind) {
                 response = response.on_hover_ui(|ui| {
                     if let Some(description) = crate::create_picks::kind_description(kind) {
@@ -2972,10 +3006,12 @@ fn draw_folder_row(
         count,
         open,
     } = row;
+    let line = crate::theme::ui_tokens(ui.ctx()).line;
+    crate::tree_rows::paint_indent_guides(ui, ui.max_rect(), depth, ui.spacing().indent, line);
     ui.add_space(depth as f32 * ui.spacing().indent);
     let toggle = ui.add_enabled(
         !state.filtering,
-        egui::Button::new(if open { "\u{25be}" } else { "\u{25b8}" }).small(),
+        crate::tree_rows::IconToggle::new(crate::tree_rows::disclosure_icon(open)),
     );
     let toggle = crate::a11y_audit::name(
         toggle,
@@ -2989,8 +3025,15 @@ fn draw_folder_row(
         rows.folders.push((path.to_string(), field.rect));
         return;
     }
+    let side = crate::tree_rows::icon_side(ui);
+    crate::icons::icon_tinted(
+        ui,
+        crate::icons::Icon::Folder,
+        side,
+        crate::theme::ui_tokens(ui.ctx()).muted,
+    );
     let label = ui
-        .add(egui::Button::new(format!("\u{1f4c1} {name} ({count})")).frame(false))
+        .add(egui::Button::new(format!("{name} ({count})")).frame(false))
         .on_hover_text(tr!(
             "ed-outliner-folder-drop-entities-here-f2",
             "Folder { $path }: drop entities here; F2 renames, Delete deletes it",
@@ -3201,7 +3244,9 @@ fn draw_row(
     }
     match row {
         FlatRow::Category { name, count, open } => {
-            let heading = format!("{} {name} ({count})", if *open { "\u{25be}" } else { "\u{25b8}" });
+            // The chevron marks the open state; the heading button is the control.
+            ui.add(crate::tree_rows::IconToggle::new(crate::tree_rows::disclosure_icon(*open)).decor());
+            let heading = format!("{name} ({count})");
             if ui
                 .add(egui::Button::new(egui::RichText::new(heading).strong()).frame(false))
                 .clicked()
@@ -3218,11 +3263,14 @@ fn draw_row(
         } => {
             // A focusable button: Tab reaches it and Enter or Space opens or closes the group.
             let tokens = crate::theme::tokens(world);
-            let heading = format!(
-                "{} {label} ({count})",
-                if *open { "\u{25be}" } else { "\u{25b8}" }
-            );
             let color = if *active { tokens.signal } else { tokens.strong };
+            // The chevron paints the open state only; the heading button is the one focus stop.
+            ui.add(
+                crate::tree_rows::IconToggle::new(crate::tree_rows::disclosure_icon(*open))
+                    .color(color)
+                    .decor(),
+            );
+            let heading = format!("{label} ({count})");
             if ui
                 .add(egui::Button::new(egui::RichText::new(heading).strong().color(color)).frame(false))
                 .clicked()
@@ -3368,12 +3416,24 @@ fn draw_entity_row(
     // The row's user color (ADR-7772).
     let tint = crate::outliner_columns::paint_row_tint(ui, world, entity, ui.max_rect());
     let shows_visible_locked = crate::outliner_columns::shows_visible_locked(world);
+    // The full-row hover and selection band, then a guide per ancestor level (ADR-16181).
+    let tokens = crate::theme::tokens(world);
+    let row_rect = ui.max_rect();
+    crate::tree_rows::paint_row_fill(
+        ui,
+        row_rect,
+        selected,
+        ui.rect_contains_pointer(row_rect),
+        tokens.text,
+    );
+    crate::tree_rows::paint_indent_guides(ui, row_rect, row.depth, ui.spacing().indent, tokens.line);
     ui.add_space(row.depth as f32 * ui.spacing().indent);
-    // The disclosure toggle (disabled without children or while searching), the eye and the lock
-    // (ADR-7204), then the prefab link and its override marker.
+    // The disclosure toggle (blank without children, disabled while searching), the eye and the
+    // lock (ADR-7204), then the prefab link and its override marker.
     let toggle = ui.add_enabled(
         row.has_children && !state.filtering,
-        egui::Button::new(if row.open { "\u{25be}" } else { "\u{25b8}" }).small(),
+        crate::tree_rows::IconToggle::new(crate::tree_rows::disclosure_icon(row.open))
+            .blank(!row.has_children),
     );
     // The glyph is the only text: give the button a spoken name (ADR-9810, E-2).
     let toggle = crate::a11y_audit::name(
@@ -3397,16 +3457,17 @@ fn draw_entity_row(
     // An entity hidden in the editor only (H, isolate; ADR-7770) shows a dimmed eye; the eye
     // itself stays the saved visibility.
     let editor_hidden = visible && crate::view_state::has_view_hidden(world, entity);
-    let glyph = egui::RichText::new(if visible { "\u{1f441}" } else { "\u{2013}" });
-    let glyph = if editor_hidden {
-        glyph.color(crate::theme::tokens(world).muted)
+    let eye_icon = crate::tree_rows::IconToggle::new(if visible {
+        crate::icons::Icon::Eye
     } else {
-        glyph
+        crate::icons::Icon::EyeOff
+    });
+    let eye_icon = if editor_hidden || !visible {
+        eye_icon.color(tokens.muted)
+    } else {
+        eye_icon
     };
-    let eye = ui.add_visible(
-        shows_visible_locked,
-        egui::Button::new(glyph).small().frame(false),
-    );
+    let eye = ui.add_visible(shows_visible_locked, eye_icon);
     // The glyph alone is no name a screen reader can speak: say what it does, to which row (ADR-7746).
     let spoken = if visible {
         format!("Hide {} in the viewport", row.label)
@@ -3431,11 +3492,14 @@ fn draw_entity_row(
         });
     }
     let locked = world.get::<crate::viewport_ops::EditorLocked>(entity).is_some();
+    // An unlocked row's open lock is muted, so the locked rows stand out down the column.
     let lock = ui.add_visible(
         shows_visible_locked,
-        egui::Button::new(if locked { "\u{1f512}" } else { "\u{1f513}" })
-            .small()
-            .frame(false),
+        if locked {
+            crate::tree_rows::IconToggle::new(crate::icons::Icon::Lock)
+        } else {
+            crate::tree_rows::IconToggle::new(crate::icons::Icon::Unlock).color(tokens.muted)
+        },
     );
     let spoken = if locked {
         format!("Unlock {}: pickable in the viewport", row.label)
@@ -3483,10 +3547,15 @@ fn draw_entity_row(
         }
     }
     crate::collab::outliner_indicator(ui, world, entity);
+    crate::agent_presence::outliner_dot(ui, world, entity);
     let (prefab, overridden) = crate::viewport_ops::prefab_marks(world, entity);
     if prefab {
-        ui.label("\u{1f517}")
-            .on_hover_text(tr!("ed-outliner-prefab-instance", "Prefab instance"));
+        // The link icon in the accent color, spoken as what it marks.
+        let side = crate::tree_rows::icon_side(ui);
+        let link = crate::icons::icon_tinted(ui, crate::icons::Icon::Link, side, tokens.signal);
+        let spoken = tr!("ed-outliner-prefab-instance", "Prefab instance");
+        link.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &spoken));
+        link.on_hover_text(spoken);
     }
     if overridden {
         // The override dot opens the instance's Overrides window (ADR-7790).
@@ -3529,7 +3598,14 @@ fn draw_entity_row(
         row.label.to_owned()
     };
     let row = EntityRow { label: &shown, ..row };
-    let response = ui.add(egui::Button::selectable(selected, row.label).sense(egui::Sense::click_and_drag()));
+    // The label paints no fill of its own: the row band painted above shows hover and selection
+    // across the whole row (ADR-16181).
+    let response = ui.add(
+        egui::Button::selectable(selected, row.label)
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::NONE)
+            .sense(egui::Sense::click_and_drag()),
+    );
     let response = if unnamed {
         response.on_hover_text(tr!(
             "ed-outliner-entity-id",

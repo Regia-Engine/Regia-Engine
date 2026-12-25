@@ -15,7 +15,18 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use super::{Shared, TimestampedFrame};
 
-const BUFFER_SIZE: usize = 16_384;
+/// Seconds of audio the streaming ring buffer holds, and how much is prefilled
+/// before the sound starts playing. Sized so a stream that starts right before
+/// or during a load hitch does not run dry: a stage change can stall the decode
+/// thread for up to ~700 ms while the machine is saturated, and the mixer drains
+/// the buffer at real time the whole while, so 1.5 s rides out a 700 ms hitch
+/// with margin for the decoder to refill once it runs again.
+const STREAM_BUFFER_SECS: f64 = 1.5;
+
+/// Upper bound on the buffer in frames (2 s at 48 kHz): a decoder reporting an
+/// extreme sample rate must not allocate an unbounded ring.
+const STREAM_BUFFER_MAX_FRAMES: usize = 96_000;
+
 const DECODER_THREAD_SLEEP_DURATION: Duration = Duration::from_millis(1);
 
 pub(crate) enum NextStep {
@@ -47,7 +58,10 @@ impl<Error: Send + 'static> DecodeScheduler<Error> {
 		command_readers: DecodeSchedulerCommandReaders,
 		error_producer: Producer<Error>,
 	) -> Result<(Self, Consumer<TimestampedFrame>), Error> {
-		let (mut frame_producer, frame_consumer) = RingBuffer::new(BUFFER_SIZE);
+		let sample_rate = decoder.sample_rate();
+		let buffer_size = ((sample_rate as f64 * STREAM_BUFFER_SECS).round() as usize)
+			.clamp(1, STREAM_BUFFER_MAX_FRAMES);
+		let (mut frame_producer, frame_consumer) = RingBuffer::new(buffer_size);
 		// pre-seed the frame ringbuffer with a zero frame. this is the "previous" frame
 		// when the sound just started.
 		frame_producer
@@ -56,7 +70,6 @@ impl<Error: Send + 'static> DecodeScheduler<Error> {
 				index: 0,
 			})
 			.expect("The frame producer shouldn't be full because we just created it");
-		let sample_rate = decoder.sample_rate();
 		let num_frames = if let Some((start, end)) = slice {
 			end - start
 		} else {
@@ -92,6 +105,22 @@ impl<Error: Send + 'static> DecodeScheduler<Error> {
 	}
 
 	pub fn start(mut self) {
+		// Prefill the ring buffer synchronously before the worker thread takes over, so a
+		// stream that starts right before or during a long frame (a load hitch saturates the
+		// machine and starves the decode thread) already holds buffered audio and does not
+		// underrun. `run` returns `Wait` once the buffer is full and `End` at the stream's
+		// end, so this decodes at most the buffer's worth of frames.
+		loop {
+			match self.run() {
+				Ok(NextStep::Continue) => {}
+				Ok(NextStep::Wait) | Ok(NextStep::End) => break,
+				Err(error) => {
+					self.error_producer.push(error).ok();
+					self.shared.encountered_error.store(true, Ordering::SeqCst);
+					break;
+				}
+			}
+		}
 		std::thread::spawn(move || {
 			loop {
 				match self.run() {

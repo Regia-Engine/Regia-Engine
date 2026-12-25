@@ -484,6 +484,11 @@ prewarm the scene's required material graphs and settle them, then check the exp
 count, zero pending and zero failures. A frame can be presented while materials are pending.
 After settlement, the cumulative fallback-draw counter should stop increasing.
 
+A compile on the frame thread (a pipeline a frame needs at once) never waits behind warm
+workers: while they hold every slot it takes one more, so plan for one 256 MiB lane above the
+budget during a warm. Frame-thread compiles still wait for each other. Each thread's waits are in
+`regia_render::shared_build_waits()`.
+
 Each active compile reserves an estimated 256 MiB. Driver memory varies with the shader and backend.
 Compare observed process RSS growth with the OS peak for a representative cold load when sizing the budget.
 Read the reservation and measured RSS fields in [Compile budget and graph readiness](../agents/compile-budget.md).

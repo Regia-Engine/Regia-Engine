@@ -26,7 +26,7 @@ Layer 3  gameplay     regia_framework (incl. sim_bridge; feature "net" → regia
 Layer 2  systems      regia_render  regia_physics  regia_audio  regia_animation  regia_ui(→render,input)
                       regia_viewer (product viewer: lean forward pass for native, WebGPU, WebGL2; no engine crate below it; ADR-2539)
                       regia_looks(→viewer) (product looks: metal, anodize, gem, cabochon, opal, frosted hooks and stand-in data; ADR-2538)
-                      regia_terrain(→render)  regia_vfx(→render)          (created in M13 / M14)
+                      regia_terrain(→render)  regia_vfx(→render,matgraph) (created in M13 / M14; →matgraph: particle graphs, ADR-16099)
                       regia_matgraph(→render)                               (material graphs, specs/22 T2.4)
                       regia_2d(→render)                                     (2D toolkit, specs/22 T2.10)
                       regia_net(→ecs; →audio with feature "voice", ADR-1911) (client-server networking, ADR-1600)
@@ -37,6 +37,7 @@ Layer 2  systems      regia_render  regia_physics  regia_audio  regia_animation 
                       regia_viewer_pack(→viewer_view,looks)                       (product viewer packages: quantized meshes, manifest, cook behind feature "cook"; regia_agent, regia_cli → regia_viewer_pack; ADR-2540)
                       regia_web(→viewer, viewer_view, viewer_pack, configurator, looks)   (product viewer's web player: browser loop, input, fetch, JS API; ADR-2541)
                       regia_gen(→asset)                                     (procedural mesh helpers: extrude, bevel, lathe, boolean-lite, UV projection; spec 23 § 6; regia_agent → regia_gen; ADR-7240)
+                      regia_handoff                                             (LAN bundle handoff: QR pairing and sealed chunks; regia_agent → regia_handoff; ADR-16512)
 Layer 1  world        regia_scene(→asset)   regia_asset   regia_input(→platform)
 Layer 0b platform     regia_platform   regia_dlss (ADR-2002)   regia_xess (external SDK Vulkan FFI, ADR-4656)
                       regia_web_jobs (browser games' worker-job seam: job queue, cooperative and Web Worker executors, the two wasm artifacts; no Regia crate; spec 141 § 4, ADR-11413)
@@ -56,7 +57,8 @@ Key rules:
 - **Runtime crates (layers 0–4) never depend on layers 5–6**, except the `hot-reload` feature edge
   in the layer diagram (ADR-015). A shipped game contains no editor or importer code.
 - Systems in layer 2 do not depend on each other, except on `regia_render`: `regia_ui`,
-  `regia_terrain`, `regia_vfx` and `regia_2d` draw through the render graph. Cross-system interaction (e.g.
+  `regia_terrain`, `regia_vfx` and `regia_2d` draw through the render graph; `regia_vfx` also cooks particle-domain
+  material graphs through `regia_matgraph` (ADR-16099). Cross-system interaction (e.g.
   animation driving a skinned mesh) happens through shared components defined in a lower layer
   (`regia_scene` — which is why `Skeleton` and `SkinnedMesh` live there, `specs/17` § 2), or in
   `regia_framework`. Floating bodies are such a case: `regia_framework::buoyancy` applies the water surface of

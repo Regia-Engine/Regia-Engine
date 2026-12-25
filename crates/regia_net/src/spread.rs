@@ -38,6 +38,58 @@ pub(crate) const SPREAD_EXIT_GAP: f64 = 0.05;
 /// While spreading, one burst in this many still leaves back to back, as a probe.
 pub(crate) const SPREAD_PROBE_EVERY: u32 = 16;
 
+/// Outcomes kept per packet-size class for the per-size repair loss observer (ADR-15593).
+pub(crate) const SIZE_LOSS_WINDOW: usize = 64;
+/// Minimum verdicts required in both size buckets before declaring loss size-blind.
+pub(crate) const SIZE_LOSS_MIN_SAMPLES: usize = 16;
+/// Maximum excess loss rate of large packets over small packets allowed for size-blind loss.
+pub(crate) const SIZE_BLIND_MAX_GAP: f64 = 0.08;
+/// Small-packet loss rate must stay below this threshold before sending a second half repair.
+pub(crate) const SIZE_BLIND_MAX_SMALL_LOSS: f64 = 0.50;
+
+/// Payload size class of a sent ack-eliciting packet for per-size loss tracking (ADR-15593).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PacketSizeClass {
+    /// Control, keepalive, or tiny packets excluded from half-vs-full loss comparison.
+    #[default]
+    Ignore,
+    /// Half-packet-scale payload (`> REDUNDANT_COPY_MAX_BYTES` and `<= budget / 2`).
+    Small,
+    /// Full-packet-scale payload (`> budget / 2`).
+    Large,
+}
+
+/// Rolling per-size loss observer (ADR-15593): compares loss on half-size packets against
+/// full-size packets on the same path so a spread poll sends a second half-size repair packet
+/// only when loss is proven size-blind (not byte-queue biased).
+#[derive(Debug, Default)]
+pub(crate) struct RepairSizeLoss {
+    small: Outcomes,
+    large: Outcomes,
+}
+
+impl RepairSizeLoss {
+    /// Records the delivery or loss verdict for a packet of `class`.
+    pub(crate) fn note(&mut self, class: PacketSizeClass, lost: bool) {
+        match class {
+            PacketSizeClass::Small => self.small.push_bounded(lost, SIZE_LOSS_WINDOW),
+            PacketSizeClass::Large => self.large.push_bounded(lost, SIZE_LOSS_WINDOW),
+            PacketSizeClass::Ignore => {}
+        }
+    }
+
+    /// True when both size classes have enough samples, small packets are actually getting
+    /// through, and large packets are not losing significantly more than small packets.
+    pub(crate) fn size_blind(&self) -> bool {
+        if self.small.len() < SIZE_LOSS_MIN_SAMPLES || self.large.len() < SIZE_LOSS_MIN_SAMPLES {
+            return false;
+        }
+        let small_loss = self.small.rate();
+        let large_loss = self.large.rate();
+        small_loss < SIZE_BLIND_MAX_SMALL_LOSS && (large_loss - small_loss) <= SIZE_BLIND_MAX_GAP
+    }
+}
+
 /// Where a sent packet's ordinary unreliable data stood in its poll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum BurstPlace {
@@ -61,7 +113,11 @@ struct Outcomes {
 
 impl Outcomes {
     fn push(&mut self, lost: bool) {
-        if self.ring.len() >= SPREAD_WINDOW
+        self.push_bounded(lost, SPREAD_WINDOW);
+    }
+
+    fn push_bounded(&mut self, lost: bool, window: usize) {
+        if self.ring.len() >= window
             && let Some(old) = self.ring.pop_front()
         {
             self.lost -= usize::from(old);
@@ -328,5 +384,36 @@ mod tests {
         }
         assert!(!s.hold_rest(0, 1, 1, true));
         assert!(!s.hold_rest(0, 33, 0, true));
+    }
+
+    #[test]
+    fn kib_reliable_fragment_repair_size_loss_observer_distinguishes_size_blind_and_biased() {
+        let mut obs = RepairSizeLoss::default();
+        assert!(!obs.size_blind(), "unmeasured path is not size-blind");
+        // Too few samples: stays false.
+        for i in 0..(SIZE_LOSS_MIN_SAMPLES - 1) {
+            obs.note(PacketSizeClass::Small, i.is_multiple_of(5));
+            obs.note(PacketSizeClass::Large, i.is_multiple_of(5));
+        }
+        assert!(!obs.size_blind());
+        // Reaching minimum samples at equal 20% loss turns size_blind on.
+        obs.note(PacketSizeClass::Small, false);
+        obs.note(PacketSizeClass::Large, false);
+        assert!(obs.size_blind());
+
+        // Transition to size-biased loss (60% large loss, 5% small loss) rolls it back off.
+        for i in 0..SIZE_LOSS_WINDOW {
+            obs.note(PacketSizeClass::Small, i.is_multiple_of(20));
+            obs.note(PacketSizeClass::Large, i % 5 < 3);
+        }
+        assert!(!obs.size_blind());
+
+        // Complete blackhole on small packets never enables a second repair packet.
+        let mut blackhole = RepairSizeLoss::default();
+        for _ in 0..SIZE_LOSS_MIN_SAMPLES {
+            blackhole.note(PacketSizeClass::Small, true);
+            blackhole.note(PacketSizeClass::Large, true);
+        }
+        assert!(!blackhole.size_blind());
     }
 }

@@ -27,6 +27,7 @@ fn mean_luminance(scene: &PtScene) -> f64 {
         rr_start: 3,
         jitter: true,
         samples_per_submit: 16,
+        pick_light: Default::default(),
     };
     let img = tracer().render(scene, &settings).expect("render");
     assert!(

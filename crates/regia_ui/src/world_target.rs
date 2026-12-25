@@ -486,8 +486,22 @@ thread_local! {
     /// Times [`refresh_targets`] locked the renderer. A quiet frame must not increase this.
     ///
     /// Per test thread, so a parallel `cargo test` cannot bump another test's count.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static REFRESH_LOCKS: Cell<u64> = const { Cell::new(0) };
     /// Times [`tag_target_nodes`] walked a target tree. A stable tree must not increase this.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TAG_WALKS: Cell<u64> = const { Cell::new(0) };
 }
 

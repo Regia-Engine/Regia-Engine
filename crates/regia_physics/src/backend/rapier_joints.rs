@@ -9,6 +9,7 @@
 //! Provenance: rapier3d public API (Apache-2.0) — `JointAxesMask` dof order
 //! (`LIN_X..LIN_Z` then `ANG_X..ANG_Z`), `ImpulseJoint::impulses`, typed joint builders.
 
+use regia_core::math::det::{quat_mul, quat_rotate};
 use regia_core::math::{Mat3, Quat, Vec3};
 use regia_ecs::prelude::Entity;
 
@@ -47,7 +48,7 @@ pub(crate) fn swing_twist_basis(twist_axis: Vec3, bend_axis: Vec3) -> Quat {
 /// has no `try_normalize`). It is `Quat::normalize` itself, checked afterwards: `Vec4::try_normalize`
 /// multiplies by the reciprocal length and rounds differently, which moved the determinism pins.
 fn unit_quat(q: Quat) -> Option<Quat> {
-    let unit = q.normalize();
+    let unit = crate::ccd::unit_rotation(q);
     unit.is_finite().then_some(unit)
 }
 
@@ -151,7 +152,10 @@ pub(crate) fn build_joint_data(
                 .unwrap_or(Quat::IDENTITY);
             // The clamped anchors: a non-finite one was counted above and sits at the origin.
             data.set_local_frame1(anchored_pose(anchor1, basis));
-            data.set_local_frame2(anchored_pose(anchor2, unit_quat(rest * basis).unwrap_or(basis)));
+            data.set_local_frame2(anchored_pose(
+                anchor2,
+                unit_quat(quat_mul(rest, basis)).unwrap_or(basis),
+            ));
             // Rapier measures frame 1 → frame 2, the inverse of this body's rotation relative
             // to the connected one, so a range [min, max] becomes [-max, -min]. A non-finite
             // bound is dropped (the axis stays free) and counted.
@@ -302,8 +306,11 @@ fn joint_torque(physics: &PhysicsWorld, joint: &rapier3d::dynamics::ImpulseJoint
         let (t2, r2) = crate::convert::from_rapier_pose(second.position());
         let (_, frame) = crate::convert::from_rapier_pose(&joint.data.local_frame1);
         // The linear rows lie along the first body's joint frame (world axes = body · frame).
-        let force = (r1 * frame) * Vec3::new(impulses[0], impulses[1], impulses[2]);
-        let anchor = t2 + r2 * crate::convert::from_rapier_vec3(joint.data.local_anchor2());
+        let force = quat_rotate(
+            quat_mul(r1, frame),
+            Vec3::new(impulses[0], impulses[1], impulses[2]),
+        );
+        let anchor = t2 + quat_rotate(r2, crate::convert::from_rapier_vec3(joint.data.local_anchor2()));
         let com = crate::convert::from_rapier_vec3(second.center_of_mass());
         torque += (com - anchor).cross(force).length();
     }
@@ -336,7 +343,7 @@ impl JointOps for PhysicsWorld {
                     .with_untracked(|store| store.set.get(h).map(|b| from_rapier_rotation(*b.rotation())))
             };
             let rel = match (rot_of(handle_a), rot_of(handle_b)) {
-                (Some(ra), Some(rb)) => Some((rb.inverse() * ra).normalize()),
+                (Some(ra), Some(rb)) => Some(crate::ccd::unit_rotation(quat_mul(rb.inverse(), ra))),
                 _ => None,
             };
             (exists, rel)
@@ -348,7 +355,7 @@ impl JointOps for PhysicsWorld {
                 self.bodies.get(h).map(|b| from_rapier_rotation(*b.rotation()))
             };
             let rel = match (rotation_of(handle_a), rotation_of(handle_b)) {
-                (Some(ra), Some(rb)) => Some((rb.inverse() * ra).normalize()),
+                (Some(ra), Some(rb)) => Some(crate::ccd::unit_rotation(quat_mul(rb.inverse(), ra))),
                 _ => None,
             };
             (exists, rel)

@@ -118,7 +118,14 @@ fn bless_missing_current_fixtures() {
         "the v1 text of crates/regia_asset_pipeline/tests/fuzz.rs loaded and written by FractureSet at the current version",
     );
     let src = "frozen copy of the fixture text of crates/regia_asset_pipeline/tests/fuzz.rs";
-    format_corpus_support::bless_current("validation", 1, "ron", VALIDATION_RON.as_bytes(), src);
+    let validation = validation_load(VALIDATION_RON.as_bytes()).expect("the v1 validation migrates");
+    format_corpus_support::bless_current(
+        "validation",
+        regia_asset_pipeline::validation_rules::VALIDATION_FILE_FORMAT_VERSION,
+        "ron",
+        &validation,
+        "the v1 text of crates/regia_asset_pipeline/tests/fuzz.rs loaded and written by ValidationFile at the current version",
+    );
     format_corpus_support::bless_current("generator", 1, "toml", GENERATOR_TOML.as_bytes(), src);
     format_corpus_support::bless_current("provenance-policy", 1, "ron", PROVENANCE_RON.as_bytes(), src);
     let import_rules = import_rules_load(IMPORT_RULES_RON.as_bytes()).expect("the import rules load");
@@ -170,12 +177,16 @@ fn every_fracture_fixture_loads_round_trips_and_refuses_the_future() {
 
 #[test]
 fn launch_profiles_corpus_round_trips_and_refuses_the_future() {
-    let problems = format_corpus_support::check_format("launch-profiles", 1, &|bytes| {
-        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-        regia_asset_pipeline::launch_profiles::LaunchProfiles::from_ron(text)?
-            .to_ron()
-            .map(String::into_bytes)
-    });
+    let problems = format_corpus_support::check_format(
+        "launch-profiles",
+        regia_asset_pipeline::launch_profiles::FORMAT_VERSION,
+        &|bytes| {
+            let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+            regia_asset_pipeline::launch_profiles::LaunchProfiles::from_ron(text)?
+                .to_ron()
+                .map(String::into_bytes)
+        },
+    );
     assert!(problems.is_empty(), "{problems:#?}");
 }
 

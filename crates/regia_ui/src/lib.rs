@@ -87,6 +87,7 @@ pub mod popup;
 pub mod radial;
 pub mod rebind_panel;
 pub mod render;
+mod route_trace;
 pub mod scale;
 pub mod screens;
 pub mod scroll;
@@ -187,6 +188,13 @@ pub mod redraw_regions;
 // Structural key check for `.theme.ron` (ADR-14073). The loader stays permissive.
 #[path = "theme/schema.rs"]
 pub mod theme_schema;
+// Shared three-tier design tokens (primitives, semantic aliases, modes) and WCAG 2.x contrast gate (ADR-15346).
+#[path = "theme/design_tokens.rs"]
+pub mod design_tokens;
+// In-game live dials panel (ADR-16413). Draws on `regia_tune` and does not commit the queue.
+pub mod tune_panel;
+// In-game settings panel: quality, graphics, light, water, sound, controls, moods (ADR-16502).
+pub mod settings_panel;
 
 use regia_app::prelude::*;
 
@@ -322,9 +330,21 @@ pub use ui_image_assets::{
     UiImageSource, UiImageStatus, UiMaskHandle, UiMaskIcon, ui_asset_dependencies, ui_image_references,
 };
 
+pub use settings_panel::{
+    BUILTIN_TABS, ControlFields, ExtraControl, ExtraControlKind, ExtraTab, ExtraValue, FrameCap,
+    GraphicsFields, InputDevice, LABEL_FAMILY, LightFields, MoodPreset, NUMBER_FAMILY, NavEffect, PanelFrame,
+    SettingsDocument, SettingsHostBridge, SettingsNavEvent, SettingsNavInput, SettingsPanel,
+    SettingsPanelDir, SettingsPanelError, SettingsPanelPlugin, SettingsPanelRequest, SettingsViewport,
+    SoundFields, WaterFields, apply_document, builtin_moods, frame_cap_value, frame_for, point,
+    publish_settings, pull_unset,
+};
 pub use shortcuts::{
     Chord, ConflictKind, ShortcutConflict, ShortcutError, ShortcutScope, ShortcutTriggered, UiShortcut,
     UiShortcuts,
+};
+pub use tune_panel::{
+    DEFAULT_TAB_ORDER, LiveDials, TuneAction, TuneActionFired, TunePanel, TunePanelConfig,
+    TunePanelGamepadHold,
 };
 
 /// Common imports for code that builds UIs.
@@ -463,6 +483,9 @@ impl Plugin for UiPlugin {
             .init_resource::<hints::TooltipPolicy>()
             .init_resource::<hints::TooltipState>()
             .init_resource::<hints::HintDevice>()
+            .init_resource::<tune_panel::TunePanel>()
+            .init_resource::<tune_panel::TunePanelConfig>()
+            .add_message::<tune_panel::TuneActionFired>()
             .init_resource::<hints::HintBar>()
             .init_resource::<focus::GamepadNavConfig>()
             .init_resource::<focus::GamepadNavState>()
@@ -520,6 +543,17 @@ impl Plugin for UiPlugin {
                         .before(regia_input::InputSet::Devices),
                 ),
             )
+            // The panel writes PanelInputGate after devices update and before actions are evaluated.
+            .add_systems(
+                PreUpdate,
+                tune_panel::drive_tune_panel
+                    .after(regia_input::InputSet::Devices)
+                    .before(regia_input::InputSet::Evaluation),
+            )
+            .add_systems(
+                Update,
+                tune_panel::sync_tune_panel.before(interaction::ui_interaction),
+            )
             .add_systems(
                 Update,
                 (
@@ -536,6 +570,12 @@ impl Plugin for UiPlugin {
                     scroll::ui_scroll,
                 )
                     .chain(),
+            )
+            // After focus navigation: the route trace's UI hops read devices, not the flags
+            // that pass clears (ADR-16405).
+            .add_systems(
+                Update,
+                route_trace::annotate_route_trace.after(focus::ui_focus_navigation),
             )
             // `specs/18` § 4 (ADR-7070): the gameplay pointer gate follows the interaction pass, the
             // `Menu` input context fills the navigation actions before the raw paths, and every

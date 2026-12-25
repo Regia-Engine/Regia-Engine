@@ -67,6 +67,14 @@ const NOT_HANDLED: &[(&str, &str)] = &[
         "physrec",
         "a play capture, not project content: a `.physrec` is written from a recording and opened on another machine with no project; v1 is the first version and the reader refuses any other before the frames, so there is nothing to migrate (ADR-15324)",
     ),
+    (
+        "handoff-route",
+        "live handoff network payloads, never project files; the reader and migrate_handoff_route_payload migrate v1 direct routes in memory (ADR-16153)",
+    ),
+    (
+        "regiabundle",
+        "a transfer file a player shares between devices, never project content; v1 is the first version and the reader refuses any other before the manifest, so there is nothing to migrate (ADR-16560)",
+    ),
 ];
 
 /// Formats upgrade-project owns by whole file name, not by suffix (`"/input_overrides.ron"`): the fixture goes into
@@ -76,6 +84,8 @@ const WHOLE_NAME: &[(&str, &str)] = &[
     ("server-toml", "server.toml"),
     ("bans", "bans.ron"),
     ("net-settings", "net.ron"),
+    // `luamod.ron` v2 (ADR-16075) made `luamod/v1.ron` an old fixture.
+    ("luamod", "luamod.ron"),
     ("launch-profiles", "launch_profiles.ron"),
     // `config/audio.ron` (ADR-8354): the versionless v0 shape v0.5.0 shipped upgrades to v1.
     ("audio-buses", "audio.ron"),
@@ -89,12 +99,18 @@ const WHOLE_NAME: &[(&str, &str)] = &[
     ("source-lint", "source_lint.ron"),
     // `.regia/editor_view.ron` v1 -> v2 (ADR-12507): upgrade-project owns `/editor_view.ron` by whole name.
     ("editor-view-state", "editor_view.ron"),
+    // `.regia/history/markers.ron` v1 (ADR-16448): upgrade-project owns `/markers.ron` by whole name.
+    ("history-markers", "markers.ron"),
     // `config/foliage.ron` (foliage-config, spec 141, ADR-10994): upgrade-project owns `/foliage.ron` by whole name.
     ("foliage-config", "foliage.ron"),
     // `asset_collections.ron` v1 -> v2 (ADR-14936) and `content-manifest.ron` v1 -> v2 (ADR-14077): upgrade-project
     // owns both by whole name (`content-manifest.adopted.ron` stays unclaimed).
     ("asset-collections", "asset_collections.ron"),
     ("content-manifest", "content-manifest.ron"),
+    // `config/validation.ron` v1 -> v2 (ADR-16449) and `config/weather.ron` v1 -> v2 (ADR-16458): upgrade-project
+    // owns both by whole name.
+    ("validation", "validation.ron"),
+    ("weather", "weather.ron"),
 ];
 
 /// Formats upgrade-project classifies by a compound suffix that a blessed fixture name (`v<N>.ron`, as the corpus
@@ -104,6 +120,8 @@ const SUFFIX: &[(&str, &str)] = &[
     ("terrain-layers", "terrain.layers.ron"),
     ("bt", "bt.ron"),
     ("decal", "decal.ron"),
+    // `cue/v3.ron` was the current fixture until v4 (ADR-16443).
+    ("cue", "cue.ron"),
     // `v3.ron` was the current fixture until v5 (ADR-2948); an old one keeps the `.seq.ron` the command reads.
     ("sequence", "seq.ron"),
     // The current fixtures were blessed as `v<N>.ron` / `v<N>.json`; the command reads `.ui.ron` and `.rprof.json`
@@ -199,10 +217,12 @@ const SUFFIX: &[(&str, &str)] = &[
     ("drivers", "drivers.ron"),
     ("matparams", "matparams.ron"),
     ("matlayer", "matlayer.ron"),
-    // `.material.ron` v7 -> v8 (ADR-14859): `material/v7.ron` carries a bare `.ron` name and must land under
-    // `.material.ron` so `upgrade-project` classifies and migrates it.
+    // `.material.ron` v7 -> v8 -> v9 (ADR-14859, ADR-15797), `.spring.ron` v2, `.motiondb.ron` v3.
     ("material", "material.ron"),
+    ("spring", "spring.ron"),
+    ("motiondb", "motiondb.ron"),
     ("render-queue", "render_queue.ron"),
+    ("corridor", "corridor.ron"),
 ];
 
 /// Formats whose corpus fixture is the bare payload of a cooked `.fckd` file (the cook writes no standalone file):

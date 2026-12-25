@@ -107,6 +107,8 @@ pub use los::GroundLos;
 pub use los::NativeLos;
 
 pub use cooked::{CookedMeshLayers, GeomLoadError, WorldGeomCooked};
+#[cfg(feature = "stage_b")]
+pub use geom::QueryTableBytes;
 pub use geom::{TriRef, WorldGeom};
 pub use meshlayers::{GroundMode, MeshLayersDocument};
 pub use settings::GeomSettings;

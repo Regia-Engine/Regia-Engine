@@ -350,6 +350,10 @@ pub struct CloudSettings {
     /// ([`cloud_two_stream_sky_keep`]) instead of `1 − 0.6 · opacity`. Off keeps every frame
     /// bit for bit.
     pub two_stream_sky: bool,
+    /// Water droplet diameter in micrometres, the parameter of the approximate Mie phase function
+    /// (ADR-16293, [`crate::cloud_mie::CloudMiePhase`]; default
+    /// [`crate::cloud_mie::CLOUD_DROPLET_DIAMETER_UM`] = 20 µm). 5–50 µm is the fit's range.
+    pub droplet_diameter_um: f32,
 }
 
 impl Default for CloudSettings {
@@ -380,6 +384,7 @@ impl Default for CloudSettings {
             look: crate::cloud_types::CloudLook::LEGACY,
             delta_scaled_shadow: false,
             two_stream_sky: false,
+            droplet_diameter_um: crate::cloud_mie::CLOUD_DROPLET_DIAMETER_UM,
         }
     }
 }
@@ -1029,6 +1034,13 @@ impl CloudWorkCounters {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CLOUD_WORK: std::cell::Cell<CloudWorkCounters> =
         const { std::cell::Cell::new(CloudWorkCounters::ZERO) };
 }
@@ -1628,6 +1640,16 @@ pub fn cloud_fix_row(settings: &CloudSettings) -> [f32; 4] {
         0.0
     };
     [scale, 0.0, 0.0, 0.0]
+}
+
+/// The cloud uniform's `mie` row (ADR-16293, `clouds.wgsl`): the four parameters of the
+/// approximate Mie phase function ([`crate::cloud_mie::CloudMiePhase`]) for the droplet diameter
+/// in [`CloudSettings::droplet_diameter_um`], precomputed once per frame so the march never pays
+/// the fit's four exponentials per step.
+#[must_use]
+pub fn cloud_mie_row(settings: &CloudSettings) -> [f32; 4] {
+    let m = crate::cloud_mie::CloudMiePhase::for_droplet(settings.droplet_diameter_um);
+    [m.g_hg, m.g_draine, m.alpha, m.w_draine]
 }
 
 /// Sky light kept under the layer by the two-stream model (ADR-3252), `0..=1`: the mean over the

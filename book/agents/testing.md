@@ -229,6 +229,12 @@ play.inject_input {"events": [{"type": "gamepad_gyro", "pad": 0, "yaw": 1.0, "pi
 
 A key event may set `scancode` (a physical key: a non-negative integer that fits in `u32`). The player sees `physical_key` `scancode:N` and an empty `logical_key`. A scancode together with non-empty `text` is `play_gate_text` and that batch writes nothing. A key that omits `scancode` still uses `key`. An omitted `text` on that name copies the name into `logical_key`.
 
+A key event may also set `typed` (a string: the text the press typed, written as a `TextTyped` message right after the key) and `synthetic` (a boolean: the key was already down when the window gained focus; it is marked with `KeySynthetic`, types nothing, and `Keyboard` gives it no press until it is released and pressed again). A non-string `typed` or non-boolean `synthetic` is `F0002` and the batch writes nothing. `input.state` reads the resulting held-across-focus flag.
+
+```json
+play.inject_input {"events": [{"type": "key", "key": "Digit2", "typed": "é", "state": "pressed"}, {"type": "key", "key": "Space", "synthetic": true, "state": "pressed"}]}
+```
+
 ```json
 play.inject_input {"events": [{"type": "key", "key": "KeyW", "text": "w", "state": "pressed"}, {"type": "cursor", "x": 400, "y": 300}], "actions": [{"action": "Jump", "value": 1.0}]}
 ```

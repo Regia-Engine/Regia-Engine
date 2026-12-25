@@ -1,0 +1,39 @@
+(
+    format_version: 1,
+    bed_half_width_left_m: 4.0,
+    bed_half_width_right_m: 4.0,
+    cross_fall_pct: 2.0,
+    superelevation: Some((
+        factor_m: 40.0,
+        max_pct: 8.0,
+    )),
+    ditch: Some((
+        width_m: 1.5,
+        depth_m: 0.5,
+    )),
+    cut_slope_hv: 1.5,
+    fill_slope_hv: 2.0,
+    max_cut_m: 30.0,
+    max_fill_m: 30.0,
+    cut_bench: Some((
+        interval_m: 8.0,
+        width_m: 2.0,
+    )),
+    catch_rounding_m: 1.0,
+    vertical: (
+        mode: FollowGround,
+        max_grade_pct: 8.0,
+        vertical_curve_k_m: 15.0,
+        elevation_offset_m: 0.0,
+        smooth_window_m: 0.0,
+        vpi_tolerance_m: 0.05,
+    ),
+    sample_spacing_m: 1.0,
+    source_road: Some((
+        road_asset: "roads/highway.road.ron",
+        road_name: Some("MainRoad"),
+        station_range_m: Some((0.0, 120.0)),
+        extra_width_m: 0.5,
+        sync_cross_section: true,
+    )),
+)

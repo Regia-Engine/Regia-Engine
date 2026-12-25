@@ -133,6 +133,8 @@ decide what the protocol may change.
 
 ## Everyday commands
 
+Read `project.brief` before changing a project.
+
 | Command | Does |
 |---|---|
 | `regia new "Name" --template first_person` | create a project |

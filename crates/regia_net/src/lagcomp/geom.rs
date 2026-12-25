@@ -314,15 +314,11 @@ fn ray_local_box(o: Vec3, d: Vec3, half: Vec3) -> Option<f32> {
 /// differently on SSE2 and NEON, and a rewound query must blend to the same pose on every
 /// platform.
 pub fn blend(a: &PosedShape, b: &PosedShape, t: f32) -> PosedShape {
-    let rb = if crate::scalar::quat_dot(a.rotation, b.rotation) < 0.0 {
-        -b.rotation
-    } else {
-        b.rotation
-    };
-    let q = a.rotation * (1.0 - t) + rb * t;
-    // Degenerate input (a non-finite or zero-length blend): keep the unnormalized value,
-    // matching the recorded-pose sites and the release notes, rather than a fallback pose.
-    let rotation = crate::scalar::normalize4(q.to_array()).map_or(q, Quat::from_array);
+    // The shared short-arc blend (`crate::orient`). Degenerate input (a non-finite or zero-length
+    // blend): keep the unnormalized value, matching the recorded-pose sites and the release
+    // notes, rather than a fallback pose.
+    let rotation = crate::orient::short_arc(a.rotation, b.rotation, t)
+        .unwrap_or_else(|| crate::orient::short_arc_raw(a.rotation, b.rotation, t));
     PosedShape {
         kind: a.kind,
         position: a.position.lerp(b.position, t),

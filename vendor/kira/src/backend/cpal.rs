@@ -36,3 +36,6 @@ pub use wasm::CpalBackend;
 mod desktop;
 #[cfg(not(target_arch = "wasm32"))]
 pub use desktop::CpalBackend;
+// Regia patch (ADR-16176): live output stream threads, for lifecycle leak checks.
+#[cfg(not(target_arch = "wasm32"))]
+pub use desktop::live_stream_threads;

@@ -248,7 +248,7 @@ water clock is the tick, as before.
 The FFT ocean band (N19) was built after this spec: `docs/specs/water-ocean.md` (ADR-1969). Not here:
 wave refraction
 (direction change over the bed), wave reflection, a run-up/swash simulation, two-way coupling
-(floaters do not disturb the water), weather-driven sea states, the underwater view.
+(floaters do not change the simulated height; a render-only contact ripple may be drawn and is not fed back into buoyancy, ADR-16548), weather-driven sea states, the underwater view.
 
 ## 11. References
 

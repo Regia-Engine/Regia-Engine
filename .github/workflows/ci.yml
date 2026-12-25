@@ -108,6 +108,13 @@ jobs:
         run: cargo test -p regia_net --tests --locked
         env:
           REGIA_NET_TEST_STATE_CHANNEL: unreliable
+      # TaggingAllocator as the global allocator under a Lua host (ADR-16223). The fault it guards against
+      # only shows once thin LTO inlines the allocator into its callers in one codegen unit, so this runs
+      # the release profile (thin LTO) with codegen-units forced to 1.
+      - name: TaggingAllocator under thin LTO, one codegen unit, with a Lua host (ADR-16223)
+        run: cargo test --release --locked -p regia_script_lua --test tagging_alloc_lto
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
       - run: cargo doc --workspace --no-deps --locked
       - name: hello_window smoke run (window, lavapipe, simulated suspend/resume)
         run: |
@@ -382,6 +389,7 @@ jobs:
         run: |
           if command -v mdbook >/dev/null 2>&1; then
             mdbook build book
+            cargo xtask book-md
           else
             echo "mdbook is not installed in this job; book-check above covered the book"
           fi

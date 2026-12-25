@@ -1028,6 +1028,10 @@ accessible name and opens all the group's controls. The persistent **Overlays**
 menu also exposes every group, even if groups overlap or the pane is small.
 Select provides **Box** and **Lasso**, using the existing selection shape.
 
+The groups draw above their pane and below every dialog, tool window and floating
+dock window, also after a click on a group (ADR-16355). The menus a group opens
+draw above all of them.
+
 `editor.viewport_overlays` requires `edit_scene` permission. A read method cannot change state, and this call saves per-user overlay layout and presets. It does not edit scene entities. It is available in the
 editor; runtime-only hosts return `editor_not_running`. Parameters:
 

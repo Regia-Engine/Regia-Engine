@@ -16,7 +16,7 @@
 
 use crate::key_hash::KeyMap;
 
-use regia_core::glam::Vec3;
+use regia_core::glam::{Vec3, Vec4};
 
 /// Pages along one edge of a cascade. Resolution should be divisible by this.
 ///
@@ -193,8 +193,36 @@ fn uv_per_metre(light_vp: &[[f32; 4]; 4]) -> f32 {
 /// Projects a world AABB into shadow-map UV using the cascade view-projection.
 ///
 /// The Y flip matches `shadow_uv_from_clip` in `shaders/shadows.wgsl`.
+///
+/// An affine matrix (every sun cascade's) needs no corner loop: each clip axis is a sum of one
+/// term per box axis, and a rounded sum only grows with its terms, so the smallest (largest) sum
+/// over the eight corners is the sum of the smallest (largest) terms, bit for bit.
 #[must_use]
 pub fn project_aabb_to_shadow_uv(aabb: Aabb3, light_vp: [[f32; 4]; 4]) -> ([f32; 2], [f32; 2]) {
+    let [x, y, z, w] = light_vp;
+    let affine = x[3] == 0.0 && y[3] == 0.0 && z[3] == 0.0 && w[3] == 1.0;
+    if !affine {
+        return project_aabb_corners(aabb, light_vp);
+    }
+    let (mut lo, mut hi) = (Vec4::ZERO, Vec4::ZERO);
+    for (axis, column) in [x, y, z].into_iter().enumerate() {
+        let column = Vec4::from_array(column);
+        let (a, b) = (column * aabb.min[axis], column * aabb.max[axis]);
+        lo += a.min(b);
+        hi += a.max(b);
+    }
+    let w = Vec4::from_array(w);
+    let (lo, hi) = (lo + w, hi + w);
+    if !(lo.is_finite() && hi.is_finite()) {
+        return project_aabb_corners(aabb, light_vp);
+    }
+    let u = |x: f32| x * 0.5 + 0.5;
+    let v = |y: f32| 1.0 - (y * 0.5 + 0.5);
+    ([u(lo.x), v(hi.y)], [u(hi.x), v(lo.y)])
+}
+
+/// [`project_aabb_to_shadow_uv`] corner by corner, for any matrix.
+fn project_aabb_corners(aabb: Aabb3, light_vp: [[f32; 4]; 4]) -> ([f32; 2], [f32; 2]) {
     let m = regia_core::glam::Mat4::from_cols_array_2d(&light_vp);
     let mut min = [f32::MAX; 2];
     let mut max = [f32::MIN; 2];
@@ -215,8 +243,23 @@ pub fn project_aabb_to_shadow_uv(aabb: Aabb3, light_vp: [[f32; 4]; 4]) -> ([f32;
 
 /// Appends the page ids `uv` covers. `out` keeps its allocation across frames.
 fn cover_into(out: &mut Vec<(u32, u32)>, uv: Aabb2, n: u32) {
-    if n == 0 {
+    let Some((columns, rows)) = cover_range(uv, n) else {
         return;
+    };
+    for y in rows {
+        for x in columns.clone() {
+            out.push((x, y));
+        }
+    }
+}
+
+/// A run of page columns or rows.
+type PageRun = std::ops::RangeInclusive<u32>;
+
+/// The page `(columns, rows)` `uv` covers on an `n × n` grid (`None` for an empty grid).
+fn cover_range(uv: Aabb2, n: u32) -> Option<(PageRun, PageRun)> {
+    if n == 0 {
+        return None;
     }
     let n_f = n as f32;
     let x0 = (uv.min[0] * n_f).floor().clamp(0.0, n_f - 1.0) as u32;
@@ -232,11 +275,7 @@ fn cover_into(out: &mut Vec<(u32, u32)>, uv: Aabb2, n: u32) {
     if y0 > y1 {
         y1 = y0;
     }
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            out.push((x, y));
-        }
-    }
+    Some((x0..=x1, y0..=y1))
 }
 
 /// The world size of one texel of an orthographic cascade whose shadow map is `map_texels` wide,
@@ -294,6 +333,13 @@ pub fn dynamic_footprint_pages<'a>(
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PAGE_LIST_GROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1557,6 +1603,81 @@ mod tests {
         assert_eq!(one.dirty, two.dirty);
     }
 
+    /// The affine path gives the corner loop's footprint bit for bit, broken boxes and matrices
+    /// included. Where the matrix product fuses its multiply and add (ARM), the two round apart
+    /// by less than the footprint compare's tolerance.
+    #[test]
+    fn the_affine_footprint_is_the_corner_footprint() {
+        let same = |aabb: Aabb3, vp: [[f32; 4]; 4]| {
+            let (got, want) = (
+                project_aabb_to_shadow_uv(aabb, vp),
+                project_aabb_corners(aabb, vp),
+            );
+            let flat = |(min, max): ([f32; 2], [f32; 2])| [min[0], min[1], max[0], max[1]];
+            for (a, b) in flat(got).into_iter().zip(flat(want)) {
+                let close = cfg!(target_arch = "aarch64") && (a - b).abs() < 1.0e-5;
+                assert!(
+                    a.to_bits() == b.to_bits() || close,
+                    "{aabb:?}: {got:?} != {want:?}"
+                );
+            }
+        };
+        let mut state = 7u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+        };
+        for round in 0..400 {
+            let dir = Vec3::new(next(), -1.0, next()).normalize();
+            let view = regia_core::glam::camera::rh::view::look_to_mat4(
+                Vec3::new(next() * 300.0, 80.0, next() * 300.0),
+                dir,
+                Vec3::X,
+            );
+            let reach = 10.0 + 190.0 * next().abs();
+            let ortho = regia_core::glam::camera::rh::proj::directx::orthographic(
+                -reach, reach, -reach, reach, -50.0, 400.0,
+            );
+            let vp = (ortho * view).to_cols_array_2d();
+            let center = [next() * 200.0, next() * 20.0, next() * 200.0];
+            let half = [next() * 4.0, next() * 4.0, next() * 4.0];
+            same(Aabb3::from_center_half(center, half), vp);
+            // A box given the wrong way round, and one with no size.
+            same(
+                Aabb3 {
+                    min: half,
+                    max: center,
+                },
+                vp,
+            );
+            same(
+                Aabb3 {
+                    min: center,
+                    max: center,
+                },
+                vp,
+            );
+            if round % 50 == 0 {
+                same(
+                    Aabb3 {
+                        min: [f32::NEG_INFINITY; 3],
+                        max: center,
+                    },
+                    vp,
+                );
+                let mut broken = vp;
+                broken[round / 50 % 4][1] = f32::INFINITY;
+                same(Aabb3::from_center_half(center, half), broken);
+                let perspective =
+                    regia_core::glam::camera::rh::proj::directx::perspective(1.0, 1.5, 0.1, 100.0) * view;
+                same(
+                    Aabb3::from_center_half(center, half),
+                    perspective.to_cols_array_2d(),
+                );
+            }
+        }
+    }
+
     fn caster_at(id: u64, x: f32) -> ShadowCaster {
         turned_caster_at(id, x, 0.0)
     }
@@ -2032,4 +2153,4 @@ mod tests {
 mod incremental_tests;
 
 mod caster_overlay;
-pub(crate) use caster_overlay::{CasterOverlay, OverlayChanges};
+pub(crate) use caster_overlay::{CascadeRound, CasterOverlay, OverlayChanges};

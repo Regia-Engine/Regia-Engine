@@ -65,8 +65,9 @@ impl Default for PrecipState {
 }
 
 impl PrecipState {
-    /// The occlusion view this state wants: along the mean fall of the heaviest rain class, or
-    /// straight down for snow. `None` while nothing falls.
+    /// The occlusion view this state wants: along the mean fall of the heaviest rain class, a
+    /// snow class, or, with neither, the particulate look's settling speed (the renderer
+    /// clamps the tilt). `None` while nothing falls.
     #[must_use]
     pub fn occlusion_request(&self) -> Option<PrecipOcclusionRequest> {
         if !self.active || !self.settings.occlusion || self.rates.is_none() {
@@ -76,8 +77,10 @@ impl PrecipState {
         rain_class_diameters_mm(&self.rates, &self.config, &mut diameters);
         let fall = if self.rates.rain_mm_per_h > 0.0 {
             rain_fall_speed_m_per_s(diameters[RAIN_CLASSES - 1])
-        } else {
+        } else if self.rates.snow_we_mm_per_h > 0.0 || self.rates.particulate <= 0.0 {
             SNOW_FALL_SPEEDS_M_PER_S[SNOW_CLASSES - 1]
+        } else {
+            self.rates.particulate_look.fall_m_per_s
         };
         let wind = self.wind_m_per_s;
         let length = (wind[0] * wind[0] + fall * fall + wind[2] * wind[2])
@@ -225,6 +228,7 @@ pub fn step_precipitation(
         quality,
         rain_drawn: PrecipCounts::instances(counts.rain),
         snow_drawn: PrecipCounts::instances(counts.snow),
+        particulates_drawn: PrecipCounts::instances(counts.particulate),
         // The splash vertex stage culls every splash without the occlusion view (spec 99 § 5.5),
         // so none counts as drawn until the renderer reports one (ADR-5823).
         splashes: if occlusion.is_some() {

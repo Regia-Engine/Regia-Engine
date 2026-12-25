@@ -83,7 +83,14 @@ impl Plugin for LogicBridgePlugin {
         #[cfg(feature = "lua")]
         {
             app.init_resource::<LogicLuaUnrouted>();
-            app.add_systems(FixedUpdate, route_lua_events.before(AiStep));
+            // In the drain set, so the route runs after the mods' fixed tick and graphs see a
+            // tick's events on that tick under every executor.
+            app.add_systems(
+                FixedUpdate,
+                route_lua_events
+                    .in_set(regia_script_lua::LuaModsSet::DrainEmitted)
+                    .before(AiStep),
+            );
         }
         #[cfg(feature = "net")]
         app.insert_resource(regia_ai::LogicAuthority(net_logic_authority));

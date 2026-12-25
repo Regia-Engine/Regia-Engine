@@ -1020,6 +1020,13 @@ impl Scan<'_> {
 
 thread_local! {
     static MUTATION_PROBE: Cell<Option<fn(&Path)>> = const { Cell::new(None) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PAK_OWNED_READS: Cell<bool> = const { Cell::new(false) };
 }
 

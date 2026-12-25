@@ -313,6 +313,8 @@ enum ExitCause {
     Frames,
     /// `--exit-on-stdin-eof`: whoever started the editor is gone. Save, then exit.
     ParentExit,
+    /// `--play-on-start` presented its frames. The level and the view state are left unsaved.
+    Launch,
 }
 
 impl ExitCause {
@@ -323,6 +325,7 @@ impl ExitCause {
             Self::Signal => "signal",
             Self::Frames => "exit_after_frames",
             Self::ParentExit => "parent_exit",
+            Self::Launch => "launch_timing",
         }
     }
 }
@@ -471,12 +474,15 @@ impl Loop {
         // The Match strip's queued controls and the live match view (ADR-8738).
         crate::match_rules_play::pump(self.app.world_mut(), self.pie.as_mut());
         crate::vehicle_tuning::pump(self.app.world_mut(), self.pie.as_mut());
+        // Judge open auto checklist items against the play world once.
+        crate::playtest_checklist::pump(self.app.world_mut(), self.pie.as_mut());
         // A finished DCC bake becomes ordinary content on the frame, not inside the read-only
         // `dcc_feed.bake_status` poll.
         crate::dcc_feed::pump_bakes(self.app.world_mut());
         // The edit world advances (agent requests, level lifecycle, propagation).
         self.app.update();
         crate::collab::tick(self.app.world_mut());
+        crate::agent_presence::tick(self.app.world_mut());
         crate::extension_http::tick(self.app.world_mut());
         crate::generative_asset::tick(self.app.world_mut());
         // These CPU effects also run after Update in the windowed editor. They load the
@@ -495,6 +501,8 @@ impl Loop {
         if let Some(mut state) = self.app.world_mut().get_resource_mut::<HeadlessEditor>() {
             state.frames += 1;
         }
+        // A completed play frame is the present: there is no swapchain in this loop.
+        let _ = crate::launch_timing::observe(self.app.world_mut(), true);
     }
 
     /// Answers `seeing.screenshot` requests for the editor window with the perspective viewport
@@ -565,8 +573,11 @@ impl Loop {
             crate::pie::stop_play(session);
         }
         let world = self.app.world_mut();
-        // The view state's last changes (ADR-7275).
-        crate::view_state::flush(world);
+        // The view state's last changes (ADR-7275). A finished play-on-start run saves nothing.
+        let keep_files = crate::launch_timing::suppresses_saves(world);
+        if !keep_files {
+            crate::view_state::flush(world);
+        }
         let root = world
             .get_resource::<crate::agent_ext::EditorProject>()
             .and_then(|p| p.root.clone());
@@ -592,6 +603,7 @@ impl Loop {
             ExitCause::Signal | ExitCause::Frames | ExitCause::ParentExit => {
                 summary = save_dirty_state(world);
             }
+            ExitCause::Launch => {}
         }
         // A generator or test run still going is stopped with its process tree, never left behind.
         // After the save: documents with edits come first whatever a job does.
@@ -605,7 +617,8 @@ impl Loop {
             }
         }
         // The autosaves of this session go with a clean end; a crashed session's stay on offer.
-        if let Some(root) = &root
+        if !keep_files
+            && let Some(root) = &root
             && autosaved.is_none()
             && summary.failed.is_empty()
         {
@@ -652,10 +665,14 @@ pub fn run(mut app: App, window: Entity, host: Option<HotReloadHost>, options: &
     state.refresh_current_game();
     let stdin_closed = options.exit_on_stdin_eof.then(watch_stdin);
     print_line(&ready_line(state.app.world()));
+    crate::launch_timing::note_ready(state.app.world_mut());
     let mut frames = 0u64;
     let cause = loop {
         state.frame();
         frames += 1;
+        if crate::launch_timing::finished(state.app.world()) {
+            break ExitCause::Launch;
+        }
         if state
             .app
             .world()
@@ -684,7 +701,11 @@ pub fn run(mut app: App, window: Entity, host: Option<HotReloadHost>, options: &
         if options.exit_after.is_some_and(|limit| frames >= limit) {
             break ExitCause::Frames;
         }
-        std::thread::sleep(options.frame_interval);
+        // The idle gap keeps an agent server from spinning. A play-on-start measurement would
+        // count that gap as launch time, so the loop does not sleep while it is still presenting.
+        if !crate::launch_timing::wants_frames(state.app.world()) {
+            std::thread::sleep(options.frame_interval);
+        }
     };
     let status = state.finish(cause);
     signals.mark_stopped();

@@ -477,6 +477,7 @@ fn game_camera_post(world: &World) -> PostSettings {
         post.lut = Some(lut);
     }
     regia_render::gate_lens_effects(&mut post, &settings.profile);
+    regia_render::gate_local_tone(&mut post, &settings.profile);
     post
 }
 

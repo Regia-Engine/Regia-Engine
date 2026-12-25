@@ -99,6 +99,9 @@ pub(crate) fn project_info(world: &World) -> Value {
     let audit_log = world
         .get_resource::<crate::safety::AuditLog>()
         .and_then(|log| log.path.as_ref().map(|p| p.display().to_string()));
+    // brief.md is resolved from the asset server or the agent project dir, not from the
+    // endpoint directory (that parent is `.regia`, not the project root).
+    let brief = crate::project_brief::info_field(Some(&crate::req_path::project_root(world)));
     json!({
         "engine": env!("CARGO_PKG_VERSION"),
         "protocol": crate::protocol::PROTOCOL_VERSION,
@@ -111,6 +114,7 @@ pub(crate) fn project_info(world: &World) -> Value {
         "subsystems": subsystems,
         "frame": time.frame_count(),
         "elapsed_secs": time.elapsed_secs(),
+        "brief": brief,
     })
 }
 
@@ -698,7 +702,8 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                { resource, path, op, value }, { logs_contain }, { events_contain }, and \
                { all|any|not } combinators. Entities may be ids or {name|component} lookups. \
                play.hitch_report { seconds, warmup_s?, drive? } measures hitches (specs/27 § 2.4) \
-               and answers pass/fail with the failures named. play.resume continues after \
+               and answers pass/fail with the failures named. Each spike names acquire_ms \
+               (get_current_texture) and present_ms (queue present). play.resume continues after \
                play.pause. play.set_time_scale sets the scale (0 pauses time without the pause \
                flag). See book/agents/hitches.md.",
     },
@@ -767,7 +772,7 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                contact blob (OcclusionProxy.far_band) or none. render.emissive_lights reports the area lights fitted to emissive \
                meshes (budget, fitted, in view, dropped); budget 0 means the tier has them off. \
                render.get_exposure_settings / render.set_exposure_settings read and set the view's live exposure \
-               and tonemap: tonemap (agx, aces_fitted, neutral), auto_exposure, exposure_ev, \
+               and tonemap: tonemap (agx, aces_fitted, neutral, none), auto_exposure, exposure_ev, \
                exposure_compensation, min_ev100 / max_ev100, use_physical_camera with aperture / \
                shutter_seconds / iso, contrast, saturation, bloom, bloom_intensity, vignette, \
                film_grain and meter { low_percentile, high_percentile, center_weight, \
@@ -1004,7 +1009,11 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                quality.get_detected adds menu (phase, readiness, window count, pick and queued \
                match tier) and menu_upload (admitted bytes/counts, held draws, warm/backoff flags). \
                quality.detect also requests a live rebench. The menu upload ramp runs before \
-               frame prepare and recognizes warm-resident payloads. Guide page: menu-quality.",
+               frame prepare and recognizes warm-resident payloads. Guide page: menu-quality. \
+               quality.get_detected also returns ram_mib (total RAM in MiB, or null when unknown) \
+               and ceiling (ram_ceiling, ios_class or ios_simulator when that rule capped the \
+               detected tier, otherwise null). On Android and iOS, 4096 MiB or less caps the \
+               detected tier at Mobile Low. Desktop adapters are not capped.",
     },
     GuideTopic {
         name: "spacemouse",
@@ -1121,7 +1130,23 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                rebind_unknown_context, rebind_unknown_action, rebind_bad_mode, rebind_not_pending, \
                rebind_no_default, rebind_bad_tuning, rebind_not_tunable, rebind_bad_profile, \
                rebind_profile_missing, rebind_profile_corrupt, rebind_save_failed, input_not_installed. \
-               The regia_ui RebindPanel widget drives the same calls. Guide page: input-rebind.",
+               input.state reports keys that are held, just pressed, just released or held across \
+               focus, plus how many times the desktop gamepad backend was opened. Optional keys \
+               names which keys to include. Read-only. Error input_not_installed when the app has \
+               no Keyboard. The regia_ui RebindPanel widget drives the same calls. Guide page: input-rebind.",
+    },
+    GuideTopic {
+        name: "input-joysticks",
+        summary: "Raw joystick axes and buttons by native code, and the device list",
+        text: "input.joysticks {raw_for_mapped?} lists every connected gamepad-class device: device, \
+               name, mapping (database, driver, unmapped, unreported), os_name, vendor_id, product_id, \
+               axis_codes and button_codes (the native code of each standard-layout element), and \
+               raw_axes / raw_buttons (live values of elements no mapping names, by native code; \
+               hex is the same code as a 0x string). Bind one with GamepadAxis::Raw(code) or \
+               GamepadButton::Raw(code) like any gamepad source; in RON GamepadAxis(Raw(35)). \
+               Inject one with play.inject_input name raw:0x23. raw_for_mapped true also reports \
+               named elements under their native code with the unnormalized value. Errors (data.code): \
+               input_joysticks_bad_params, input_joysticks_no_input. Guide page: input-joysticks.",
     },
     GuideTopic {
         name: "ui_shortcuts",
@@ -1576,6 +1601,18 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                compare. Guide page: contact-shadows.",
     },
     GuideTopic {
+        name: "mesh-blend",
+        summary: "Screen-space blend across mesh seams",
+        text: "render.set_mesh_blend {enabled} turns the screen-space mesh blend of the active \
+               profile on or off and returns before/after {enabled, active}. Where a pixel's \
+               object id changes and the depths are close, colour is mirrored across a band a \
+               few pixels wide. Each material sets the width in pixels (0 = that material does \
+               not blend). Off on every preset; active only on a single-sample frame. Errors: \
+               F0002 when enabled is missing or not a boolean, F0003 when the app has no \
+               RenderSettings. Take seeing.screenshot with it off and on to compare. Guide \
+               page: mesh-blend.",
+    },
+    GuideTopic {
         name: "translucent-shadows",
         summary: "Glass and blended casters shadow by their transmittance",
         text: "Alpha-blended and transmissive meshes (glass, canopies, visors) cast a tinted, \
@@ -1776,16 +1813,42 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
     },
     GuideTopic {
         name: "fog",
-        summary: "Distance and height fog on the runtime path",
+        summary: "Distance, height, airless and underwater fog on the runtime path",
         text: "RenderSettings.fog (FogSettings) is copied onto the extracted frame. Amount is \
                1 - exp(-distance * density * exp(-height_falloff * (y - base_height))), applied \
                in linear space before AgX. Default is off. FogSettings::outdoor_haze() is the \
                outdoor preset. FogSettings.mode = FogMode::Linear { start, end } is classic \
                distance fog: amount clamp((d - start) / (end - start), 0, 1), no height term, on \
-               meshes, terrain, grass, scatter, water and the procedural sky. render.get_fog \
-               {distances?, height?} / render.set_fog {enabled?, mode?, start?, end?, color?, ..}. \
-               Far pixels must shift toward the fog colour more than near ones. \
-               See book/agents/fog.md.",
+               meshes, terrain, grass, scatter, water and the procedural sky. FogSettings.airless \
+               applies fog to geometry only so sky pixels above the horizon stay unfogged. \
+               FogSettings.underwater (or a WaterVolume component around the camera eye) applies \
+               per-channel Beer-Lambert extinction exp(-extinction * d) and homogeneous in-scatter \
+               on opaque, blended and terrain draws at their own depth. render.get_fog \
+               {distances?, height?} / render.set_fog {enabled?, mode?, start?, end?, color?, \
+               airless?, underwater?, ..}. Far pixels must shift toward the fog colour more than \
+               near ones. See book/agents/fog.md.",
+    },
+    GuideTopic {
+        name: "underwater",
+        summary: "Under-water camera flag, fitted optics presets, split waterline, wet lens and audio",
+        text: "WaterCamera (resource) tracks whether the active camera is under water from a \
+               WaterBody (when WaterSettings.underwater is on), a WaterVolume, or forced \
+               RenderSettings.fog.underwater. Fitted optics presets (Swash D2: lagoon, atlantic, \
+               emerald, tropical; clarity 0..=1) share spectral absorption/scattering across surface \
+               and underwater views; tropical gives turquoise over pale coral sand and deep blue \
+               past a reef drop-off. UnderwaterMediumGpu (Swash D3) renders a clean split-screen \
+               meniscus at the surface and in-water Beer-Lambert absorption + directional glow \
+               below. WaterLensGpu (Swash D1) simulates draining film, running metaball drops, \
+               mist and sun glare on surfacing or rain (rain_rate/spray). Underwater sun shafts \
+               and caustics live solely in regia_terrain::water_body (water.set_caustics). \
+               regia::DefaultPlugins switches the Underwater audio snapshot on crossing. Methods: \
+               water.underwater_state {}, water.underwater_set_preset {preset?, clarity?, \
+               apply_bodies?, apply_fog?}, water.underwater_set_lens {enabled?, rain_rate?, \
+               spray?, clear?, film_life_secs?, drain?, opening?, glare_strength?}, \
+               water.underwater_set_medium {enabled?, line_width_px?, bed_reflectance?, \
+               wave_amplitude?, wave_frequency?, surface_height?, custom_optics?}, \
+               render.get_underwater {} / render.set_underwater {preset?, clarity?, \
+               particulates?, surface_height?, tier?}. See book/agents/underwater.md.",
     },
     GuideTopic {
         name: "gltf-conventions",
@@ -1892,6 +1955,9 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                output's clock stood still and was suspended and resumed, ADR-8830); \
                audio.set_bus sets a bus volume or mute (zero fade applies before tick); \
                audio.voice_budget reports, starts protected speech and changes voice priority or cancels it; \
+               its stats carry real and virtual voice counts, positional plays culled as inaudible, \
+               cue plays the per-tick start limit refused and budget victim scans (see \
+               book/agents/many-units.md); \
                audio.set_limiter sets the limiter ceiling and release or bypasses it; \
                audio.render_check renders the current mix offline (headless) and reports peak, \
                RMS, clipped and non-finite samples and max_step, the click detector, with an \
@@ -1940,6 +2006,21 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                RMS, the master's true peak and the sample hash; the same request gives the same \
                figures (dsp_bad_probe, dsp_audition_mixer_down, dsp_bad_value, dsp_unknown_bus and \
                the graph's own codes).",
+    },
+    GuideTopic {
+        name: "audio-voice-selection",
+        summary: "Parallel voice selection and culling counters",
+        text: "audio.voice_selection {} reports the latest voice frame: ran (false until Audio has \
+               reconciled or a pass is recorded), candidates, scored, playing, stolen, active, \
+               culled, selection_only_ns, cap and workers. After Audio has reconciled, candidates, \
+               scored, playing and stolen come from that frame; active, culled, selection_only_ns, \
+               cap and workers stay on the VoiceSelectionReport when one is recorded. The \
+               regia_audio::voice_selection module scores a batch of VoiceRequests (vehicles, \
+               shots, one-shots and loops) against one listener — priority then the audible level \
+               from the distance rolloff — and keeps the top cap voices that clear the audibility \
+               threshold. select_unbatched is the reference; select_batched scores four requests \
+               at a time and returns the same selected indices and the same onset sample for each. \
+               See book/agents/audio-voice-selection.md.",
     },
     GuideTopic {
         name: "voice-chat",
@@ -2029,7 +2110,9 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                contacts and joints, reports the last step's cost and returns a state digest: two \
                runs with the same inputs have the same digest at the same step. \
                physics.settings reads or sets the step policy (\"fixed\", or { even_split: \
-               { max_step_ms } } to split a slow frame into even steps) and max_substeps; \
+               { max_step_ms } } to split a slow frame into even steps), max_substeps, and how a \
+               step executes (mode \"strict\" or \"fast\", workers, min_parallel_collisions, \
+               min_parallel_contacts); physics.stats step_times_ms splits the last step's cost; \
                physics.stats then reports steps_last_frame, step_lengths_ms_last_frame and \
                dropped_time_ms_total. Impulses and teleports apply once, before a frame's first \
                step; forces act on every step. physics.events \
@@ -2056,8 +2139,9 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                type defaults to the graph's declaration. Verify a transition by stepping and polling \
                anim.get_state's state, then a screenshot. anim.spring_list shows every rig's spring \
                bones (hair, tails, cloth strips): the simulated joint positions, LOD state and binding \
-               problems; anim.spring_set tunes a chain (stiffness, damping, gravity, hit radius) live \
-               and anim.spring_reset re-seeds after a teleport. Character rigs: anim.rig_attach \
+               problems; anim.spring_set tunes a chain (stiffness, damping, gravity, hit radius) live, \
+               anim.spring_limits_get / anim.spring_limits_set read and update per-joint cone and twist \
+               angle limits in radians, and anim.spring_reset re-seeds after a teleport. Character rigs: anim.rig_attach \
                compiles a .drivers.ron (twist chains, helper joints, drivers, pose-space correctives) \
                onto a rig, anim.rig_state reads what it computed, and anim.profile_check tests a \
                skeleton against a skeleton profile. anim.gaze_get / anim.gaze_set drive eye gaze \
@@ -2108,7 +2192,13 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                as TSV), editor.tests_panel_screenshot_review (compare a capture with \
                tests/screenshots/<test>/<backend>.png under exact, low, medium, high or custom tolerance; \
                no reference answers needs_review) and editor.tests_panel_screenshot_accept (Review \
-               permission: writes the reference). See book/agents/functional-tests.md.",
+               permission: writes the reference). `regia test fleet --copies N` starts that many copies, \
+               each with its own agent directory. `REGIA_SESSION_RENDER=0` runs a game that starts \
+               through regia::run_with with no window, no surface and no GPU device; the simulation \
+               and the agent server still run. Unset keeps the window. A server-feature build has no \
+               window either way. When endpoint.json \
+               already names a live process and REGIA_AGENT_DIR is unset, the new process logs a warning \
+               and agent.hello adds endpoint_conflict: { pid }. See book/agents/functional-tests.md.",
     },
     GuideTopic {
         name: "smart-objects",
@@ -2322,6 +2412,12 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                returns a capped window of direction bytes and integer costs (null where unreached); codes \
                no_det_flow, grid_flow_bad_goal, grid_flow_bad_profile, grid_flow_bad_window and \
                grid_flow_goal_blocked (ADR-8839). The arrows draw through sim.det_debug_draw's flow part. \
+               nav.det_cell_search runs a budgeted surface search on a flat grid (width and height 2 to 64) and \
+               returns status, cells, expansions, and a resume token; codes det_search_bad_size, \
+               det_search_bad_cell, det_search_bad_budget, det_search_bad_link, and det_search_bad_resume \
+               (ADR-16454). nav.det_tunnel_layer builds a TunnelLayer from integer-centimeter floor triangles \
+               with portal detection, open-cut mask, and optional layered planning; codes det_tunnel_bad_size, \
+               det_tunnel_bad_triangle, det_tunnel_bad_config, and det_tunnel_bad_query (ADR-16508). \
                See book/agents/det-grid.md.",
     },
     GuideTopic {
@@ -2573,7 +2669,7 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
         summary: "Hair card shading: lobes, ramp, alpha strategy",
         text: "render.hair_get reads a mesh entity's hair factors (two Kajiya-Kay lobes, \
                transmission, root-to-tip colour and alpha ramp, alpha strategy). \
-               render.hair_set patches them and turns hair on; the entity gets its own copy of \
+               render.hair_set patches them, including card_maps (packed strand RGBA, flow XY and factors), and turns hair on; the entity gets its own copy of \
                the material and the alpha mode follows the strategy (hashed tests alpha, sorted \
                blends). See book/agents/hair-cards.md.",
     },
@@ -2627,15 +2723,19 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                vfx.hit plays a round landing; vfx.weapons lists each weapon's muzzle, tracer \
                and hit. vfx.plumes lists every thruster plume and a partner game's thruster table; \
                vfx.set_plume adds or changes a nozzle's plume. vfx.stats reports the particle \
-               budgets: pool and smoke headroom, live alpha and mesh counts, each instance \
-               against its system budget. vfx.systems lists the loaded systems and live \
+               budgets: pool and smoke headroom, live alpha and mesh counts, the live effect count \
+               with the CPU milliseconds effects cost, each instance against its system budget. vfx.systems lists the loaded systems and live \
                instances with a cost estimate (gpu true adds the pool's event and child \
                counters), vfx.describe reads a system (a mesh particle's render.lit, render.normals \
                and render.sides, mesh_draws: each registered mesh's draw and instances last \
                frame, and cube_draw), vfx.spawn plays a name or a project \
                asset at a transform, vfx.set_param changes an instance or an emitter, \
+               vfx.add_graph registers a particle material graph asset that render.graph \
+               names (graph_status in vfx.describe), \
                vfx.spawn_probe lists the spawn positions a seed gives without spawning \
                (mesh-surface and skinned-mesh shapes, kill volumes and ribbons: .vfx.ron v7). \
+               vfx.parity reports the CPU/GPU bound for each shared effect and the draw path \
+               of a loaded system's emitters (check true runs the comparison). \
                vfx.entry_state evaluates the atmospheric entry \
                streak for a track at a time (dark below 20 km). Decals are the decals topic. \
                vfx.debris_burst throws mesh debris on frame-pure ballistic arcs; \
@@ -2902,6 +3002,20 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                frame-pipelining.",
     },
     GuideTopic {
+        name: "parallel-encode",
+        summary: "Recording the shadow passes of each cascade on its own encoder on the compute pool",
+        text: "render.parallel_encode reports the profile's switch (profile), parallel_kinds (the shadow \
+               kinds, sun cascades and the local-light atlas, the last frame recorded on their own \
+               command encoders on the compute pool; 0 means the frame thread recorded them), \
+               min_casters (the caster count below which the kinds stay on the frame thread), \
+               encode_threads and last_frame_ms (encode, submit, shadow_kinds per kind). \
+               render.set_parallel_encode { on: true } switches it from the next frame. On in Desktop \
+               High and Ultra, off elsewhere until measured. The kinds' command buffers are submitted \
+               in kind order, so the frames are byte-identical either way. Frames under a pass budget \
+               (Android) and frames a capture logs record on the frame thread. Guide page: \
+               parallel-encode.",
+    },
+    GuideTopic {
         name: "probe-specular",
         summary: "Indirect specular from probe light, per roughness (traced probes and baked GI)",
         text: "Where probe light covers a surface (Depth probes or a baked .fgiv volume), the forward \
@@ -3065,7 +3179,13 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                blend_m inside the edge, priority, state) give the camera local weather: \
                render.get_weather current is the weather at the camera, and \
                render.weather_volumes { point? } lists every volume with its weight at the eye, \
-               the ones that reach it in priority order, and the global and local weather. Bad \
+               the ones that reach it in priority order, and the global and local weather. \
+               render.weather_strike { position: [x, y, z], seed?, intensity?, duration_s?, color?, \
+               cloud_base_m?, bolt_radius_m?, bolt_radiance?, detail?, jaggedness?, branches?, \
+               strokes?, light_lumens?, light_radius_m? } starts a lightning strike on the next \
+               frame (sky, cloud and fog flash, a seeded emissive bolt and its point light) and \
+               answers its id and geometry_hash; the same object is accepted as render.set_weather's \
+               strike field. render.get_weather lists the live strikes under lightning. Bad \
                values answer F0002. See book/agents/weather.md.",
     },
     GuideTopic {
@@ -3096,8 +3216,12 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                settings, the grid and the tier per profile (full with volumetric_fog, reduced without \
                it unless reduced_on_low_tiers is false). The mist is a function of the terrain and \
                time_s only: set frame (and fps) to render the same mist on every run; it draws with \
-               no fog history. Bad values answer F0002, terrain true without a Terrain F0003. See \
-               book/agents/valley-mist.md.",
+               no fog history. render.probe_valley_mist { points, eye?, near?, far?, max_distance_m?, \
+               volumetric_fog? } returns ground_height, concavity, hollow, density, grid_bound, \
+               slice_index and slice_thickness_m at each point (slice fields are null without eye). \
+               VolumetricFogSettings.max_distance_m of 0 spans the froxel slices to the camera far \
+               plane; a positive cap keeps the last slice on pixels past it. Bad values answer F0002, \
+               terrain true without a Terrain F0003. See book/agents/valley-mist.md.",
     },
     GuideTopic {
         name: "frame-gen",
@@ -3400,8 +3524,10 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                says so). memory.mark records a baseline; later reports carry since_mark (heap_bytes, \
                largest, per-subsystem growth, gpu_bytes, entities). Leak check: memory.mark, load \
                and unload a level a few times, memory.report, and read since_mark.largest. \
-               Telemetry's 10 s record carries the same numbers in memory.subsystems. See \
-               book/agents/memory.md.",
+               Telemetry's 10 s record carries the same numbers in memory.subsystems. \
+               memory.report also returns low_memory_events { count, last_unix_ms }: how many \
+               LowMemory lifecycle events this process has seen, and the unix time of the last \
+               one in milliseconds (null before the first). See book/agents/memory.md.",
     },
     GuideTopic {
         name: "upscalers",
@@ -3493,6 +3619,8 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                draws, instanced, per_object, batches (GPU batches holding skinned units, one draw \
                each) and batches_possible (distinct cull mode, mesh, material and pipeline groups), \
                and mesh_cache: the cache's own meshes and bytes against its budget, evictions, \
+               uploads so far (still while only transforms change), key_conflicts (uploads that \
+               replaced another mesh under the same key in one frame: give each mesh its own key) \
                and adopted_meshes / adopted_mesh_bytes (counted meshes drawn from the asset \
                server's uploads, never evicted; adopted_skinned_meshes of them skin from the \
                upload, ADR-8610), and counted: texture_rebinds (material entries rebuilt for a \
@@ -3556,8 +3684,22 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                tier_cost } focuses the sun on what lies below a surface and draws shafts under it \
                (High and Ultra); { shaft_accumulate, shafts_from_above } average the shafts over \
                frames and draw them seen from above (ADR-3251); water.caustics_stats reports the \
-               passes and the tile. See \
-               book/agents/water.md, book/agents/water-ocean.md and book/agents/terrain-water.md.",
+               passes and the tile. Shallow-water swash run-up (ADR-16505, off by default, visual \
+               look system, not a deterministic sim path): water.swash_enable toggles the GPU \
+               shallow-water solver and surf pass; water.swash_set_strip sets strip size, cell \
+               spacing, wave forcing, breaking index, foam and drying timescale; water.swash_stats \
+               reports strip stats and the exported Rg32Float wetness/last-wet-time mask. \
+               water.hull_floaters lists HullFloater bodies and the last \
+               water force (F0003 when entity names a body with no HullFloater). water.hull_step \
+               runs the deterministic hull step; hull_water_bad_mesh, hull_water_bad_params and \
+               hull_water_steps are its errors. physics.tincal_import reads a tincal-physics/1 \
+               document into mass and density; tincal_physics_format, tincal_physics_body, \
+               tincal_physics_volume and tincal_physics_density are its errors. \
+               water.put_ripple { pos, size, strength } adds one render-only contact sprite \
+               (ADR-16548); water_ripple_bad_params names the bad field. water.ripples reports \
+               live, dropped and capacity. The sprites are not read by buoyancy. See \
+               book/agents/water.md, book/agents/water-ocean.md, book/agents/water-swash.md and \
+               book/agents/terrain-water.md.",
     },
     GuideTopic {
         name: "crash_fx",
@@ -4055,7 +4197,10 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                out of range; F0003 when the entity has no MeshRenderer or the app has no RenderSettings. \
                render.set_subsurface {kernel} picks the blur's kernel: screen (every preset) or tangent, which \
                lays it on the surface's tangent plane so a grazing surface blurs as much of itself as a \
-               facing one (ADR-3170). render.subsurface also returns kernel and materials {asking, \
+               facing one (ADR-3170). render.set_subsurface {path} picks the skin path: pre_integrated \
+               (the in-shader falloff; Low, Mobile and Deck) or screen (the separable blur with the \
+               Christensen-Burley skin row; Medium and above). path screen also turns the switch on; \
+               pre_integrated does not turn it off. render.subsurface also returns kernel, path and materials {asking, \
                scatterable, unsupported_by {code: count}}. With the switch on, terrain grass takes the \
                foliage profile's transmission through its blades (terrain.grass reports subsurface). See \
                book/agents/subsurface.md.",
@@ -4288,8 +4433,10 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
         summary: "The frame graph: built-in passes in order, named slots, registered host passes",
         text: "render.graph returns { steps, graph, dispatch, extensions, gpu_timing, gpu_scene_ms }: steps is the \
                frame's recording order, each a built-in pass { kind: pass, name, module, reads, writes, \
-               pipelines, gpu_ms } or a slot { kind: slot, name, wired, color, passes } (after_opaque, \
-               after_transparent and before_post see the scene-referred HDR image, after_post \
+               pipelines, gpu_ms } or a slot { kind: slot, name, wired, color, passes } (before_blended, \
+               after_opaque, after_transparent and before_post see the scene-referred HDR image; \
+               before_blended records inside the forward pass, after its opaque draws and before \
+               its blended draws, and reads opaque-only depth; after_post \
                and overlay the display image). extensions lists the passes a \
                host added with FrameRenderer::register_pass: { name, slot, wired, reads, writes, \
                runs, failures, last_cpu_ms, last_frame, last_error }. graph is the compiled versioned \
@@ -4501,7 +4648,9 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                simulation one. The same operators are procgen nodes for bakes: terrain.terrace, \
                terrain.crater, terrain.flatten_pad, terrain.domain_warp, terrain.noise, \
                terrain.carve_channel, terrain.carve_fjord, terrain.grooves, terrain.open_pit, \
-               terrain.slope_mask. Codes: op_unknown, op_bad_param, op_bad_grid, op_non_finite, \
+               terrain.slope_mask. The erosion nodes terrain.erode_grid and \
+               terrain.erode_thermal_aniso also emit flow, deposit and wear masks (topic \
+               terrain-erosion-maps). Codes: op_unknown, op_bad_param, op_bad_grid, op_non_finite, \
                op_pad_empty, op_outline_leaves_grid, op_pit_too_small, patch_* \
                (book/agents/terrain-ops.md).",
     },
@@ -4631,7 +4780,10 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                NetAgentState resource: role, state (listening, connecting, connected, \
                disconnected:<reason>), addresses, tick and tick rate, peer count, the conditioner and \
                counters. net.peers {endpoint?} gives each peer's round-trip time, jitter, loss, \
-               silence, flagged, missed input ticks and grade. net.quality {endpoint?, peer?} gives \
+               silence, flagged, missed input ticks and grade. Each net.status endpoint also lists \
+               silence_timeouts: the host-selected override for every live link (default, ms or never) \
+               and the effective policy, or null when silence never expires that link (ADR-16453). A \
+               remote packet cannot set the override. net.quality {endpoint?, peer?} gives \
                the grade (good, fair, poor, interrupted) and its signals: RTT p50/p95, one-way \
                jitter, loss both ways, late and missing inputs (book/agents/net-quality.md). \
                net.password_set {endpoint, password:string|null} replaces the admission gate on the \
@@ -4666,6 +4818,25 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                net.external_stats {replication?} reads the external replication stats the game \
                published into NetExternalStats (codes external_bad_params, external_unknown; \
                book/agents/net-external-replication.md). \
+               net.shared_base_stats {label?} reads what a game that predicts one base for every seat \
+               published into NetSharedBaseStats: world steps per send and per tick, delta bytes, and each \
+               seat's view mask, overlay size, deferrals and last delta (codes shared_base_bad_params, \
+               shared_base_unknown; book/agents/net-shared-base.md). \
+               net.external_bandwidth {label?, peer?, by, window_ticks?} reads the ECS-free byte \
+               profile (field, class or kind) published with those stats (codes external_bad_params, \
+               label_unknown, net_not_server, peer_unknown, profile_off, window_out_of_range). \
+               net.external_byte_profile {label, window_ticks} asks a development server to turn that \
+               profile on or off (codes dev_only, external_bad_params, label_unknown, net_not_server, \
+               window_out_of_range; book/agents/net-external-replication.md). \
+               net.encode_jobs {replication?} reads the per-client snapshot encode jobs of the last \
+               host tick (codes encode_jobs_bad_params, encode_jobs_unknown; \
+               book/agents/net-encode-jobs.md). \
+               net.seat_health {endpoint?, peer?} reports per-seat client health and host-side \
+               slow-seat degradation (ack_interval_ms, credit_limited_ms, state_ack_lag_ticks, \
+               coalesced_states, degradation_tier, send_interval_scale, detail_scale) across \
+               NetAgentState endpoints and published NetExternalStats replications (codes \
+               seat_health_bad_params, seat_health_unknown_endpoint, seat_health_unknown_peer; \
+               book/agents/net-seat-health.md). \
                net.migration {endpoint?} gives each published host journal or successor of a \
                listen server (spec 120 § 10.5): the host's successors with their state (seeding, \
                warm, stale), journal lag, bytes against the budget share and digest failures; a \
@@ -4673,7 +4844,9 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                promoted. Its `handoff` object is the hand-off (ADR-8901): the roster every client \
                holds (each successor's address and key), the 1.5 s host-lost and 3 s takeover \
                thresholds, how long the last hand-off took and, on a promoted successor, how many \
-               players resumed. Code: migration_unknown_endpoint. See book/agents/net-migration.md. \
+               players resumed. Its `reliable` object (ADR-16229) counts the endpoint's reliable \
+               messages across hand-offs: redelivered, lost, rewound, refused. Code: \
+               migration_unknown_endpoint. See book/agents/net-migration.md. \
                net.rejections {endpoint?, peer?} counts what each peer had refused, by refusal code, \
                on the transport and in the replication runtime, peers that left included; code \
                net_rejections_bad_peer (book/agents/net-rejections.md).",
@@ -4745,6 +4918,8 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                scene.season {season? | year_fraction?, rate_per_s?, hold_summer?} reads or sets the \
                time of year (tint, density and leaf fall per foliage kind, bare winter broadleaf); \
                errors season_both_time_and_name, season_unknown_name, season_unknown_kind. \
+               season.state {kind?} reads the season and whether each foliage kind multiplies or \
+               remaps its color; error season_unknown_kind (book/agents/season.md). \
                render.foliage_shadow {softness?, alpha_tested?} reads or sets the soft leaf shadow \
                band (0 keeps the hard cutoff). render.capture_plan {preset?, name?, codec?, \
                bitrate_mbps?, duration_s?, sequence?} lists the 4K capture presets or plans one: \
@@ -4849,7 +5024,10 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                last_sent_tick and baseline_tick; net.why_not_relevant {peer, entity} names the \
                deciding stage; net.bandwidth {peer?, by} gives bytes per second by component or \
                entity with the budget and the rate the client declared (declared_rate, which lowers its \
-               rate); net.set_client_rate {peer, bytes_per_second} overrides a \
+               rate), the budget carry (negative while debt is paid back) and send_age: per \
+               distance band (near, mid, far) the held count, never-sent count and p50/p95/max \
+               ticks since each entity's last record, the per-client bandwidth diagnostic for a \
+               budget too small for the view; net.set_client_rate {peer, bytes_per_second} overrides a \
                rate. Errors are F0002 with data.reason: net_not_running, net_not_server, \
                peer_unknown, entity_not_replicated, entity_not_found, profile_invalid, \
                rate_out_of_range, interest_off. See book/agents/net-relevance.md.",
@@ -4867,8 +5045,15 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                go on ticks that are multiples of replication.send_every_ticks. net.state_channel \
                {peer?} reports the wire and packet counters per connection and the last send \
                tick's wall time by phase on a server, and records applied, stored only and missing \
-               baselines on a client. Errors are F0002 with data.reason: net_not_running, \
-               peer_unknown. See book/agents/net-state-channel.md.",
+               baselines on a client. A client on protocol 5 or newer gets a tick's removals as \
+               runs of consecutive net ids (TICK_RUNS frames, ADR-16163): peers[].removal_runs_on, \
+               removal_frames, removal_runs and removal_ids show it. On the same protocol a \
+               state frame's spawn records after the first full one go as references to it \
+               (ADR-16196): the head is the template's, the transform a delta against the \
+               template's, the component entries the template's or the record's own; \
+               peers[].spawn_templates_on, template_spawns and template_bits_saved on a server, \
+               template_spawns on a client. Errors are F0002 with \
+               data.reason: net_not_running, peer_unknown. See book/agents/net-state-channel.md.",
     },
     GuideTopic {
         name: "net-entropy",
@@ -5048,6 +5233,22 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                F0002 with data.reason: server_host_missing, net_not_server, player_unknown, player_ambiguous, ban_entry_unknown, \
                level_not_in_pak, config_invalid, server_draining, confirmation_required. Exit codes: 0 normal, \
                2 config, 3 bind, 4 content, 70 crash. See book/agents/net-dedicated-server.md.",
+    },
+    GuideTopic {
+        name: "net-listen-seat",
+        summary: "Listen server: the host's local seat and the hybrid in-process + remote socket",
+        text: "A listen server's host plays through a local seat (NetServer enable_local_seat): a session peer \
+               at 0.0.0.0:0 that takes one of max_peers, so listen and dedicated servers hold the same number \
+               of players. send, broadcast and a send to the server id reach its inbox in send order, with the \
+               stream and sealed-link size checks of a remote peer. It never times out, is never a migration \
+               successor, and its inbox refuses with backpressure when full (4096 by default). net.status lists \
+               a server's seat as local_seat { peer, inbox, inbox_capacity, delivered, refused, inputs, \
+               messages_in }. HybridSocket puts a remote socket and an in-process loopback behind one socket: \
+               bots and split-screen players bind_local_client and connect a NetClient to local_endpoint. \
+               In-process addresses are in 100::/64 (RFC 6666), remote datagrams claiming one are dropped, \
+               in-process sources skip the per-address caps, and the remote side is read first. Its \
+               counters (remote_in, remote_out, local_in, local_out, forged_dropped, local_overflowed) come \
+               from the server's socket. Works without the ecs feature. See book/agents/net-listen-seat.md.",
     },
     GuideTopic {
         name: "net-server-persistence",
@@ -5320,9 +5521,13 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                PredictionCx gives tick, is_resimulating, first_time (gate effects on it), \
                spawn_predicted and send_local_event. net.prediction, net.input_buffer {peer}, \
                net.prediction_history {entity, ticks?}, net.force_correction {entity, offset} \
-               (development builds only). Errors are F0002 with data.reason: net_not_client, \
-               net_not_server, entity_not_predicted, peer_unknown, net_not_running, net_dev_only. \
-               See book/agents/net-prediction.md.",
+               (development builds only), net.set_input_delay {min_ticks, max_ticks, \
+               max_predicted_ticks?} (client, development builds only), and net.play_feel for live \
+               prediction state/reason, rules-hash mismatch status, correction snaps, and \
+               interpolation underruns. Errors are F0002 with \
+               data.reason: net_not_client, net_not_server, entity_not_predicted, peer_unknown, \
+               net_not_running, net_dev_only, input_delay_out_of_range. \
+               See book/agents/net-prediction.md and book/agents/net-play-feel.md.",
     },
     GuideTopic {
         name: "net-rollback",
@@ -5363,7 +5568,11 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                With LagCompBridgePlugin { exact_tick_joints: true } a PoseSource::Joints rig is \
                recorded as its animation state and its joints are evaluated at the exact rewound \
                tick; lagcomp.rewound_shapes {entity, tick} (dev builds; lagcomp_dev_only otherwise) \
-               shows the shapes a query at that tick tests and where they came from. See \
+               shows the shapes a query at that tick tests and where they came from. \
+               lagcomp.history rows include bits (the recorded word for that tick). \
+               lagcomp.raycast takes optional bits_mask and bits_equals together (a u32 \
+               pair; one without the other is invalid_params) and returns hit.bits. \
+               lagcomp.last_queries rows include bits_mask, bits_equals and bits_filtered. See \
                book/agents/net-lag-compensation.md.",
     },
     GuideTopic {
@@ -5764,8 +5973,16 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                bad_timeline, timeline_off, bad_frame, bad_threads, bad_max_spans, bad_since_frame, \
                bad_entities, bad_range, bad_mode, bad_sort, bad_group, bad_limit, bad_query, \
                bad_direction, bad_from, profiler_bad_max_nodes, profiler_bad_waits, \
-               profiler_bad_core_runs, bad_span, bad_call_depth, bad_format, bad_table. See \
-               book/agents/profiler.md.",
+               profiler_bad_core_runs, bad_span, bad_call_depth, bad_format, bad_table. \
+               profiler.advise {frames?, target_ms?, top?, verify?, verify_frames?} ranks causes \
+               (gpu_pass_resolution, gpu_feature_off, shadow_cascades, pipeline_create_in_frame, \
+               cpu_span_per_entity, cpu_main_thread_wait, present_bound) with saving_ms when the \
+               rule can model one; result keys are frames, frame_ms, target_ms, bound, causes, \
+               unexplained_ms, notes, and on a cause rank, id, area, evidence, text, change, \
+               saving_ms, estimate, confidence, spike_ms, measured_ms, frame_ms_before, \
+               frame_ms_after, verify_skipped. verify true needs edit_scene and reverts the \
+               settings it changes. Errors: profiler_advise_bad_params, profiler_no_frames, \
+               profiler_verify_busy. See book/agents/profiler.md.",
     },
     GuideTopic {
         name: "hlod-atlas",
@@ -6500,18 +6717,24 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
     },
     GuideTopic {
         name: "net-bodies",
-        summary: "Replicated rigid bodies: server-driven pose, velocity and sleep; kinematic proxies",
+        summary: "Replicated rigid bodies: server-driven pose, velocity and sleep; proxies and opt-in pushed-prop prediction",
         text: "NetBodyPlugin (the net feature of regia_framework) replicates rigid bodies that carry \
                ReplicatedBody next to Replicated (transform Movement, profile \"body\"). On the server \
-               the stepped pose, the velocity (rounded, zero at rest) and rapier's sleep state drive \
+               the stepped pose, the velocity (rounded, zero at rest) and the solver's sleep state drive \
                Transform, NetVelocity and NetAsleep: a sleeping body sends nothing once every client \
                acknowledged its final pose, and the move that wakes it is sent in the same tick. Speed \
-               raises NetPriorityScale, distance comes from the profile. On a client a copy is a \
-               kinematic proxy shown by interpolation (capped extrapolation, decaying recovery), so \
-               characters stand on and walk into what the player sees; pushed bodies are not \
-               predicted. net_body_teleport snaps a body on every client. net.bodies {limit} reports \
-               bodies, asleep, proxies, bytes_per_second and counters. Errors: \
-               net_bodies_not_installed, limit_out_of_range. See book/agents/net-bodies.md.",
+               raises NetPriorityScale, distance comes from the profile. On a client a copy defaults to \
+               a kinematic proxy shown by interpolation (capped extrapolation, decaying recovery). When \
+               ReplicatedBody::predict is true (opt-in, ADR-16963), props touched or swept by the local \
+               client's character or vehicle and contacting neighbors up to depth (capped at cap, \
+               leaving after quiet_ticks) simulate dynamically in a client PhysicsPrediction subset, \
+               reconcile by checkpoint replay on server disagreement, and blend smoothly through \
+               CorrectionSmoother; props outside or past cap stay proxies. net_body_teleport snaps a \
+               body on every client. net.bodies {limit} reports bodies, asleep, proxies, predicted, \
+               refused, bytes_per_second, policy, stats and per-prop role, ticks_in_set, \
+               last_correction_m and refused_reason. net.set_body_prediction {cap?, depth?, quiet_ticks?} \
+               tunes the client prediction set. Errors: net_bodies_not_installed, limit_out_of_range, \
+               net_body_prediction_out_of_range. See book/agents/net-bodies.md.",
     },
     GuideTopic {
         name: "contact-calibration",
@@ -6727,8 +6950,12 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                { kind: current|primary|name|index }, null when unset), fullscreen_monitor and \
                fullscreen_monitor_name (the monitor it was last made fullscreen on), present_mode (vsync, \
                vsync_relaxed, immediate), cursor_visible, requested cursor_grab, effective cursor-grab state (cursor_grab_effective, \
-               cursor_grab_backend, cursor_grab_fallback, cursor_grab_error, cursor_grab_held), IME flag, app_id \
-               and physical size. Cursor grab falls back per platform (Locked -> Confined on X11/Xwayland, and on \
+               cursor_grab_backend, cursor_grab_fallback, cursor_grab_error, cursor_grab_held), the custom \
+               cursor image's size and hotspot (cursor_image, null for the default arrow), IME flag, app_id, \
+               physical size, occluded (the OS last reported the window hidden: minimized, on another desktop \
+               or covered; macOS, iOS, X11 and the web report it, Windows, Wayland and Android send none), and \
+               render_frames_skipped (frames that skipped acquire and present while occluded or minimized). \
+               Cursor grab falls back per platform (Locked -> Confined on X11/Xwayland, and on \
                Windows or Wayland only when the toolkit reports Locked as not supported; Confined -> Locked on \
                macOS) or reports a typed error \
                (cursor_grab_not_supported, cursor_grab_os_error, cursor_grab_ignored). window.set takes any \
@@ -6843,10 +7070,11 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
         name: "brdf-energy",
         summary: "BRDF energy model: opt-in energy-conserving shading (legacy is the default look)",
         text: "The shipped BRDF (legacy) lets a white dielectric reflect more light than it \
-               receives at grazing angles: up to 1.12x with multi-scatter, 1.68x without. The \
+               receives at grazing angles: 1.68x without multi-scatter (with multi-scatter it \
+               stays within 1.004 since the DFG table matches the lobe, ADR-16237). The \
                compensated model (ADR-2632, Kulla & Conty 2017) adds a reciprocal multiple- \
                scattering lobe and couples the diffuse to the whole specular layer at both \
-               cosines, so a white furnace returns at most 1 (+0.01 for the 8-bit DFG table) at \
+               cosines, so a white furnace returns at most 1 (+0.01 for the 32x32 DFG table) at \
                every angle and roughness; the image-light diffuse takes the same share. It moves \
                every lit pixel, so it is opt-in. render.brdf_energy reads { mode, env, profile, \
                preset, applies_to }; render.set_brdf_energy { mode: legacy|compensated } sets the \
@@ -6959,11 +7187,21 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
         text: "Every schedule runs on the multi_threaded executor (systems as compute-pool tasks) or the \
                single_threaded one (one system after another on the main thread). Android defaults to \
                single_threaded: on a phone, waking pool threads between short systems costs more than the \
-               parallelism wins (ADR-4933). executor.get reports executor, requested, pending, \
-               platform_default, switched_schedules and switches. executor.set { executor: multi_threaded | \
-               single_threaded | default } asks for one; the app installs it before the next frame's first \
-               schedule, so measure from a later frame. Errors: invalid_params. See \
-               book/agents/schedule-executor.md.",
+               parallelism wins (ADR-4933). deterministic_parallel (opt-in, ADR-16078) runs conflict-free \
+               systems in parallel waves and gives the single-threaded world: Commands systems stay on the \
+               calling thread in schedule order, buffers apply in schedule order, and a schedule with \
+               ambiguous pairs is refused and runs single-threaded. executor.get reports executor, \
+               requested, pending, platform_default, switched_schedules, switches and deterministic_parallel \
+               { threads, applied_threads, schedules [{ schedule, mode, systems, waves, widest_wave, \
+               pool_systems, work_us, wait_us, commit_us, parallel_jobs }], jobs [{ schedule, name, \
+               work_us, wait_us, pooled }], rejected [{ schedule, reason, pairs }] }. \
+               work_us is time inside systems, wait_us is queue wait plus the calling thread's join, \
+               commit_us is deferred buffers applied in schedule order, and parallel_jobs counts jobs \
+               that shared a wave. executor.set { executor: \
+               multi_threaded | single_threaded | deterministic_parallel | default, threads? } asks for one; \
+               the app installs it before the next frame's first schedule, so measure from a later frame. \
+               Errors: invalid_params. See book/agents/schedule-executor.md and \
+               book/agents/deterministic-parallel.md.",
     },
     GuideTopic {
         name: "perception-hysteresis",
@@ -7045,7 +7283,14 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                validate_bad_scope, graph_bad_depth, graph_too_many_roots, size_map_bad_group, \
                registry_not_loaded. naming_rules allows ASCII letter case; two paths that differ \
                only by case are validate_name_case_collision. A lowercase project adds PathStyle \
-               style LowerAscii or SnakeCase, which reports validate_name_style. CLI: regia assets \
+               style LowerAscii or SnakeCase, which reports validate_name_style. \
+               Post-write checks (spec 32 § 14, validation.ron v2 write_check Off|Report|Block) attach \
+               a `check` object ({ ran, findings, errors, warnings, duration_us, truncated, pending? }) \
+               to mutating scene/asset writes (including dry_run previews) and publish to the Problems \
+               panel; scene.check { scope?: changed|level|project, entities?, paths? } runs the same \
+               checks on demand. Under Block mode, editor.play refuses with play_check_failed (carrying \
+               the first 10 findings) unless fixed or called with ignore_check: true (needs edit_scene \
+               permission and is logged in audit.jsonl). CLI: regia assets \
                validate, graph, size-map, audit. See book/agents/asset-validators.md.",
     },
     GuideTopic {
@@ -7295,7 +7540,8 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                per-system cap with a steal policy (reject, oldest, least_significant) and priority overrides \
                per system or instance. vfx.significance reports the caps, counts by state (full, reduced, \
                paused, culled, finishing), refused and stolen spawns and the ranked instances. Without caps the \
-               scene schedules as before. Error reasons: unknown_tier, unknown_cap, unknown_steal_policy, \
+               scene schedules as before, until it holds more effects than the crowd caps allow at full rate: \
+               then those caps rank it (crowd false turns that off). Error reasons: unknown_tier, unknown_cap, unknown_steal_policy, \
                refused_by_cap (vfx.spawn), value_out_of_range, missing_param, bad_source. See book/agents/vfx.md.",
     },
     GuideTopic {
@@ -7567,7 +7813,8 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                editor.shared_values_state, editor.shared_values_edit, editor.shared_values_save, \
                editor.shared_value_refs (MAT-07, ADR-14897). \
                agents/staged-review.md: editor.agent_changes_state, editor.agent_changes_select. \
-               agents/agent-panel.md: editor.agent_sessions. \
+               agents/agent-panel.md: editor.agent_sessions (staged_preview previews staged calls without applying them), editor.agent_turn. \
+               agents/history-markers.md: editor.history_mark, editor.history_markers. \
                agents/editor-preferences.md: editor.prefs_get, editor.prefs_set, editor.prefs_reset, \
                editor.prefs_panel, editor.keymap_get, editor.keymap_bind, editor.keymap_import, \
                editor.keymap_export, editor.keymap_reset, editor.layout_get, editor.layout_save, \
@@ -7976,17 +8223,27 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
     GuideTopic {
         name: "undo",
         summary: "Shared undo history, script transactions and recovery startup",
-        text: "editor.history lists chronological entries with documents and touched details. \
+        text: "editor.history lists chronological entries with documents, touched details, author \
+               ({ kind, client?, session?, turn?, participant? }) and utc_unix_ms. \
                editor.history_jump { index } moves through each intervening undo or redo; zero \
                is before retained history. editor.transaction_begin { label }, \
                editor.transaction_commit and editor.transaction_abort group command-based edits. \
+               editor.agent_turn { action: begin|end, label? } tags external agent edits with a \
+               monotonic turn id without merging entries. editor.history_mark { name, note? } \
+               records a named project history marker in .regia/history/markers.ron across every \
+               open level and open or dirty asset document (create a marker before any large \
+               change); editor.history_markers { action: list|rename|delete|restore, marker?, \
+               name?, confirm? } lists or manages markers (restore is owner-only, confirmed, and \
+               runs in one undo transaction). \
                Nesting is refused; connection close commits after its queued calls drain. Hosted \
                scene edits and table/vehicle edits share this history; play worlds remain undo-free. \
                editor.safe_mode_state reports recovery startup policy. editor.safe_mode_restart \
                requests Restart normally through the unsaved-document close flow. Safe mode skips \
                extensions, Lua mods, automatic restores and agent listener autostart. Error reasons: \
                history_index, transaction_active, transaction_nested, transaction_missing, \
-               transaction_owner, safe_mode_inactive. See book/agents/undo.md.",
+               transaction_owner, safe_mode_inactive, turn_not_undoable, turn_not_found, turn_open, \
+               marker_not_found, marker_confirm_required, marker_bad_name, marker_incomplete. \
+               See book/agents/undo.md, book/agents/agent-panel.md and book/agents/history-markers.md.",
     },
     GuideTopic {
         name: "frame-debugger",
@@ -8025,7 +8282,7 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
     GuideTopic {
         name: "review-notes",
         summary: "Saved review markers and the editor Activity timeline",
-        text: "Editor-only: editor.note_add {text, entity? or position?} creates a saved marker; editor.note_reply {entity,text} appends a reply; editor.note_resolve {entity,resolved} resolves or reopens; editor.note_list {filter?} lists all/open/resolved/mine. Mutations are undoable and require edit_scene. Markers are stripped from cooked and packaged levels. editor.activity {since?,source?,method?} returns entries and next in session sequence order; read permission. Window Notes and Activity support Tab/Space/Enter. Rebind review.add_note (N) via editor.keymap_bind. Full parameters, limits and errors: book/agents/review-notes.md.",
+        text: "Editor-only: editor.note_add {text, entity? or position?} creates a saved marker; editor.note_reply {entity,text} appends a reply; editor.note_resolve {entity,resolved} resolves or reopens; editor.note_list {filter?} lists all/open/resolved/mine. Mutations are undoable and require edit_scene. Markers are stripped from cooked and packaged levels. editor.activity {since?,source?,method?} returns entries and next in session sequence order; each entry has has_diff; read permission. editor.activity_diff {seq, max_values?} returns that row's before and after (read); errors activity_not_found, activity_no_diff, activity_diff_params. Window Notes and Activity support Tab/Space/Enter. A row with has_diff has a Diff button that opens the detail and does not undo. Rebind review.add_note (N) via editor.keymap_bind. Full parameters, limits and errors: book/agents/review-notes.md.",
     },
     GuideTopic {
         name: "utility-panels",
@@ -8554,14 +8811,31 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
         text: "net.relay_status returns {relays: [...]}, one entry per report the process published: a relay it \
                runs (a host with --relay local publishes label server_host, role host+relay) with protocol, \
                allocations, ports, ports_free, hosts, caps (allocation_ports, max_clients_per_host, \
-               max_allocations_per_ip, allocation_bytes_per_second, host_bytes_per_second, \
+               max_allocations_per_ip, max_lobbies_per_ip, source_requests_per_second, source_request_burst, \
+               flow_bytes_per_second, allocation_bytes_per_second, host_bytes_per_second, \
                relay_bytes_per_second), refusals by reason (full, permission, refresh_key, version, \
-               rate_limited, allocation_rate, host_rate, relay_rate) and allocation_list (port, host, client, \
+               rate_limited, allocation_rate, host_rate, relay_rate, send_buffer) and allocation_list (port, host, client, \
                bytes_to_host, bytes_to_client); a host registered with a remote relay reports role host, relay, \
                join_code, relayed_clients and confirmed_allocations only. Pass {} or {relay: label}. Errors \
                relay_bad_params, relay_unknown. Clients that join by code end with relay_too_old, relay_full or \
                relay_no_allocation when the direct path failed and the relay could not carry them. See \
                book/agents/net-relay.md.",
+    },
+    GuideTopic {
+        name: "net-playtest-telemetry",
+        summary: "Opt-in playtest recorder and its summary: net.telemetry_start, net.telemetry_stop, \
+                  net.telemetry_flush, net.telemetry_status, net.telemetry_summary",
+        text: "net.telemetry_start {folder?, label?, max_file_kb?, max_files?} starts the process's playtest \
+               recorder: a dedicated server host writes one row per second (tick time p50/p95/max, overruns, \
+               per client rtt, loss, jitter, bytes in/out, update age, queue delay, send queue) plus connect, \
+               disconnect, kick, reconnect, refusal, resync and desync events to a ring of .rgnt files in a \
+               project folder (default saved/playtest). Files are local only; addresses are stored as keyed \
+               hashes. net.telemetry_stop closes the file, net.telemetry_flush pushes buffered bytes, \
+               net.telemetry_status reports running, role, status and last_stopped. net.telemetry_summary \
+               {folder?} returns {summary, table}: runs, per-minute rows, the worst minutes per metric and \
+               disconnect reasons. Errors telemetry_bad_params, telemetry_no_recorder, telemetry_not_running, \
+               telemetry_folder_unreadable, path_outside_project. The CLI regia net telemetry-summary prints \
+               the same table. See book/agents/net-playtest-telemetry.md.",
     },
     GuideTopic {
         name: "ai-formations",
@@ -8939,16 +9213,26 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
         text: "lobby.hub_status returns {hubs: [...]}, one entry per hub report the process published \
                (HubHost::publish or NetAgentState::publish_hub): label, sessions, lobbies, listed (public \
                lobbies), invites, generations {directory, presence}, state_bytes, bytes_sent {directory, chat, \
-               other}, expired, refused by code, players (member, handle, presence menu|lobby|in_game, lobby when \
+               other}, expired, refused by code, refusals {recent: the newest refusals the operator has not taken \
+               (code, member, at_ms; never an address; at most 64), dropped: refusals the bounded log let go; \
+               ADR-16453}, players (member, handle, presence menu|lobby|in_game, lobby when \
                public; at most 64), games (listed lobby cards without the session address; at most 64), \
-               relay_allocations, servers_online and draining. Ids \
+               relay_allocations, servers_online, draining, notice (the operator notice, null when none), \
+               session_cap and lobby_cap (the caps in force; HubHost::set_settings changes them live, \
+               ADR-16453). Ids \
                are decimal strings. Pass {} or {hub: label}. Errors hub_bad_params, hub_unknown. Hub refusal \
                codes in refused and in HubLobbyBackend::last_error: hub_key_unpinned, hub_key_mismatch, \
                hub_handle_invalid, hub_handle_taken, hub_session_cap, hub_no_session, hub_lobby_cap, \
                hub_presence_invalid, hub_too_many_friends, hub_invite_only, hub_friends_only, \
                hub_no_such_player, hub_chat_rate_limited, hub_chat_invalid, hub_muted, hub_cannot_mute_owner, \
-               hub_data_too_large, hub_data_rate_limited, hub_disconnected, plus the lobby codes; counters \
-               hub_no_hello, hub_send_failed, hub_list_rewind, hub_proof_dropped. See book/agents/net-lobby-hub.md.",
+               hub_data_too_large, hub_data_rate_limited, hub_disconnected, hub_banned (an operator-banned \
+               key's Hello or Create), plus the lobby codes; counters \
+               hub_no_hello, hub_send_failed, hub_list_rewind, hub_proof_dropped, hub_notice_invalid \
+               (HubHost::set_notice refused the text; never sent to a client). HubClientConfig::limits caps \
+               the client's mirrored directory, presence and rooms (HubLobbyBackend::mirror_drops counts \
+               refusals). HubSettings::owner_timeout_ms closes a listen lobby whose owner is silent that long; \
+               Welcome then advertises advertised_idle_ms. No new agent method (ADR-16453). See \
+               book/agents/net-lobby-hub.md.",
     },
     GuideTopic {
         name: "net-lobby-hub-join",
@@ -9849,14 +10133,20 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
     },
     GuideTopic {
         name: "detail-uv",
-        summary: "Detail maps on a planar world projection (HardSurfaceFactors::detail_uv)",
-        text: "HardSurfaceFactors::detail_uv = DetailUv::WorldXz { origin } addresses detail_albedo / \
-               detail_normal at (world.xz - origin) * detail_uv_scale in their own tangent frame \
-               (red +X, green -Z) while albedo and normal_map stay on UV0: a heightfield detail \
-               normal on mesh chunks whose atlas UV turns per tile. Equals the heightfield UV \
-               (column / (width - 1), row / (depth - 1)) with origin at the map's -X/-Z corner \
-               and scale 1 / world size. Set detail_normal_strength too. No distance fade in this \
-               mode; no detail maps on the mobile forward shader. See book/agents/detail-uv.md.",
+        summary: "Detail maps: MeshUv1, world projection, fade, a second set and triplanar cliffs",
+        text: "material.detail {entity} and material.set_detail {entity, mode?, origin?, uv_scale?, \
+               fade_start?, fade_end?, uv_scale_b?, slope_start?, slope_width?, height_start?, \
+               height_width?, triplanar_slope?, triplanar_width?, albedo_strength?, normal_strength?, \
+               roughness_strength?} read and edit a mesh material's detail maps (ADR-16444). mode is \
+               uv0, world_xz or mesh_uv1. WorldXz fades with distance and takes mips from the screen \
+               derivative of the projected UV. uv_scale_b 0,0 leaves the second set off; slope and \
+               height of 0,0 leave that axis at weight 1; triplanar_slope pi/2 leaves cliffs planar. \
+               The entity gets its own material copy. terrain.detail {} and terrain.set_detail \
+               {fade_start?, fade_end?, triplanar_slope?} read and edit the photoreal terrain fade \
+               and automatic triplanar slope. Insert TerrainSharedDraw::detail_handle() as \
+               TerrainDetailControl; the draw uploads at its next prepare. Errors F0002 and F0003 \
+               with data.reason detail_bad_mode, detail_bad_number, detail_bad_pair, detail_no_mesh, \
+               detail_no_terrain. The mobile forward shader has no detail maps. See book/agents/detail-uv.md.",
     },
     GuideTopic {
         name: "render-looks",
@@ -9907,6 +10197,24 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                deadlines across the replacement. Refusals (F0002 \
                data.reason): stage_driver_absent (not started with run_stages), stage_name_invalid \
                (empty, over 128 bytes, a control character). See book/agents/stages.md.",
+    },
+    GuideTopic {
+        name: "steps",
+        summary: "Run an ordered list of calls in one call: pause, step, screenshot in one round trip",
+        text: "agent.steps { steps: [{ method, params? }], timeout_ms? } runs 1..=64 method calls in order \
+               over a WebSocket connection and stops at the first error (ADR-16282). The answer is \
+               { ok, completed, failed_step, permission, results: [{ step, method, result | error }] }: \
+               ok false names the failing step's index in failed_step and its entry carries the error; \
+               later steps do not run. The whole list is checked first: every method must exist and the \
+               session must hold every permission its steps need, so a read_only session refuses a list \
+               with an edit (F0012, data.step) before any step runs; permission names the highest class. \
+               Each step then runs through the normal scope, permission, contract, rate and audit path. \
+               Steps that answer in a later frame (play.step, play.wait_until, a window screenshot) block \
+               the list, not the app, under one overall timeout_ms (default 60000); a step still running \
+               at the deadline ends the list with F0006. Lists do not nest (a step cannot be agent.steps, \
+               directly or through agent.call_tool). In-process and hosted transports refuse it with \
+               F0004. Through regia mcp it is one tool call, steps, behind one approval. See \
+               book/agents/steps.md.",
     },
     GuideTopic {
         name: "host-chunks",
@@ -10018,7 +10326,7 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
     GuideTopic {
         name: "window-session",
         summary: "Window titles, display preferences and recovery after an unclean exit",
-        text: "editor.window_state reads title, unsaved, floating_windows, monitors and effective start_monitor, fixed_monitor and dialog_button_order. editor.reopen_session { choice?: reopen|skip } inspects or resolves the previous-session offer; errors session_restore_dirty, session_restore_safe_mode and session_restore_unavailable preserve the offer. editor.prefs_set { values } manages window.start_monitor (last_used|primary|fixed), window.fixed_monitor (OS display name), and ui.dialog_button_order (platform|accept_first|accept_last). Display changes apply at the next start; confirmation order applies at the next editor-owned dialog. Native file pickers retain the OS order. See book/agents/window-session.md.",
+        text: "editor.window_state reads title, unsaved, floating_windows, monitors, effective start_monitor, fixed_monitor and dialog_button_order, plus size (logical inner size, null until a window exists), scale (physical pixels per logical point, null the same way) and monitor (OS display name, null when unnamed or headless). monitors[].size stays physical pixels. editor.reopen_session { choice?: reopen|skip } inspects or resolves the previous-session offer; errors session_restore_dirty, session_restore_safe_mode and session_restore_unavailable preserve the offer. editor.prefs_set { values } manages window.start_monitor (last_used|primary|fixed), window.fixed_monitor (OS display name), and ui.dialog_button_order (platform|accept_first|accept_last). Display changes apply at the next start; confirmation order applies at the next editor-owned dialog. Native file pickers retain the OS order. See book/agents/window-session.md.",
     },
     GuideTopic {
         name: "editor-language",
@@ -10427,8 +10735,8 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
     },
     GuideTopic {
         name: "terrain-offline",
-        summary: "Offline terrain grids, pad ranking, tube meshes and audio tools.",
-        text: "audio.offline_tools checks PCM or decoded project sounds for sample peaks, clipping and silence, or renders seeded finite SFX. terrain.offline_tools compares/resamples grids, ranks pads and generates open rough tube meshes. terrain.analyze kind pads ranks build pads over the loaded editor/play terrain with params {size:[cols,rows],stride,limit}. Existing terrain.apply_operator provides carve_channel, carve_fjord, grooves and open_pit; terrain.analyze provides slope, components and path. See book/agents/offline-audio.md and terrain-offline.md.",
+        summary: "Offline terrain grids, foundation-safe pad ranking, validated tube meshes and audio tools.",
+        text: "audio.offline_tools checks PCM or decoded project sounds for sample peaks, clipping and silence, or renders seeded finite SFX. terrain.offline_tools compares grids, resamples with antialiased downsampling (triangle default, lanczos3 or bilinear via settings.filter), ranks build pads with foundation safety metrics (optional settings.safety), and generates self-intersection-validated rough tube meshes with static collision trimeshes. terrain.analyze kind pads ranks build pads over the loaded editor/play terrain with params {size:[cols,rows],stride,limit,safety?}. Existing terrain.apply_operator provides carve_channel, carve_fjord, grooves and open_pit; terrain.analyze provides slope, components and path. See book/agents/offline-audio.md and terrain-offline.md.",
     },
     GuideTopic {
         name: "geometry-fix",
@@ -10741,8 +11049,14 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                subtrees. In ChangeTicks mode a system that writes a Transform with \
                bypass_change_detection is not seen; physics write-back goes through change \
                detection. play.get_diagnostics returns propagation with the mode, tracked, changed, \
-               roots, visited, recomputed, settled, snapshot_gets and affines of the last run. See \
-               book/agents/transform-propagation.md.",
+               roots, visited, recomputed, settled, snapshot_gets and affines of the last run, \
+               plus parallel, workers and dirty_roots: whether the walk fanned out across the \
+               compute pool, with how many workers, over how many dirty roots. path is serial or \
+               batched, and propagation_ms is the wall time of that run. The walk is serial by \
+               default. Insert PropagationParallelConfig with max_workers None (or above 1) to opt \
+               in: dirty roots are packed into chunks by descendant count once min_dirty_roots and \
+               min_nodes are both met, and each chunk is composed into a contiguous buffer. See \
+               book/agents/transform-propagation.md and book/agents/many-units.md.",
     },
     GuideTopic {
         name: "planar-reflections",
@@ -10754,6 +11068,11 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                max_distance), behind_plane (the camera is under the surface) or budget (nearer reflectors used \
                the views or texels). Each drawn row has view_id (the texture view holding the image) and \
                clip_from_world (the projective lookup). \
+               render.planar_reflector_add spawns one (origin, normal, half_extents, resolution_scale, \
+               max_distance, clip_plane_bias, reduced_quality, roughness_blur, name). \
+               render.planar_reflectors lists those entities. render.planar_reflection_debug sets the mirror \
+               composite to off, texture or corner. Errors: planar_reflector_bad_params, \
+               planar_reflection_debug_bad_mode. \
                agents/planar-reflections.md: render.planar_reflections.",
     },
     GuideTopic {
@@ -10988,6 +11307,36 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                unchanged. agents/terrain-build-report.md: terrain.build_report, terrain.estimate.",
     },
     GuideTopic {
+        name: "terrain-erosion-maps",
+        summary: "Grid hydraulic and anisotropic thermal erosion that save flow, deposit and wear masks",
+        text: "terrain.erode_grid runs pipe-model water and sediment erosion (Mei, Decaudin and Hu 2007) \
+               on the synthetic heightfield of terrain.build_report (resolution, seed, world_width, \
+               height_scale); terrain.erode_thermal_aniso runs thermal slumping with talus_dip down the \
+               strata dip [x, z] and talus_scarp against it (equal values match the isotropic thermal \
+               pass). Both conserve volume up to rounding, give the same bytes for the same params at any \
+               thread count, and save three 16-bit grayscale mask PNGs under out_dir (default \
+               terrain/erosion): <name>_flow.png, <name>_deposit.png, <name>_wear.png. Each answers \
+               a job id; agent.job_status.result contains \
+               maps: [{ map, asset, width, height, scale, curve, content_hash }] plus the bake report \
+               (step grid_hydraulic or thermal_aniso). asset is the name a biome Mask(asset, luma, min) \
+               filter or an in.mask node reads; a pixel is value / scale (flow is squared). \
+               Maps wider than 4096 are halved with a tent filter until they fit the mask cap. The thermal \
+               flow map is the steepest-descent contributing area of the finished heights. A plan over the \
+               platform budget (desktop 1 GiB, Android 256 MiB; 56 bytes per sample for the grid pass, 29 for \
+               thermal) is refused with limit_exceeded before allocation. Procgen nodes terrain.erode_grid and \
+               terrain.erode_thermal_aniso do the same on a Ground item in Baked generators. \
+               On the open terrain in the editor: editor.terrain_erode { preset?, settings?, layer_angles?, rect?, \
+               padding?, feather?, use_mask? } runs water and slope settling together as the job \
+               terrain_erosion:<n> (one undo step; cancel with editor.cancel_job { id }; wait for the event kind \
+               terrain_erosion \"<job> done\"). Presets light_weathering, river_carving, sand_settle. Seven maps: \
+               flow, wetness, deposit, wear, talus, slope_failure, loose. editor.terrain_erosion_status { job? } \
+               answers progress or the result, editor.terrain_erosion_maps { maps? } the numbers of each map, \
+               editor.terrain_erosion_save { dir, maps? } writes <dir>/<map id>.png masks. \
+               agents/terrain-erosion-maps.md: terrain.erode_grid, terrain.erode_thermal_aniso, \
+               editor.terrain_erode, editor.terrain_erosion_status, editor.terrain_erosion_maps, \
+               editor.terrain_erosion_save.",
+    },
+    GuideTopic {
         name: "remote_profiling",
         summary: "Profiling a launched or remote game: sessions, opt-in LAN discovery, shared device claims, and external Tracy Profiler GUI hand-off.",
         text: "Remote and separate-process profiling uses one shared Sessions model (ADR-14889) and \
@@ -11100,9 +11449,11 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                as replayed events. regia_physics::prediction::PhysicsPrediction is the ECS resource \
                (phys_core backend only; rapier answers unsupported_backend). physics.prediction_stats \
                reads the counters; physics.prediction_inject { entity, ticks_ago?, position_offset } \
-               (development builds) fakes a server disagreement (prediction_off, prediction_bad_input, \
+               (development builds) fakes a server disagreement; physics.prediction_tiered configures \
+               distance-tiered prediction (near islands re-simulate selectively, mid snap and blend, \
+               far extrapolate linearly; default off; ADR-16727) (prediction_off, prediction_bad_input, \
                prediction_refused, prediction_dev_only). agents/physics-prediction.md: \
-               physics.prediction_stats, physics.prediction_inject.",
+               physics.prediction_stats, physics.prediction_inject, physics.prediction_tiered.",
     },
     GuideTopic {
         name: "phys-state-container",
@@ -11186,6 +11537,48 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                Tracked runs ignore brush_enabled and return false; custom runs repeat their last input. \
                Lot traces use five times trace_stride. Refusals: F0002 with data.reason bad_params or \
                steps_limit. See book/agents/phys-core-vehicles.md.",
+    },
+    GuideTopic {
+        name: "design-tokens",
+        summary: "Three-tier design tokens (primitives, semantic aliases, modes), hot-reload and WCAG 2.x contrast gate",
+        text: "Editor brand themes (regia-brand) and game-UI themes (regia-ui) share one three-tier .tokens.ron \
+               model: primitives -> semantic aliases (@key, lighten/darken/alpha/mix) -> per-mode overrides \
+               (dark, light, high-contrast, amoled; ADR-15346). Watched .tokens.ron files hot-reload live and \
+               keep last good tokens on parse or cycle error. editor.theme_tokens { action?, theme?, mode?, key?, \
+               tier?, prefix?, reload? } lists tokens or resolves one key with its alias_chain and resolved value. \
+               editor.theme_contrast_report { theme?, mode?, level?, only_failing?, reload? } computes WCAG 2.x contrast \
+               across one or all modes (aa: 4.5:1 normal text, 3:1 large text and icons; aaa: 7:1 / 4.5:1 / 3:1). \
+               CLI gate: cargo xtask contrast-gate. Codes: theme_bad_action, theme_bad_tier, theme_bad_level, \
+               theme_bad_param, theme_unknown, theme_unknown_mode, theme_key_required, theme_unknown_token, \
+               theme_resolve_failed. agents/design-tokens.md: editor.theme_tokens, editor.theme_contrast_report.",
+    },
+    GuideTopic {
+        name: "brush-stroke",
+        summary: "Shared stroke settings and a scripted stroke for every editor brush",
+        text: "editor.brush_stroke_state reads one brush or every brush. editor.brush_stroke_set writes the \
+               fields it is given (spacing 0 to 4, stabilizer, lazy, jitter, jitter_seed, mirror_x, mirror_y, \
+               mirror_z, radial_count, radial_axis, origin, pressure_size, min_size, pressure_strength). \
+               editor.brush_stroke expands points with the saved settings into dabs and, with apply, paints \
+               mesh, cloth, terrain, grass or scatter. Foliage apply returns brush_stroke_no_target. \
+               Codes: brush_stroke_unknown, brush_stroke_bad_value, brush_stroke_no_target, editor_not_running. \
+               agents/brush-stroke.md: editor.brush_stroke_state, editor.brush_stroke_set, editor.brush_stroke.",
+    },
+    GuideTopic {
+        name: "grade-tools",
+        summary: "Photographic grade curves, mixer, wheels and local tone",
+        text: "render.get_curve { curve, x, points?, shadows?, darks?, lights?, highlights?, \
+               split_shadows?, split_darks?, split_lights? } samples a grade curve. curve is master, \
+               red, green, blue or parametric. x is 0..1. points is eight Y values (0..1) for a point \
+               curve; omitted knots are the identity line y = x. Parametric amounts are -100..100 and \
+               splits are percents 0..100. Returns { y }. Errors: unknown_curve, invalid_sample. \
+               Post volumes set the same grade through render.set_post_volume overrides (curve_shadows, \
+               curve_darks, curve_lights, curve_highlights, split_shadows, split_darks, split_lights, \
+               curve_master, curve_red, curve_green, curve_blue, mixer_hue, mixer_sat, mixer_lum, \
+               vibrance, wheel_shadows, wheel_midtones, wheel_highlights, wheel_blending, wheel_balance, \
+               whites, blacks, local_highlights, local_shadows, clarity, local_tone). local_tone null \
+               follows the quality tier (off on mobile and Deck, and on Android unless forced on); \
+               true forces the local pass on and false forces it off. Defaults leave the image unchanged. \
+               agents/grade-tools.md: render.get_curve.",
     },
     GuideTopic {
         name: "hover-hull-seam",
@@ -11353,6 +11746,512 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                at kill_at. state_hash mixes the seam hash and then the tow-book hash. Errors: tow_bad_params, \
                tow_bad_input, tow_steps_limit, tow_mass_gate, tow_unknown_slot, tow_same_hull, \
                tow_already_linked, tow_not_linked, tow_dead_hull.",
+    },
+    GuideTopic {
+        name: "physics-contact-queries",
+        summary: "Geometry-only contact queries with manifolds, and report-only contacts the solver leaves alone",
+        text: "ADR-16082, book agents/physics-contact-queries.md: physics.overlap_contacts lists every collider \
+               overlapping a box, sphere or capsule with its manifold (points, normal from the query to the \
+               other collider, separation, feature ids), sorted by collider then point. \
+               physics.sweep_contacts returns the time of impact, normal, witness points and the manifolds at \
+               impact (all: true for every hit in time-of-impact order). physics.signed_distance is negative \
+               when overlapping. physics.report_only and physics.report_only_set read and replace the \
+               report-only rules: those pairs report manifolds before the solver and get no response. Errors: \
+               contact_invalid_shape, contact_invalid_input, contact_unknown_entity, contact_unsupported.",
+    },
+    GuideTopic {
+        name: "terrain-display-displacement",
+        summary: "Analytic display-only waves on the drawn terrain (sim keeps exact heights)",
+        text: "ADR-16086, book/agents/terrain-display-displacement.md: terrain.display_displacement reads \
+               the waves (up to 4 directional sines), the display clock and the amplitude and slope sums; \
+               terrain.set_display_displacement { waves, time_s } replaces them (validated; [] turns them \
+               off) and applies on the next frame; terrain.displayed_height { at, time_s } returns per \
+               point the exact height physics uses, the offset, the displayed height and normal. The \
+               color, depth, shadow and velocity passes and terrain.raycast follow the waves; physics, \
+               AI and TerrainMap queries do not. Take seeing.screenshot twice with different time_s to \
+               see the motion. Refusals name data.reason: not_finite, negative_amplitude, \
+               wavelength_out_of_range, speed_out_of_range, amplitude_sum, slope_sum, bad_wave, \
+               no_terrain.",
+    },
+    GuideTopic {
+        name: "world-displacement",
+        summary: "One shared tick-driven radial wave field drawn by terrain, water, lava and grass",
+        text: "ADR-16462, book/agents/world-displacement.md: world_displacement.set_waves { waves, cap } \
+               replaces the radial waves (center, start_tick, tick_hz, speed, front_start, profile bell \
+               half_width, max_height, ramp_up, ramp_down; summed in list order; past the cap of 32, 16 on \
+               the low tier, the oldest drop); world_displacement.set_tick { tick, fraction } sets the \
+               game tick the field is drawn at; world_displacement.status { at } reports the counts and \
+               height bound and probes height, gradient and normal. Terrain, water planes, ribbons, \
+               swell, ocean, lava and grass rise and tilt with it; water rest levels and physics heights \
+               do not change. Take seeing.screenshot at two ticks to see the ring move. Refusals name \
+               data.reason: no_world_displacement, not_finite, out_of_range, too_many_waves, bad_wave, \
+               bad_tick.",
+    },
+    GuideTopic {
+        name: "terrain-cover",
+        summary: "Generate snow, sand and shoreline wetness masks in the Terrain tools",
+        text: "editor.terrain_cover { op, entity?, kind?, settings?, water_entity?, flow?, deposition?, \
+               loose_material?, map?, white?, path?, layer? } generates offline snow/sand depth and \
+               coverage or a capillary/recent-swash wetness mask from a baked WaterShore. Operations: \
+               state, configure, generate, status, preview, export, bake, clear. Generation is a \
+               cancellable editor job; use agent.job_status or play.wait_until/play.expect on \
+               terrain_cover events, and editor.cancel_job to cancel. Preview is grayscale; export \
+               writes existing 16-bit PNG masks with an explicit meters-at-white scale for depth. \
+               Bake coverage/wetness to an existing paint channel as one undo step. Session maps \
+               shade the ground per texel; export or bake to persist. Finish active terrain strokes \
+               first. Error: terrain_cover_invalid. See book/agents/terrain-cover.md (ADR-16080).",
+    },
+    GuideTopic {
+        name: "terrain-rules",
+        summary: "Rule-driven terrain layer weights and minimum-spacing scatter",
+        text: "editor.terrain_rules and editor.terrain_scatter_rules accept op, entity, rules, path, inputs, rule, corridors, external, live_preview and scatter. \
+               Operations: state, configure, preview, apply, status, cancel, load, save. Shared range inputs include \
+               height, slope, aspect, curvature, erosion flow/deposition/loose material, cover snow/sand/wetness, \
+               seeded noise and baked layer weights for scatter. Missing optional inputs skip and name the whole rule. \
+               Preview/apply are cancellable terrain_rules jobs; use play.wait_until/play.expect on terrain_rules \
+               events. Layer weights sum to 255 byte units; scatter uses Poisson minimum spacing and external disk/capsule \
+               exclusions with existing class transforms and painted storage. Apply is one undo entry. Save/load additive \
+               .layerrules.ron v1. Error: terrain_rules_invalid. EditScene required. See book/agents/terrain-rules.md.",
+    },
+    GuideTopic {
+        name: "editor-icons",
+        summary: "List the editor's line icons: house set and editor additions",
+        text: "The editor's line icons (ADR-16115) are SVGs on a 24-unit grid with a 1.5-unit round stroke in \
+               the current color: the 80-icon house set and the editor additions drawn in the same style (scene \
+               node kinds, transform tools, project and import actions, favorites and badges). The editor \
+               rasterizes each at the drawn pixel size, tinted with theme colors. editor.icons {} returns { \
+               count, house, editor, grid, stroke_width, icons: [{ name, origin, path }] }; origin is house or \
+               editor and path is the SVG under crates/regia_editor/assets/icons. Read-only, no errors. \
+               agents/editor-icons.md: editor.icons.",
+    },
+    GuideTopic {
+        name: "terrain-corridor",
+        summary: "Preview, apply and compute earthwork volumes for spline cut-and-fill terrain corridors",
+        text: "terrain.corridor_preview (read) evaluates a spline cut-and-fill corridor without modifying \
+               the terrain, returning footprint bounds, left/right catch lines, station profiles, clamped \
+               stations, mask counts, earthwork totals and a BLAKE3 determinism_hash. terrain.corridor_apply \
+               (edit_scene, mutating) writes the corridor as a non-destructive, undoable Add terrain edit \
+               layer, stores cut/fill/bank mask rasters on TerrainCorridorMasks, optionally paints a \
+               bank_material_layer channel, and optionally writes <layer_name>_{cut,fill,bank}.png into \
+               mask_dir under the project root. terrain.corridor_volumes (read) returns exact cell-sum \
+               volumes, the per-station average-end-area and mass-haul ordinate table, and the derived \
+               grid discretization bound. Supply either spline_entity, inline points, or a road reference \
+               (road_asset, road_entity, road_entities, or profile.source_road) with optional road_name, \
+               station_range_m and include_connected_roads for smooth multi-road junction blending, plus \
+               optional profile_path (.corridor.ron v1) or inline profile. Errors: corridor_spline_not_found, \
+               corridor_profile_read, corridor_file_too_large, corridor_unsupported_version, \
+               corridor_parse_error, corridor_invalid_profile, corridor_invalid_spline, \
+               corridor_too_many_stations, corridor_mask_io, corridor_road_no_project, \
+               corridor_road_invalid_path, corridor_road_not_found, corridor_road_parse_error, \
+               corridor_road_entity_not_found, corridor_road_spline_not_found. See book/agents/terrain-corridor.md.",
+    },
+    GuideTopic {
+        name: "mcp",
+        summary: "Diagnostics push on the MCP resource subscriptions",
+        text: "regia://diagnostics/latest composes editor.diagnostics, lua.errors and the diagnostics \
+               array from editor.code_status. regia://logs/recent is logs.read. resources/subscribe \
+               and resources/unsubscribe watch those two URIs. A notification \
+               (notifications/resources/updated) follows one second of quiet after an error-level \
+               change. resources/read still returns the latest document. agent.hot_reload's job \
+               result includes diagnostics with level, message, file and line. A hosted child that \
+               sends {\"kind\":\"accepts\",\"kinds\":[\"diagnostics\"]} may receive \
+               {\"kind\":\"diagnostics\",\"errors\":N,\"first\":{...}} after a Lua error or a \
+               failed hot reload. Polling works when the client does not subscribe.",
+    },
+    GuideTopic {
+        name: "physics-contact-batch",
+        summary: "Reusable core and facade contact batches with per-query filters",
+        text: "physics.overlap_contacts_batch {queries: [{shape, position, rotation?, exclude_sensors?}], margin?} returns results in input order, each with contacts and count or an error. Up to 10000 queries. Normals point from query to target; point depth is max(-separation, 0). Codes: contact_invalid_shape, contact_invalid_input, contact_unsupported. See book/agents/physics-contact-batch.md and ADR-16159.",
+    },
+    GuideTopic {
+        name: "agent-usage",
+        summary: "Reported usage totals, a provider quote, and an owner-set session budget",
+        text: "editor.agent_sessions lists usage {input_tokens, output_tokens, cost} plus budget_closed, \
+               usage_reported, usage_summary and usage_days. A hosted child may print \
+               {\"kind\":\"usage\", input_tokens?, output_tokens?, cost?: {amount, currency}, note?}. \
+               Amounts are decimal strings. The panel labels the totals as reported by the agent name. \
+               agents.session_budget is an owner-only preference: a JSON object of 3-letter currency \
+               codes to decimal ceilings, empty when unset. When a session's reported cost reaches a \
+               ceiling, the next non-read call returns session_budget_reached and the editor keeps \
+               working. continue_budget reopens edits until a later line passes that ceiling. The \
+               editor does not stop spending outside the protocol and stores no balance. A malformed \
+               usage line stops the session with session_bad_usage. editor.generative_asset action \
+               quote calls the configured provider with {quote: true, prompt, model, seed} and a \
+               30-second timeout, then shows estimate {amount, currency, note?, text}. It does not \
+               start generation. start still sends exactly {prompt, model, seed}. A provider result \
+               of {path, license} has no estimate and start works as before. A bad estimate or a tool \
+               error is generative_quote_failed. book/agents/agent-panel.md and \
+               book/agents/generative-assets.md.",
+    },
+    GuideTopic {
+        name: "project-brief",
+        summary: "Read the project's brief.md and open it in the editor",
+        text: "project.brief reads brief.md at the project root. A missing file returns exists false and hint, not an error. \
+               text is at most 64 KiB (truncated true above that). revision is BLAKE3 hex of the first 16 bytes of the file. \
+               project.info includes brief { exists, revision }. An unreadable file is brief_unreadable from project.brief \
+               and exists true with revision null from project.info. editor.brief_open shows the file; over 1 MiB is \
+               brief_too_large. See book/agents/project-brief.md.",
+    },
+    GuideTopic {
+        name: "input_route_trace",
+        summary: "Who took an input edge this session",
+        text: "input.route_trace { enable, frames?, devices? } turns the session ring on or off \
+               (edit_scene, mutating). frames is 1 to 3600, default 600. devices names keyboard, \
+               gamepad, pointer and touch; absent records all four. input.route_query \
+               { since_frame?, until_frame?, action?, physical?, limit? } reads records. \
+               input.route_why { action, frames? } returns the newest edge that concerns action \
+               and one line of text. Off by default. Memory only. Errors: input_trace_bad_params, \
+               input_trace_not_installed, input_trace_off, unknown_action. See book/agents/ui-input.md.",
+    },
+    GuideTopic {
+        name: "playtest",
+        summary: "Playtest checklists of manual items and automatic play.expect items",
+        text: "editor.playtest actions are propose, state, answer, close and save_as_test. \
+               propose needs the play permission and takes a title plus items. An auto item carries \
+               expect, a play.expect object. state returns id, title, items and closed. answer and \
+               close are in-process only. save_as_test needs edit_scene and writes the auto items as \
+               an existing .functest.ron script. A child announces playtest_result and playtest_offer \
+               with an accepts line. Errors: playtest_bad_action, playtest_bad_items, \
+               playtest_not_found, playtest_closed, playtest_no_auto_items, playtest_no_frame, \
+               playtest_no_project, playtest_io, session_owner_only, tool_scope_denied, F0012. \
+               See book/agents/playtest.md.",
+    },
+    GuideTopic {
+        name: "playtest-detectors",
+        summary: "Dead-control, soft-lock, script-error and silent-audio leads, navmesh player driver, and replay frame",
+        text: "playtest.detect (edit_scene, mutating) arms dead_control, soft_lock, script_error and \
+               silent_audio, or disarms when enable is empty. An unknown kind is detect_unknown_kind \
+               and changes nothing. playtest.findings (read) returns findings with seq greater than \
+               since_seq. playtest.drive (edit_scene, mutating) moves the player along the navmesh \
+               through real input bindings (play.inject_input), supports optional actions overrides, \
+               timeout_frames, record (.track.ron v1), and then (such as interact). Errors: \
+               drive_no_navmesh, drive_busy, drive_timeout, drive_stuck, F0003, F0013. \
+               playtest.drive_status (read) reports active progress; playtest.drive_cancel \
+               (edit_scene, mutating) stops the drive and releases held actions. demo.screenshot_at \
+               (play, mutating) seeks a playing demo and saves one framebuffer PNG. Errors: \
+               demo_not_installed, demo_no_demo, demo_busy, demo_tick_out_of_range, \
+               demo_no_keyframe, F0011. See book/agents/playtest-detectors.md.",
+    },
+    GuideTopic {
+        name: "input-devices",
+        summary: "Which OS device backends the InputPlugin opened (gamepads, SpaceMouse)",
+        text: "input.devices {} (read) returns { devices, gamepad_backend, spacemouse } from \
+               regia_input::InputDeviceStatus. devices is false for an app built with \
+               InputPlugin::without_devices(config) or .with_devices(false): no gilrs context and no \
+               SpaceMouse backend, for headless apps built many times in one process. gamepad_backend is \
+               none, gilrs, gilrs_unavailable, env_off, gilrs_carried, android, ios or web. Keyboard, mouse, \
+               touch and play.inject_input work either way. Error: F0013 when the app has no InputPlugin. \
+               Guide page: input.",
+    },
+    GuideTopic {
+        name: "live-tuning",
+        summary: "Read and queue live dials, then save the shipped baseline",
+        text: "ADR-16389, ADR-16406, ADR-16413, book/agents/live-tuning.md. tune.list, tune.get, tune.diff, \
+               tune.presets, tune.journal, and tune.panel_state need read permission. tune.set, tune.reset, \
+               tune.preset_apply, tune.preset_save, tune.save, and tune.ab_record need play permission and \
+               live editing. tune.panel_open and tune.panel_close need play permission. tune.set and the panel \
+               only queue; the sim commits with apply_pending at a tick boundary. value is the shown value \
+               (queued when one is waiting, otherwise live). live is the committed value. When LiveDials is \
+               present, tune.* locks that set. Otherwise, when SharedTune is present, tune.* reads and writes \
+               that set. tune.ab_record runs a built-in feel scenario on the shipped values, then on the live \
+               values, and writes the two recordings and the compare report beside the project. tune.panel_state \
+               answers when the panel is closed and reports tuned when committed values differ from shipped. \
+               play.expect predicate tune.value reads that committed value. Errors: tune_bad_params, \
+               tune_unknown_id, tune_kind_mismatch, tune_editing_locked, tune_out_of_range, tune_preset_unknown, \
+               tune_preset_reserved, tune_preset_exists, tune_format, tune_io, tune_duplicate_id, \
+               tune_shipped_pinned, tune_ab_scenario, tune_ab_feel.",
+    },
+    GuideTopic {
+        name: "live-tuning-editor",
+        summary: "Live Tuning dock on a running game, including an external program",
+        text: "ADR-16404, book/agents/live-tuning.md. editor.tune_list, editor.tune_diff, and \
+               editor.tune_journal need read permission. editor.tune_attach, editor.tune_set, \
+               editor.tune_reset, editor.tune_export, editor.tune_save, and editor.tune_preset_save \
+               need play permission. editor.tune_list with open true shows the dock and returns empty \
+               dials when no game is running. Without open, that case is tune_no_game. Several games \
+               without a runtime id is tune_ambiguous_source. A directory with no endpoint is \
+               tune_no_endpoint. editor.tune_save returns tune_shipped_pinned and writes nothing when \
+               the game keeps its shipped values in code; editor.tune_export still writes a patch. \
+               An external launch runs a program path with argument tokens and sets REGIA_AGENT_DIR. \
+               Errors: tune_no_game, tune_ambiguous_source, tune_no_endpoint, tune_bad_params, \
+               tune_shipped_pinned. editor.tune_pin, editor.tune_unpin, editor.tune_pins, \
+               editor.tune_pin_set, and editor.tune_pin_keep store a field, script property, or \
+               setting as a user preset in an editor-owned .tune.ron. The first Stop with tuning \
+               changes leaves play running until Keep or a second Stop. Errors also include \
+               tune_bad_target, tune_type_mismatch, tune_entity_missing, tune_not_playing, \
+               tune_nothing_to_keep.",
+    },
+    GuideTopic {
+        name: "view-model",
+        summary: "First-person view-model overlay camera, layers, and entity membership",
+        text: "ADR-16445, book/agents/view-model.md: entities carrying the ViewModel component (layer, \
+               cast_shadows) draw after the opaque and transparent world into a cleared depth attachment \
+               with their own vertical FOV and near plane, lit by the world sun and shadows, with motion \
+               vectors from the overlay projection. render.view_model (edit_scene, mutating) reads \
+               {fov, near, enabled_layers} when none of those keys are passed, or validates and updates \
+               the present keys and returns {before, after}. scene.get_entity lists ViewModel once render \
+               types are registered. ui.view_models is a different feature. Errors: view_model_fov, \
+               view_model_layers, view_model_near.",
+    },
+    GuideTopic {
+        name: "lens-weather",
+        summary: "Rain droplets and grit on one camera's lens (ADR-16458)",
+        text: "PostSettings::lens_weather: Option<LensWeather { rain, grit, wipe_dir }> puts weather on the \
+               glass in front of the camera; None (the default) draws nothing and leaves the frame \
+               byte-identical. A LensWeather component on a camera replaces the project's for that camera's \
+               view. rain (0..1) places droplets that refract the frame behind them into small inverted \
+               images and run along wipe_dir ([x, y], viewport space, y up, [0, -1] runs down; its length \
+               scales the speed, at most 4; [0, 0] beads them in place); grit (0..1) adds fixed dark specks \
+               and a slight veil. The pass runs at the frame's before_post slot on the HDR image, on every \
+               preset; droplets move on a frame-locked clock (60 frames = 1 s). \
+               render.lens_weather { entity? } reads the component, the project's and effective weather, \
+               draws, the pass row and counters; render.set_lens_weather { entity?, rain?, grit?, \
+               wipe_dir?, remove? } sets or removes the component. The component is not saved with the \
+               scene. Error reasons: camera_missing, not_a_camera, unknown_field, invalid_value, \
+               nothing_to_remove. See book/agents/lens-weather.md.",
+    },
+    GuideTopic {
+        name: "impostor-switch-check",
+        summary: "Mesh-to-impostor handoff score for stand-in trees",
+        text: "scatter.impostor_check (read, heavy) bakes one octahedral card of a stand-in tree on the CPU and \
+               returns the LDR-FLIP mean of the full mesh against the impostor at the fade start and the fade \
+               end, from twelve directions, plus the cross-fade luminance and coverage step. tree is broadleaf, \
+               conifer, shrub, or all (default all). grid is a whole number 2..=16 (default 8) and does not \
+               change the engine default of 8. cell is a power of two in 8..=128 (default 32). image is a whole \
+               number 8..=64 (default 64). within_bound is meaningful only when gated is true, which is grid 8, \
+               cell 32 and image 64. A whole JSON number such as 8.0 is accepted. Errors: impostor_tree, \
+               impostor_grid, impostor_cell, impostor_image. See book/agents/impostor-switch-check.md. ADR-16493.",
+    },
+    GuideTopic {
+        name: "terrain-crater",
+        summary: "Runtime impact craters: heightfield, scorch, material paint, foliage blowdown, collision, nav and aftermath save/load",
+        text: "terrain.carve_crater { center: [x, z], diameter_m | radius_m, depth_m?, rim_height_m?, \
+               ejecta_extent?, ejecta_falloff?, central_peak_m?, central_peak_radius_frac?, \
+               rim_noise_amplitude?, seed?, scorch_radius_m?, scorch_strength?, crater_material_layer?, \
+               crater_material_radius_m?, crater_material_strength?, ejecta_material_layer?, \
+               ejecta_material_radius_m?, ejecta_material_strength?, foliage_clear_radius_m?, \
+               foliage_blowdown_radius_m?, foliage_blowdown_full_frac?, foliage_blowdown_tilt_rad?, \
+               foliage_blowdown_sink?, grass_clear_radius_m?, grass_feather_m?, samples_per_frame?, \
+               immediate?, dry_run?, buried_body? } carves a runtime bowl, raised rim and ejecta blanket \
+               into the first Terrain, updates painted layer weights (dirty-rect GPU splat mips and VT \
+               pages), scorches the interior, removes inner scatter foliage, radially flattens trees in \
+               the blowdown ring, clears grass, and updates chunked physics colliders and navigation tiles. \
+               terrain.crater_state inspects pending samples, recorded craters, aftermath digest and \
+               collider stats. terrain.save_crater_state { path } atomically writes an RGCR v1 file under \
+               the project root; terrain.load_crater_state { path, immediate? } reloads it identically so \
+               a session can start directly in the aftermath. Errors: crater_bad_center, crater_bad_radius, \
+               crater_bad_depth, crater_bad_ejecta, crater_bad_scorch, crater_bad_material, \
+               crater_bad_foliage, crater_bad_grass, crater_too_many, crater_carve_in_progress, \
+               crater_state_read, crater_state_write, crater_state_decode, crater_state_version, \
+               crater_state_mismatch. See book/agents/terrain-crater.md.",
+    },
+    GuideTopic {
+        name: "terrain-deform",
+        summary: "Transactional runtime terrain deformation: begin/submit/commit/restore, cave boundary coupling, deterministic journal/snapshot, and volume accounting",
+        text: "terrain.deform_begin { region?: { kind: full | box | circle, ... } } opens one active \
+               transaction; terrain.deform_submit { tx_id?, op: dig | add | set_height | smooth | crater, \
+               center: [x, z], radius_m, depth_m?, height_m?, rim_height_m?, target_height_m?, strength?, \
+               iterations?, falloff?: flat | linear | smoothstep | quadratic | cosine } queues deterministic \
+               integer-mm edits; terrain.deform_commit { tx_id?, flush_collider?, flush_shore? } applies \
+               atomically, enforces regia_world_geom cave roof cover and entrance clearance, reports removed \
+               and added volume in m^3, and updates render height tiles, physics heightfield colliders, nav, \
+               scatter, and water shore; terrain.deform_restore { point, flush_collider?, flush_shore? } rolls \
+               back to journal sequence point (0 = base); terrain.deform_state reports journal_len, \
+               last_commit_volume, total_volume, cave_boundaries, and digest; terrain.deform_save / \
+               terrain.deform_load persist and replay RGTD v1 journals or RGTS v1 compacted snapshots under \
+               the project root for late-join bit-identical restore. Errors: deform_tx_open, deform_no_tx, \
+               deform_tx_mismatch, deform_bad_region, deform_bad_center, deform_bad_radius, deform_bad_depth, \
+               deform_bad_strength, deform_bad_iterations, deform_too_many_ops, deform_journal_full, \
+               deform_bad_restore_point, deform_map_mismatch, deform_blob_decode, deform_blob_version, \
+               deform_restore_before_baseline, deform_io_read, deform_io_write. See book/agents/terrain-deform.md.",
+    },
+    GuideTopic {
+        name: "forest-horizon",
+        summary: "Forest-to-the-horizon bench and the scatter LOD debug view",
+        text: "ADR-16494. render.view_mode reads the current debug view when mode is omitted and sets it \
+               when mode is a string. scatter_lod keeps lit shading and colors each scatter instance by mesh \
+               LOD, fade or impostor. It turns crowd_lod off, and any other mode turns scatter_lod off. \
+               render.set_debug_view accepts the same name. render.get_debug_view lists it and reports it \
+               while it is on. A missing DebugView or an unknown mode is F0003. A non-string mode is invalid. \
+               The editor viewport view mode scatter_lod drives the same overlay. See book/agents/forest-horizon.md.",
+    },
+    GuideTopic {
+        name: "canopy-medium",
+        summary: "Far-field canopy density clipmap for sun transmittance and one-bounce canopy indirect light",
+        text: "ADR-16450, book/agents/canopy-medium.md: render.canopy_medium (read) reports { enabled, levels, \
+               bytes, slabs_filled_this_frame, last_rebuild, last_rebuild_frame, rebuild_remaining_frames, \
+               proxies, fill_ms, derive_ms } from RuntimeRenderer. render.set_canopy_medium { enabled?, levels? } \
+               (edit_scene) toggles the two-level toroidal leaf-area density clipmap (4 m and 16 m; levels 0, 1, \
+               or 2). Off by default and off on mobile tiers. Errors: canopy_medium_renderer_missing, \
+               canopy_medium_bad_params.",
+    },
+    GuideTopic {
+        name: "audio-surf",
+        summary: "Synthesized surf from shore breaks, bore events and a trade-wind bed",
+        text: "audio.surf_enable { enabled?, gain?, voice_limit?, steal? } creates a SurfSession \
+               when the world has none (48 kHz, seed 1) and publishes the configuration. Defaults: \
+               enabled true, gain 1, voice_limit 32, steal oldest. gain is finite and 0..=4. \
+               voice_limit is an integer 1..=320. steal is oldest, quietest or none. \
+               audio.surf_levels {} returns enabled, near, far, wind, breaking, foam and swash \
+               from the last rendered block and does not synthesize one. audio.surf_voices {} \
+               returns active, cap, stolen, refused and policy from that block. Neither read \
+               takes parameters. Errors: surf_bad_params, surf_unavailable. \
+               agents/audio-surf.md: audio.surf_enable, audio.surf_levels, audio.surf_voices.",
+    },
+    GuideTopic {
+        name: "sand-wet",
+        summary: "Wet shoreline sand, waterline rock and footprint decals",
+        text: "ADR-16499, book/agents/sand-wet.md. terrain.sand_wet reads the wetness mask and \
+               inserts the default beach when none is present. terrain.sand_wet_step advances it: \
+               a SwashWetnessWrite stamp supplies reach, and water height plus Hunt run-up fills \
+               the mask while that stamp is absent. Drying uses tau_s (default 120). \
+               terrain.sand_wet_write copies a reach stamp; {} changes nothing. terrain.sand_shade \
+               returns coral sand or black/green waterline rock. terrain.sand_footprint places one \
+               decal on the 2 m world grid, darker when the mask is wet. Errors: sand_wet_bad_params, \
+               sand_wet_size, sand_footprint_no_pool. The agent write holds at most 65536 samples.",
+    },
+    GuideTopic {
+        name: "horizon-backdrop",
+        summary: "Far-field panorama past the last streaming ring",
+        text: "ADR-16492, book agents/horizon-backdrop.md: world.horizon_status (read) reports \
+               enabled, mode, tier, state, cell, center, generation, columns, rows, baked_texels, \
+               rays_per_step, radius_m, seam_band_m and measured_cheap. Without TerrainPlugin the \
+               same keys come back with enabled false and state absent. world.horizon_rebake \
+               (play, mutating) queues a bake. Optional camera is [x, y, z] and steps one tick. \
+               generation is the bake the request will publish. A missing runtime is F0003. A \
+               camera of the wrong shape or a non-finite value is F0002. The host draws the strip \
+               by calling attach_horizon on the terrain shared draw.",
+    },
+    GuideTopic {
+        name: "plant-light",
+        summary: "Crown sky, leaf-card light and the trade-wind preset",
+        text: "wind.apply_preset { name: \"trade\" } sets the wind field's mean to 6 m/s on world +X \
+               and its gustiness to 0.08, inserting a field when the app has none. The seed, the gust \
+               fronts already in flight and gustiness_override stay as they were, so weather can still \
+               pin gustiness later. Any other name, including a missing name, is unknown_preset. \
+               EditScene. foliage.leaf_shade { positions, indices?, light?, view?, puff?, ao_strength?, \
+               normal_blend? } returns sky_min, sky_max, front and back { reflected, through } and \
+               puff_delta for a mesh the caller passes in. Sky is the crown bake (vertex alpha). An \
+               empty positions array is a full-sky probe on a +Y card. A mesh over 4096 vertices, or \
+               indices that are not a triangle list into those vertices, is foliage_bad_mesh. Read-only. \
+               See book/agents/plant-light.md (ADR-16503).",
+    },
+    GuideTopic {
+        name: "upload-stats",
+        summary: "Cumulative mesh, material and texture upload counters, and preparing materials before the first draw",
+        text: "ADR-16490, book agents/upload-stats.md: render.upload_stats reads the RuntimeRenderer's \
+               cumulative counters (mesh_uploads, mesh_bytes, mesh_upload_cpu_ms, material_uploads, \
+               material_bytes, material_upload_cpu_ms, texture_bytes, texture_upload_cpu_ms). They only \
+               grow. Subtract two reads to measure one step. Reading waits on nothing. F0003 when the app \
+               has no RuntimeRenderer. FrameRenderer::prepare_materials builds and pins materials at load \
+               time so their first frame uploads no material bytes and creates no material_stream_new span.",
+    },
+    GuideTopic {
+        name: "agent-presence",
+        summary: "Agent focus marker, changes outline and camera follow",
+        text: "editor.agent_focus places a viewport marker on an entity or a position (note at most 128 bytes). \
+               It is view state on this machine and is not sent to collaborators. The marker fades 30 seconds \
+               after the last call. editor.agent_changes_highlight scope is turn, session or off. The outline \
+               entity set matches agent.changes for that turn (summary entity, or a target that starts with \
+               \"entity \"). seeing.screenshot overlay agent_changes draws the same wire boxes when the editor \
+               has published them. editor.collab_follow keeps the active viewport on an accepted participant \
+               or frames the agent focus until the user moves the camera, presses Esc, or passes stop. \
+               Errors: focus_bad_target, highlight_bad_scope, follow_unknown_participant, follow_bad_params. \
+               See book/agents/agent-presence.md.",
+    },
+    GuideTopic {
+        name: "settings-panel",
+        summary: "In-game settings panel: tabs, moods and presets",
+        text: "ADR-16502, book/agents/settings-panel.md. settings.list_tabs lists the tabs and moods and \
+               inserts a default panel when the world has none. settings.apply_preset applies a quality \
+               tier or a mood. kind is quality or mood. id is a quality tier name or a mood id. \
+               settings.get and settings.set accept a path of panel or panel.<field>. An extension whose \
+               id is panel wins over that path. Errors: settings_no_panel, settings_unknown_tab, \
+               settings_unknown_field, settings_bad_value, settings_unknown_preset, settings_bad_params, \
+               settings_bad_game_id, settings_io.",
+    },
+    GuideTopic {
+        name: "companion-handoff",
+        summary: "Serve a player-owned bundle on the LAN and pull it from a pairing URI or iOS import",
+        text: "handoff.serve binds one TCP port, seals the file, and returns the pairing URI, port, \
+               expiry_unix, qr.size and short_code. handoff.status drains events (peer_connected, \
+               progress, completed, cancelled, timed_out, error, connecting, verified, failed) and \
+               reports scanner ({ supported, available, fallback_reason, state, error }), \
+               camera_permission, and inbox ({ path, excluded_from_backup, entries }). handoff.cancel \
+               stops the running transfer. handoff.receive pulls a URI or typed key_hex over mDNS into \
+               dest_dir (defaulting to Documents/inbox on iOS and app-private files/inbox on Android). \
+               On iOS, Info.plist exports UTType org.regiaengine.bundle (.regiabundle) with \
+               LSSupportsOpeningDocumentsInPlace false, and adds NSCameraUsageDescription, \
+               NSLocalNetworkUsageDescription, and _regia-handoff._tcp in NSBonjourServices when \
+               handoff is enabled. On Android, the generated shim links play-services-code-scanner \
+               (no CAMERA permission) and declares org.regiaengine.companion.IMPORT_BUNDLE for \
+               FileProvider content URIs plus org.regiaengine.companion.EXTRA_MANIFEST under a read \
+               grant. A missing required field is handoff_bad_params. A wrong JSON type is \
+               invalid_value. An unknown key is unknown_field. A second transfer is handoff_busy. \
+               No transfer is handoff_not_running. File and socket failures are handoff_io. A past \
+               expiry is handoff_expired. Windows must allow the bound port through the firewall. \
+               See book/agents/companion-handoff.md.",
+    },
+    GuideTopic {
+        name: "wave-wet",
+        summary: "Wetness that follows moving water and dries over time",
+        text: "ADR-16544, book/agents/wave-wet.md. terrain.wave_wet reads the render-only wetness \
+               film and inserts a dry beach when none is present. terrain.wave_wet_set installs or \
+               resizes that film. terrain.wave_wet_step advances it: water coverage sets the film \
+               to 1, then it dries, faster on a slope than on flat ground. Rain wets only where \
+               occlusion is above 0, so a roof stays dry. The film is not gameplay state. Errors: \
+               wave_wet_bad_params, wave_wet_size. frames times texels is at most 4000000, and \
+               depths holds at most 65536 samples.",
+    },
+    GuideTopic {
+        name: "beach-lab",
+        summary: "Beach lab: sidecar import, pebble step cost, swash crater flood, and driftwood roll",
+        text: "beach_lab.load reads the bundled driftwood and pebble sidecars into equivalent-volume spheres \
+               and a sea-water floater (density 1025). beach_lab.pebble_cost { count: 100 | 500 | 2000, steps? } \
+               times rapier's pipeline step on separated dynamic spheres that start asleep and wake from an \
+               impulse; p50 and p95 are informational. beach_lab.crater_flood digs a deformation crater beside \
+               the swash strip, keeps water volume across the bed upload, and lets adjacent water fill the hole \
+               while the wetness mask updates. beach_lab.driftwood submerges root_flare and limb_fork and rolls \
+               each toward its off-centre center of mass. Results are on the BeachLab resource for play.expect \
+               and play.wait_until. Errors: beach_lab_bad_count, beach_lab_bad_steps, beach_lab_import, \
+               beach_lab_flood. See book/agents/beach-lab.md.",
+    },
+    GuideTopic {
+        name: "terrain-sand",
+        summary: "Dug sand slumps to its angle of repose and keeps its mass",
+        text: "terrain.sand_config { enabled?, dry_repose_tan?, wet_repose_tan?, soaked_repose_tan?, \
+               moisture?, wet_at?, soaked_at?, iterations?, rate? } stores automatic slump parameters \
+               (off until enabled). terrain.sand_relax { center, radius_m, dry_repose_tan?, wet_repose_tan?, \
+               soaked_repose_tan?, moisture?, wet_at?, soaked_at?, iterations?, rate?, flush_collider?, \
+               flush_shore? } relaxes one disc through TerrainDeformation so collision, the journal and late \
+               join stay correct; overrides apply to that call only. terrain.sand_state reports the parameters, \
+               last_commit_volume, mass_error_mm, samples_moved, max_axis_drop_mm and mask_installed. \
+               terrain.sand_wetness { clear? } drops the mask; { width, height, moisture_milli } installs one; \
+               { origin_col, origin_row, rect_width, rect_height, rect_moisture } paints a rectangle; \
+               { moisture } sets uniform moisture and clears the mask. Errors: sand_bad_angle, \
+               sand_bad_iterations, sand_bad_moisture, sand_bad_rate, sand_bad_region, sand_bad_wetness, \
+               deform_tx_open, deform_journal_full, deform_map_mismatch, F0003. See book/agents/terrain-sand.md.",
+    },
+    GuideTopic {
+        name: "net-play-feel",
+        summary: "Player-felt netcode status, non-silent rules-mismatch prediction state, and play-feel budgets",
+        text: "net.play_feel {} reads live player-felt netcode state and counters without changing \
+               session state: prediction { state, reason, rules_mismatch, rules_mismatch_safe, \
+               local_rules_hash, remote_rules_hash, predict_on_rules_mismatch, predicted_ticks_total }, \
+               own_correction_snaps_over_25cm, own_correction_max_m, own_corrections, spawn_placements, \
+               remote_jitter_max_m, remote_jitter_p95_m, interp_underruns, interp_extrapolation_ms, \
+               interp_delay_ms, host_seat_lag_ticks, dropped_inputs, duplicated_inputs, \
+               input_to_own_motion_latency_ticks, and stall_recovery_ms. The optional soak_report \
+               contains a completed motion window with visible steps, corrections, replay timings, \
+               steering response, underruns and per-client traffic. Prediction never disables \
+               silently on a rules/data hash mismatch: by default (session.predict_on_rules_mismatch = \
+               true) own-entity prediction keeps running with local rules and reconciles normally, \
+               logging once with both hashes and exposing PredictionStatus / PredictionStatusChanged \
+               for game HUDs as well as net.stats and net.prediction. Error: play_feel_bad_params. \
+               Use net.rules_transfer {} (and session.state.rules_transfer) to inspect host-to-client \
+               rules transfer sync state (idle, pending, synced, rules_mismatch), both hashes, \
+               apply_tick, and refusal or integrity-failure reasons (error: rules_transfer_bad_params). \
+               See book/agents/net-play-feel.md and book/agents/pie-net.md.",
     },
 ];
 
@@ -11961,7 +12860,7 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
         (
             "input_not_installed",
             p::UNSUPPORTED,
-            "The app has no input layer (input.rebind and its siblings).",
+            "The app has no input layer (input.rebind, input.state and their siblings).",
             "Add regia_input::InputPlugin to the app.",
         ),
         (
@@ -13477,7 +14376,7 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             "migration_unknown_endpoint",
             p::NOT_FOUND,
             "No published host journal or successor has that label (net.migration).",
-            "net.migration without `endpoint` lists the labels; a game publishes them with regia_net::migration::JournalHost::publish / JournalSuccessor::publish.",
+            "net.migration without `endpoint` lists the labels; a game publishes them with regia_net::migration::JournalHost::publish / JournalSuccessor::publish, and the handoff and handoff::reliable types' own publish.",
         ),
         (
             "desync_unknown_endpoint",
@@ -13586,6 +14485,18 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             p::NOT_FOUND,
             "No external replication snapshot has this label (net.external_stats); the game publishes with ExternalReplication::publish_stats.",
             "Call net.external_stats with {} to list the published labels. See book/agents/net-external-replication.md.",
+        ),
+        (
+            "shared_base_bad_params",
+            p::INVALID_PARAMS,
+            "net.shared_base_stats was called with an unknown key, or a label that is not a non-empty string.",
+            "Pass {} or {\"label\": \"<label>\"}. See book/agents/net-shared-base.md.",
+        ),
+        (
+            "shared_base_unknown",
+            p::NOT_FOUND,
+            "No shared base snapshot has this label (net.shared_base_stats); the game publishes with SharedBase::publish_stats.",
+            "Call net.shared_base_stats with {} to list the published labels. See book/agents/net-shared-base.md.",
         ),
         (
             "net_unknown_profile",
@@ -14095,6 +15006,12 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             p::INVALID_PARAMS,
             "The entity is not predicted here (F0002 data.reason of net.prediction_history, net.force_correction).",
             "On a client pass a NetRole::Predicted copy; on the server an entity with NetPredicted and a Transform.",
+        ),
+        (
+            "input_delay_out_of_range",
+            p::INVALID_PARAMS,
+            "The input delay policy violates 0 <= min_ticks <= max_ticks <= 15 or max_predicted_ticks >= 1 (F0002 data.reason of net.set_input_delay).",
+            "Pass valid bounds (max_ticks <= 15, min_ticks <= max_ticks, max_predicted_ticks >= 1 or null).",
         ),
         (
             "lagcomp_not_installed",
@@ -15924,6 +16841,18 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             p::INVALID_PARAMS,
             "rumble_scale or vibration_scale is outside 0 to 1 (input.haptics).",
             "0 turns that channel off; 1 plays it as the game asks.",
+        ),
+        (
+            "input_joysticks_bad_params",
+            p::INVALID_PARAMS,
+            "The parameters are not { raw_for_mapped? }, or raw_for_mapped is not a boolean (input.joysticks).",
+            "Pass { raw_for_mapped: true } or { raw_for_mapped: false }, or nothing to read.",
+        ),
+        (
+            "input_joysticks_no_input",
+            p::INVALID_PARAMS,
+            "raw_for_mapped was given but the world has no Gamepads resource (input.joysticks).",
+            "Call it in a running game with InputPlugin, or omit raw_for_mapped to read.",
         ),
         (
             "audio_mono_bad_params",
@@ -17848,6 +18777,30 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             "Call net.relay_status with {} to list the published labels. See book/agents/net-relay.md.",
         ),
         (
+            "telemetry_bad_params",
+            p::INVALID_PARAMS,
+            "A net.telemetry_* method was called with something other than an object, an unknown key, an empty string, or a size out of range.",
+            "See the parameters in book/agents/net-playtest-telemetry.md.",
+        ),
+        (
+            "telemetry_no_recorder",
+            p::UNSUPPORTED,
+            "This process has no playtest recorder (no PlaytestControl resource).",
+            "Run a dedicated server host, or insert regia_net::playtest::PlaytestControl in the game. See book/agents/net-playtest-telemetry.md.",
+        ),
+        (
+            "telemetry_not_running",
+            p::NOT_FOUND,
+            "net.telemetry_flush was called while no playtest recorder runs.",
+            "Start one with net.telemetry_start. See book/agents/net-playtest-telemetry.md.",
+        ),
+        (
+            "telemetry_folder_unreadable",
+            p::NOT_FOUND,
+            "net.telemetry_summary could not read the folder.",
+            "Pass the project-relative folder net.telemetry_status names. See book/agents/net-playtest-telemetry.md.",
+        ),
+        (
             "match_not_permitted",
             p::INVALID_PARAMS,
             "rules.match_input: this issuer may not send that input.",
@@ -17968,6 +18921,61 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             p::INVALID_PARAMS,
             "A Propose session's editor.* call would fail at approval: the params are not an object, a required parameter is missing, a parameter has the wrong type, or a staged_ref names no earlier staged call (or one that creates no entity). Nothing was staged.",
             "Fix the named parameter and call again; to name an entity an earlier staged call creates, pass {\"staged_ref\": <staged_id>} where the id goes.",
+        ),
+        (
+            "session_preview_no_viewport",
+            p::INVALID_PARAMS,
+            "editor.agent_sessions staged_preview: screenshots were requested and no viewport is open. The diff is still returned.",
+            "Open a viewport, or omit screenshots. The diff does not need a viewport.",
+        ),
+        (
+            "session_preview_too_large",
+            p::INVALID_PARAMS,
+            "editor.agent_sessions staged_preview: the diff passed 500 entities or 50 fields on one entity. The truncated diff is still returned.",
+            "Preview fewer staged calls, or read diff.truncated and the rows that were returned.",
+        ),
+        // Agent turns and project history markers (spec 146 § 2, ADR-16448).
+        (
+            "turn_not_undoable",
+            p::INVALID_PARAMS,
+            "editor.agent_sessions undo_turn or retry_turn: the turn has no applied edits on the undo stack, or later applied edits belong to the user or another session and force was not true.",
+            "Check editor.history; pass force: true to undo later edits as well.",
+        ),
+        (
+            "turn_not_found",
+            p::NOT_FOUND,
+            "editor.agent_sessions undo_turn/retry_turn or editor.agent_turn end: the requested turn id does not exist or no turn is open.",
+            "List the session's turns with editor.agent_sessions { action: \"list\" } or begin a turn first.",
+        ),
+        (
+            "turn_open",
+            p::INVALID_PARAMS,
+            "editor.agent_turn begin: an external agent turn is already open.",
+            "End the current turn with editor.agent_turn { action: \"end\" } before starting another.",
+        ),
+        (
+            "marker_not_found",
+            p::NOT_FOUND,
+            "editor.history_markers: no history marker matches the requested id.",
+            "List available markers with editor.history_markers { action: \"list\" }.",
+        ),
+        (
+            "marker_confirm_required",
+            p::INVALID_PARAMS,
+            "editor.history_markers restore: restoring a marker replaces several open documents and requires confirm: true.",
+            "Review the marker and repeat with confirm: true.",
+        ),
+        (
+            "marker_bad_name",
+            p::INVALID_PARAMS,
+            "editor.history_mark or editor.history_markers rename: the marker name (1..=64 bytes) or note (<= 512 bytes) is blank, too long, or contains control characters.",
+            "Pass a non-blank name of 1 to 64 bytes without control characters.",
+        ),
+        (
+            "marker_incomplete",
+            p::INVALID_PARAMS,
+            "editor.history_markers restore: one or more version files referenced by the marker were pruned or removed from .regia/history/.",
+            "Inspect the marker with editor.history_markers { action: \"list\" } or restore surviving per-document versions with editor.versions.",
         ),
         // Delivery contract (ADR-8401, book/agents/delivery-contract.md).
         (
@@ -18863,6 +19871,49 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             p::NOT_FOUND,
             "No terrain overview job with that id is running or has run in this editor session.",
             "Use the job id editor.terrain_overview_start answered, or omit job for the current or last one.",
+        ),
+        // Whole-terrain erosion (ADR-16079).
+        (
+            "terrain_erosion_busy",
+            p::INVALID_PARAMS,
+            "An editor terrain erosion job (terrain_erosion:<n>) is already running.",
+            "Wait for its terrain_erosion \"<job> done\" event, or cancel it with editor.cancel_job { id }, then start again.",
+        ),
+        (
+            "terrain_erosion_changed",
+            p::INVALID_PARAMS,
+            "The ground under a terrain erosion job was edited while it ran, so its result was not applied (in the job's error).",
+            "Start editor.terrain_erode again; the edit made meanwhile is kept.",
+        ),
+        (
+            "terrain_erosion_failed",
+            p::INVALID_PARAMS,
+            "A terrain erosion job could not start or finish, or editor.terrain_erosion_save could not write a mask. The message names the cause.",
+            "Read the message. Over the memory limit, erode a region with rect; for a file error, check that dir is writable.",
+        ),
+        (
+            "terrain_erosion_no_maps",
+            p::NOT_FOUND,
+            "The terrain has no erosion maps in this editor session.",
+            "Run editor.terrain_erode and wait for it to end; maps of an earlier session are the mask images saved then.",
+        ),
+        (
+            "terrain_erosion_no_terrain",
+            p::NOT_FOUND,
+            "The entity is not a terrain of the open level, or the level has no terrain.",
+            "Omit entity to use the selected or first terrain, or create one with editor.terrain_create.",
+        ),
+        (
+            "terrain_erosion_not_found",
+            p::NOT_FOUND,
+            "No terrain erosion job with that id is running or ended last in this editor session.",
+            "Use the job id editor.terrain_erode answered, or omit job for the current or last one.",
+        ),
+        (
+            "terrain_erosion_refused",
+            p::INVALID_PARAMS,
+            "The terrain cannot be eroded now: a brush stroke is under way, the active edit layer is locked or hidden, or its cells are not square.",
+            "Finish the stroke, or unlock and show the active edit layer, then start again.",
         ),
         (
             "terrain_raster_mask",
@@ -20257,7 +21308,7 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
         (
             "limit_exceeded",
             p::INVALID_PARAMS,
-            "terrain.build_report: the estimated peak is above the platform memory_bytes budget (desktop 1 GiB, Android 256 MiB). data.limit is memory_bytes; data.estimate and data.budget are the byte counts. No heightfield was allocated.",
+            "terrain.build_report, terrain.erode_grid or terrain.erode_thermal_aniso: the estimated peak is above the platform memory_bytes budget (desktop 1 GiB, Android 256 MiB). data.limit is memory_bytes; data.estimate and data.budget are the byte counts. No heightfield was allocated.",
             "Lower resolution, drop a step, or pass platform desktop when the Android class is too small. terrain.estimate reports the same figure with over_budget. See book/agents/terrain-build-report.md.",
         ),
         (
@@ -20393,6 +21444,54 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             p::INVALID_PARAMS,
             "solver is malformed, contains an unknown field, or references a stale physics handle.",
             "Pass solver: {substep_multiplier: 1, 2 or 4, priorities: true or false}; omit either field to retain it. Read current settings with ragdoll.part_poses. Recreate a ragdoll whose core handles were removed. See book/agents/physics-solver-scheduling.md.",
+        ),
+        (
+            "brush_stroke_unknown",
+            p::INVALID_PARAMS,
+            "The brush id is not terrain, mesh_paint, cloth, foliage, grass or scatter.",
+            "Pass one of those ids. See book/agents/brush-stroke.md.",
+        ),
+        (
+            "brush_stroke_bad_value",
+            p::INVALID_PARAMS,
+            "A stroke setting or a scripted point is missing, the wrong type, or outside its range.",
+            "See book/agents/brush-stroke.md for each field.",
+        ),
+        (
+            "brush_stroke_no_target",
+            p::INVALID_PARAMS,
+            "apply was set but this brush has no open target, or foliage cannot be painted from this method.",
+            "Pass entity for mesh, terrain, grass and scatter, and open a cloth document for cloth. Foliage apply is not available here.",
+        ),
+        (
+            "planar_reflector_bad_params",
+            p::INVALID_PARAMS,
+            "render.planar_reflector_add: origin, normal or half_extents is not three finite numbers, or the normal is zero.",
+            "Pass finite [x, y, z] arrays. The normal must not be zero. See book/agents/planar-reflections.md.",
+        ),
+        (
+            "planar_reflection_debug_bad_mode",
+            p::INVALID_PARAMS,
+            "render.planar_reflection_debug: mode is missing or not off, texture or corner.",
+            "Pass { mode: \"off\" }, { mode: \"texture\" } or { mode: \"corner\" }.",
+        ),
+        (
+            "card_map_dimensions",
+            p::INVALID_PARAMS,
+            "render.hair_set received a card map with invalid dimensions or pixel count; the material is unchanged.",
+            "Use width and height in 1..256 and exactly width * height * 4 RGBA8 values. See book/agents/hair-cards.md.",
+        ),
+        (
+            "card_map_image",
+            p::INVALID_PARAMS,
+            "render.hair_set received a malformed card image or a non-byte channel value; the material is unchanged.",
+            "Pass a width, height and rgba object with integer channel values in 0..255, or null to remove the map. See book/agents/hair-cards.md.",
+        ),
+        (
+            "card_map_params",
+            p::INVALID_PARAMS,
+            "render.hair_set received unknown card-map fields, unsupported channel bits or an out-of-range factor; the material is unchanged.",
+            "Use agent.schema and book/agents/hair-cards.md for the card_maps fields and ranges; channels is in 0..15.",
         ),
         // Deterministic vehicle seats (ADR-15582, book/agents/phys-seats.md).
         (
@@ -20545,6 +21644,913 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             p::NOT_FOUND,
             "The hull slot is not in the fleet.",
             "Use a slot from the hulls array, starting at 0.",
+        ),
+        (
+            "contact_invalid_shape",
+            p::INVALID_PARAMS,
+            "physics.overlap_contacts, physics.sweep_contacts or physics.signed_distance got a query shape it does not take.",
+            "Query shapes are box, sphere or capsule; see book/agents/physics-contact-queries.md.",
+        ),
+        (
+            "contact_invalid_input",
+            p::INVALID_PARAMS,
+            "A contact query position, rotation, direction or distance is not finite, or a distance is negative.",
+            "Pass finite numbers and distances of 0 or more.",
+        ),
+        (
+            "contact_unknown_entity",
+            p::NOT_FOUND,
+            "physics.report_only_set names an entity that has no collider.",
+            "List colliders with scene.query_entities { with: [\"Collider\"] }.",
+        ),
+        (
+            "contact_unsupported",
+            p::UNSUPPORTED,
+            "The active physics backend does not run contact queries.",
+            "Contact queries run on the default phys_v2 backend; check physics.backend.",
+        ),
+        (
+            "erosion_write_failed",
+            p::INTERNAL_ERROR,
+            "terrain.erode_grid or terrain.erode_thermal_aniso: writing a mask PNG under out_dir failed. The message names the file and the I/O error.",
+            "Check that out_dir is inside the project and writable. See book/agents/terrain-erosion-maps.md.",
+        ),
+        (
+            "erosion_busy",
+            p::INVALID_PARAMS,
+            "Another terrain erosion job is still running in this host world.",
+            "Poll agent.job_status until it finishes, then start the next pass.",
+        ),
+        (
+            "erosion_spawn_failed",
+            p::INTERNAL_ERROR,
+            "The terrain erosion worker thread could not start. The job is failed.",
+            "Check host memory and thread availability before retrying.",
+        ),
+        (
+            "erosion_failed",
+            p::INVALID_PARAMS,
+            "Generated terrain data failed erosion validation. The job is failed.",
+            "Check the job error message and reduce extreme height or erosion parameters.",
+        ),
+        (
+            "corridor_spline_not_found",
+            p::NOT_FOUND,
+            "terrain.corridor_*: spline_entity does not exist or has no Spline component.",
+            "Pass an existing entity carrying regia_scene::spline::Spline or pass inline points. See book/agents/terrain-corridor.md.",
+        ),
+        (
+            "corridor_profile_read",
+            p::INVALID_PARAMS,
+            "terrain.corridor_*: profile_path could not be read from disk.",
+            "Pass an existing project-relative .corridor.ron file path. See book/agents/terrain-corridor.md.",
+        ),
+        (
+            "corridor_file_too_large",
+            p::INVALID_PARAMS,
+            "A .corridor.ron file exceeds the 1 MiB size limit.",
+            "Reduce the file size below 1 MiB. See docs/formats/corridor-ron.md.",
+        ),
+        (
+            "corridor_unsupported_version",
+            p::INVALID_PARAMS,
+            "A .corridor.ron profile has a format_version other than 1.",
+            "Set format_version: 1. See docs/formats/corridor-ron.md.",
+        ),
+        (
+            "corridor_parse_error",
+            p::INVALID_PARAMS,
+            "A .corridor.ron file has malformed RON or unknown fields.",
+            "Fix the RON syntax and field names per docs/formats/corridor-ron.md.",
+        ),
+        (
+            "corridor_invalid_profile",
+            p::INVALID_PARAMS,
+            "A CorridorProfile field is non-finite or outside its documented range.",
+            "Check numeric bounds in docs/formats/corridor-ron.md.",
+        ),
+        (
+            "corridor_invalid_spline",
+            p::INVALID_PARAMS,
+            "The spline has fewer than 2 control points, non-finite coordinates, or zero horizontal length.",
+            "Provide at least 2 distinct finite XZ points. See book/agents/terrain-corridor.md.",
+        ),
+        (
+            "corridor_too_many_stations",
+            p::INVALID_PARAMS,
+            "The spline length divided by sample_spacing_m exceeds 65536 stations.",
+            "Increase sample_spacing_m or split the spline. See book/agents/terrain-corridor.md.",
+        ),
+        (
+            "corridor_mask_io",
+            p::INTERNAL_ERROR,
+            "terrain.corridor_apply could not encode or write one of the PNG mask rasters.",
+            "Check that mask_dir is a writable path under the project root. See book/agents/terrain-corridor.md.",
+        ),
+        (
+            "corridor_road_no_project",
+            p::INVALID_PARAMS,
+            "A road-linked corridor could not load its .road.ron asset because no project root is open.",
+            "Run inside an open project (AssetServer present). See book/agents/terrain-corridor.md.",
+        ),
+        (
+            "corridor_road_invalid_path",
+            p::INVALID_PARAMS,
+            "A road_asset path is empty, absolute, contains `..`, or escapes the project root.",
+            "Pass a project-relative .road.ron path with forward slashes. See book/agents/terrain-corridor.md.",
+        ),
+        (
+            "corridor_road_not_found",
+            p::NOT_FOUND,
+            "The referenced .road.ron asset file does not exist or could not be read.",
+            "Create or check the .road.ron path under the project root. See book/agents/terrain-corridor.md.",
+        ),
+        (
+            "corridor_road_parse_error",
+            p::INVALID_PARAMS,
+            "The referenced .road.ron file exceeded 1 MiB or failed RoadProfile::from_ron validation.",
+            "Fix the .road.ron syntax and field bounds. See docs/specs/64-splines-polygons-roads.md.",
+        ),
+        (
+            "corridor_road_entity_not_found",
+            p::NOT_FOUND,
+            "An explicit road_entity or road_entities entry does not exist or has no Spline component.",
+            "Pass existing entity ids carrying Spline and RoadOf. See book/agents/terrain-corridor.md.",
+        ),
+        (
+            "corridor_road_spline_not_found",
+            p::NOT_FOUND,
+            "No scene entity carrying Spline + RoadOf matched the requested road_asset / road_name selector.",
+            "Spawn a Spline entity with RoadOf pointing to the .road.ron asset or pass road_entity. See book/agents/terrain-corridor.md.",
+        ),
+        (
+            "profile_off",
+            p::INVALID_PARAMS,
+            "net.external_bandwidth: the external byte profile is off, or no published label has a profile snapshot.",
+            "Call net.external_byte_profile, have the game apply the request, then publish_stats. See book/agents/net-external-replication.md.",
+        ),
+        (
+            "label_unknown",
+            p::NOT_FOUND,
+            "No external replication snapshot has this label (net.external_bandwidth, net.external_byte_profile).",
+            "Call net.external_stats with {} to list the published labels. See book/agents/net-external-replication.md.",
+        ),
+        (
+            "window_out_of_range",
+            p::INVALID_PARAMS,
+            "window_ticks is outside 1..=3600, or longer than the profile window that is on (net.external_bandwidth, net.external_byte_profile).",
+            "Use a whole number from 1 to 3600, and no longer than the window passed to set_byte_profile.",
+        ),
+        (
+            "dev_only",
+            p::INVALID_PARAMS,
+            "The method is available in development builds only (net.external_byte_profile, statetree.debug).",
+            "Run a debug build.",
+        ),
+        (
+            "session_bad_usage",
+            p::INVALID_PARAMS,
+            "A hosted child printed a usage line whose fields are the wrong type or out of range. The session stops. Later lines from that child are not applied.",
+            "Print kind usage with optional whole-number token counts, an optional decimal amount of at most 24 bytes, a 3-letter currency, and an optional note of at most 256 bytes.",
+        ),
+        (
+            "session_budget_reached",
+            p::PERMISSION_DENIED,
+            "This session's reported cost reached agents.session_budget. Non-read calls from the child are refused. The editor keeps working.",
+            "Continue in the Agent panel to allow more edits, or Stop the agent. This does not stop spending outside the protocol.",
+        ),
+        (
+            "generative_quote_failed",
+            p::INVALID_PARAMS,
+            "The quote call's provider result has no usable estimate. Generation was not started.",
+            "Return estimate {amount, currency, note?} with a decimal amount and a 3-letter currency, or return {path, license} when the provider has no estimate.",
+        ),
+        (
+            "input_trace_bad_params",
+            p::INVALID_PARAMS,
+            "input.route_trace, input.route_query or input.route_why: a parameter is missing, the wrong type, out of range, or names an unknown device.",
+            "enable is required on input.route_trace. frames is 1 to 3600. devices is keyboard, gamepad, pointer or touch. limit is 1 to 200. since_frame must not be after until_frame.",
+        ),
+        (
+            "input_trace_not_installed",
+            p::NOT_FOUND,
+            "No RouteTrace resource: this app has no InputPlugin.",
+            "Add regia_input::InputPlugin.",
+        ),
+        (
+            "input_trace_off",
+            p::INVALID_PARAMS,
+            "input.route_query or input.route_why: the route trace is off.",
+            "Call input.route_trace { enable: true } first.",
+        ),
+        (
+            "profiler_advise_bad_params",
+            p::INVALID_PARAMS,
+            "A profiler.advise parameter is missing, the wrong JSON kind, or outside its range.",
+            "frames is 30..=300, target_ms is 0.01..=1000, top is 1..=32, verify is a boolean, verify_frames is 30..=480.",
+        ),
+        (
+            "profiler_no_frames",
+            p::NOT_FOUND,
+            "Fewer than 30 frames were kept for profiler.advise.",
+            "Record more frames, then ask again. Dropped shader-compile and streaming frames do not count.",
+        ),
+        (
+            "profiler_verify_busy",
+            p::INVALID_REQUEST,
+            "A profiler.advise verify is already running, or this call has no reply channel.",
+            "Wait for the running verify to reply, then ask again.",
+        ),
+        (
+            "detect_unknown_kind",
+            p::INVALID_PARAMS,
+            "playtest.detect was given a detector kind other than dead_control, soft_lock, script_error or silent_audio.",
+            "Use one of those four names, or an empty enable list to disarm. An unknown kind arms nothing.",
+        ),
+        (
+            "encode_jobs_bad_params",
+            p::INVALID_PARAMS,
+            "net.encode_jobs was called with an unknown key, or a replication that is not a non-empty string.",
+            "Pass {} or {\"replication\": \"<label>\"}. See book/agents/net-encode-jobs.md.",
+        ),
+        (
+            "encode_jobs_unknown",
+            p::NOT_FOUND,
+            "No encode-job snapshot has this label (net.encode_jobs); the game publishes with ExternalReplication::publish_encode_jobs.",
+            "Call net.encode_jobs with {} to list the published labels. See book/agents/net-encode-jobs.md.",
+        ),
+        (
+            "drive_no_navmesh",
+            p::NOT_FOUND,
+            "playtest.drive found no NavMesh or NavTileCache with walkable polygons and refused to walk a straight line.",
+            "Build or load a NavMesh or NavTileCache before calling playtest.drive.",
+        ),
+        (
+            "drive_busy",
+            p::INVALID_REQUEST,
+            "playtest.drive was called while another drive session is still running.",
+            "Wait for the running drive to finish or call playtest.drive_cancel first.",
+        ),
+        (
+            "drive_timeout",
+            p::INVALID_REQUEST,
+            "playtest.drive reached timeout_frames before arriving at the goal. data carries last_position and, when detectors are armed, a soft_lock finding.",
+            "Increase timeout_frames or inspect obstacles and bindings along the route.",
+        ),
+        (
+            "drive_stuck",
+            p::INVALID_REQUEST,
+            "playtest.drive failed three re-plans (unreachable goal or obstructed route). data carries last_position and, when detectors are armed, a soft_lock finding.",
+            "Verify that the goal is reachable on the navmesh and unobstructed by colliders.",
+        ),
+        (
+            "play_check_failed",
+            p::INVALID_PARAMS,
+            "editor.play was held by validation.ron write_check mode Block because open findings meet or exceed block_play_on (data.findings carries the first 10).",
+            "Fix the reported findings, call scene.check to confirm, or pass {\"ignore_check\": true} to editor.play (requires edit_scene permission).",
+        ),
+        // Live dials (ADR-16389, book/agents/live-tuning.md). Feel A/B is ADR-16406.
+        (
+            "tune_ab_feel",
+            p::INVALID_PARAMS,
+            "tune.ab_record could not record the scenario, or the two recordings could not be compared.",
+            "Use a built-in scenario name. The recording length is the scenario's own length.",
+        ),
+        (
+            "tune_ab_scenario",
+            p::INVALID_PARAMS,
+            "tune.ab_record does not know that scenario.",
+            "Use hover-accel, hover-coast, hover-turn, car-accel, car-skidpad, or car-bump-strip.",
+        ),
+        (
+            "tune_bad_params",
+            p::INVALID_PARAMS,
+            "A dial request is missing a field, names two selectors, or uses a path that is empty, absolute, or not a .tune.ron file.",
+            "Send one selector, or a project-relative path that ends in .tune.ron. See book/agents/live-tuning.md.",
+        ),
+        (
+            "tune_duplicate_id",
+            p::INVALID_PARAMS,
+            "A dial id is already registered. No tune.* method registers dials.",
+            "Register each id once, from the game or from regia.tune.dial.",
+        ),
+        (
+            "tune_editing_locked",
+            p::INVALID_PARAMS,
+            "Live editing is off. Reads still answer and files still load.",
+            "Use a debug or dev build, or turn live editing on before calling a write method.",
+        ),
+        (
+            "tune_format",
+            p::INVALID_PARAMS,
+            "A preset name or note is empty, too long, or not valid for the dial file.",
+            "Use a short name that is not Shipped baseline. See book/agents/live-tuning.md.",
+        ),
+        (
+            "tune_io",
+            p::INVALID_PARAMS,
+            "tune.save or tune.ab_record could not write its file, or no project directory is set.",
+            "Check that the project directory exists and the path is writable.",
+        ),
+        (
+            "tune_kind_mismatch",
+            p::INVALID_PARAMS,
+            "The JSON value is not the dial's kind.",
+            "Send a number for f32, i32, and multiplier, a bool for bool, and an index or label for choice.",
+        ),
+        (
+            "tune_out_of_range",
+            p::INVALID_PARAMS,
+            "The value is not finite, or a choice index or label is not in the list. A finite number outside min and max is clamped.",
+            "Send a finite value, or a choice label the dial lists.",
+        ),
+        (
+            "tune_preset_exists",
+            p::INVALID_PARAMS,
+            "That preset name is already a game preset or a user preset, or the same name is in both lists.",
+            "Pick a new name, or apply the preset that is already stored.",
+        ),
+        (
+            "tune_preset_reserved",
+            p::INVALID_PARAMS,
+            "tune.preset_save used the name Shipped baseline.",
+            "Pick another name. Shipped baseline is always present.",
+        ),
+        (
+            "tune_preset_unknown",
+            p::INVALID_PARAMS,
+            "tune.preset_apply has no preset of that name.",
+            "Read tune.presets and apply a name it lists.",
+        ),
+        (
+            "tune_shipped_pinned",
+            p::INVALID_PARAMS,
+            "tune.save cannot replace the shipped baseline for this set.",
+            "Export a patch to the path the game gives you. The shipped numbers stay as they loaded.",
+        ),
+        (
+            "tune_unknown_id",
+            p::INVALID_PARAMS,
+            "No dial is registered with that id.",
+            "Read tune.list and use an id it returns.",
+        ),
+        (
+            "det_search_bad_budget",
+            p::INVALID_PARAMS,
+            "nav.det_cell_search: budget is present and is not an integer from 0 to 4294967295.",
+            "Omit budget to run until the search finishes, or pass a non-negative integer.",
+        ),
+        (
+            "det_search_bad_cell",
+            p::INVALID_PARAMS,
+            "nav.det_cell_search: from, goal, or a blocked cell is missing, the wrong shape, or off the grid.",
+            "Pass from and goal as [x, z] inside the width and height, and blocked as cell indices.",
+        ),
+        (
+            "det_search_bad_link",
+            p::INVALID_PARAMS,
+            "nav.det_cell_search: a directed link is off the grid, a self-link, a zero cost, or a duplicate.",
+            "Each link is { from, to, cost } with two different cells and a cost of at least 1.",
+        ),
+        (
+            "det_search_bad_resume",
+            p::INVALID_PARAMS,
+            "nav.det_cell_search: the resume token does not match this query or is not a paused search.",
+            "Pass the resume object from the previous paused answer with the same width, height, profile, from, and goal.",
+        ),
+        (
+            "det_search_bad_size",
+            p::INVALID_PARAMS,
+            "nav.det_cell_search: width or height is missing or is not an integer from 2 to 64.",
+            "Pass width and height as cell counts from 2 to 64.",
+        ),
+        (
+            "view_model_fov",
+            p::INVALID_PARAMS,
+            "render.view_model: fov is not a finite number of radians in the exclusive range (0, pi).",
+            "Pass a finite fov strictly between 0 and pi radians.",
+        ),
+        (
+            "view_model_layers",
+            p::INVALID_PARAMS,
+            "render.view_model: enabled_layers is not an integer in 0..=1024.",
+            "Pass an integer enabled_layers from 0 (draws none) to 1024.",
+        ),
+        (
+            "view_model_near",
+            p::INVALID_PARAMS,
+            "render.view_model: near is not a finite number of meters greater than 0.",
+            "Pass a finite near plane strictly greater than 0 meters.",
+        ),
+        (
+            "impostor_cell",
+            p::INVALID_PARAMS,
+            "scatter.impostor_check: cell is not a power of two in 8..=128.",
+            "Pass 8, 16, 32, 64 or 128. Omit cell to use 32.",
+        ),
+        (
+            "impostor_grid",
+            p::INVALID_PARAMS,
+            "scatter.impostor_check: grid is not a whole number in 2..=16.",
+            "Pass a whole number from 2 to 16. Omit grid to use 8. This does not change the engine default.",
+        ),
+        (
+            "impostor_image",
+            p::INVALID_PARAMS,
+            "scatter.impostor_check: image is not a whole number in 8..=64.",
+            "Pass a whole number from 8 to 64. Omit image to use 64.",
+        ),
+        (
+            "impostor_tree",
+            p::INVALID_PARAMS,
+            "scatter.impostor_check: tree is not broadleaf, conifer, shrub, or all.",
+            "Pass one of those names, or omit tree to score all three.",
+        ),
+        (
+            "crater_bad_center",
+            p::INVALID_PARAMS,
+            "terrain.carve_crater: center is not two finite world-space meters [x, z].",
+            "Pass center as [x, z] with finite numbers. See book/agents/terrain-crater.md.",
+        ),
+        (
+            "crater_bad_radius",
+            p::INVALID_PARAMS,
+            "terrain.carve_crater: diameter_m or radius_m is not finite and strictly positive.",
+            "Pass a finite positive diameter_m or radius_m.",
+        ),
+        (
+            "crater_bad_depth",
+            p::INVALID_PARAMS,
+            "terrain.carve_crater: depth_m, rim_height_m, central_peak_m or central_peak_radius_frac is outside its valid range.",
+            "Pass finite non-negative depth/rim/peak heights and central_peak_radius_frac > 0.",
+        ),
+        (
+            "crater_bad_ejecta",
+            p::INVALID_PARAMS,
+            "terrain.carve_crater: ejecta_extent, ejecta_falloff or rim_noise_amplitude is outside its valid range.",
+            "Use ejecta_extent > 1, ejecta_falloff > 0 and rim_noise_amplitude in 0..=0.5.",
+        ),
+        (
+            "crater_bad_scorch",
+            p::INVALID_PARAMS,
+            "terrain.carve_crater: scorch_radius_m < 0 or scorch_strength is outside 0..=1.",
+            "Use scorch_radius_m >= 0 and scorch_strength in 0..=1.",
+        ),
+        (
+            "crater_bad_material",
+            p::INVALID_PARAMS,
+            "terrain.carve_crater: a material layer index exceeds the terrain's layer count, or a material radius/strength is out of range.",
+            "Pick layer indices within terrain.layers (0..7), radius >= 0 and strength in 0..=1.",
+        ),
+        (
+            "crater_bad_foliage",
+            p::INVALID_PARAMS,
+            "terrain.carve_crater: foliage clearing or radial blowdown parameters are out of range.",
+            "Use foliage_clear_radius_m >= 0, foliage_blowdown_radius_m >= foliage_clear_radius_m, full_frac in 0..=1, tilt_rad in 0..=PI/2, sink in 0..=0.5.",
+        ),
+        (
+            "crater_bad_grass",
+            p::INVALID_PARAMS,
+            "terrain.carve_crater: grass_clear_radius_m or grass_feather_m is negative or non-finite.",
+            "Use finite non-negative grass clearing radii.",
+        ),
+        (
+            "crater_too_many",
+            p::RATE_LIMITED,
+            "terrain.carve_crater: the terrain has reached the maximum number of recorded runtime craters.",
+            "Reset or save/reload crater state before carving more craters.",
+        ),
+        (
+            "crater_carve_in_progress",
+            p::RATE_LIMITED,
+            "terrain.save_crater_state: a budgeted crater carve is still draining across frames.",
+            "Step frames until terrain.crater_state reports idle: true, then save.",
+        ),
+        (
+            "crater_state_read",
+            p::NOT_FOUND,
+            "terrain.load_crater_state: the saved aftermath file could not be read under the project root.",
+            "Pass a project-relative path to an existing file written by terrain.save_crater_state.",
+        ),
+        (
+            "crater_state_write",
+            p::INTERNAL_ERROR,
+            "terrain.save_crater_state: the aftermath file could not be written atomically under the project root.",
+            "Ensure the output directory under the project root is writable.",
+        ),
+        (
+            "crater_state_decode",
+            p::INVALID_PARAMS,
+            "terrain.load_crater_state: the file is not a valid RGCR binary crater state or exceeds the size cap.",
+            "Load an unmodified file written by terrain.save_crater_state.",
+        ),
+        (
+            "crater_state_version",
+            p::INVALID_PARAMS,
+            "terrain.load_crater_state: the RGCR file uses an unsupported format version.",
+            "Use a crater state saved with format version 1.",
+        ),
+        (
+            "crater_state_mismatch",
+            p::INVALID_PARAMS,
+            "terrain.load_crater_state: the saved crater state's grid size, world extent, height scale/offset or grid origin does not match the target terrain.",
+            "Load the state onto the same base terrain map it was saved from.",
+        ),
+        (
+            "deform_tx_open",
+            p::INVALID_PARAMS,
+            "terrain.deform_begin, terrain.deform_restore or terrain.deform_load: another terrain deformation transaction is already open.",
+            "Commit or abort the open transaction before starting another or restoring. See book/agents/terrain-deform.md.",
+        ),
+        (
+            "deform_no_tx",
+            p::INVALID_PARAMS,
+            "terrain.deform_submit or terrain.deform_commit: no terrain deformation transaction is open.",
+            "Call terrain.deform_begin first.",
+        ),
+        (
+            "deform_tx_mismatch",
+            p::INVALID_PARAMS,
+            "terrain.deform_submit or terrain.deform_commit: the given tx_id does not match the active open transaction.",
+            "Pass the tx_id returned by terrain.deform_begin or omit tx_id to target the active transaction.",
+        ),
+        (
+            "deform_bad_region",
+            p::INVALID_PARAMS,
+            "terrain.deform_begin: region bounds are non-finite, inverted, or circle radius_m <= 0.",
+            "Pass kind=\"full\", a finite box with min <= max, or a circle with radius_m > 0.",
+        ),
+        (
+            "deform_bad_center",
+            p::INVALID_PARAMS,
+            "terrain.deform_submit: center is not two finite world-space meters [x, z].",
+            "Pass center as [x, z] with finite numbers.",
+        ),
+        (
+            "deform_bad_radius",
+            p::INVALID_PARAMS,
+            "terrain.deform_submit: radius_m is not finite or not strictly positive (>= 0.001 m).",
+            "Pass a finite radius_m >= 0.001.",
+        ),
+        (
+            "deform_bad_depth",
+            p::INVALID_PARAMS,
+            "terrain.deform_submit: depth_m, height_m, rim_height_m or target_height_m is missing, negative, or non-finite.",
+            "Pass finite non-negative depth_m/height_m/rim_height_m and finite target_height_m.",
+        ),
+        (
+            "deform_bad_strength",
+            p::INVALID_PARAMS,
+            "terrain.deform_submit: strength is non-finite or outside 0..=1.",
+            "Pass strength in 0..=1.",
+        ),
+        (
+            "deform_bad_iterations",
+            p::INVALID_PARAMS,
+            "terrain.deform_submit: smooth iterations is outside 1..=16.",
+            "Pass iterations between 1 and 16.",
+        ),
+        (
+            "deform_too_many_ops",
+            p::RATE_LIMITED,
+            "terrain.deform_submit: the open transaction already holds the maximum 256 queued ops.",
+            "Commit the open transaction and begin a new one.",
+        ),
+        (
+            "deform_journal_full",
+            p::RATE_LIMITED,
+            "terrain.deform_commit or terrain.deform_load: the journal reached the maximum 65536 entries.",
+            "Export a compacted snapshot with terrain.deform_save { mode: \"snapshot\" } to compact history.",
+        ),
+        (
+            "deform_bad_restore_point",
+            p::INVALID_PARAMS,
+            "terrain.deform_restore: point is missing or past the current journal sequence.",
+            "Query terrain.deform_state and pass a point in baseline_seq..=journal_seq.",
+        ),
+        (
+            "deform_map_mismatch",
+            p::INVALID_PARAMS,
+            "terrain.deform_commit, terrain.deform_restore or terrain.deform_load: the terrain map dimensions, extent, origin, or height range do not match the bound journal or snapshot.",
+            "Apply the journal or snapshot onto the same base terrain map it was recorded on.",
+        ),
+        (
+            "deform_blob_decode",
+            p::INVALID_PARAMS,
+            "terrain.deform_save or terrain.deform_load: the RGTD/RGTS blob is corrupt, truncated, oversized, fails checksum verification, or its replayed digest disagrees with the stored digest.",
+            "Load an unmodified RGTD/RGTS file onto the matching base terrain and cave boundary.",
+        ),
+        (
+            "deform_blob_version",
+            p::INVALID_PARAMS,
+            "terrain.deform_load: the RGTD/RGTS blob uses an unsupported format version.",
+            "Use a journal or snapshot written with format version 1.",
+        ),
+        (
+            "deform_restore_before_baseline",
+            p::INVALID_PARAMS,
+            "terrain.deform_restore: point is earlier than the compacted snapshot baseline_seq.",
+            "Load a full RGTD journal instead of a compacted RGTS snapshot if earlier rollback points are needed.",
+        ),
+        (
+            "deform_io_read",
+            p::NOT_FOUND,
+            "terrain.deform_load: the saved journal or snapshot file could not be read under the project root.",
+            "Pass a project-relative path to an existing RGTD or RGTS file.",
+        ),
+        (
+            "deform_io_write",
+            p::INTERNAL_ERROR,
+            "terrain.deform_save: the journal or snapshot file could not be written atomically under the project root.",
+            "Check that the parent directory under the project root is writable.",
+        ),
+        (
+            "det_tunnel_bad_config",
+            p::INVALID_PARAMS,
+            "nav.det_tunnel_layer: a config field is unknown, negative, or out of i32 range.",
+            "Pass non-negative integer centimeter thresholds inside config.",
+        ),
+        (
+            "det_tunnel_bad_query",
+            p::INVALID_PARAMS,
+            "nav.det_tunnel_layer: route query parameters (from, goal, profile, tunnel_pct, or closed_nodes) are invalid.",
+            "Pass both from and goal as finite [x, z] coordinates, tunnel_pct in 10..=100, and valid node indices.",
+        ),
+        (
+            "det_tunnel_bad_size",
+            p::INVALID_PARAMS,
+            "nav.det_tunnel_layer: width, height, cell_m, or heights_cm is missing or out of range.",
+            "Pass width and height in 2..=64, cell_m in 0.05..=100.0, and heights_cm of length width * height.",
+        ),
+        (
+            "det_tunnel_bad_triangle",
+            p::INVALID_PARAMS,
+            "nav.det_tunnel_layer: triangles is missing, too large, or an entry has invalid vertices or fields.",
+            "Pass triangles as objects with verts: [[x, y, z], [x, y, z], [x, y, z]] in integer centimeters.",
+        ),
+        (
+            "canopy_medium_renderer_missing",
+            p::NOT_FOUND,
+            "The app has no RuntimeRenderer resource (render.canopy_medium / render.set_canopy_medium).",
+            "Add regia_render::RenderPlugin so RuntimeRenderer exists.",
+        ),
+        (
+            "canopy_medium_bad_params",
+            p::INVALID_PARAMS,
+            "render.set_canopy_medium received missing, non-boolean enabled, or out-of-range levels (must be 0, 1, or 2).",
+            "Pass { enabled?: bool, levels?: 0 | 1 | 2 } with at least one field.",
+        ),
+        (
+            "surf_bad_params",
+            p::INVALID_PARAMS,
+            "audio.surf_enable, audio.surf_levels or audio.surf_voices was called with a bad parameter.",
+            "enable takes enabled, gain (0..=4), voice_limit (1..=320) and steal (oldest, quietest, none). levels and voices take {}. See book/agents/audio-surf.md.",
+        ),
+        (
+            "surf_unavailable",
+            p::NOT_FOUND,
+            "audio.surf_levels or audio.surf_voices ran and this world has no surf session.",
+            "Call audio.surf_enable first. See book/agents/audio-surf.md.",
+        ),
+        (
+            "brief_unreadable",
+            p::INTERNAL_ERROR,
+            "project.brief could not read brief.md (permission error, non-UTF-8 content, or I/O failure).",
+            "Check file permissions and UTF-8 encoding of brief.md. See book/agents/project-brief.md.",
+        ),
+        (
+            "hull_water_bad_mesh",
+            p::INVALID_PARAMS,
+            "water.hull_step: a hull is empty, not finite, badly indexed, flat, or past 512 hulls, 256 vertices or 512 triangles.",
+            "Pass half-extents or a closed outward hull within those caps. See book/agents/water.md.",
+        ),
+        (
+            "hull_water_bad_params",
+            p::INVALID_PARAMS,
+            "water.hull_step: a field is missing, both half and hulls are set, or a number is not finite and in range. data.field names it.",
+            "Pass half or hulls, mass or density, and finite dt at most 1 s. See book/agents/water.md.",
+        ),
+        (
+            "hull_water_steps",
+            p::INVALID_PARAMS,
+            "water.hull_step: steps is above 4096.",
+            "Pass an integer steps from 0 to 4096 and split a longer run across calls. See book/agents/water.md.",
+        ),
+        (
+            "tincal_physics_format",
+            p::INVALID_PARAMS,
+            "physics.tincal_import: document is missing, not an object, or format is not tincal-physics/1.",
+            "Send a tincal-physics/1 object. See book/agents/water.md.",
+        ),
+        (
+            "tincal_physics_body",
+            p::INVALID_PARAMS,
+            "physics.tincal_import: bodies is missing or not an object, or a body field has the wrong kind.",
+            "Put each body under bodies as an object. See book/agents/water.md.",
+        ),
+        (
+            "tincal_physics_volume",
+            p::INVALID_PARAMS,
+            "physics.tincal_import: mass is set and the collider volume is not a positive finite number.",
+            "Give each hull a positive volume, or omit mass and pass density. See book/agents/water.md.",
+        ),
+        (
+            "tincal_physics_density",
+            p::INVALID_PARAMS,
+            "physics.tincal_import: mass or density is present and not a positive finite number, or neither is present.",
+            "Pass a positive mass, a positive density, or both. See book/agents/water.md.",
+        ),
+        (
+            "sand_footprint_no_pool",
+            p::INVALID_PARAMS,
+            "The decal pool has no room for a footprint.",
+            "Omit DecalPool so the call creates one, or insert a pool with capacity greater than 0. See book/agents/sand-wet.md.",
+        ),
+        (
+            "sand_wet_bad_params",
+            p::INVALID_PARAMS,
+            "A shoreline wetness parameter is non-finite, the wrong kind, or width and depth were not passed together.",
+            "Pass finite numbers. Pass width and depth together, or omit both. See book/agents/sand-wet.md.",
+        ),
+        (
+            "sand_wet_size",
+            p::INVALID_PARAMS,
+            "The wetness grid is empty or oversized, or the stamp arrays do not match the mask.",
+            "Use width and depth from 1 to 1024, and pass wetness and last_wet_s at the same length as the mask. The agent write holds at most 65536 samples. See book/agents/sand-wet.md.",
+        ),
+        (
+            "unknown_preset",
+            p::INVALID_PARAMS,
+            "wind.apply_preset: the name is not a wind preset. The only preset is \"trade\".",
+            "Pass { \"name\": \"trade\" }. See book/agents/plant-light.md.",
+        ),
+        (
+            "foliage_bad_mesh",
+            p::INVALID_PARAMS,
+            "foliage.leaf_shade: positions has more than 4096 points, or indices is not a triangle list into those points.",
+            "Pass at most 4096 [x, y, z] points and indices whose length is a multiple of 3. See book/agents/plant-light.md.",
+        ),
+        (
+            "settings_no_panel",
+            p::NOT_FOUND,
+            "settings.apply_preset, or settings.get / settings.set on a panel path, found no settings panel.",
+            "Call settings.list_tabs, or add SettingsPanelPlugin.",
+        ),
+        (
+            "settings_unknown_tab",
+            p::NOT_FOUND,
+            "The settings panel tab id is not one of the builtin tabs and not a tab the game registered.",
+            "settings.list_tabs lists the ids. Builtin tabs are quality, graphics, light, water, sound and controls.",
+        ),
+        (
+            "settings_unknown_field",
+            p::NOT_FOUND,
+            "The panel path is not a field the settings panel stores.",
+            "Pass panel for the whole document, or a path such as panel.sound.master. settings.list_tabs lists tabs.",
+        ),
+        (
+            "settings_bad_value",
+            p::INVALID_PARAMS,
+            "A settings panel value has the wrong shape, or a number the field refuses.",
+            "See book/agents/settings-panel.md for the range of each field. Set one field, not the whole document.",
+        ),
+        (
+            "settings_unknown_preset",
+            p::NOT_FOUND,
+            "settings.apply_preset named a quality tier or a mood that is not registered.",
+            "kind quality takes a quality tier name. kind mood takes an id from settings.list_tabs.",
+        ),
+        (
+            "settings_bad_params",
+            p::INVALID_PARAMS,
+            "settings.apply_preset needs kind and id, or kind is not quality or mood.",
+            "Pass kind (quality or mood) and id.",
+        ),
+        (
+            "settings_bad_game_id",
+            p::INVALID_PARAMS,
+            "The settings panel game id is empty, longer than 64 characters, or contains a character other than letters, digits, underscore and hyphen.",
+            "Use a game id of 1 to 64 characters from A-Z, a-z, 0-9, underscore and hyphen.",
+        ),
+        (
+            "settings_io",
+            p::INTERNAL_ERROR,
+            "The per-game settings panel file could not be read or written.",
+            "Check that the panel directory is writable. On wasm the panel stays in memory.",
+        ),
+        (
+            "wave_wet_bad_params",
+            p::INVALID_PARAMS,
+            "A moving-water wetness parameter is non-finite, out of range, or two exclusive inputs were passed together.",
+            "Pass one of water_depth, depths and runup. Pass slope_deg or normal_y, not both. Pass open_water_y with ground_y. See book/agents/wave-wet.md.",
+        ),
+        (
+            "wave_wet_size",
+            p::INVALID_PARAMS,
+            "The wetness grid is empty or oversized, or depths does not match it.",
+            "Use width and rows from 1 to 1024 with a product of at most 65536. depths must match the grid and holds at most 65536 samples. points holds at most 64. See book/agents/wave-wet.md.",
+        ),
+        (
+            "beach_lab_bad_count",
+            p::INVALID_PARAMS,
+            "beach_lab.pebble_cost: count is missing or not 100, 500 or 2000.",
+            "Pass count as an integer, one of 100, 500 or 2000.",
+        ),
+        (
+            "beach_lab_bad_steps",
+            p::INVALID_PARAMS,
+            "beach_lab.pebble_cost: steps is outside 1..=64.",
+            "Omit steps for the default of 8, or pass an integer from 1 to 64.",
+        ),
+        (
+            "beach_lab_import",
+            p::INVALID_PARAMS,
+            "beach_lab.load or beach_lab.driftwood: a bundled tincal-physics/1 sidecar could not be read.",
+            "The sidecar must be format tincal-physics/1 with a positive body volume and positive hull volumes.",
+        ),
+        (
+            "beach_lab_flood",
+            p::INVALID_PARAMS,
+            "beach_lab.crater_flood: the swash strip, heightfield, or deformation transaction failed.",
+            "The flood runner builds its own map; a failure here is a configuration error, not a volume miss.",
+        ),
+        (
+            "sand_bad_angle",
+            p::INVALID_PARAMS,
+            "terrain.sand_config or terrain.sand_relax: a repose tangent is non-finite, negative, or >= 64.",
+            "Pass dry_repose_tan, wet_repose_tan and soaked_repose_tan in 0..64.",
+        ),
+        (
+            "sand_bad_iterations",
+            p::INVALID_PARAMS,
+            "terrain.sand_config or terrain.sand_relax: iterations is outside 1..=64.",
+            "Pass iterations from 1 through 64.",
+        ),
+        (
+            "sand_bad_moisture",
+            p::INVALID_PARAMS,
+            "terrain.sand_config, terrain.sand_relax or terrain.sand_wetness: moisture, wet_at or soaked_at is outside 0..=1, or wet_at is greater than soaked_at.",
+            "Keep moisture, wet_at and soaked_at in 0..=1 with wet_at <= soaked_at.",
+        ),
+        (
+            "sand_bad_rate",
+            p::INVALID_PARAMS,
+            "terrain.sand_config or terrain.sand_relax: rate is non-finite or outside 0..=1.",
+            "Pass rate in 0..=1.",
+        ),
+        (
+            "sand_bad_region",
+            p::INVALID_PARAMS,
+            "terrain.sand_relax: center or radius_m does not describe a disc.",
+            "Pass center as two finite numbers and radius_m greater than 0.",
+        ),
+        (
+            "sand_bad_wetness",
+            p::INVALID_PARAMS,
+            "terrain.sand_wetness: the mask is missing fields, a sample is outside 0..=1000, the length does not match width*height, or the rectangle does not fit the terrain.",
+            "Pass a full moisture_milli grid, a complete rectangle, moisture, or clear.",
+        ),
+        (
+            "water_ripple_bad_params",
+            p::INVALID_PARAMS,
+            "water.put_ripple: pos, size, or strength is missing, non-finite, or out of range.",
+            "Pass pos as two finite world coordinates [x, z], size > 0, and strength in 0..=1. See book/agents/water.md.",
+        ),
+        (
+            "net_body_prediction_out_of_range",
+            p::INVALID_PARAMS,
+            "net.set_body_prediction: cap, depth or quiet_ticks is not an integer or is outside its allowed range.",
+            "Pass cap in 0..=256, depth in 0..=8 and quiet_ticks in 1..=600. See book/agents/net-bodies.md.",
+        ),
+        (
+            "play_feel_bad_params",
+            p::INVALID_PARAMS,
+            "net.play_feel was called with an unexpected parameter or a non-object params value.",
+            "Pass {} (net.play_feel takes no parameters). See book/agents/net-play-feel.md.",
+        ),
+        (
+            "seat_health_bad_params",
+            p::INVALID_PARAMS,
+            "net.seat_health was given an unknown parameter, an empty/non-string endpoint, or a peer outside 0..=4294967295.",
+            "Pass {}, {\"endpoint\": \"<label>\"}, {\"peer\": <u32>}, or both. See book/agents/net-seat-health.md.",
+        ),
+        (
+            "seat_health_unknown_endpoint",
+            p::NOT_FOUND,
+            "No published NetAgentState endpoint or NetExternalStats replication has that label (net.seat_health).",
+            "Call net.seat_health with {} to list published endpoints and replications. See book/agents/net-seat-health.md.",
+        ),
+        (
+            "seat_health_unknown_peer",
+            p::NOT_FOUND,
+            "No connected seat matches that peer id in the selected endpoints or replications (net.seat_health).",
+            "Call net.seat_health with {} or net.peers to list active peer ids. See book/agents/net-seat-health.md.",
+        ),
+        (
+            "rules_transfer_bad_params",
+            p::INVALID_PARAMS,
+            "net.rules_transfer was called with an unexpected parameter or a non-object params value.",
+            "Pass {} (net.rules_transfer takes no parameters). See book/agents/pie-net.md.",
         ),
     ]
 }

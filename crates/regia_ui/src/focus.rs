@@ -777,7 +777,7 @@ pub fn ui_focus_navigation(
 }
 
 /// Accepts winit-style names (`ArrowUp`, `Up`).
-fn key_named(key: &str) -> Option<&'static str> {
+pub(crate) fn key_named(key: &str) -> Option<&'static str> {
     let lower = key.to_ascii_lowercase();
     match lower.as_str() {
         "up" | "arrowup" => Some("up"),

@@ -401,6 +401,13 @@ pub fn cook_extension_content(options: &ExtensionCookOptions) -> Result<Extensio
 // What the last `cook_extension_content` call on this thread saw: was the cook lock held?
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static LOCK_HELD_AT_ENTRY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 

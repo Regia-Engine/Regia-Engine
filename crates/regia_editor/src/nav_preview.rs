@@ -1241,6 +1241,13 @@ mod tests {
         /// only its own count (ADR-8847: a probe subscriber's callsite interest is process-wide,
         /// and another test's thread could cache "never" for the gather span, so the full-order
         /// run counted 0 gathers).
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         pub(super) static GATHERS_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 

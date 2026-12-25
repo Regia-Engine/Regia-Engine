@@ -88,6 +88,14 @@ pub fn user_format_fingerprints() -> Vec<LiveEditorFormat> {
             fingerprint: crate::window_state::window_state_schema_fingerprint(),
         },
         LiveEditorFormat {
+            name: "history-markers",
+            files: &["/markers.ron"],
+            version_const: "HISTORY_MARKERS_FORMAT_VERSION",
+            version: crate::history_markers::HISTORY_MARKERS_FORMAT_VERSION,
+            migration_sources: crate::history_markers::history_markers_migration_sources(),
+            fingerprint: crate::history_markers::history_markers_schema_fingerprint(),
+        },
+        LiveEditorFormat {
             name: "inspector-pins",
             files: &["/inspector_pins.ron"],
             version_const: "INSPECTOR_PINS_FORMAT_VERSION",

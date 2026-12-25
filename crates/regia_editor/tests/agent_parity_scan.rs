@@ -835,6 +835,7 @@ fn a_new_unclassified_drag_value_fails_the_scan() {
          \x20   ui.add(egui::TextEdit::multiline(s));\n\
          \x20   ui.text_edit_singleline(s);\n\
          \x20   ui.text_edit_multiline(s);\n\
+         \x20   crate::controls::text_field(ui, s, \"Name\");\n\
          \x20   ui.drag_angle(a);\n\
          \x20   ui.color_edit_button_srgb(c);\n\
          }\n",
@@ -931,6 +932,46 @@ fn a_named_glyph_helper_call_is_a_site() {
     let found: Vec<(usize, &str)> = sites.iter().map(|s| (s.line, s.call.as_str())).collect();
     assert_eq!(found, [(4, "glyph_button"), (5, "bare_checkbox")], "{sites:?}");
     assert_eq!(parity_report(&sites, &[]).unlisted.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The themed buttons of `icons` and `controls` are controls at their call sites; the two modules
+/// that build them are the helpers themselves and hold no sites.
+#[test]
+fn a_themed_button_call_is_a_site() {
+    let dir = regia_test_utils::unique_temp_dir("agent-parity-themed");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).expect("dir");
+    std::fs::write(
+        src.join("controls.rs"),
+        "pub fn button(ui: &mut egui::Ui) { ui.add(styled_button(egui::Button::new(\"x\"))); }\n",
+    )
+    .expect("write");
+    std::fs::write(
+        src.join("panel.rs"),
+        "fn draw(ui: &mut egui::Ui) {\n\
+         \x20   crate::icons::icon_button(ui, kind, Icon::Plus, \"New\");\n\
+         \x20   crate::icons::icon_only_button(ui, kind, Icon::Close, \"Remove\");\n\
+         \x20   ui.add(crate::controls::styled_button(kind, \"Create\", &tokens));\n\
+         \x20   crate::controls::button(ui, kind, \"Done\");\n\
+         }\n",
+    )
+    .expect("write");
+    let sites = scan_sites(&src).expect("scan");
+    let found: Vec<(&str, usize, &str)> = sites
+        .iter()
+        .map(|s| (s.file.as_str(), s.line, s.call.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("panel.rs", 2, "icon_button"),
+            ("panel.rs", 3, "icon_only_button"),
+            ("panel.rs", 4, "styled_button"),
+            ("panel.rs", 5, "controls::button"),
+        ],
+        "{sites:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -27,6 +27,8 @@ commands.entity(pond).insert(PlanarReflector {
         resolution_scale: 0.5, // of the main view
         max_distance: 120.0,   // meters from the camera to the surface's bounds
         clip_plane_bias: 0.05, // meters the clip plane sits above the surface
+        reduced_quality: false, // one cascade and a small shadow map when true
+        roughness_blur: 0.0,    // extra mirror blur per unit of roughness; 0 is one tap
     },
     half_extents: Vec3::new(12.0, 0.25, 8.0),
 });
@@ -44,6 +46,10 @@ commands.entity(pond).insert(PlanarReflector {
 
 The water body's own scene data (`WaterBody`, `WaterLook`) is unchanged: the opt-in is the extra
 component, so saved levels keep loading as they are.
+
+In the editor, select the entity and pick **Add component → Render → PlanarReflector**. The
+inspector then shows `reflection` (a `Planar` variant with the five fields above; switch it to
+`ScreenSpace` to opt back out) and `half_extents` (1 × 0.05 × 1 m by default). `PlanarReflectionDebug` is a resource and is set from the agent method below.
 
 ## When a view is drawn
 
@@ -72,7 +78,7 @@ drawn, and no reflection view either.
 |---|---|---|
 | Desktop Low | 1 | 960 × 540 |
 | Desktop High | 2 | 2 × 1920 × 1080 |
-| Desktop Ultra, Cinematic | 4 | 4 × 1920 × 1080 |
+| Desktop Ultra, Cinematic | 2 | 2 × 1920 × 1080 |
 | Mobile, Steam Deck | 0 (off) | 0 |
 
 A customized render profile uses the platform's default preset's row. To set your own, insert the
@@ -84,6 +90,14 @@ app.insert_resource(regia_render::PlanarReflectionBudget { max_views: 1, max_tex
 ```
 
 `PlanarReflectionBudget::OFF` turns planar reflections off everywhere.
+
+`RenderProfile.max_planar_reflectors` is the same cap: 0 on Mobile Low, Mobile High and the Steam
+Deck, 1 on Desktop Low, 2 on Desktop High, Desktop Ultra and Cinematic. At most two reflectors
+draw by default. The field replaces only the view count of the preset row (texels scale so one
+view still costs one view's share). Changing it does not mark the profile as custom, so a Mobile
+or Deck profile stays "the preset" when that is the only difference. Two ways turn planar
+reflections on for those tiers: set `max_planar_reflectors` above 0, or insert a
+`PlanarReflectionBudget` resource, which replaces the whole row.
 
 ## What the view draws
 
@@ -130,7 +144,13 @@ let frame = renderer.render_planar_reflection(
     0, // reflection slot
     scene,
     ReflectionPlane::horizontal(0.0),
-    &PlanarReflectionSettings { resolution_scale: 0.5, max_distance: 120.0, clip_plane_bias: 0.05 },
+    &PlanarReflectionSettings {
+        resolution_scale: 0.5,
+        max_distance: 120.0,
+        clip_plane_bias: 0.05,
+        reduced_quality: false,
+        roughness_blur: 0.0,
+    },
 )?;
 let pixels = renderer.read_texture_target(&device, frame.view_id)?;
 ```
@@ -144,10 +164,37 @@ A custom `TranslucentLayer` can implement `bind_planar_reflection` to read a
 
 `plan_planar_reflections` applies the same view, distance and budget checks the engine uses.
 
+## Mirror materials
+
+After screen-space reflections, and also when they did not run, a fullscreen pass replaces pixels
+of an opaque mirror (perceptual roughness under 0.01) that lie on a reflector plane. The pass
+reads the first two reflections drawn for the same camera, ahead of the screen-space result and
+the probes. Water still samples the most horizontal of those reflections itself; where water
+covers a mirror, the water's own sample is what you see. A pixel on no reflector is copied
+unchanged.
+
+`roughness_blur` adds four taps around the projective lookup. The radius is
+`roughness * roughness_blur * 0.015` in reflection-texture UV. Zero stays one tap. A calm mirror
+stays sharp. Water does not use this blur: its ripples already bend the lookup.
+
+`reduced_quality` is applied before the reflection camera aims. The reflection then draws with
+directional shadows off, one cascade, a shadow map of at most 512, half the local shadow atlas,
+and no contact or extra directional shadows. The texture-view feature set (no temporal
+anti-aliasing, screen-space effects, probe updates, volumetrics or bloom) still applies.
+
+The reflection view is culled with its own oblique frustum. When the view is a planar reflection,
+occlusion runs against that view and is restored afterwards, so the main view's occlusion state
+is unchanged.
+
+`PlanarReflectionDebug` (`off`, `texture`, `corner`) is a resource. `texture` writes the
+reflection colour on every pixel of a reflector. `corner` also blits the first reflection into
+the top-left quarter. The agent method `render.planar_reflection_debug` sets it.
+
 ## Known limits
 
-- Only water reads the image. A body reads it only when its level lies within 0.25 m of a
-  horizontal reflector, so wall mirrors and sloped reflectors are drawn but nothing samples them.
+- Water reads a horizontal reflector whose level is within 0.25 m. A wall or a slope is sampled
+  by the mirror composite, which only replaces pixels of roughness under 0.01 that reconstruct
+  onto the plane (within 8 cm). A rough wall stays on screen-space reflections.
 - The image is stored tonemapped, and the water inverts that tonemap only approximately, so bright
   highlights in the planar reflection are compressed.
 - The near plane is replaced by the reflector (an oblique projection), which tilts the far plane
@@ -157,5 +204,7 @@ A custom `TranslucentLayer` can implement `bind_planar_reflection` to read a
 
 ## Agents
 
-`render.planar_reflections` reports the budget, the views drawn and each reflector's skip reason:
-see [Planar reflections (agents)](../agents/planar-reflections.md).
+`render.planar_reflections` reports the budget, the views drawn and each reflector's skip reason.
+`render.planar_reflector_add` and `render.planar_reflectors` spawn and list the components.
+`render.planar_reflection_debug` sets the mirror composite's debug view. See
+[Planar reflections (agents)](../agents/planar-reflections.md).

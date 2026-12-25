@@ -49,13 +49,41 @@ const KIND_FRAME: u16 = 3;
 
 thread_local! {
     /// Scopes open on this thread (may exceed [`MAX_PATH_DEPTH`]; only that many are kept).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static DEPTH: Cell<u8> = const { Cell::new(0) };
     /// The kept entries, outermost first.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PATH: [Cell<u16>; MAX_PATH_DEPTH] = const { [const { Cell::new(0) }; MAX_PATH_DEPTH] };
     /// Set while this thread runs trace code: allocations and frees it makes then are not traced,
     /// so the trace never waits on its own lock.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static IN_TRACE: Cell<bool> = const { Cell::new(false) };
     /// Set inside [`untraced`]: this thread's new allocations are not sampled (frees still are).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static UNTRACED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -363,10 +391,18 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Table>> {
 
 /// The header key of a new allocation of `bytes` against `tag` and owner row `owner`: 0 when it is
 /// not sampled, else the record's sequence number and slot.
+#[inline]
 pub(super) fn on_alloc(tag: u8, owner: u8, bytes: usize) -> u64 {
     if !ARMED.load(Ordering::Relaxed) {
         return 0;
     }
+    on_alloc_armed(tag, owner, bytes)
+}
+
+/// [`on_alloc`] while a trace is armed, out of line so the unarmed check inlines into the allocator.
+#[cold]
+#[inline(never)]
+fn on_alloc_armed(tag: u8, owner: u8, bytes: usize) -> u64 {
     let bytes = bytes as u64;
     if bytes < MIN_BYTES.load(Ordering::Relaxed) || UNTRACED.try_with(Cell::get).unwrap_or(false) {
         return 0;
@@ -416,10 +452,17 @@ fn record_of(table: &mut Table, key: u64) -> Option<(usize, &mut Record)> {
 }
 
 /// The free of a block whose header key is `key`.
+#[inline]
 pub(super) fn on_free(key: u64) {
-    if key == 0 {
-        return;
+    if key != 0 {
+        on_free_traced(key);
     }
+}
+
+/// [`on_free`] of a traced block, out of line so the untraced check inlines into the allocator.
+#[cold]
+#[inline(never)]
+fn on_free_traced(key: u64) {
     guarded(|| {
         let mut table = lock();
         let Some(table) = table.as_mut() else {

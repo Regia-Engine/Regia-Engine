@@ -363,12 +363,45 @@ The counts do not depend on timing, so a CPU bench can assert them for a fixed s
 (`encode_counters::tests` does on lavapipe). `RuntimeRenderer.encode_counters()` returns the
 same struct (`regia_render::EncodeCounters`) to Rust code.
 
+### The render thread's spans, pass by pass
+
+`encode` counts work; the [profiler](profiler.md) times it. Every step of a frame's encode is a span
+under `render_into`, so one call tree splits the render CPU time by step:
+
+```json
+{"method":"profiler.set_capture","params":{"timeline":true}}
+{"method":"profiler.call_trees","params":{"span":"render_into","frames":120,"depth":4}}
+{"method":"profiler.set_capture","params":{"timeline":false}}
+```
+
+| Span | What it covers | It grows with |
+|---|---|---|
+| `draw_list` | Culling and keying the submitted meshes. | Submitted meshes. |
+| `mesh_upload` (in `draw_list`) | Uploads of meshes the cache does not hold. | Uploads: near 0 once a scene is warm. |
+| `settle_visits` (in `draw_list`) | Checking on the task pool which mesh and material visits change nothing, after a frame that visited at least 512 distinct ones. | Distinct meshes and materials, split over the workers. |
+| `shadow_plan`, with `shadow_caster_info`, `shadow_footprints`, `shadow_overlay_classes`, `shadow_jobs` and `shadow_caster_lists` | The paged shadow plan and the casters of each page. | Casters and the pages they touch. |
+| `overlay_pages_cascade` (in `shadow_plan`, one per cascade) | The live-map pages a cascade rebuilds for the dynamic casters. With `parallel_shadow_plan` and 256 or more casters, the cascades run side by side on the task pool. | Moving casters. |
+| `instance_lists` | Sorting draws into batches and packing their instances. | Visible draws. |
+| `frame_bindings`, with `bind_view_group`, `bind_pipelines` and `bind_targets` | Frame uniforms, lights and the GI scene. | Draws and lights. |
+| `gpu_cull` | The cull inputs and the indirect commands. | Instanced draws. |
+| `velocity` | Previous transforms of what moved. | Moving draws. |
+| `shadow_passes`, `depth_prepass`, `forward_pass` | Recording the passes. | Batches, not units. |
+| `site_shadows`, `site_depth_passes`, `site_forward`, `site_temporal` and the other `site_` spans | One step of the frame's pass order, with every pass in it. | Passes and batches. |
+| `frame_open`, `frame_modes`, `record_begin`, `belt_upload`, `frame_end` | The fixed work around the passes, and the copy of the frame's changed buffer ranges. | Changed instances (`belt_upload`); the rest is fixed. |
+| `submit` | Closing the encoder and submitting. | Passes and command buffers. |
+| `finish_segment` (worker threads) | Finishing command buffers off the render thread. | Passes. |
+
+If `mesh_upload` takes time in a warm scene, the keys are wrong, not the movement: see
+[what breaks batching](skinned-instancing.md#what-breaks-batching). To compare builds offline,
+`cargo run --release -p lookdev --bin unit_stress -- --units 200,400,800` prints the same spans for a
+field of moving units on shared meshes (`--keys zero` and `--keys shared` show the two key mistakes).
+
 ### More `seeing.reference_trace` parameters
 
 The schema (`agent.schema`) also lists these optional parameters:
 
 - `max_bounces` (number): Maximum path length (default 12, at most 1024). A cloud field wants 128 or more.
-- `clouds` (string): For current: off (default), droplet or raster traces the frame's cloud layer as a medium (ADR-2127, [Path-traced cloud layer](pt-cloud-layer.md)) with the physical phase and albedo, or the raster march's own.
+- `clouds` (string): For current: off (default), droplet, raster or mie traces the frame's cloud layer as a medium (ADR-2127, [Path-traced cloud layer](pt-cloud-layer.md)) with the single-lobe reference, the raster march's old dual lobe and albedo, or the approximate Mie droplet phase (ADR-16293).
 - `aovs` (array): EXR layers to write (default all of specs/27 § 1.2).
 - `subsurface` (boolean): For current: `true` traces each material's subsurface scattering with Burley's normalized
   diffusion (ADR-2725); `false` (default) traces the light that lands. With any other `scene` it is `invalid_params`.

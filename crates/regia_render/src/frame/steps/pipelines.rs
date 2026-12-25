@@ -57,6 +57,9 @@ pub(in crate::frame) struct FramePipelines {
     pub(in crate::frame) lightmap_frame: lightmap_forward::LightmapFrame,
     /// The thin film's sets.
     pub(in crate::frame) film_frame: thin_film_gpu::FilmFrame,
+    /// The `DETAIL_UV1` pipelines, culled and cull-none (ADR-16444).
+    pub(in crate::frame) detail_uv1_sets:
+        [Option<crate::pipeline_warm::DeferredPipeline<wgpu::RenderPipeline>>; 2],
     /// The scattering materials' sets.
     pub(in crate::frame) subsurface_frame: subsurface_gpu::SubsurfaceFrame,
     /// The accumulation pass's draws.
@@ -67,6 +70,7 @@ impl FrameRenderer {
     /// Builds (or finds) every pipeline the frame's draws need for this target; drops the
     /// blended draws whose deferred variant is not built yet and moves draws to the feature
     /// passes that take them.
+    #[tracing::instrument(skip_all)]
     pub(in crate::frame) fn frame_pipelines(
         &mut self,
         device: &RenderDevice,
@@ -75,6 +79,7 @@ impl FrameRenderer {
         blend_ix: &mut Vec<usize>,
         inputs: &PipelineInputs<'_>,
     ) -> Result<FramePipelines, RenderError> {
+        let _span = tracing::info_span!("bind_pipelines").entered();
         let &PipelineInputs {
             scene,
             opaque_ix,
@@ -210,6 +215,13 @@ impl FrameRenderer {
             },
             draws,
         );
+        let detail_uv1_sets = detail_uv1::resolve_detail_uv1_sets(
+            &mut pipes.detail_uv1,
+            &pipes.forward_layout,
+            d,
+            (key, key_ds),
+            draws,
+        );
         let film_frame = thin_film_gpu::resolve_film_sets(
             &mut pipes.film,
             [&pipes.view_bgl, &pipes.object_bgl, &pipes.mat_bgl],
@@ -264,6 +276,7 @@ impl FrameRenderer {
             mask_sets,
             lightmap_frame,
             film_frame,
+            detail_uv1_sets,
             subsurface_frame,
             oit_frame,
         })

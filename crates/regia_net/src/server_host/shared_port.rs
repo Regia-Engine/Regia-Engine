@@ -439,6 +439,10 @@ impl DatagramSocket for PortHalf {
         self.port.lock().socket.local_addr()
     }
 
+    fn raise_send_buffer(&mut self, bytes: usize) -> Option<crate::socket::SocketReport> {
+        self.port.lock().socket.raise_send_buffer(bytes)
+    }
+
     fn socket_report(&self) -> Option<crate::socket::SocketReport> {
         self.port.lock().socket.socket_report()
     }

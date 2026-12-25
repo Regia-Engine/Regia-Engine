@@ -17,7 +17,7 @@ mod process;
 
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 /// Regia engine command-line tool.
@@ -37,11 +37,25 @@ enum AgentCommand {
     WebBridge(commands::agent::AgentWebBridgeArgs),
 }
 
+/// `regia agent`: `--stdio` is the MCP stdio server, otherwise a subcommand (`call`, `web-bridge`).
+///
+/// The flag is not a subcommand. Client configs pass args `["agent", "--stdio"]`, which clap
+/// accepts here and rejects as `regia agent stdio`.
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, arg_required_else_help = true)]
+struct AgentArgs {
+    /// Serve the MCP stdio server (the same server as `regia mcp` without `--http` or `--headless`).
+    #[arg(long)]
+    stdio: bool,
+    /// `call` or `web-bridge`.
+    #[command(subcommand)]
+    command: Option<AgentCommand>,
+}
+
 #[derive(Debug, Subcommand)]
 enum CliCommand {
     /// Talk to a running Regia Engine app through the agent protocol (specs/23).
-    #[command(subcommand)]
-    Agent(AgentCommand),
+    Agent(AgentArgs),
     /// Build a distributable package (Linux tar.gz, Windows zip, Android APK/AAB with release signing);
     /// `--server` builds the dedicated server (spec 76).
     Package(commands::package::PackageArgs),
@@ -195,9 +209,11 @@ enum CliCommand {
     /// public Trace Event Format.
     #[command(subcommand)]
     Trace(commands::trace::TraceCommand),
-    /// Run the functional tests placed in a level (`regia test --level L`), or launch a
-    /// multi-process playthrough (`regia test session FILE`). The desktop game still opens its
-    /// window (`REGIA_SESSION_RENDER=0` is advisory, spec 41 § 2.8). Exit 0 passed, 1 failed, 2
+    /// Run the functional tests placed in a level (`regia test --level L`), launch a
+    /// multi-process playthrough (`regia test session FILE`), or start N copies
+    /// (`regia test fleet --copies N`). `REGIA_SESSION_RENDER=0` runs a `regia::run_with` game
+    /// with no window, no surface and no GPU device (spec 41 § 2.8, ADR-16423). A `server`-feature
+    /// build has no window either way. Exit 0 passed, 1 failed, 2
     /// aborted or undecided, 3 no tests ran, 4 harness or launch failure (specs/41).
     Test(commands::test::TestArgs),
     /// Engine releases and the version policy (spec 94): `engine info` (this engine, a project's
@@ -412,8 +428,10 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    // The `mcp` command needs an async runtime; everything else is sync.
-    if matches!(&cli.command, CliCommand::Mcp(_)) {
+    // `mcp` and `agent --stdio` need an async runtime. `--stdio` does not pass `--headless`,
+    // so it does not open an editor window. Everything else is sync.
+    let agent_stdio = matches!(&cli.command, CliCommand::Agent(args) if args.stdio);
+    if matches!(&cli.command, CliCommand::Mcp(_)) || agent_stdio {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -421,6 +439,10 @@ fn main() -> ExitCode {
         return match rt.block_on(async {
             match &cli.command {
                 CliCommand::Mcp(args) => commands::mcp::run(args).await,
+                CliCommand::Agent(args) if args.stdio => {
+                    let mcp = commands::mcp::stdio_alias_args();
+                    commands::mcp::run(&mcp).await
+                }
                 _ => unreachable!(),
             }
         }) {
@@ -433,8 +455,13 @@ fn main() -> ExitCode {
     }
     let result = match &cli.command {
         CliCommand::Logs(command) => return commands::logs::run(command),
-        CliCommand::Agent(AgentCommand::Call(args)) => commands::agent::call(args).map(drop),
-        CliCommand::Agent(AgentCommand::WebBridge(args)) => commands::agent::web_bridge(args),
+        CliCommand::Agent(args) => match &args.command {
+            Some(AgentCommand::Call(call)) => commands::agent::call(call).map(drop),
+            Some(AgentCommand::WebBridge(bridge)) => commands::agent::web_bridge(bridge),
+            None => Err(anyhow::anyhow!(
+                "`regia agent` needs `--stdio` or a subcommand (`call`, `web-bridge`)"
+            )),
+        },
         CliCommand::Package(args) => commands::package::run(args).map(drop),
         CliCommand::BuildEnv(args) => commands::package::build_env::run(args),
         CliCommand::RuntimeFiles(args) => commands::package::runtime_files::run(args),
@@ -663,6 +690,29 @@ mod tests {
     #[test]
     fn cli_is_well_formed() {
         Cli::command().debug_assert();
+    }
+
+    /// `regia agent --stdio` is a flag of `agent`, not a subcommand, and it does not start an editor.
+    #[test]
+    fn agent_stdio_is_a_flag_alias() {
+        let cli = Cli::try_parse_from(["regia", "agent", "--stdio"]).expect("stdio");
+        let CliCommand::Agent(args) = cli.command else {
+            panic!("expected agent");
+        };
+        assert!(args.stdio);
+        assert!(args.command.is_none());
+        let alias = commands::mcp::stdio_alias_args();
+        assert!(!alias.headless);
+        assert!(alias.http.is_none());
+        assert!(!alias.attach);
+        assert_eq!(alias.project, std::path::PathBuf::from("."));
+
+        let cli = Cli::try_parse_from(["regia", "agent", "call", "agent.hello"]).expect("call");
+        let CliCommand::Agent(args) = cli.command else {
+            panic!("expected agent call");
+        };
+        assert!(!args.stdio);
+        assert!(matches!(args.command, Some(AgentCommand::Call(_))));
     }
 
     #[test]
@@ -936,6 +986,16 @@ mod tests {
         assert!(
             Cli::try_parse_from(["regia", "editor", "a", "--project", "b"]).is_err(),
             "one project"
+        );
+        assert!(Cli::try_parse_from(["regia", "agent", "--stdio"]).is_ok());
+        assert!(Cli::try_parse_from(["regia", "agent", "call", "agent.hello"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["regia", "agent", "--stdio", "call", "agent.hello"]).is_err(),
+            "--stdio is not combined with a subcommand"
+        );
+        assert!(
+            Cli::try_parse_from(["regia", "agent"]).is_err(),
+            "agent needs a flag or a subcommand"
         );
         assert!(Cli::try_parse_from(["regia", "mcp", "--headless", "--no-gpu"]).is_ok());
         assert!(

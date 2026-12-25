@@ -100,6 +100,7 @@ mod stream_hooks;
 mod terrain_tiles;
 pub use terrain_tiles::TerrainTileStats;
 pub use terrain_tiles::{TerrainColliderPiece, TerrainLayerColliders};
+pub mod execution;
 mod sync;
 pub mod world;
 
@@ -123,6 +124,7 @@ pub use events::{
     PhysicsEvent, RECENT_EVENT_CAPACITY, SleepEventLog, SleepLogEntry, TriggerEnter, TriggerExit,
     close_physics_event_frame,
 };
+pub use execution::{PhysicsExecution, PhysicsMode, PhysicsStepTimes};
 pub use floor_map::{FloorHit, FloorMap};
 pub use joints::{check_joint_breaks, sync_joints};
 pub use layers::{
@@ -138,6 +140,11 @@ pub use queries::QueryGeometry;
 pub use queries::{
     ClosestPointResult, PhysicsQuery, QueryFilter, RaycastHit, ShapeCastHitInfo, WorldQueries,
 };
+pub use query_batch::{
+    BatchOptions, BatchPredicate, ComputeExecutor, OverlapQuery, QUERY_BATCH_CHUNK, QueryFrameStats,
+    RayQuery, ShapeCastQuery,
+};
+pub use regia_phys_core::{SerialExecutor, TaskExecutor};
 pub use step::{
     flush_physics_events, shape_axis_rotation, shape_to_shared_shape, step_physics, sync_added_bodies,
     sync_added_colliders, sync_body_properties, sync_kinematic_poses, sync_layer_table_changes, sync_parked,
@@ -153,6 +160,7 @@ pub mod convex_decomposition;
 pub mod hover;
 pub mod hull_set;
 pub mod queries;
+pub mod query_batch;
 pub mod vehicle;
 pub mod vehicle_asset;
 pub mod vehicle_drivetrain;
@@ -222,3 +230,19 @@ pub mod presentation;
 // The physics recorder: per-step captures for scrubbing and inspection (ADR-15296).
 pub mod recorder;
 pub use recorder::{PhysicsRecorder, PhysicsRecorderPlugin};
+// Geometry-only contact queries and report-only contacts on the core narrow phase (ADR-16082).
+pub mod contact_manifold;
+pub use contact_manifold::{
+    ContactManifold, ContactPoint, ContactQueryError, ContactQueryOptions, ReportOnlyRules, ReportedContact,
+    ShapeAtPose, SignedDistance, SweepContact, SweepInput, SweepOptions,
+};
+
+// Reusable ordered ray-batch results (ADR-16160).
+pub use query_batch::OrderedRayBatch;
+
+// Reusable contacts with independent filters and caller-owned buffers.
+pub use contact_manifold::{ContactBatch, ContactBatchQuery};
+// Built-in hover and wheeled-vehicle dials (ADR-16406).
+pub mod dials;
+// Beach-lab pebble step cost: spaced dynamic spheres timed on rapier's pipeline (ADR-16534).
+pub mod beach_pebbles;

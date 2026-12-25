@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use super::residency::BandDisk;
+use super::residency::{BandDisk, finite_errors};
 
 /// Cooked format version ([`MeshletMesh::to_bytes`]). Loaders reject any other value.
 pub const MESHLET_FORMAT_VERSION: u32 = 1;
@@ -276,10 +276,16 @@ impl LodView {
     }
 
     /// True when `meshlet` belongs to the cut: fine enough itself, its parent too coarse.
+    ///
+    /// Own and parent errors are folded before the projection, the same way the GPU
+    /// upload folds them (`finite_errors`): a non-finite own error becomes 0, and a
+    /// NaN parent becomes [`ROOT_ERROR`]. A raw NaN comparison would drop the cluster
+    /// and leave a hole. `+inf` and every finite parent, including negatives, stay.
     #[must_use]
     pub fn selects(&self, meshlet: &Meshlet) -> bool {
-        self.projected_error(meshlet.lod, meshlet.lod_error) <= self.threshold_px
-            && self.projected_error(meshlet.parent, meshlet.parent_error) > self.threshold_px
+        let (lod_error, parent_error) = finite_errors(meshlet.lod_error, meshlet.parent_error);
+        self.projected_error(meshlet.lod, lod_error) <= self.threshold_px
+            && self.projected_error(meshlet.parent, parent_error) > self.threshold_px
     }
 }
 
@@ -906,5 +912,99 @@ mod tests {
             near: 0.1,
         };
         assert_eq!(mesh.lod_cut(&view).count(), mesh.meshlets.len());
+    }
+
+    /// Eye 10 units out from a unit sphere at the origin. A finite error of `1` projects to
+    /// about 11 px, above the 1 px threshold; `0` projects to 0.
+    fn cut_view() -> LodView {
+        LodView {
+            eye: [0.0, 0.0, 10.0],
+            pixels_per_unit: 100.0,
+            threshold_px: 1.0,
+            near: 0.1,
+        }
+    }
+
+    fn cut_cluster(level: u32, lod_error: f32, parent_error: f32) -> Meshlet {
+        Meshlet {
+            bounds: [0.0, 0.0, 0.0, 1.0],
+            cone: [0.0, 0.0, 1.0, 1.0],
+            lod: [0.0, 0.0, 0.0, 1.0],
+            parent: [0.0, 0.0, 0.0, 1.0],
+            lod_error,
+            parent_error,
+            level,
+            ..bytemuck::Zeroable::zeroed()
+        }
+    }
+
+    /// Fine cluster plus a coarser parent. The view keeps only the fine cluster.
+    fn fine_and_coarse(lod_error: f32, parent_error: f32) -> MeshletMesh {
+        MeshletMesh {
+            source_vertex_count: 3,
+            bounds: [0.0, 0.0, 0.0, 1.0],
+            meshlets: vec![
+                cut_cluster(0, lod_error, parent_error),
+                cut_cluster(1, 1.0, ROOT_ERROR),
+            ],
+            ..MeshletMesh::default()
+        }
+    }
+
+    /// The CPU cut must keep the clusters the GPU upload keeps. A NaN parent, a NaN own
+    /// error or a `+inf` own error used to fail the comparison, so `lod_cut` dropped the
+    /// cluster and the surface had a hole. Finite errors, including `+inf` and `-inf`
+    /// parents, stay on the same side of the threshold as before.
+    #[test]
+    fn kib_meshlet_numeric_ranges_cpu_cut_matches_upload_fold() {
+        let view = cut_view();
+        let finite = fine_and_coarse(0.0, 1.0);
+        assert_eq!(finite.lod_cut(&view).collect::<Vec<_>>(), vec![0]);
+
+        let mut nan_parent = fine_and_coarse(0.0, 1.0);
+        nan_parent.meshlets[0].parent_error = f32::NAN;
+        assert_eq!(
+            nan_parent.lod_cut(&view).collect::<Vec<_>>(),
+            vec![0],
+            "a NaN parent is a root on the GPU upload, so the CPU cut must keep the cluster"
+        );
+
+        let mut nan_own = fine_and_coarse(0.0, 1.0);
+        nan_own.meshlets[0].lod_error = f32::NAN;
+        assert!(
+            view.selects(&nan_own.meshlets[0]),
+            "a NaN own error uploads as 0 and stays in the cut"
+        );
+        assert!(!view.selects(&nan_own.meshlets[1]));
+
+        let mut inf_own = fine_and_coarse(0.0, 1.0);
+        inf_own.meshlets[0].lod_error = f32::INFINITY;
+        assert!(
+            view.selects(&inf_own.meshlets[0]),
+            "+inf own error uploads as 0; it must not fail the fine-enough test"
+        );
+
+        let mut neg_own = fine_and_coarse(0.0, 1.0);
+        neg_own.meshlets[0].lod_error = f32::NEG_INFINITY;
+        assert!(view.selects(&neg_own.meshlets[0]));
+
+        // A finite own error that projects past the threshold stays out, even when the
+        // parent is a NaN the upload rewrites to the root sentinel.
+        let coarse = fine_and_coarse(1.0, f32::NAN);
+        assert!(!view.selects(&coarse.meshlets[0]));
+        assert!(coarse.lod_cut(&view).next().is_none());
+
+        let root = cut_cluster(0, 0.0, f32::INFINITY);
+        assert!(view.selects(&root), "+inf parent already passes the root test");
+        let not_root = cut_cluster(0, 0.0, f32::NEG_INFINITY);
+        assert!(
+            !view.selects(&not_root),
+            "-inf parent stays, and it is not coarser than the threshold"
+        );
+        let negative = cut_cluster(0, -1.0, ROOT_ERROR);
+        assert!(
+            view.selects(&negative),
+            "a finite negative own error stays fine enough"
+        );
     }
 }

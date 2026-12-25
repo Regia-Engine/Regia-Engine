@@ -790,6 +790,13 @@ pub fn det_cbrt_f32(u: f32) -> f32 {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CBRT_F32_STEPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 

@@ -48,6 +48,7 @@
 use rapier3d::dynamics::{GenericJointBuilder, ImpulseJointHandle, JointAxesMask, JointAxis};
 use rapier3d::geometry::ColliderBuilder;
 use regia_app::prelude::*;
+use regia_core::math::det::{quat_mul, quat_rotate};
 use regia_core::math::{Quat, Vec3};
 use regia_scene::Transform;
 use regia_scene::layers::LayerParked;
@@ -828,7 +829,7 @@ fn kinematics(physics: &PhysicsWorld, handle: rapier3d::dynamics::RigidBodyHandl
 /// radians. Yaw is positive when the trailer's forward turns toward the tow's left.
 #[must_use]
 pub fn relative_yaw_pitch(tow_rotation: Quat, trailer_rotation: Quat) -> (f32, f32) {
-    let forward = (tow_rotation.inverse() * trailer_rotation) * FORWARD;
+    let forward = quat_rotate(quat_mul(tow_rotation.inverse(), trailer_rotation), FORWARD);
     // forward = (−sin yaw, ·, −cos yaw) for −Z turned by `yaw` about +Y.
     let yaw = (-forward.x).atan2(-forward.z);
     let horizontal = (forward.x * forward.x + forward.z * forward.z).sqrt();
@@ -892,7 +893,8 @@ impl Trailer {
         }
         let tow_pose = kinematics(physics, tow.to_handle()).ok_or(TrailerError::TowMissing)?;
         let rotation = tow_pose.rotation;
-        let at = tow_pose.translation + rotation * hitch - rotation * config.coupling.point;
+        let at = tow_pose.translation + quat_rotate(rotation, hitch)
+            - quat_rotate(rotation, config.coupling.point);
         let mut trailer = Self::spawn(physics, config, at, rotation)?;
         let velocity = tow_pose.linear;
         if let Some(body) = physics.bodies.get_mut(trailer.chassis().to_handle()) {
@@ -995,8 +997,8 @@ impl Trailer {
     ) -> Result<f32, TrailerError> {
         let tow_pose = kinematics(physics, tow.to_handle()).ok_or(TrailerError::TowMissing)?;
         let own = kinematics(physics, self.chassis().to_handle()).ok_or(VehicleError::ChassisMissing)?;
-        let hitch_world = tow_pose.translation + tow_pose.rotation * hitch;
-        let point_world = own.translation + own.rotation * self.config.coupling.point;
+        let hitch_world = tow_pose.translation + quat_rotate(tow_pose.rotation, hitch);
+        let point_world = own.translation + quat_rotate(own.rotation, self.config.coupling.point);
         Ok(hitch_world.distance(point_world))
     }
 
@@ -1158,7 +1160,7 @@ impl Trailer {
         } else {
             0.0
         };
-        let forward_speed = own.linear.dot(own.rotation * FORWARD);
+        let forward_speed = own.linear.dot(quat_rotate(own.rotation, FORWARD));
         let brake = if self.coupled.is_some() {
             self.service_brake(tow_brake, forward_speed, dt)
         } else {
@@ -1186,7 +1188,7 @@ impl Trailer {
         let own = kinematics(physics, self.chassis().to_handle()).ok_or(VehicleError::ChassisMissing)?;
         let mut readout = TrailerReadout {
             brake: self.applied_brake,
-            forward_speed: own.linear.dot(own.rotation * FORWARD),
+            forward_speed: own.linear.dot(quat_rotate(own.rotation, FORWARD)),
             ..TrailerReadout::default()
         };
         let Some(coupled) = self.coupled else {
@@ -1196,7 +1198,7 @@ impl Trailer {
             return Ok(readout);
         };
         let (yaw, pitch) = relative_yaw_pitch(tow.rotation, own.rotation);
-        let up = tow.rotation * Vec3::Y;
+        let up = quat_rotate(tow.rotation, Vec3::Y);
         let limit = self.config.coupling.kind.yaw_limit();
         readout.coupled = true;
         readout.articulation_angle = yaw;
@@ -1204,8 +1206,8 @@ impl Trailer {
         readout.relative_pitch = pitch;
         readout.jackknife_ratio = yaw.abs() / limit;
         readout.jackknife_warning = yaw.abs() >= self.config.coupling.jackknife_warning_angle;
-        let hitch = tow.translation + tow.rotation * coupled.hitch;
-        let point = own.translation + own.rotation * self.config.coupling.point;
+        let hitch = tow.translation + quat_rotate(tow.rotation, coupled.hitch);
+        let point = own.translation + quat_rotate(own.rotation, self.config.coupling.point);
         readout.coupling_gap = hitch.distance(point);
         Ok(readout)
     }

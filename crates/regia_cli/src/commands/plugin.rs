@@ -68,7 +68,7 @@ pub enum PluginCommand {
     Build(BuildArgs),
     /// Scaffold a new extension under extensions/.
     New(NewArgs),
-    /// Run one of an extension's [[tool]] helpers as a child process.
+    /// Run one of an extension's `[[tool]]` helpers as a child process.
     Tool(ToolArgs),
 }
 
@@ -117,7 +117,7 @@ pub struct EnableArgs {
     /// Grant everything the manifest requests. In-process code is trusted native code either way.
     #[arg(long, default_value_t = false)]
     pub grant_all: bool,
-    /// Edit [extensions.platform.<os>] instead of the base lists.
+    /// Edit `[extensions.platform.<os>]` instead of the base lists.
     #[arg(long)]
     pub platform: Option<String>,
 }
@@ -129,7 +129,7 @@ pub struct DisableArgs {
     pub id: String,
     #[command(flatten)]
     project: ProjectArgs,
-    /// Edit [extensions.platform.<os>] instead of the base lists.
+    /// Edit `[extensions.platform.<os>]` instead of the base lists.
     #[arg(long)]
     pub platform: Option<String>,
 }

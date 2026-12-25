@@ -310,8 +310,12 @@ fn cs_hist(
     }
     workgroupBarrier();
     let size = textureDimensions(hdr_tex);
-    if (id.x < size.x && id.y < size.y) {
-        let c = textureLoad(hdr_tex, vec2<i32>(id.xy), 0).rgb;
+    // Stride 2×2 on HD+ targets (1280×720 and larger; >230k samples at 720p, 921k at 1440p)
+    // to cut HDR read bandwidth and atomic contention by 4× without moving the 64-bin meter.
+    let stride = select(1u, 2u, size.x >= 1280u && size.y >= 720u);
+    let coord = id.xy * stride;
+    if (coord.x < size.x && coord.y < size.y) {
+        let c = textureLoad(hdr_tex, vec2<i32>(coord), 0).rgb;
         // Slot 65 holds the HDR target's pre-exposure (f32 bits): meter radiance.
         let y = max(regia::utils::luminance(c) / bitcast<f32>(atomicLoad(&bins[65])), 1e-6);
         // Range [2^-6, 2^18) cd/m², matching `readback::HIST_LOG2_MIN` / `HIST_LOG2_RANGE`.
@@ -320,7 +324,7 @@ fn cs_hist(
         // Centre-weighted metering: slot 64 holds the weight (f32 bits, 0 = even). A
         // Gaussian over the middle third of the frame counts up to 9× (`ExposureMeter`).
         let center_weight = bitcast<f32>(atomicLoad(&bins[64]));
-        let p = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / vec2<f32>(size) - vec2<f32>(0.5);
+        let p = (vec2<f32>(coord) + vec2<f32>(0.5)) / vec2<f32>(size) - vec2<f32>(0.5);
         let aspect = f32(size.x) / max(f32(size.y), 1.0);
         let d2 = p.x * p.x * aspect * aspect + p.y * p.y;
         let w = 1u + u32(round(8.0 * clamp(center_weight, 0.0, 1.0) * exp(-d2 / 0.08)));

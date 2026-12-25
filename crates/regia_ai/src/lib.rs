@@ -65,6 +65,8 @@ pub mod debug_gizmos;
 pub mod path_provider;
 // GOAP as data: `.goap.ron` (format `ai-goap` v1), its compiler and hot reload (gap BA-1).
 pub mod goap_asset;
+// Perception, budget, and cadence dials (ADR-16506).
+pub mod dials;
 
 pub use abilities::{Abilities, Ability, AbilityDef, AbilityError, tick_abilities};
 pub use attack_tokens::{

@@ -22,6 +22,13 @@ use glam::Vec3;
 // Times `drop_non_finite` built a keep-mask. Steady steps of finite particles must stay at zero.
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static KEEP_MASKS: Cell<usize> = const { Cell::new(0) };
 }
 

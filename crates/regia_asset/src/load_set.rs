@@ -188,6 +188,13 @@ impl LoadProgress {
 const ONE_BELOW: f32 = f32::from_bits(0x3f7f_ffff);
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PENDING_KEY_CLONES: Cell<u64> = const { Cell::new(0) };
 }
 

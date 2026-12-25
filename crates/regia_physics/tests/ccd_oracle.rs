@@ -5,7 +5,9 @@
 //! use an independent oracle instead: parry's `distance` and `cast_shapes` (parry ships with
 //! rapier, already a dependency of this crate), over seeded random shapes and poses, plus a
 //! dense sampling of every sweep to check that no contact happens before the reported time and
-//! that a `Separated` sweep really stays apart. Deterministic: explicit seed, no clock.
+//! that a `Separated` sweep really stays apart. When `query::intersection_test` disagrees with
+//! `query::distance`, the distance is the referee for that case. Deterministic: explicit seed,
+//! no clock.
 
 use glam::DVec3;
 use rapier3d::parry::query::{self, ShapeCastOptions};
@@ -198,12 +200,60 @@ struct Gap {
     best: f32,
 }
 
+/// `query::intersection_test` and `query::distance` disagree about this pair.
+///
+/// Distance is non-negative: zero means contact or overlap, a positive value is a gap.
+/// The boolean test stops near `sqrt(10 * f32::EPSILON)` (about 1.1e-3), so it can report
+/// overlap for a gap of a few 1e-5, and that classification is not the same on every target.
+/// `query::distance` is the referee when the two disagree.
+fn parry_boolean_disagrees_with_distance(intersecting: bool, distance: f32) -> bool {
+    let distance_separated = distance > 0.0;
+    intersecting == distance_separated
+}
+
 impl Gap {
+    /// Same rule as `parry_boolean_disagrees_with_distance`.
+    fn boolean_disagrees_with_distance(&self) -> bool {
+        parry_boolean_disagrees_with_distance(self.intersecting, self.parry)
+    }
+
     /// Interpenetration beyond `depth` (parry-based tests use 1e-3, parry's own precision;
-    /// the exact f64 test below checks the 1e-5 level): parry says intersecting and our slab bound cannot
-    /// certify the shapes within `depth` of apart.
+    /// the exact f64 test below checks the 1e-5 level).
+    ///
+    /// When the boolean test and `query::distance` disagree, the distance is the referee.
+    /// A positive distance is a gap, not penetration. A zero distance is contact or overlap
+    /// and does not by itself prove penetration past `depth`, so the slab is not consulted
+    /// once the boolean test has contradicted the distance. When they agree, parry says
+    /// intersecting and the slab cannot certify the shapes within `depth` of apart.
     fn penetrates(&self, depth: f32) -> bool {
+        if self.boolean_disagrees_with_distance() {
+            return false;
+        }
         self.intersecting && self.slab < -depth
+    }
+
+    /// Contact check for a reported hit.
+    ///
+    /// No penetration beyond 1e-3, and the best upper bound sits in the contact band
+    /// (`tol` plus the 2e-5 witness allowance). When the boolean test and
+    /// `query::distance` disagree, `Gap::penetrates` already follows the distance, so a
+    /// contradicted slab cannot fail this check. The contact tolerance stays 1e-4. A best
+    /// upper bound outside the band still fails. Parry's distance on a curved mesh can sit
+    /// further above a tight witness than that band; both are upper bounds, and the band
+    /// is applied to the tighter one.
+    fn contact_matches_parry_distance(&self, tol: f32) -> bool {
+        !self.penetrates(1e-3) && self.best <= tol + 2e-5
+    }
+}
+
+/// On a `Separated` result that parry's cast still hits: when the boolean test disagrees
+/// with `query::distance`, our gap at that time must match the distance within `tol`
+/// plus the 2e-5 witness allowance. A wider split still fails.
+fn separated_matches_parry_distance(g: &Gap, tol: f32) -> bool {
+    if g.boolean_disagrees_with_distance() {
+        (g.ours - g.parry).abs() <= tol + 2e-5
+    } else {
+        true
     }
 }
 
@@ -484,6 +534,47 @@ fn yawing_sweep_toi_variant_and_t_are_pinned() {
     }
 }
 
+/// One translation sweep from the seeded battery in
+/// [`translation_toi_agrees_with_parry_cast_shapes_on_2000_random_sweeps`].
+struct TranslationSweep {
+    a: ConvexInput,
+    pa: Box<dyn Shape>,
+    b: ConvexInput,
+    pb: Box<dyn Shape>,
+    xa0: Isometry,
+    xa1: Isometry,
+    xb: Isometry,
+}
+
+fn translation_sweep(rng: &mut Rng) -> TranslationSweep {
+    let (a, pa) = random_shape(rng);
+    let (b, pb) = random_shape(rng);
+    let dir = rng.unit_vec();
+    let start = -dir * rng.range(2.0, 5.0);
+    let side = rng.unit_vec() * rng.range(0.0, 1.2);
+    let end = start + dir * start.length() * rng.range(0.6, 2.0) + side;
+    let rot_a = rng.rotation();
+    TranslationSweep {
+        a,
+        pa,
+        b,
+        pb,
+        xa0: Isometry::new(rot_a, start),
+        xa1: Isometry::new(rot_a, end),
+        xb: Isometry::new(rng.rotation(), Vec3::ZERO),
+    }
+}
+
+/// Sweep `n` of the translation battery (0-based, same seed as the 2000-sweep test).
+fn translation_sweep_n(n: u32) -> TranslationSweep {
+    let mut rng = Rng(0x7011_CA57_5EED_0042);
+    let mut sweep = translation_sweep(&mut rng);
+    for _ in 0..n {
+        sweep = translation_sweep(&mut rng);
+    }
+    sweep
+}
+
 #[test]
 fn translation_toi_agrees_with_parry_cast_shapes_on_2000_random_sweeps() {
     let mut v = Violations::default();
@@ -491,23 +582,48 @@ fn translation_toi_agrees_with_parry_cast_shapes_on_2000_random_sweeps() {
     let tol = 1e-4;
     let (mut both_hit, mut both_miss, mut band, mut parry_false_hit) = (0, 0, 0, 0);
     let mut max_disagreement = 0.0_f32;
+    // Cases where parry's boolean test and `query::distance` disagree. Distance is the
+    // referee for those cases; the count is printed either way.
+    let mut boolean_distance_disagreements = 0u32;
+    let mut first_disagreements = Vec::new();
     for case in 0..2000 {
-        let (a, pa) = random_shape(&mut rng);
-        let (b, pb) = random_shape(&mut rng);
-        let dir = rng.unit_vec();
-        let start = -dir * rng.range(2.0, 5.0);
-        let side = rng.unit_vec() * rng.range(0.0, 1.2);
-        let end = start + dir * start.length() * rng.range(0.6, 2.0) + side;
-        let rot_a = rng.rotation();
-        let xa0 = Isometry::new(rot_a, start);
-        let xa1 = Isometry::new(rot_a, end);
-        let xb = Isometry::new(rng.rotation(), Vec3::ZERO);
-        if parry_intersecting(&*pa, xa0, &*pb, xb) {
+        let sweep = translation_sweep(&mut rng);
+        let mut noted = false;
+        let mut note = |intersecting: bool, distance: f32| {
+            if !noted && parry_boolean_disagrees_with_distance(intersecting, distance) {
+                noted = true;
+                boolean_distance_disagreements += 1;
+                if first_disagreements.len() < 8 {
+                    first_disagreements.push(case);
+                }
+            }
+        };
+        let start_hit = parry_intersecting(&*sweep.pa, sweep.xa0, &*sweep.pb, sweep.xb);
+        let start_dist = parry_distance(&*sweep.pa, sweep.xa0, &*sweep.pb, sweep.xb);
+        note(start_hit, start_dist);
+        let overlapped_at_start = if parry_boolean_disagrees_with_distance(start_hit, start_dist) {
+            // Distance is the referee: zero is contact or overlap, a gap is not.
+            start_dist == 0.0
+        } else {
+            start_hit
+        };
+        if overlapped_at_start {
             continue;
         }
-        let gap_at = |s: f32| gap(&a, &*pa, xa0.interpolate(&xa1, s), &b, &*pb, xb);
-        let ours = time_of_impact(&a, xa0, xa1, &b, xb, xb, 0.0, tol, 256);
-        let vel = end - start;
+        let gap_at = |s: f32| {
+            gap(
+                &sweep.a,
+                &*sweep.pa,
+                sweep.xa0.interpolate(&sweep.xa1, s),
+                &sweep.b,
+                &*sweep.pb,
+                sweep.xb,
+            )
+        };
+        let ours = time_of_impact(
+            &sweep.a, sweep.xa0, sweep.xa1, &sweep.b, sweep.xb, sweep.xb, 0.0, tol, 256,
+        );
+        let vel = sweep.xa1.translation - sweep.xa0.translation;
         let options = ShapeCastOptions {
             max_time_of_impact: 1.0,
             target_distance: 0.0,
@@ -515,12 +631,12 @@ fn translation_toi_agrees_with_parry_cast_shapes_on_2000_random_sweeps() {
             compute_impact_geometry_on_penetration: true,
         };
         let truth = match query::cast_shapes(
-            &pose(xa0),
+            &pose(sweep.xa0),
             rv(vel),
-            &*pa,
-            &pose(xb),
+            &*sweep.pa,
+            &pose(sweep.xb),
             rapier3d::math::Vector::ZERO,
-            &*pb,
+            &*sweep.pb,
             options,
         ) {
             Ok(hit) => hit.map(|h| h.time_of_impact),
@@ -530,12 +646,15 @@ fn translation_toi_agrees_with_parry_cast_shapes_on_2000_random_sweeps() {
             (ToiResult::Hit { t, .. }, Some(tp)) => {
                 both_hit += 1;
                 let g = gap_at(t);
+                note(g.intersecting, g.parry);
                 check!(
                     v,
-                    !g.penetrates(1e-3) && g.best <= tol + 2e-5,
-                    "case {case}: at our t {t}: intersecting {} slab {} gap {}",
+                    g.contact_matches_parry_distance(tol),
+                    "case {case}: at our t {t}: intersecting {} slab {} ours {} parry {} gap {}",
                     g.intersecting,
                     g.slab,
+                    g.ours,
+                    g.parry,
                     g.best
                 );
                 max_disagreement = max_disagreement.max(((tp - t) * vel.length()).abs());
@@ -547,10 +666,13 @@ fn translation_toi_agrees_with_parry_cast_shapes_on_2000_random_sweeps() {
             }
             (ToiResult::Separated, Some(tp)) => {
                 let g = gap_at(tp);
+                note(g.intersecting, g.parry);
                 check!(
                     v,
-                    !g.penetrates(1e-3) && g.best > tol,
-                    "case {case}: parry hit at {tp} (gap {}) but ours Separated",
+                    !g.penetrates(1e-3) && g.best > tol && separated_matches_parry_distance(&g, tol),
+                    "case {case}: parry hit at {tp} (ours {} parry {} gap {}) but ours Separated",
+                    g.ours,
+                    g.parry,
                     g.best
                 );
                 parry_false_hit += 1;
@@ -559,31 +681,91 @@ fn translation_toi_agrees_with_parry_cast_shapes_on_2000_random_sweeps() {
             (ToiResult::Hit { t, .. }, None) => {
                 band += 1;
                 let g = gap_at(t);
+                note(g.intersecting, g.parry);
                 check!(
                     v,
-                    !g.penetrates(1e-3) && g.best <= tol + 2e-5,
-                    "case {case}: hit at {t} with gap {}, parry sees no contact",
-                    g.best
+                    g.contact_matches_parry_distance(tol),
+                    "case {case}: hit at {t} with gap {}, parry distance {}, parry sees no contact",
+                    g.best,
+                    g.parry
                 );
                 t
             }
             (other, truth) => panic!("case {case}: ours {other:?}, parry {truth:?}"),
         };
         // No contact anywhere before the horizon (sampled).
-        if let Some(s) = (0..100)
-            .map(|k| horizon * k as f32 / 100.0)
-            .find(|s| gap_at(*s).penetrates(1e-3))
-        {
+        if let Some(s) = (0..100).map(|k| horizon * k as f32 / 100.0).find(|s| {
+            let g = gap_at(*s);
+            note(g.intersecting, g.parry);
+            g.penetrates(1e-3)
+        }) {
             v.record(format!("case {case}: contact at {s} < {horizon}"));
         }
     }
     eprintln!(
         "toi vs parry cast_shapes: {both_hit} both hit, {both_miss} both miss, {band} near-miss \
          within tolerance, {parry_false_hit} parry hits refuted; max contact disagreement along the \
-         path {max_disagreement:e} m"
+         path {max_disagreement:e} m; parry boolean/distance disagreements: \
+         {boolean_distance_disagreements} (first cases {first_disagreements:?})"
     );
     v.finish("translation toi vs parry");
     assert!(both_hit >= 300 && both_miss >= 300, "{both_hit} / {both_miss}");
+}
+
+/// Sweep 275 of the seeded translation battery: a Y capsule against a Y cylinder.
+/// The shapes and the reported `t` are pinned. `convex_distance` at that `t` stays
+/// within 1e-4 of parry `query::distance` (the boolean test is not the referee).
+#[test]
+fn sweep_275_capsule_cylinder_gap_matches_parry_distance() {
+    let sweep = translation_sweep_n(275);
+    match (&sweep.a, &sweep.b) {
+        (
+            ConvexInput::Capsule {
+                half_height: hh,
+                radius: r,
+                axis: ShapeAxis::Y,
+            },
+            ConvexInput::Cylinder {
+                half_height: ch,
+                radius: cr,
+                axis: ShapeAxis::Y,
+            },
+        ) => {
+            assert!(
+                (hh - 0.593).abs() < 5e-4 && (r - 0.268).abs() < 5e-4,
+                "capsule half_height {hh} radius {r}"
+            );
+            assert!(
+                (ch - 0.502).abs() < 5e-4 && (cr - 0.462).abs() < 5e-4,
+                "cylinder half_height {ch} radius {cr}"
+            );
+        }
+        (a, b) => panic!("sweep 275 shapes changed: {a:?} vs {b:?}"),
+    }
+    let tol = 1e-4_f32;
+    let ours = time_of_impact(
+        &sweep.a, sweep.xa0, sweep.xa1, &sweep.b, sweep.xb, sweep.xb, 0.0, tol, 256,
+    );
+    let ToiResult::Hit { t, .. } = ours else {
+        panic!("sweep 275 expected a hit, got {ours:?}");
+    };
+    assert!((t - 0.49741447).abs() < 1e-6, "t {t} bits {:08x}", t.to_bits());
+    let g = gap(
+        &sweep.a,
+        &*sweep.pa,
+        sweep.xa0.interpolate(&sweep.xa1, t),
+        &sweep.b,
+        &*sweep.pb,
+        sweep.xb,
+    );
+    assert!(
+        (g.ours - g.parry).abs() <= tol,
+        "our gap {} vs parry distance {} (boolean intersecting {}, slab {})",
+        g.ours,
+        g.parry,
+        g.intersecting,
+        g.slab
+    );
 }
 
 #[test]

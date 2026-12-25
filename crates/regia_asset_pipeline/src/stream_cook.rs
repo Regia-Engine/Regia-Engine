@@ -1310,6 +1310,13 @@ fn cell_scene(scene: &SceneFile, entities: Vec<SceneEntity>) -> SceneFile {
 thread_local! {
     /// The world index the running [`cook_partition`] on this thread removes before it writes its
     /// first changed file (ADR-8812). `None` once removed, or outside a cook.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static STALE_INDEX: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1419,7 +1426,21 @@ pub(crate) mod test_hooks {
     use std::cell::Cell;
 
     thread_local! {
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static WRITES: Cell<u64> = const { Cell::new(0) };
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static STOP_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
     }
 

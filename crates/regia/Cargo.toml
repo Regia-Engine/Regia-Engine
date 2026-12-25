@@ -247,6 +247,13 @@ name = "extra_window_surface"
 harness = false
 required-features = ["client"]
 
+# `REGIA_SESSION_RENDER=0` on `regia::run_with`: no OS window, no surface, no GPU device, and
+# `agent.hello` still answers (ADR-16423). The parent re-runs this binary as the game.
+[[test]]
+name = "session_render_off"
+harness = false
+required-features = ["client", "agent"]
+
 # The facade's `crash` feature brings the https transport (ADR-14452).
 [[test]]
 name = "crash_tls"

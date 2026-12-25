@@ -72,6 +72,11 @@ impl BitWriter {
         &self.bytes
     }
 
+    /// Moves to the next byte boundary (no-op when on one); the skipped bits stay zero.
+    pub fn pad_to_byte(&mut self) {
+        self.len_bits = self.bytes.len() * 8;
+    }
+
     /// Forgets what was written and keeps the buffer.
     pub fn clear(&mut self) {
         self.bytes.clear();
@@ -174,12 +179,23 @@ impl BitWriter {
         if used == 0 {
             self.bytes.extend_from_slice(whole);
         } else {
-            // Every source byte straddles two destination bytes.
-            self.bytes.reserve(whole.len());
+            // Every source byte straddles two destination bytes. Eight bytes are shifted as one
+            // little-endian word; the top `used` bits of the word carry into the next one.
+            self.bytes.reserve(whole.len() + 1);
+            // `as_chunks::<8>()` splits `whole` into whole 8-byte words and a tail of fewer than
+            // eight bytes, so reading the last partial word is never out of bounds: the tail is
+            // shifted byte by byte.
+            let (words, tail) = whole.as_chunks::<8>();
             let mut carry = self.bytes.pop().unwrap_or(0);
-            for b in whole {
-                self.bytes.push(carry | (*b << used));
-                carry = *b >> (8 - used);
+            for c in words {
+                let v = u64::from_le_bytes(*c);
+                self.bytes
+                    .extend_from_slice(&((v << used) | u64::from(carry)).to_le_bytes());
+                carry = (v >> (64 - used)) as u8;
+            }
+            for &b in tail {
+                self.bytes.push(carry | (b << used));
+                carry = b >> (8 - used);
             }
             self.bytes.push(carry);
         }
@@ -192,6 +208,129 @@ impl BitWriter {
         {
             *last &= (1u8 << spare) - 1;
         }
+    }
+
+    /// Appends `bits` bits of `src` starting at bit `at` (cut to what `src` holds). A byte-aligned
+    /// start copies bytes; any other start moves 64-bit words.
+    ///
+    /// Callers live in the ECS replication path and in this module's tests, so an ECS-free build
+    /// of the library does not compile it.
+    #[cfg(any(test, feature = "ecs"))]
+    pub(crate) fn append_range(&mut self, src: &[u8], at: usize, bits: usize) {
+        let bits = bits.min((src.len() * 8).saturating_sub(at));
+        if at.is_multiple_of(8) {
+            if let Some(bytes) = src.get(at / 8..) {
+                self.append_slice(bytes, bits);
+            }
+            return;
+        }
+        let mut done = 0;
+        while done < bits {
+            let n = (bits - done).min(64);
+            self.write_bits(word_at(src, at + done), n as u32);
+            done += n;
+        }
+    }
+}
+
+/// The 64 bits of `src` from bit `at`, low bit first; bits past the end read as zero.
+#[cfg(any(test, feature = "ecs"))]
+#[inline]
+fn word_at(src: &[u8], at: usize) -> u64 {
+    let byte = at / 8;
+    let mut buf = [0u8; 16];
+    let end = src.len().min(byte + 9);
+    if let (Some(from), Some(to)) = (src.get(byte..end), buf.get_mut(..end.saturating_sub(byte))) {
+        to.copy_from_slice(from);
+    }
+    (u128::from_le_bytes(buf) >> (at % 8)) as u64
+}
+
+/// Whether `len` bits of `a` from bit `at_a` equal `len` bits of `b` from bit `at_b`. A range
+/// past either end is unequal.
+#[cfg(any(test, feature = "ecs"))]
+pub(crate) fn bits_eq(a: &[u8], at_a: usize, b: &[u8], at_b: usize, len: usize) -> bool {
+    if at_a + len > a.len() * 8 || at_b + len > b.len() * 8 {
+        return false;
+    }
+    if at_a.is_multiple_of(8) && at_b.is_multiple_of(8) {
+        let whole = len / 8;
+        let (sa, sb) = (at_a / 8, at_b / 8);
+        if a.get(sa..sa + whole) != b.get(sb..sb + whole) {
+            return false;
+        }
+        let rest = len % 8;
+        if rest == 0 {
+            return true;
+        }
+        let mask = (1u8 << rest) - 1;
+        return match (a.get(sa + whole), b.get(sb + whole)) {
+            (Some(x), Some(y)) => x & mask == y & mask,
+            _ => false,
+        };
+    }
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(64);
+        let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        if (word_at(a, at_a + done) ^ word_at(b, at_b + done)) & mask != 0 {
+            return false;
+        }
+        done += n;
+    }
+    true
+}
+
+/// Where an encoder puts bits: a [`BitWriter`], or a [`BitCount`] that sizes the same encoding
+/// without writing it. The method names match [`BitWriter`]'s, so an encoder generic over the sink
+/// reads like one written for the writer.
+///
+/// The ECS transform record is the only production caller. An ECS-free library build omits the
+/// trait; the unit tests below still compile it.
+#[cfg(any(test, feature = "ecs"))]
+pub(crate) trait BitSink {
+    /// The low `bits` bits of `value` (at most 64).
+    fn write_bits(&mut self, value: u64, bits: u32);
+    /// An unsigned varint ([`BitWriter::write_varint`]).
+    fn write_varint(&mut self, value: u64);
+    /// One bit.
+    #[inline]
+    fn write_bool(&mut self, value: bool) {
+        self.write_bits(u64::from(value), 1);
+    }
+    /// A zig-zag varint ([`BitWriter::write_zigzag`]).
+    #[inline]
+    fn write_zigzag(&mut self, value: i64) {
+        self.write_varint(((value << 1) ^ (value >> 63)) as u64);
+    }
+}
+
+#[cfg(any(test, feature = "ecs"))]
+impl BitSink for BitWriter {
+    #[inline]
+    fn write_bits(&mut self, value: u64, bits: u32) {
+        BitWriter::write_bits(self, value, bits);
+    }
+    #[inline]
+    fn write_varint(&mut self, value: u64) {
+        BitWriter::write_varint(self, value);
+    }
+}
+
+/// A sink that only counts the bits an encoding takes.
+#[cfg(any(test, feature = "ecs"))]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BitCount(pub(crate) usize);
+
+#[cfg(any(test, feature = "ecs"))]
+impl BitSink for BitCount {
+    #[inline]
+    fn write_bits(&mut self, _value: u64, bits: u32) {
+        self.0 += bits.min(64) as usize;
+    }
+    #[inline]
+    fn write_varint(&mut self, value: u64) {
+        self.0 += varint_bits(value);
     }
 }
 
@@ -347,7 +486,21 @@ impl<'a> BitReader<'a> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static WRITE_BITS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static READ_BITS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -494,6 +647,35 @@ mod tests {
     }
 
     #[test]
+    fn append_of_many_words_matches_the_bit_stream_at_every_offset() {
+        for offset in 0..9u32 {
+            for len in [63usize, 64, 65, 127, 128, 129, 200, 517] {
+                let mut src = BitWriter::new();
+                let mut left = len;
+                let mut v = 0x9e37_79b9_7f4a_7c15u64;
+                while left > 0 {
+                    let n = left.min(61);
+                    src.write_bits(v, n as u32);
+                    v = v.rotate_left(17) ^ 0xa5a5_0f0f_3c3c_c3c3;
+                    left -= n;
+                }
+                let mut w = BitWriter::new();
+                w.write_bits(0x1ff, offset);
+                let mut expect = bits_of(w.as_bytes(), offset as usize);
+                expect.extend(bits_of(src.as_bytes(), len));
+                w.append(&src);
+                assert_eq!(w.bit_len(), expect.len(), "{offset} {len}");
+                assert_eq!(w.as_bytes().len(), expect.len().div_ceil(8), "{offset} {len}");
+                assert_eq!(bits_of(w.as_bytes(), expect.len()), expect, "{offset} {len}");
+                let spare = expect.len() % 8;
+                if spare != 0 {
+                    assert_eq!(w.as_bytes().last().map_or(0, |b| b >> spare), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn varint_bits_counts_what_write_varint_writes() {
         for v in [0, 1, 127, 128, 16_383, 16_384, u64::from(u32::MAX), u64::MAX] {
             let mut w = BitWriter::new();
@@ -564,5 +746,108 @@ mod tests {
             }
             assert_eq!(r.read_bytes(64).expect("back"), &payload[..64]);
         }
+    }
+
+    /// Bit `i` of a finished buffer.
+    fn bit(bytes: &[u8], i: usize) -> bool {
+        bytes.get(i / 8).is_some_and(|b| b >> (i % 8) & 1 == 1)
+    }
+
+    /// Range copies and range compares agree with bit-at-a-time ones at every source and
+    /// destination offset, across word boundaries, and at the ends of the source.
+    #[test]
+    fn range_copy_and_compare_match_bit_at_a_time() {
+        let src: Vec<u8> = (0..40u32)
+            .map(|i| (i.wrapping_mul(0x9d).wrapping_add(0x3b) ^ (i >> 1)) as u8)
+            .collect();
+        let total = src.len() * 8;
+        for pre in 0..9u32 {
+            for at in [
+                0usize,
+                1,
+                3,
+                7,
+                8,
+                9,
+                15,
+                63,
+                64,
+                65,
+                100,
+                200,
+                250,
+                total - 1,
+                total,
+            ] {
+                for len in [0usize, 1, 5, 8, 31, 63, 64, 65, 127, 128, 129, total] {
+                    let mut w = BitWriter::new();
+                    w.write_bits(0x1ff, pre);
+                    w.append_range(&src, at, len);
+                    let mut want = BitWriter::new();
+                    want.write_bits(0x1ff, pre);
+                    for i in at..(at + len).min(total) {
+                        want.write_bool(bit(&src, i));
+                    }
+                    assert_eq!(w.bit_len(), want.bit_len(), "pre {pre} at {at} len {len}");
+                    assert_eq!(w.as_bytes(), want.as_bytes(), "pre {pre} at {at} len {len}");
+                    // The copy compares equal to its source, from both sides.
+                    let n = w.bit_len() - pre as usize;
+                    assert!(bits_eq(&src, at, w.as_bytes(), pre as usize, n));
+                    assert!(bits_eq(w.as_bytes(), pre as usize, &src, at, n));
+                    // Flipping any copied bit makes them differ.
+                    for flip in [0, n / 2, n.saturating_sub(1)] {
+                        if flip >= n {
+                            continue;
+                        }
+                        let mut bytes = w.as_bytes().to_vec();
+                        let i = pre as usize + flip;
+                        bytes[i / 8] ^= 1 << (i % 8);
+                        assert!(
+                            !bits_eq(&src, at, &bytes, pre as usize, n),
+                            "pre {pre} at {at} len {len} flip {flip}"
+                        );
+                    }
+                }
+            }
+        }
+        // A range past the end of either side is unequal.
+        assert!(!bits_eq(&src, total - 3, &src, 0, 4));
+        assert!(!bits_eq(&src, 0, &src, total - 3, 4));
+        assert!(bits_eq(&src, total, &src, 0, 0));
+    }
+
+    /// A count sink sizes an encoding exactly as a writer writes it.
+    #[test]
+    fn a_count_sink_matches_the_written_length() {
+        fn encode<S: BitSink>(s: &mut S) {
+            s.write_bool(true);
+            s.write_bits(0x1234, 13);
+            s.write_bits(u64::MAX, 64);
+            s.write_bits(7, 80);
+            for v in [0u64, 1, 127, 128, 1 << 20, u64::MAX] {
+                s.write_varint(v);
+            }
+            for v in [0i64, -1, 63, -64, 64, i64::MIN, i64::MAX] {
+                s.write_zigzag(v);
+            }
+        }
+        let mut w = BitWriter::new();
+        encode(&mut w);
+        let mut c = BitCount::default();
+        encode(&mut c);
+        assert_eq!(c.0, w.bit_len());
+        // The trait's methods write what the writer's own do.
+        let mut direct = BitWriter::new();
+        direct.write_bool(true);
+        direct.write_bits(0x1234, 13);
+        direct.write_bits(u64::MAX, 64);
+        direct.write_bits(7, 80);
+        for v in [0u64, 1, 127, 128, 1 << 20, u64::MAX] {
+            direct.write_varint(v);
+        }
+        for v in [0i64, -1, 63, -64, 64, i64::MIN, i64::MAX] {
+            direct.write_zigzag(v);
+        }
+        assert_eq!(w.as_bytes(), direct.as_bytes());
     }
 }

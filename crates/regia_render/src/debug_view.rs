@@ -219,8 +219,29 @@ pub fn unique_edges(mesh: &CpuMesh, indices: &[u32]) -> Vec<[u32; 2]> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static EDGE_LOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SEGMENT_BUFFERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SKIN_EVALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 

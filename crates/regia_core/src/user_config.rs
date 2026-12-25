@@ -7,7 +7,8 @@
 //! which does not depend on the editor, resolves the same path.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// The environment variable that overrides the directory everywhere (tests, portable installs).
 pub const CONFIG_DIR_ENV: &str = "REGIA_EDITOR_CONFIG_DIR";
@@ -19,15 +20,80 @@ pub const CONFIG_DIR_ENV: &str = "REGIA_EDITOR_CONFIG_DIR";
 /// its config next to a different base than the same program started from Explorer:
 ///
 /// - `$REGIA_EDITOR_CONFIG_DIR` (and its pre-rename spelling) always wins.
+/// - In a cargo test or bench process ([`test_harness_config_dir`]): a directory of its own under
+///   the temp directory, so no test reads or writes the user's real recent-projects list,
+///   preferences, keys or startup lock.
 /// - On Windows: `%APPDATA%`, then `%USERPROFILE%`, then the temp directory.
 /// - Elsewhere: `$XDG_CONFIG_HOME`, then `$HOME/.config`, then `%APPDATA%`, then
 ///   `%USERPROFILE%`, then the temp directory (the last two keep stripped-environment
 ///   launches that set only one of them on the pre-change location, ADR-4825).
 ///
 /// The chosen base gets a `regia` sub-directory.
+///
+/// # Panics
+///
+/// In a debug build, when a test process resolves the real user directory (only possible when
+/// `$REGIA_EDITOR_CONFIG_DIR` names it): a test must never touch the user's files.
 #[must_use]
 pub fn user_config_dir() -> PathBuf {
-    user_config_dir_from(|key| crate::brand::env_var_os(key), cfg!(windows))
+    let env = |key: &str| crate::brand::env_var_os(key);
+    let isolated = test_harness_config_dir();
+    let dir = match &isolated {
+        Some(dir) if config_override(env).is_none() => dir.clone(),
+        _ => user_config_dir_from(env, cfg!(windows)),
+    };
+    debug_assert!(
+        isolated.is_none() || dir != real_user_config_dir(env, cfg!(windows)),
+        "a test process resolved the user's real config directory {}",
+        dir.display()
+    );
+    dir
+}
+
+/// `$REGIA_EDITOR_CONFIG_DIR` when set and not empty.
+fn config_override(env: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+    env(CONFIG_DIR_ENV).filter(|value| !value.is_empty())
+}
+
+/// The platform directory [`user_config_dir_from`] picks with the override ignored.
+fn real_user_config_dir(env: impl Fn(&str) -> Option<OsString>, windows: bool) -> PathBuf {
+    user_config_dir_from(|key| if key == CONFIG_DIR_ENV { None } else { env(key) }, windows)
+}
+
+/// The configuration directory of a cargo test or bench process: `<temp>/regia-test-config-<pid>`,
+/// or `None` in any other program.
+///
+/// A process counts as a test harness when its executable is named the way cargo names test and
+/// bench targets, `<target name>-<16 lowercase hex digits>` ([`is_test_harness_exe`]); shipped
+/// programs (`regia`, `regia-editor`, games) never are. Every config path of the desktop tools
+/// resolves through [`user_config_dir`], so one check here isolates all of them, including tests
+/// that set no environment and threads a test spawns.
+#[must_use]
+pub fn test_harness_config_dir() -> Option<PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        is_test_harness_exe(&exe)
+            .then(|| std::env::temp_dir().join(format!("regia-test-config-{}", std::process::id())))
+    })
+    .clone()
+}
+
+/// Whether `exe` is named like a cargo test or bench executable: the file stem ends in `-`
+/// followed by 16 lowercase hex digits (`regia_editor-0123456789abcdef`, `.exe` on Windows).
+#[must_use]
+pub fn is_test_harness_exe(exe: &Path) -> bool {
+    let Some(stem) = exe.file_stem().and_then(|stem| stem.to_str()) else {
+        return false;
+    };
+    let Some((name, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    !name.is_empty()
+        && hash.len() == 16
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Pure resolution of [`user_config_dir`] over an `env` lookup closure (production passes
@@ -36,10 +102,10 @@ pub fn user_config_dir() -> PathBuf {
 /// A variable that is set but empty counts as unset (the XDG rule): `PathBuf::from("")` would put
 /// the files in a `regia` directory relative to wherever the program was started.
 pub fn user_config_dir_from(env: impl Fn(&str) -> Option<OsString>, windows: bool) -> PathBuf {
-    let env = |key: &str| env(key).filter(|value| !value.is_empty());
-    if let Some(dir) = env(CONFIG_DIR_ENV) {
+    if let Some(dir) = config_override(&env) {
         return PathBuf::from(dir);
     }
+    let env = |key: &str| env(key).filter(|value| !value.is_empty());
     let base = if windows {
         env("APPDATA")
             .map(PathBuf::from)
@@ -65,6 +131,41 @@ mod tests {
                 .iter()
                 .find(|(k, _)| *k == key)
                 .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    #[test]
+    fn cargo_test_executables_are_recognized_and_shipped_programs_are_not() {
+        assert!(is_test_harness_exe(Path::new(
+            "/t/debug/deps/regia_editor-0123456789abcdef"
+        )));
+        assert!(is_test_harness_exe(Path::new(
+            r"C:\t\debug\deps\samples_browser-fedcba9876543210.exe"
+        )));
+        for shipped in [
+            "/usr/bin/regia-editor",
+            "/usr/bin/regia",
+            "/opt/game/my-game",
+            "/t/debug/deps/regia_editor-0123456789ABCDEF",
+            "/t/debug/deps/regia_editor-0123456789abcde",
+            "/t/debug/deps/-0123456789abcdef",
+        ] {
+            assert!(!is_test_harness_exe(Path::new(shipped)), "{shipped}");
+        }
+    }
+
+    #[test]
+    fn this_test_process_never_resolves_the_real_user_directory() {
+        let isolated = test_harness_config_dir().expect("a cargo test executable is recognized");
+        assert!(
+            isolated.starts_with(std::env::temp_dir()),
+            "{}",
+            isolated.display()
+        );
+        let real = real_user_config_dir(|key| crate::brand::env_var_os(key), cfg!(windows));
+        assert_ne!(user_config_dir(), real);
+        if crate::brand::env_var_os(CONFIG_DIR_ENV).is_none() {
+            assert_eq!(user_config_dir(), isolated);
         }
     }
 

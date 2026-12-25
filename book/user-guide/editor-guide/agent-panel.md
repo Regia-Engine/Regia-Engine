@@ -29,6 +29,10 @@ trust with your project.
 
 1. Pick a configured command and press **Start**. Each start is a new session; the session picker switches between
    them, and **Stop** ends the selected one. At most 16 sessions are kept; a stopped one makes room for the next.
+   **New session for a task…** asks for a task title, starts the command, and sends that title as the first message
+   after the project brief. A long conversation loses early detail; one session per feature keeps each one short,
+   and `brief.md` carries what every session needs. The session list groups sessions by that title. A session with
+   no title is listed under **No task title**. An empty title does not start a session.
 2. Pick the mode: **Ask only**, **Propose** or **Act**. Changing the mode never approves a plan.
 3. Type in the message field and press **Send** (or Enter in the field). The agent's answers appear in the
    conversation, each marked with the mode it arrived in.
@@ -52,6 +56,7 @@ conversation and not applied. See [Staged calls after a stop or restart](../../a
 |---|---|---|
 | List commands and sessions | The command and session pickers | `editor.agent_sessions {"action": "list"}` |
 | Start a session | **Start** | `editor.agent_sessions {"action": "start", "command", "mode"}` |
+| Start a session for one task | **New session for a task…** | `editor.agent_sessions {"action": "start", "command", "mode"}`, then the title as the first `send` |
 | Send a message | Message field, **Send** or Enter | `editor.agent_sessions {"action": "send", "session", "text"}` |
 | Change the mode | **Ask only**, **Propose**, **Act** | `editor.agent_sessions {"action": "mode", "session", "mode"}` |
 | Approve or reject a plan | **Approve plan**, **Reject plan** | `editor.agent_sessions {"action": "send", "session", "approve_plan"}` |

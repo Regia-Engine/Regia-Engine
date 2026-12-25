@@ -165,3 +165,6 @@ pub mod walk;
 pub use walk::{
     CapsuleWalkSettings, StairDirection, StairFlag, StairProbe, StairVerdict, WalkCheckError, check_stair,
 };
+
+// Navigation, crowd, and steering dials (ADR-16506).
+pub mod dials;

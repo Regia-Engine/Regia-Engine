@@ -25,6 +25,9 @@ pub mod geom;
 pub mod phys_history;
 pub mod window;
 
+#[cfg(test)]
+mod hit_bits_tests;
+
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -221,6 +224,29 @@ pub struct LagCompensated;
 #[reflect(Component, Default)]
 pub struct NoLagCompensation;
 
+/// Server: game-defined bits recorded with each history entry (a shield, a dodge frame, a closed
+/// hatch). Absent means 0. The bits travel with the shapes, 4 bytes per entry, and a rewound query
+/// reads the value from the tick it poses, not from this component's present value.
+#[derive(Component, Reflect, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[reflect(Component, Default)]
+pub struct LagCompBits(pub u32);
+
+/// A test of recorded [`LagCompBits`]: the candidate passes when `bits & mask == equals`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitTest {
+    /// Bits that participate.
+    pub mask: u32,
+    /// The value those bits must equal.
+    pub equals: u32,
+}
+
+impl BitTest {
+    /// Whether `bits` satisfies this test.
+    pub const fn passes(self, bits: u32) -> bool {
+        bits & self.mask == self.equals
+    }
+}
+
 /// Server: on a projectile, what spec 75 § 7 needs to judge its impacts at the shooter's view.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct LagCompProjectile {
@@ -300,7 +326,15 @@ pub struct LagHit {
     pub rewound_tick: NetTickFrac,
     /// `false` when the entity was despawned (or lost its `HitShapes`) since.
     pub alive: bool,
+    /// Recorded [`LagCompBits`] at the tick this hit was posed from (nearest tick; the view side
+    /// of a teleport cut).
+    pub bits: u32,
 }
+
+/// Game test of one entity at the tick a rewound query posed.
+///
+/// `bits` is the word recorded for that entity on that tick. The entity may already be gone.
+pub type RewoundPredicate = fn(&World, Entity, NetTickFrac, u32) -> bool;
 
 /// Which candidates a query may hit.
 #[derive(Debug, Clone, Default)]
@@ -309,8 +343,15 @@ pub struct HitFilter {
     pub exclude: Vec<Entity>,
     /// When set, only entities carrying at least one of these groups.
     pub groups: Option<NetGroups>,
-    /// When set, only entities for which it returns `true`.
+    /// When set, only entities for which it returns `true`. It reads the present world, so it
+    /// cannot see a shield or a dodge that has changed since the shooter's tick.
     pub predicate: Option<fn(&World, Entity) -> bool>,
+    /// When set, a candidate passes only when its recorded bits at the rewound tick satisfy the
+    /// test. A failure is skipped before the narrow phase, so the ray can hit what is behind.
+    pub bits: Option<BitTest>,
+    /// When set, called with the rewound tick and that tick's recorded bits. Runs even when the
+    /// entity has since despawned. [`Self::predicate`] is unchanged.
+    pub rewound_predicate: Option<RewoundPredicate>,
 }
 
 /// The outcome of [`LagCompensation::validate_claim`].
@@ -542,6 +583,9 @@ struct TickRecord {
     grid: HashMap<(i32, i32, i32), Vec<u32>>,
     /// Entries too large, or non-finite, to sit in `grid`. Every query visits them.
     wide: Vec<u32>,
+    /// [`LagCompBits`] of each entry, same order as `entries`. A parallel vector so the stored
+    /// word is 4 bytes and not padding inside `Entry`.
+    hit_bits: Vec<u32>,
 }
 
 impl TickRecord {
@@ -551,6 +595,7 @@ impl TickRecord {
         self.shapes.clear();
         self.grid.clear();
         self.wide.clear();
+        self.hit_bits.clear();
     }
 
     fn cell_index(v: f32) -> Option<i32> {
@@ -833,6 +878,8 @@ pub struct HitReport {
     pub rewound_tick: f64,
     /// Whether the entity still exists.
     pub alive: bool,
+    /// Recorded hit bits at the rewound tick.
+    pub bits: u32,
 }
 
 impl HitReport {
@@ -847,6 +894,7 @@ impl HitReport {
             distance: h.distance,
             rewound_tick: h.rewound_tick.0,
             alive: h.alive,
+            bits: h.bits,
         }
     }
 }
@@ -877,6 +925,12 @@ pub struct QueryRecord {
     pub shapes: Vec<ShapeReport>,
     /// For claims: `valid` or the refusal code.
     pub verdict: Option<&'static str>,
+    /// [`BitTest::mask`] when the query carried a bit test.
+    pub bits_mask: Option<u32>,
+    /// [`BitTest::equals`] when the query carried a bit test.
+    pub bits_equals: Option<u32>,
+    /// Candidates skipped because their recorded bits failed the bit test.
+    pub bits_filtered: u32,
 }
 
 /// Server: the hit-shape history (spec 75 § 4), counters and the query log.
@@ -1038,9 +1092,21 @@ impl LagCompHistory {
         }
     }
 
+    /// Bytes of recorded hit bits in the ring: 4 times the capacity of each tick's bit vector.
+    /// After a record the capacity equals the entry count, so this is 4 bytes per recorded entry.
+    /// The staged present-tick pose is not included. The bits are server memory and are not saved.
+    pub fn hit_bits_bytes(&self) -> usize {
+        self.ticks
+            .iter()
+            .map(|r| r.hit_bits.capacity() * std::mem::size_of::<u32>())
+            .sum()
+    }
+
     /// Bytes the history holds for `entity` over every kept tick, counted as spec 75 § 14 counts
     /// them (`ticks × (shapes × posed shape + box)`): posed shapes and the box, or for an entity
     /// recorded as animation state (ADR-2551) the box plus the state.
+    ///
+    /// Hit bits are not part of this count. Use [`Self::hit_bits_bytes`].
     pub fn entity_bytes(&self, entity: Entity) -> usize {
         self.ticks
             .iter()
@@ -1374,7 +1440,7 @@ fn pose_world(
     let Some(mut q) =
         world.try_query_filtered::<(Entity, &NetId, &HitShapes), (With<LagCompensated>, Without<NoLagCompensation>)>()
     else {
-        out.build_grid();
+        finish_record(out);
         return;
     };
     let mut items: Vec<(NetId, Entity)> = q.iter(world).map(|(e, id, _)| (*id, e)).collect();
@@ -1407,7 +1473,7 @@ fn pose_world(
                     if let Some(entry) =
                         anim_entry(world, inputs, settings, warn.as_deref_mut(), last, owners)
                     {
-                        out.entries.push(entry);
+                        push_recorded(out, world, entity, entry);
                     }
                     continue;
                 }
@@ -1503,20 +1569,43 @@ fn pose_world(
             }
         });
         let owner = owners.owner_bit(world, entity);
-        out.entries.push(Entry {
-            net_id,
+        push_recorded(
+            out,
+            world,
             entity,
-            owner,
-            groups,
-            cut: false,
-            aabb,
-            swing,
-            start: start as u32,
-            len: (out.shapes.len() - start) as u32,
-            tags: shared.unwrap_or_else(|| Arc::from(tags.as_slice())),
-            anim: None,
-        });
+            Entry {
+                net_id,
+                entity,
+                owner,
+                groups,
+                cut: false,
+                aabb,
+                swing,
+                start: start as u32,
+                len: (out.shapes.len() - start) as u32,
+                tags: shared.unwrap_or_else(|| Arc::from(tags.as_slice())),
+                anim: None,
+            },
+        );
     }
+    finish_record(out);
+}
+
+/// Stores `entry` and the entity's [`LagCompBits`] (0 when the component is absent) in the same slot.
+fn push_recorded(out: &mut TickRecord, world: &World, entity: Entity, entry: Entry) {
+    let bits = world
+        .get_entity(entity)
+        .ok()
+        .and_then(|ent| ent.get::<LagCompBits>().map(|b| b.0))
+        .unwrap_or(0);
+    out.entries.push(entry);
+    out.hit_bits.push(bits);
+}
+
+/// Drops spare bit-vector capacity, then builds the broad phase. Capacity then equals the entry
+/// count, so the bit vector is 4 bytes per entry.
+fn finish_record(out: &mut TickRecord) {
+    out.hit_bits.shrink_to_fit();
     out.build_grid();
 }
 
@@ -1722,7 +1811,8 @@ impl Plugin for LagCompPlugin {
         install_lag_compensation(app.world_mut());
         app.register_type::<HitShapes>()
             .register_type::<LagCompensated>()
-            .register_type::<NoLagCompensation>();
+            .register_type::<NoLagCompensation>()
+            .register_type::<LagCompBits>();
         app.add_systems(FixedUpdate, lagcomp_record.in_set(NetSet::LagCompRecord));
     }
 }
@@ -1775,6 +1865,9 @@ struct Posed {
     groups: Option<Arc<Vec<String>>>,
     shapes: Arc<[PosedShape]>,
     tags: Arc<[Name]>,
+    /// Recorded bits at this pose: the chosen side's word, or on a blend the nearer tick (ties
+    /// keep the earlier tick).
+    bits: u32,
 }
 
 /// The nearest cast: the hit, and the shapes and tags that query already posed.
@@ -1782,6 +1875,15 @@ struct CastMatch {
     hit: LagHit,
     shapes: Arc<[PosedShape]>,
     tags: Arc<[Name]>,
+}
+
+/// Recorded bits of `e`, which is an entry of `rec`. Missing words read as 0.
+fn bits_at(rec: &TickRecord, e: &Entry) -> u32 {
+    rec.entries
+        .binary_search_by_key(&e.net_id, |row| row.net_id)
+        .ok()
+        .and_then(|i| rec.hit_bits.get(i).copied())
+        .unwrap_or(0)
 }
 
 /// Which of the two entries a candidate is posed from.
@@ -1889,14 +1991,15 @@ impl<'r> Bracket<'r> {
     }
 
     fn pose(&self, choice: Choice<'_>) -> Posed {
-        let (e, shapes) = match choice {
-            Choice::A(x) => (x, self.cache.shapes(self.a, x, self.counters)),
+        let (e, shapes, bits) = match choice {
+            Choice::A(x) => (x, self.cache.shapes(self.a, x, self.counters), bits_at(self.a, x)),
             Choice::B(y) => (
                 y,
                 self.b.map_or_else(
                     || Arc::<[PosedShape]>::from(Vec::new()),
                     |b| self.cache.shapes(b, y, self.counters),
                 ),
+                self.b.map(|b| bits_at(b, y)).unwrap_or(0),
             ),
             Choice::Blend(x, y) => {
                 let sa = self.cache.shapes(self.a, x, self.counters);
@@ -1910,7 +2013,14 @@ impl<'r> Bracket<'r> {
                     .map(|(p, q)| geom::blend(p, q, self.alpha))
                     .collect();
                 self.counters.shape_buffers.fetch_add(1, Ordering::Relaxed);
-                (x, Arc::<[PosedShape]>::from(blended))
+                // Nearest recorded tick. A tie (`alpha == 0.5`) keeps the earlier entry. A cut
+                // never reaches this arm: the merge already picked the view-side entry.
+                let bits = if self.alpha > 0.5 {
+                    self.b.map(|b| bits_at(b, y)).unwrap_or(0)
+                } else {
+                    bits_at(self.a, x)
+                };
+                (x, Arc::<[PosedShape]>::from(blended), bits)
             }
         };
         Posed {
@@ -1920,6 +2030,7 @@ impl<'r> Bracket<'r> {
             groups: e.groups.clone(),
             shapes,
             tags: e.tags.clone(),
+            bits,
         }
     }
 
@@ -2188,8 +2299,19 @@ impl<'w> LagCompensation<'w> {
         })
     }
 
-    /// Whether a candidate may be hit: not excluded, not the shooter's, passes groups and predicate.
-    fn admits(&self, p: &Posed, filter: &HitFilter, shooter: Option<Shooter>) -> bool {
+    /// Whether a candidate may be hit: not excluded, not the shooter's, passes groups, the
+    /// recorded bit test, the rewound predicate and the present-world predicate.
+    ///
+    /// A bit-test failure increments `bits_filtered`. That candidate is skipped before the narrow
+    /// phase, so a ray continues and can hit what is behind it.
+    fn admits(
+        &self,
+        p: &Posed,
+        filter: &HitFilter,
+        shooter: Option<Shooter>,
+        tick: f64,
+        bits_filtered: &mut u32,
+    ) -> bool {
         if filter.exclude.contains(&p.entity) {
             return false;
         }
@@ -2207,7 +2329,18 @@ impl<'w> LagCompensation<'w> {
                 return false;
             }
         }
-        // A game's predicate is not asked about an entity that no longer exists.
+        if let Some(test) = filter.bits
+            && !test.passes(p.bits)
+        {
+            *bits_filtered = bits_filtered.saturating_add(1);
+            return false;
+        }
+        if let Some(pred) = filter.rewound_predicate
+            && !pred(self.world, p.entity, NetTickFrac(tick), p.bits)
+        {
+            return false;
+        }
+        // A game's present-world predicate is not asked about an entity that no longer exists.
         let exists = self.world.get_entity(p.entity).is_ok();
         !exists || filter.predicate.is_none_or(|f| f(self.world, p.entity))
     }
@@ -2228,6 +2361,7 @@ impl<'w> LagCompensation<'w> {
             distance: h.distance,
             rewound_tick: NetTickFrac(tick),
             alive: self.alive(p),
+            bits: p.bits,
         }
     }
 
@@ -2279,6 +2413,8 @@ impl<'w> LagCompensation<'w> {
     }
 
     /// The nearest cast hit on the bracket (no occlusion), with the candidate it hit.
+    ///
+    /// The count is how many candidates the bit test skipped.
     fn nearest_cast(
         &self,
         br: &Bracket<'_>,
@@ -2287,9 +2423,10 @@ impl<'w> LagCompensation<'w> {
         max_dist: f32,
         filter: &HitFilter,
         shooter: Option<Shooter>,
-    ) -> Option<CastMatch> {
+    ) -> (Option<CastMatch>, u32) {
+        let mut bits_filtered = 0u32;
         if ray.direction == Vec3::ZERO || max_dist.is_nan() || max_dist < 0.0 {
-            return None;
+            return (None, 0);
         }
         let _span = tracing::trace_span!("net_lagcomp_query").entered();
         // An unbounded ray (`max_dist` infinite) spans every grid cell: the broad phase visits
@@ -2312,7 +2449,7 @@ impl<'w> LagCompensation<'w> {
         });
         let mut best: Option<(f32, usize, usize, ShapeHit)> = None;
         for (ci, p) in cands.iter().enumerate() {
-            if !self.admits(p, filter, shooter) {
+            if !self.admits(p, filter, shooter, br.tick, &mut bits_filtered) {
                 continue;
             }
             for (si, s) in p.shapes.iter().enumerate() {
@@ -2323,20 +2460,25 @@ impl<'w> LagCompensation<'w> {
                 }
             }
         }
-        let (_, ci, si, h) = best?;
+        let Some((_, ci, si, h)) = best else {
+            return (None, bits_filtered);
+        };
         let p = &cands[ci];
-        Some(CastMatch {
-            hit: self.hit_of(p, si, h, br.tick),
-            shapes: Arc::clone(&p.shapes),
-            tags: Arc::clone(&p.tags),
-        })
+        (
+            Some(CastMatch {
+                hit: self.hit_of(p, si, h, br.tick),
+                shapes: Arc::clone(&p.shapes),
+                tags: Arc::clone(&p.tags),
+            }),
+            bits_filtered,
+        )
     }
 
     fn cast(&self, q: Cast<'_>) -> Result<Option<LagHit>, LagCompError> {
         let br = self.bracket(q.tick)?;
         let s = q.shooter.map(|(s, _)| s);
         let mut ignore = None;
-        let mut hit = self.nearest_cast(&br, &q.ray, q.radius, q.max_dist, q.filter, s);
+        let (mut hit, bits_filtered) = self.nearest_cast(&br, &q.ray, q.radius, q.max_dist, q.filter, s);
         if let Some(found) = &hit
             && self.occluded(&br, s, &mut ignore, &q.ray, found.hit.distance)
         {
@@ -2357,6 +2499,9 @@ impl<'w> LagCompensation<'w> {
                 .map(|found| shape_reports(&found.shapes, &found.tags))
                 .unwrap_or_default(),
             verdict: None,
+            bits_mask: q.filter.bits.map(|t| t.mask),
+            bits_equals: q.filter.bits.map(|t| t.equals),
+            bits_filtered,
         });
         Ok(hit.map(|found| found.hit))
     }
@@ -2442,8 +2587,9 @@ impl<'w> LagCompensation<'w> {
         let mut out = Vec::new();
         let mut first_shapes = None;
         let mut ignore = None;
+        let mut bits_filtered = 0u32;
         for p in &cands {
-            if !self.admits(p, filter, s) {
+            if !self.admits(p, filter, s, br.tick, &mut bits_filtered) {
                 continue;
             }
             let mut best: Option<(usize, ShapeHit)> = None;
@@ -2479,6 +2625,9 @@ impl<'w> LagCompensation<'w> {
             hit: out.first().map(HitReport::of),
             shapes: first_shapes.unwrap_or_default(),
             verdict: None,
+            bits_mask: filter.bits.map(|t| t.mask),
+            bits_equals: filter.bits.map(|t| t.equals),
+            bits_filtered,
         });
         Ok(out)
     }
@@ -2493,15 +2642,28 @@ impl<'w> LagCompensation<'w> {
     }
 
     /// Checks a client's hit claim (spec 75 § 8). `muzzle` is the shooter's muzzle point as the
-    /// server computes it. Counts the verdict for the shooter.
+    /// server computes it. Counts the verdict for the shooter. Applies [`HitFilter::default`]
+    /// (no bit test). A game that filters on recorded bits calls [`Self::validate_claim_filtered`].
     pub fn validate_claim(
         &self,
         shooter: NetPlayerId,
         claim: &HitClaim,
         muzzle: Vec3,
     ) -> Result<ClaimVerdict, LagCompError> {
+        self.validate_claim_filtered(shooter, claim, muzzle, &HitFilter::default())
+    }
+
+    /// [`Self::validate_claim`] with the same filter a rewound shot uses. A target that fails the
+    /// filter at the claim's tick is [`ClaimInvalid::MissedShape`]. No new refusal variant.
+    pub fn validate_claim_filtered(
+        &self,
+        shooter: NetPlayerId,
+        claim: &HitClaim,
+        muzzle: Vec3,
+        filter: &HitFilter,
+    ) -> Result<ClaimVerdict, LagCompError> {
         let (s, view) = self.shooter(shooter)?;
-        let verdict = self.judge_claim(s, view, claim, muzzle);
+        let (verdict, bits_filtered) = self.judge_claim(s, view, claim, muzzle, filter);
         self.history
             .note_claim(shooter, verdict.as_ref().map(|_| ()).map_err(|r| *r));
         let ray = claim.ray();
@@ -2524,6 +2686,9 @@ impl<'w> LagCompensation<'w> {
                 Ok(_) => "valid",
                 Err(r) => r.code(),
             }),
+            bits_mask: filter.bits.map(|t| t.mask),
+            bits_equals: filter.bits.map(|t| t.equals),
+            bits_filtered,
         });
         Ok(match verdict {
             Ok((h, _)) => ClaimVerdict::Valid(h),
@@ -2537,7 +2702,9 @@ impl<'w> LagCompensation<'w> {
         view: Option<f64>,
         claim: &HitClaim,
         muzzle: Vec3,
-    ) -> Result<(LagHit, Vec<ShapeReport>), ClaimInvalid> {
+        filter: &HitFilter,
+    ) -> (Result<(LagHit, Vec<ShapeReport>), ClaimInvalid>, u32) {
+        let refuse = |reason: ClaimInvalid| (Err(reason), 0);
         let now = f64::from(self.current);
         let limit = now - f64::from(max_rewind_ticks(&self.settings, self.hz));
         let vt = claim.view_tick;
@@ -2547,35 +2714,44 @@ impl<'w> LagCompensation<'w> {
             || vt > now
             || (vt - reported).abs() > self.settings.claim_view_tick_slack
         {
-            return Err(ClaimInvalid::ViewTickOutOfRange);
+            return refuse(ClaimInvalid::ViewTickOutOfRange);
         }
         let gap = claim.origin.distance(muzzle);
         if gap.is_nan() || gap > self.settings.claim_origin_tolerance_m {
-            return Err(ClaimInvalid::OriginTooFar);
+            return refuse(ClaimInvalid::OriginTooFar);
         }
         // Without rewind the claim is judged at the present, like a server-traced shot.
         let t = if self.settings.enabled { vt } else { now };
-        let br = self.bracket(t).map_err(|_| ClaimInvalid::ViewTickOutOfRange)?;
+        let br = match self.bracket(t) {
+            Ok(br) => br,
+            Err(_) => return refuse(ClaimInvalid::ViewTickOutOfRange),
+        };
         // The target is named, not boxed. A non-finite volume visits every entry.
         let anywhere = Aabb {
             min: Vec3::NAN,
             max: Vec3::NAN,
         };
-        let target = br
+        let Some(target) = br
             .candidates(0.0, anywhere, |e, _| e == claim.target)
             .into_iter()
             .next()
             .filter(|p| Some(p.entity) != s.player && p.owner != Some(s.id.peer))
-            .ok_or(ClaimInvalid::TargetUnknown)?;
+        else {
+            return refuse(ClaimInvalid::TargetUnknown);
+        };
+        let mut bits_filtered = 0u32;
+        if !self.admits(&target, filter, Some(s), t, &mut bits_filtered) {
+            return (Err(ClaimInvalid::MissedShape), bits_filtered);
+        }
         // `Ray::new` gives a zero direction for one that was zero or not finite.
         let ray = claim.ray();
         if ray.direction == Vec3::ZERO {
-            return Err(ClaimInvalid::MissedShape);
+            return (Err(ClaimInvalid::MissedShape), bits_filtered);
         }
         let tol = self.settings.claim_tolerance_m.max(0.0);
         let mut best: Option<(usize, ShapeHit)> = None;
         for (si, shape) in target.shapes.iter().enumerate() {
-            if target.tags.get(si).is_none_or(|t| t.as_str() != claim.tag) {
+            if target.tags.get(si).is_none_or(|tag| tag.as_str() != claim.tag) {
                 continue;
             }
             if let Some(h) = shape.cast(&ray, f32::MAX, tol)
@@ -2584,15 +2760,20 @@ impl<'w> LagCompensation<'w> {
                 best = Some((si, h));
             }
         }
-        let (si, h) = best.ok_or(ClaimInvalid::MissedShape)?;
+        let Some((si, h)) = best else {
+            return (Err(ClaimInvalid::MissedShape), bits_filtered);
+        };
         let mut ignore = None;
         if self.occluded(&br, Some(s), &mut ignore, &ray, h.distance) {
-            return Err(ClaimInvalid::Occluded);
+            return (Err(ClaimInvalid::Occluded), bits_filtered);
         }
-        Ok((
-            self.hit_of(&target, si, h, t),
-            shape_reports(&target.shapes, &target.tags),
-        ))
+        (
+            Ok((
+                self.hit_of(&target, si, h, t),
+                shape_reports(&target.shapes, &target.tags),
+            )),
+            bits_filtered,
+        )
     }
 }
 
@@ -2774,23 +2955,34 @@ pub struct HistoryTick {
     pub cut: bool,
     /// Its shapes.
     pub shapes: Vec<ShapeReport>,
+    /// Recorded [`LagCompBits`] on this tick (0 when the component was absent).
+    pub bits: u32,
 }
 
 /// Data of `lagcomp.history` (server).
 pub fn history_report(world: &World, entity: Entity) -> Result<Vec<HistoryTick>, LagCompQueryError> {
     let h = server_history(world)?;
-    let rows = h.history_of(entity);
+    let mut rows = Vec::new();
+    for record in &h.ticks {
+        let Some((index, entry)) = record
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| entry.entity == entity)
+        else {
+            continue;
+        };
+        rows.push(HistoryTick {
+            tick: record.tick,
+            cut: entry.cut,
+            shapes: shape_reports(&record.posed(entry, &h.counters), &entry.tags),
+            bits: record.hit_bits.get(index).copied().unwrap_or(0),
+        });
+    }
     if rows.is_empty() {
         return Err(LagCompQueryError::NotLagCompensated);
     }
-    Ok(rows
-        .into_iter()
-        .map(|(t, cut, shapes)| HistoryTick {
-            tick: t.0,
-            cut,
-            shapes,
-        })
-        .collect())
+    Ok(rows)
 }
 
 /// The hit shapes of one entity at one rewound tick (`lagcomp.rewound_shapes`, dev builds).

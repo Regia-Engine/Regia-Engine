@@ -167,6 +167,7 @@ pub fn list_emitters(world: &mut World) -> Result<Value, RpcError> {
             "bus_rebuild_count": audio.bus_rebuild_count(),
             "persistent_loops": audio.persistent_loop_count(),
             "persistent_patches": audio.persistent_patch_count(),
+            "rejected_plays": audio.rejected_count(),
         },
         "rejected_values": regia_audio::rejected_value_count(),
         "streams": streams_json(audio.stream_stats()),
@@ -452,7 +453,16 @@ pub fn voice_budget(world: &mut World, params: &Value) -> Result<Value, RpcError
         }
     }
     let voices: Vec<Value> = audio.voice_budget().into_iter().map(|(id, priority, protected, real)| json!({"id": id.0, "priority": priority, "protected": protected, "real": real})).collect();
-    Ok(json!({"limit": audio.voice_limit(), "started": started, "voices": voices}))
+    let stats = audio.voice_budget_stats();
+    let stats = json!({
+        "real": stats.real,
+        "virtual": stats.virtual_voices,
+        "culled_inaudible": stats.culled_inaudible,
+        "rate_limited": stats.rate_limited,
+        "budget_scans": stats.budget_scans,
+        "cue_starts_per_tick": audio.default_cue_starts_per_tick(),
+    });
+    Ok(json!({"limit": audio.voice_limit(), "started": started, "voices": voices, "stats": stats}))
 }
 
 #[cfg(test)]
@@ -524,6 +534,7 @@ mod tests {
             .expect("persistent loop");
         let before = read(&mut app);
         assert_eq!(before["output"]["persistent_loops"], 1);
+        assert_eq!(before["output"]["rejected_plays"], 0);
         assert_eq!(before["real_voices"], 1);
         app.world_mut().resource_mut::<Audio>().suspend_output();
         let suspended = read(&mut app);

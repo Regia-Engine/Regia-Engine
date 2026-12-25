@@ -50,6 +50,10 @@ fn param_json(p: &modules::Param) -> Value {
             out["choices"] = json!(list);
         }
         modules::ParamKind::Color => out["kind"] = json!("color"),
+        modules::ParamKind::Text => {
+            out["kind"] = json!("text");
+            out["max_len"] = json!(modules::MAX_NAME_LEN);
+        }
     }
     out
 }

@@ -226,6 +226,7 @@ impl ExtraCasters {
                 index_buffer: Some(index_buffer),
                 first_index: 0,
                 opaque: true,
+                geometries: &[],
             });
         }
     }

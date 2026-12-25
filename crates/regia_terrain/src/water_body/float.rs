@@ -282,10 +282,160 @@ pub struct FloaterState {
     pub tick: u64,
 }
 
+/// `water` raised by the shared world displacement `field` (ADR-16462): the surface the drawn water
+/// shows while a wave runs, for [`float_forces`] when floaters ride it. Each sample's height rises
+/// by the field's height over the point, its normal tilts by the field's gradient and a known depth
+/// deepens by the same lift; the body's rest level is unchanged and an empty field passes `water`
+/// through bit for bit. The field moves the surface only vertically, so its rate of rise
+/// ([`crate::WorldField::vertical_velocity`]) is added to the surface velocity's `y`: drag then
+/// pulls a floater along with a rising or falling crest instead of against it.
+pub fn with_world_displacement<'a>(
+    water: impl Fn(f32, f32) -> Option<WaterSurface> + 'a,
+    field: &'a crate::WorldField,
+) -> impl Fn(f32, f32) -> Option<WaterSurface> + 'a {
+    let running = !field.waves.is_empty();
+    move |x, z| {
+        let surface = water(x, z)?;
+        if !running {
+            return Some(surface);
+        }
+        let [h, gx, gz] = field.sample(x, z);
+        let rise = field.vertical_velocity(x, z);
+        if h == 0.0 && gx == 0.0 && gz == 0.0 && rise == 0.0 {
+            return Some(surface);
+        }
+        let [nx, ny, nz] = surface.normal;
+        let normal = Vec3::new(nx - gx * ny, ny, nz - gz * ny).normalize_or(Vec3::Y);
+        let [vx, vy, vz] = surface.velocity;
+        Some(WaterSurface {
+            height: surface.height + h,
+            normal: normal.to_array(),
+            depth: surface.depth.map(|d| d + h),
+            velocity: [vx, vy + rise, vz],
+            ..surface
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::water_body::{RibbonPoint, WaterBody, WaterClock, WaterLook};
+
+    /// A floater under a running wave's crest is judged against the raised surface; an empty
+    /// field changes nothing.
+    #[test]
+    fn floaters_ride_the_world_displacement() {
+        let wave = crate::DisplacementWave {
+            center: [1.0, -2.0],
+            start_tick: 0,
+            tick_hz: 60.0,
+            speed: 0.0,
+            front_start: 0.0,
+            profile: crate::RadialProfile::Bell { half_width: 8.0 },
+            max_height: 2.0,
+            ramp_up: 0.0,
+            ramp_down: 100.0,
+        };
+        let field = crate::WorldField {
+            waves: vec![wave],
+            tick: 1,
+            fraction: 0.0,
+            prev: (1, 0.0),
+        };
+        let calm = level(0.0);
+        let raised = with_world_displacement(level(0.0), &field);
+        let a = calm(1.0, -2.0).expect("calm water");
+        let b = raised(1.0, -2.0).expect("raised water");
+        assert!((b.height - a.height - field.sample(1.0, -2.0)[0]).abs() < 1.0e-6);
+        assert!(b.height > a.height + 1.9, "{b:?}");
+        let f = Floater::sphere(0.5);
+        let calm_force = float_forces(&f, &at(0.6), level(0.0), G);
+        let ridden = float_forces(&f, &at(0.6), with_world_displacement(level(0.0), &field), G);
+        assert!(
+            ridden.force[1] > calm_force.force[1],
+            "{ridden:?} vs {calm_force:?}"
+        );
+        let empty = crate::WorldField::default();
+        let passed = with_world_displacement(level(0.0), &empty);
+        assert_eq!(passed(1.0, -2.0), calm(1.0, -2.0));
+    }
+
+    /// The surface under a moving ring carries the field's rate of rise: it matches a central
+    /// difference of the field's height, rises ahead of the crest and falls behind it, and a
+    /// floater riding up with the water feels no drag from it while a still one is pulled up.
+    #[test]
+    fn floaters_take_the_world_displacement_vertical_velocity() {
+        let wave = crate::DisplacementWave {
+            center: [1.0, -2.0],
+            start_tick: 0,
+            tick_hz: 60.0,
+            speed: 12.0,
+            front_start: 0.0,
+            profile: crate::RadialProfile::Bell { half_width: 5.0 },
+            max_height: 1.5,
+            ramp_up: 0.25,
+            ramp_down: 4.0,
+        };
+        let field = crate::WorldField {
+            waves: vec![wave],
+            tick: 60,
+            fraction: 0.5,
+            prev: (59, 0.5),
+        };
+        let radius = wave.state_at(60, 0.5).0;
+        let dt = 0.5 / 60.0;
+        for (u, rising) in [(0.4_f32, true), (-0.4, false)] {
+            let x = 1.0 + radius + 5.0 * u;
+            let rise = field.vertical_velocity(x, -2.0);
+            let ahead = field.sample_at(x, -2.0, 60, 0.75)[0];
+            let behind = field.sample_at(x, -2.0, 60, 0.25)[0];
+            let difference = (ahead - behind) / dt;
+            assert!(
+                (rise - difference).abs() < 0.02 * difference.abs() + 1.0e-3,
+                "u {u}: analytic {rise} m/s, central difference {difference} m/s"
+            );
+            assert_eq!(rise > 0.0, rising, "u {u}: {rise} m/s");
+            let surface = with_world_displacement(level(0.0), &field)(x, -2.0).expect("water");
+            let calm = level(0.0)(x, -2.0).expect("calm water");
+            assert_eq!(surface.velocity[0], calm.velocity[0]);
+            assert_eq!(surface.velocity[2], calm.velocity[2]);
+            assert!((surface.velocity[1] - calm.velocity[1] - rise).abs() < 1.0e-6);
+        }
+
+        // A floater at the raised surface ahead of the crest: still, drag pulls it up with the
+        // water; moving up at the water's own vertical rate, drag adds nothing vertically.
+        let x = 1.0 + radius + 2.0;
+        assert!(field.vertical_velocity(x, -2.0) > 1.0);
+        let raised = with_world_displacement(level(0.0), &field);
+        let rise = raised(x, -2.0).expect("raised water").velocity[1];
+        let lift = field.sample(x, -2.0)[0];
+        let mut f = Floater::sphere(0.5);
+        let pose = |vy: f32| FloatPose {
+            position: Vec3::new(x, lift, -2.0),
+            rotation: Quat::IDENTITY,
+            center_of_mass: Vec3::new(x, lift, -2.0),
+            linear_velocity: Vec3::new(0.0, vy, 0.0),
+            angular_velocity: Vec3::ZERO,
+        };
+        let buoyancy = float_forces(&f, &pose(0.0), &raised, G);
+        f.linear_drag = 500.0;
+        let still = float_forces(&f, &pose(0.0), &raised, G);
+        let riding = float_forces(&f, &pose(rise), &raised, G);
+        let expected = 500.0 * still.submerged_fraction * rise;
+        assert!(
+            (still.force[1] - buoyancy.force[1] - expected).abs() < 1.0e-3 * expected,
+            "still {still:?}, buoyancy {buoyancy:?}, expected drag {expected} N"
+        );
+        assert!(
+            (riding.force[1] - buoyancy.force[1]).abs() < 1.0e-3 * expected,
+            "riding {riding:?}, buoyancy {buoyancy:?}"
+        );
+
+        // Outside every bell and with no wave the rate is 0.
+        assert_eq!(field.vertical_velocity(1.0 + radius + 6.0, -2.0), 0.0);
+        assert_eq!(crate::WorldField::default().vertical_velocity(x, -2.0), 0.0);
+    }
 
     const G: f32 = 9.81;
 

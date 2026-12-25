@@ -441,6 +441,14 @@ pub struct TerrainSharedDraw {
     reference_albedo: Option<(u64, regia_render::LabTexture)>,
     /// Holes requested through the agent protocol ([`Self::holes_handle`]).
     holes_handle: crate::TerrainHoles,
+    /// The display displacement and its clock ([`Self::display_displacement_handle`],
+    /// ADR-16086), applied on each prepare.
+    display_handle: crate::TerrainDisplayDisplacement,
+    /// The world displacement field ([`Self::world_displacement_handle`], ADR-16462), applied on
+    /// each prepare.
+    world_handle: crate::WorldDisplacement,
+    /// The world field's draw-bound pad the node bounds were last built with, metres.
+    world_bounds_pad: f32,
     /// The passes drawn last frame ([`Self::draw_passes_handle`], ADR-8470).
     draw_passes: super::pass_selections::TerrainDrawPasses,
     /// Per band set (camera, cascades 0-3): the key its placed band was written for
@@ -454,6 +462,11 @@ pub struct TerrainSharedDraw {
     view_band_keys: [Option<BandKey>; super::BAND_PASSES],
     /// Runtime height patches ([`Self::height_patches_handle`], ADR-1595).
     height_patches: crate::TerrainHeightPatches,
+    /// Runtime scorch marks ([`Self::scorch_handle`], ADR-15936) and last uploaded generation.
+    scorch_handle: crate::TerrainScorchHandle,
+    scorch_applied: u64,
+    /// Runtime painted material-layer dirty-rect patches ([`Self::paint_patches_handle`], ADR-15936).
+    paint_patches: crate::TerrainPaintPatches,
     /// Bound scatter impostor layer ([`Self::set_impostors`]).
     impostors: Option<super::impostor::ImpostorDraw>,
     /// Bound grass field ([`Self::set_grass`], ADR-1400).
@@ -481,6 +494,9 @@ pub struct TerrainSharedDraw {
     /// The device this draw was built on. A tiled screenshot rebuilds an independent draw
     /// from the map on this device (ADR-8378).
     capture_device: RenderDevice,
+    /// Far-field panorama drawn after the sky (ADR-16492). Absent until
+    /// [`Self::attach_horizon`].
+    horizon: Option<super::horizon::HorizonGpu>,
 }
 
 /// One camera's share of the draw: its LOD selection, cascade selections, draw lists, ground
@@ -732,12 +748,18 @@ impl TerrainSharedDraw {
             sky_ambient: None,
             surface: RenderedSurface::default(),
             holes_handle: crate::TerrainHoles::linked(),
+            display_handle: crate::TerrainDisplayDisplacement::default(),
+            world_handle: crate::WorldDisplacement::default(),
+            world_bounds_pad: 0.0,
             draw_passes: super::pass_selections::TerrainDrawPasses::linked(),
             band_keys: [None; super::BAND_PASSES],
             band_placed: Default::default(),
             view_band_owner: None,
             view_band_keys: [None; super::BAND_PASSES],
             height_patches,
+            scorch_handle: crate::TerrainScorchHandle::linked(),
+            scorch_applied: 0,
+            paint_patches: crate::TerrainPaintPatches::linked(),
             impostors: None,
             grass: None,
             active_view: None,
@@ -749,6 +771,7 @@ impl TerrainSharedDraw {
             trace_proxy_handle: crate::TerrainTraceProxyHandle::default(),
             engine_sun_traced: false,
             capture_device: device.clone(),
+            horizon: None,
         })
     }
 
@@ -915,6 +938,7 @@ impl TerrainSharedDraw {
     pub fn prewarm(&mut self, color_format: wgpu::TextureFormat) {
         let _span = tracing::info_span!("terrain_prewarm").entered();
         self.apply_ground_look();
+        self.gpu.apply_detail();
         self.gpu.set_cost_view(self.debug_view.get());
         self.gpu.warm_shared(color_format);
         if let Some(impostors) = self.impostors.as_mut() {
@@ -943,6 +967,19 @@ impl TerrainSharedDraw {
     /// what it recorded before grass existed.
     pub fn set_grass(&mut self, layer: Option<crate::GrassLayer>) {
         self.grass = layer;
+    }
+
+    /// Attaches the published horizon strip (ADR-16492).
+    ///
+    /// The frame draws it after the sky when the tier leaves it enabled.
+    /// A later call replaces the share. The GPU object is created on the first call.
+    pub fn attach_horizon(&mut self, share: std::sync::Arc<std::sync::Mutex<crate::HorizonPublished>>) {
+        if self.horizon.is_none() {
+            self.horizon = Some(super::horizon::HorizonGpu::new(&self.capture_device.device));
+        }
+        if let Some(horizon) = self.horizon.as_mut() {
+            horizon.attach(share);
+        }
     }
 
     /// The bound grass field's handle (`None` without one).
@@ -1120,6 +1157,47 @@ impl TerrainSharedDraw {
         self.holes_handle.clone()
     }
 
+    /// A handle on this draw's display displacement (ADR-16086, [`crate::DisplayDisplacement`]):
+    /// analytic waves added to the drawn terrain only, animated by the clock the host sets with
+    /// [`crate::TerrainDisplayDisplacement::set_time`]. Insert it as a resource for the agent
+    /// protocol's `terrain.display_displacement` methods and for picking
+    /// ([`crate::pick_terrain`]). Each prepare uploads the handle's waves and clock; physics and
+    /// [`crate::TerrainMap`] height queries never see the waves.
+    #[must_use]
+    pub fn display_displacement_handle(&self) -> crate::TerrainDisplayDisplacement {
+        self.display_handle.clone()
+    }
+
+    /// A handle on the world displacement field this draw reads (ADR-16462,
+    /// [`crate::WorldDisplacement`]). Clones share the field: hand the same handle to the water
+    /// bodies and the grass so every surface moves together, and insert it as a resource for the
+    /// agent protocol's `world_displacement.*` methods.
+    #[must_use]
+    pub fn world_displacement_handle(&self) -> crate::WorldDisplacement {
+        self.world_handle.clone()
+    }
+
+    /// Makes this draw read `handle`'s field instead of its own (ADR-16462): one field shared
+    /// with another draw that made it.
+    pub fn set_world_displacement_handle(&mut self, handle: crate::WorldDisplacement) {
+        self.world_handle = handle;
+    }
+
+    /// [`Self::rendered_heights`] plus the display displacement at its current clock (every wave
+    /// at full weight: a far LOD band that fades a short wave out draws up to that wave's
+    /// amplitude closer to the rendered height). NaN inside a hole.
+    #[must_use]
+    pub fn displayed_heights(&self, points: &[[f32; 2]]) -> Vec<f32> {
+        let (displacement, time_s) = self.display_handle.get();
+        let mut heights = self.rendered_heights(points);
+        if displacement.is_active() {
+            for (h, p) in heights.iter_mut().zip(points) {
+                *h = (f64::from(*h) + displacement.offset(f64::from(p[0]), f64::from(p[1]), time_s)) as f32;
+            }
+        }
+        heights
+    }
+
     /// The runtime height patch queue of this draw (ADR-1595, `crate::runtime_patch`): insert
     /// it as the [`crate::TerrainHeightPatches`] resource. Bands the queue takes each frame
     /// are written into this draw's map, min/max pyramid and GPU height texture on the next
@@ -1127,6 +1205,79 @@ impl TerrainSharedDraw {
     #[must_use]
     pub fn height_patches_handle(&self) -> crate::TerrainHeightPatches {
         self.height_patches.clone()
+    }
+
+    /// The runtime scorch handle of this draw (ADR-15936): insert it as the
+    /// [`crate::TerrainScorchHandle`] resource so runtime craters and gameplay can push scorch
+    /// marks after this draw is boxed into the frame renderer.
+    #[must_use]
+    pub fn scorch_handle(&self) -> crate::TerrainScorchHandle {
+        self.scorch_handle.clone()
+    }
+
+    /// Replaces the scorch marks immediately and mirrors them onto [`Self::scorch_handle`].
+    pub fn set_scorch(&mut self, list: &crate::ScorchList) {
+        self.scorch_handle.set_list(list.clone());
+        self.scorch_applied = self.scorch_handle.generation();
+        self.gpu.set_scorch(list);
+    }
+
+    /// The runtime painted-weight patch handle of this draw (ADR-15936): insert it as the
+    /// [`crate::TerrainPaintPatches`] resource so runtime craters can upload dirty sub-rectangles
+    /// of material weights without rebuilding the full splat texture or flushing the virtual
+    /// texture cache.
+    #[must_use]
+    pub fn paint_patches_handle(&self) -> crate::TerrainPaintPatches {
+        self.paint_patches.clone()
+    }
+
+    /// Uploads queued scorch marks when [`Self::scorch_handle`] changed.
+    fn apply_scorch_updates(&mut self) {
+        let (generation, list) = self.scorch_handle.snapshot();
+        if generation != self.scorch_applied {
+            self.scorch_applied = generation;
+            self.gpu.set_scorch(&list);
+        }
+    }
+
+    /// Applies queued dirty-rect or full painted-weight updates from [`Self::paint_patches`].
+    fn apply_paint_patches(&mut self) {
+        let ops = self.paint_patches.take_ops();
+        if ops.is_empty() {
+            return;
+        }
+        let _span = tracing::info_span!("terrain_paint_patches", ops = ops.len()).entered();
+        for op in ops {
+            match op {
+                crate::crater::PaintPatchOp::Rect {
+                    map_width,
+                    map_height,
+                    layers,
+                    rect,
+                    pack0,
+                    pack1,
+                } => {
+                    if let Err(err) = self.gpu.update_painted_weights_rect(
+                        &self.map,
+                        super::PaintedWeightPatch {
+                            map_width,
+                            map_height,
+                            layers,
+                            dirty: &rect,
+                            pack0: &pack0,
+                            pack1: &pack1,
+                        },
+                    ) {
+                        tracing::warn!(target: "regia_terrain", "runtime paint patch skipped: {err}");
+                    }
+                }
+                crate::crater::PaintPatchOp::Replace(paint) => {
+                    if let Err(err) = self.gpu.set_painted_weights(paint.as_ref()) {
+                        tracing::warn!(target: "regia_terrain", "runtime paint replace skipped: {err}");
+                    }
+                }
+            }
+        }
     }
 
     /// Copies the samples of `dirty` from `map` into this draw's map, refreshes the min/max
@@ -1624,6 +1775,21 @@ impl TerrainSharedDraw {
         self.gpu.set_layer_mip_skip(skip);
     }
 
+    /// Installs packed snow/sand/wetness rasters for the ground look.
+    /// See [`TerrainGpu::set_cover_maps`] for channel and alignment rules.
+    ///
+    /// # Errors
+    /// Returns [`TerrainError::Gpu`] for invalid images or device limits.
+    pub fn set_cover_maps(&mut self, image: Option<&crate::Rgba8Image>) -> Result<(), TerrainError> {
+        self.gpu.set_cover_maps(image)
+    }
+
+    /// Sets the beach water level used by the wetness look.
+    /// See [`TerrainGpu::set_beach_water_y`].
+    pub fn set_beach_water_y(&mut self, water_y: Option<f32>) {
+        self.gpu.set_beach_water_y(water_y);
+    }
+
     /// Installs or removes splat weight packs over the whole map: `macro/pack0.png` and `macro/pack1.png` of
     /// the cook convention (`docs/formats/terrain.md` § 9). See [`TerrainGpu::set_splat_weights`].
     ///
@@ -1785,6 +1951,13 @@ impl TerrainSharedDraw {
         self.ground_look.clone()
     }
 
+    /// The handle the draw reads its detail fade and triplanar slope from at each prepare
+    /// (ADR-16444). Insert it as [`crate::TerrainDetailControl`].
+    #[must_use]
+    pub fn detail_handle(&self) -> crate::TerrainDetailHandle {
+        self.gpu.detail_handle()
+    }
+
     /// Uploads the handle's look when its generation moved, and takes its fill-canyon scope.
     fn apply_ground_look(&mut self) {
         let (generation, look) = self.ground_look.get();
@@ -1899,8 +2072,9 @@ impl TerrainSharedDraw {
 
 impl TerrainSharedDraw {
     /// Updates the cascades' anchored selections and this frame's draw lists.
-    /// `camera_changed`: the camera selection was remade this frame.
-    fn build_lists(&mut self, info: &SharedFrameInfo, camera_changed: bool) {
+    /// `camera_changed`: the camera selection was remade this frame. `world_pad`: this frame's
+    /// world displacement bound (`WorldField::height_bound_m`), grown into every cascade box.
+    fn build_lists(&mut self, info: &SharedFrameInfo, camera_changed: bool, world_pad: f32) {
         let eye = [info.eye[0], info.eye[2]];
         let inputs = ShadowInputs {
             map: &self.map,
@@ -1909,6 +2083,7 @@ impl TerrainSharedDraw {
             root_level: self.root_level,
             heights_generation: self.shadow_generation,
             edits: &self.edit_log,
+            world_pad,
         };
         let mut rebuild = camera_changed || self.draw_list.nodes.is_empty();
         for (cascade, shadow) in self.shadows.iter_mut().enumerate() {
@@ -2169,9 +2344,16 @@ impl SharedPassDraw for TerrainSharedDraw {
         if let Some(paint) = self.gpu.painted_weights.as_deref() {
             draw.set_painted_weights(Some(paint)).ok()?;
         }
+        let (_, scorches) = self.scorch_handle.snapshot();
+        if !scorches.marks.is_empty() {
+            draw.set_scorch(&scorches);
+        }
         draw.set_screen_space_reflections(self.screen_space_reflections);
         draw.set_ground_look(self.ground_look.get().1);
         draw.bounce_strength = self.bounce_strength;
+        if let Some(horizon) = self.horizon.as_ref() {
+            draw.horizon = Some(horizon.cloned_for(&self.capture_device.device));
+        }
         Some(Box::new(draw))
     }
 
@@ -2214,7 +2396,11 @@ impl SharedPassDraw for TerrainSharedDraw {
             &world_space
         };
         self.origin_offset = info.origin_offset;
+        if let Some(horizon) = self.horizon.as_mut() {
+            horizon.prepare(info, upload);
+        }
         self.apply_ground_look();
+        self.gpu.apply_detail();
         self.gpu.set_linear_output(info.linear_hdr);
         self.gpu
             .set_hdr_scale(if info.linear_hdr { info.hdr_scale } else { 1.0 });
@@ -2237,6 +2423,8 @@ impl SharedPassDraw for TerrainSharedDraw {
             self.set_underside(mask.as_ref());
         }
         self.apply_height_patches();
+        self.apply_scorch_updates();
+        self.apply_paint_patches();
         self.gpu.ensure_shared(info.color_format);
         // `terrain.set_vt` (agent protocol): a virtual-texture change requested on the handle.
         let vt_handle = self.gpu.vt_handle();
@@ -2246,6 +2434,17 @@ impl SharedPassDraw for TerrainSharedDraw {
         }
         // The profile's lever (ADR-157 addendum v0.1.2), unless the host or the agent chose above.
         self.gpu.set_virtual_texture_from_budget(&info.terrain_budget);
+        {
+            let _span = tracing::trace_span!("terrain_display_displacement").entered();
+            let (displacement, time_s) = self.display_handle.get();
+            self.gpu.set_display_displacement(&displacement, time_s);
+        }
+        let world_pad = {
+            let _span = tracing::trace_span!("terrain_world_displacement").entered();
+            let field = self.world_handle.field();
+            self.gpu.set_world_displacement(&field);
+            field.height_bound_m()
+        };
         let travel = info.sun_dir;
         // Hemisphere sky/ground ambient (`SkyAmbient`). Precedence: the host override,
         // then the planet's atmosphere bake the meshes are lit with this frame
@@ -2342,9 +2541,12 @@ impl SharedPassDraw for TerrainSharedDraw {
                     mips: self.gpu.height_mips_handle(),
                 });
             }
-            if camera_changed {
+            // A running world displacement wave lifts or lowers the drawn surface by up to its
+            // bound (ADR-16462): the bounds grow while it runs and shrink back at rest.
+            if camera_changed || world_pad != self.world_bounds_pad {
+                self.world_bounds_pad = world_pad;
                 // Cliff relief moves steep-face vertices up to `CLIFF_RELIEF_MAX_M`.
-                let pad = crate::gpu::CLIFF_RELIEF_MAX_M;
+                let pad = crate::gpu::CLIFF_RELIEF_MAX_M + world_pad;
                 // The drawn rectangle and the heights under it (ADR-13211).
                 let frame =
                     crate::cdlod::QuadtreeFrame::draw(&self.map, self.root_level, self.config.grid_size);
@@ -2396,7 +2598,7 @@ impl SharedPassDraw for TerrainSharedDraw {
         }
         {
             let _lists = tracing::info_span!("terrain_lists").entered();
-            self.build_lists(info, camera_changed);
+            self.build_lists(info, camera_changed, world_pad);
         }
         // Every camera places its own bands: the main camera and each texture view (ADR-8824).
         self.place_bands(info, upload);
@@ -2526,6 +2728,12 @@ impl SharedPassDraw for TerrainSharedDraw {
         }
     }
 
+    fn draw_horizon<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        if let Some(horizon) = self.horizon.as_ref() {
+            horizon.draw(pass);
+        }
+    }
+
     fn draw_shadow_region<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, index: u32) {
         let _span = tracing::trace_span!("terrain_draw_region", index).entered();
         self.gpu.draw_shared(
@@ -2563,9 +2771,12 @@ impl SharedPassDraw for TerrainSharedDraw {
             .copied()
             .flatten()
             .map_or(0, |k| band_key_hash(&k));
+        // Animated display waves move the caster every frame they are on (ADR-16086), and so does
+        // a running world displacement wave (ADR-16462).
+        let display = self.gpu.display_rows().key() ^ self.gpu.world_rows().key().rotate_left(17);
         self.shadows
             .get(index as usize)
-            .map(|shadow| shadow.key ^ grass ^ bands)
+            .map(|shadow| shadow.key ^ grass ^ bands ^ display)
     }
 
     fn set_engine_csm(&mut self, views: &[wgpu::TextureView]) {
@@ -2588,6 +2799,18 @@ impl SharedPassDraw for TerrainSharedDraw {
 
     fn set_engine_cloud_shadow(&mut self, map: Option<(&wgpu::TextureView, [f32; 4])>) {
         self.gpu.set_engine_cloud_shadow(map);
+    }
+
+    fn set_engine_canopy_medium(
+        &mut self,
+        medium: Option<(
+            &wgpu::Buffer,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            &wgpu::Sampler,
+        )>,
+    ) {
+        self.gpu.set_engine_canopy_medium(medium);
     }
 
     fn set_engine_precip_occlusion(&mut self, atlas: Option<&wgpu::TextureView>) {
@@ -2646,7 +2869,12 @@ impl SharedPassDraw for TerrainSharedDraw {
     }
 
     fn shadow_key(&self) -> Option<u64> {
-        Some(self.selection_key ^ self.heights_generation.rotate_left(32))
+        Some(
+            self.selection_key
+                ^ self.heights_generation.rotate_left(32)
+                ^ self.gpu.display_rows().key()
+                ^ self.gpu.world_rows().key().rotate_left(17),
+        )
     }
 
     fn ground_bounce(&self) -> Option<&GroundBounce> {
@@ -2977,7 +3205,14 @@ mod reference {
                 let z = o[1] + (far[1] - o[1]) * (j as f32 + 0.5) / res as f32;
                 let n = map.normal_at(x, z);
                 let slope = n[1].clamp(-1.0, 1.0).acos();
-                let weights = layers.weights_in(slope, map.sample_bilinear(x, z), Some(range));
+                let aspect = map.aspect_at(x, z);
+                let weights = layers.weights_full(
+                    slope,
+                    map.sample_bilinear(x, z),
+                    aspect,
+                    |radius_m| map.curvature_at(x, z, radius_m),
+                    Some(range),
+                );
                 let total: f32 = weights.iter().sum();
                 let a = if total > 1e-5 {
                     let mut a = [0.0f32; 3];
@@ -3386,6 +3621,71 @@ mod tests {
             })
             .collect();
         TerrainMap::from_heights(n, n, heights, 64.0, 1.0, 0.0).expect("map")
+    }
+
+    /// A gentle ridge along X: peak at z = 0, the +z flank faces north, the -z flank south,
+    /// both at a slope well inside a ground layer's 0..0.6 rad band.
+    fn ridge() -> TerrainMap {
+        let n = 129u32;
+        let world = 64.0;
+        let heights = (0..n * n)
+            .map(|i| {
+                let row = i / n;
+                let z = (row as f32 / (n - 1) as f32 - 0.5) * world;
+                -0.2 * z.abs()
+            })
+            .collect();
+        TerrainMap::from_heights(n, n, heights, world, 1.0, 0.0).expect("map")
+    }
+
+    fn luma(c: [u8; 3]) -> f32 {
+        0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32
+    }
+
+    /// The reference albedo bake applies a layer's aspect filter: a bright north-face snow
+    /// layer brightens the +z (north) flank and leaves the -z (south) flank the ground colour.
+    /// On the pre-v6 bake (which read `weights_in`, slope/altitude only) the two flanks baked
+    /// identically, so this test fails there.
+    #[test]
+    fn reference_albedo_bake_applies_aspect() {
+        let map = ridge();
+        let ground = crate::LayerDesc::ground();
+        let mut snow = crate::LayerDesc::ground();
+        snow.albedo = [1.0, 1.0, 1.0];
+        snow.aspect = Some(crate::AspectFilter {
+            min_deg: 350.0,
+            max_deg: 10.0,
+            fade_deg: 2.0,
+            invert: false,
+        });
+        let layers = TerrainLayers {
+            layers: vec![ground, snow],
+            ..Default::default()
+        };
+        let hf = super::reference::heightfield(&map, &layers, &[None, None], true);
+        let albedo = hf.albedo.expect("bake produces an albedo");
+        // Row j maps to world z from -world/2 (row 0) to +world/2 (row res-1): the north
+        // flank is the bottom half of the image.
+        let (mut north, mut south, mut nn, mut ns) = (0.0f64, 0.0f64, 0u64, 0u64);
+        let res = albedo.width;
+        for j in 0..res {
+            for i in 0..res {
+                let px = &albedo.rgba[((j * res + i) * 4) as usize..((j * res + i) * 4 + 3) as usize];
+                let l = f64::from(luma([px[0], px[1], px[2]]));
+                if j >= res / 2 {
+                    north += l;
+                    nn += 1;
+                } else {
+                    south += l;
+                    ns += 1;
+                }
+            }
+        }
+        let (north, south) = (north / nn as f64, south / ns as f64);
+        assert!(
+            north > south + 30.0,
+            "north flank {north} should be much brighter than south flank {south}"
+        );
     }
 
     const EYE: [f32; 2] = [3.0, -5.0];

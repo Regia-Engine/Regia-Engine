@@ -123,6 +123,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | Net replay and demo recording | built | [replay sim](../user-guide/replay-sim.md) |
 | Network conditioner | built | [networking](../user-guide/networking.md) |
 | Password and bans | built | [net dedicated server](../agents/net-dedicated-server.md) |
+| Playtest telemetry recorder | built | [net playtest telemetry](../agents/net-playtest-telemetry.md) |
 | QUIC transport | partial | [networking](../user-guide/networking.md) |
 | Raw UDP sockets | built | [networking](../user-guide/networking.md) |
 | Reconnect and resume | built | [networking](../user-guide/networking.md) |

@@ -11,10 +11,13 @@
 //! - **UI layouts** (`*.ui.ron`): the typed UI dependency extractor
 //!   ([`crate::registry_bridge::ui_layout_dependencies`]), so a label or node name that happens to
 //!   spell an asset path is not a dependency; `use` paths of other layouts are followed.
-//! - **Levels** (`*.level.ron` and the files of a `*.level.d/`): every RON string literal, decoded
-//!   (escapes, `\u{..}`, raw strings), that names a raw file, a cooked asset path, an asset id or a
-//!   level id. Reflected component data is untyped text in a level, so the decoded strings are the
-//!   level's references.
+//! - **Levels** (`*.level.ron` and the files of a `*.level.d/`): RON strings in reference positions,
+//!   decoded (escapes, `\u{..}`, raw strings). A value string is a reference. A map or struct key is
+//!   not. The whole value of `name`, `text`, `game_rules`, `component`, `label`, `title`, `message`
+//!   and `description` is not, including strings nested inside it. `Some` and other wrappers inherit
+//!   the field that contains them, so `environment: Some("asset:...")` is a reference and
+//!   `game_rules: Some("...")` is not. A positional string with no field name stays a reference.
+//!   Reflected component data is untyped text, so the position of the string is what the walk uses.
 //! - **Unknown text formats**: the legacy generic quoted-string scan, labeled
 //!   [`Extraction::Fallback`] and reported, never counted as typed coverage.
 //! - **Binary raw files**: not scanned ([`Extraction::Binary`]).
@@ -73,7 +76,8 @@ impl RootKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Extraction {
-    /// A level: decoded RON string literals resolved against the project.
+    /// A level: RON strings in reference positions, resolved against the project. Keys and the
+    /// values of non-reference fields are not examined.
     Level,
     /// A UI layout: the typed UI dependency extractor.
     UiLayout,
@@ -613,6 +617,282 @@ pub fn ron_string_literals(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Fields whose values are text or type names, not asset references. The whole value is skipped,
+/// including strings nested inside it. Matching is the field's own ident, case-sensitive.
+const NON_REFERENCE_FIELDS: &[&str] = &[
+    "name",
+    "text",
+    "game_rules",
+    "component",
+    "label",
+    "title",
+    "message",
+    "description",
+];
+
+fn is_non_reference_field(name: &str) -> bool {
+    NON_REFERENCE_FIELDS.contains(&name)
+}
+
+struct LevelFrame {
+    /// This container is the value of a non-reference field, or sits inside one.
+    skip: bool,
+    /// The field that owns positional values here. `Some` inherits the field that contains it.
+    inherited: Option<String>,
+    /// The field whose value is the next value, set when a key's `:` is read.
+    next_field: Option<String>,
+}
+
+/// The reference-position string literals of level RON. Token errors match [`ron_string_literals`]:
+/// a level that does not parse still fails the same way. Keys are not references. A value string is,
+/// unless it sits in a non-reference field's value.
+fn level_reference_literals(text: &str) -> Result<Vec<String>, String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut stack = vec![LevelFrame {
+        skip: false,
+        inherited: None,
+        next_field: None,
+    }];
+    let mut depth: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let mut pending_key: Option<String> = None;
+
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let start = i;
+                let mut nest = 1usize;
+                i += 2;
+                while nest > 0 {
+                    match (bytes.get(i), bytes.get(i + 1)) {
+                        (None, _) => return Err(format!("unterminated block comment at byte {start}")),
+                        (Some(b'/'), Some(b'*')) => {
+                            nest += 1;
+                            i += 2;
+                        }
+                        (Some(b'*'), Some(b'/')) => {
+                            nest -= 1;
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'"' => {
+                let (value, next) = decode_string(text, i + 1)?;
+                if next_significant_is_colon(text, next)? {
+                    pending_key = Some(value);
+                } else {
+                    push_level_string(&mut out, &mut stack, value);
+                }
+                i = next;
+            }
+            b'r' if matches!(bytes.get(i + 1), Some(b'"' | b'#')) => {
+                let mut hashes = 0;
+                let mut j = i + 1;
+                while bytes.get(j) == Some(&b'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b'"') {
+                    if bytes
+                        .get(j)
+                        .is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == b'_')
+                    {
+                        let (name, next) = read_ident(text, j);
+                        take_level_ident(&mut stack, &mut pending_key, text, &name, next)?;
+                        i = next;
+                    } else {
+                        i = j;
+                    }
+                    continue;
+                }
+                let close = format!("\"{}", "#".repeat(hashes));
+                let body = j + 1;
+                let Some(end) = text[body..].find(&close) else {
+                    return Err(format!("unterminated raw string at byte {i}"));
+                };
+                let value = text[body..body + end].to_owned();
+                let next = body + end + close.len();
+                if next_significant_is_colon(text, next)? {
+                    pending_key = Some(value);
+                } else {
+                    push_level_string(&mut out, &mut stack, value);
+                }
+                i = next;
+            }
+            b'\'' => {
+                let start = i;
+                i += 1;
+                match bytes.get(i) {
+                    Some(b'\\') => {
+                        let (_, next) = decode_escape(text, i + 1)?;
+                        i = next;
+                    }
+                    Some(_) => {
+                        let ch = text[i..].chars().next().ok_or("truncated character")?;
+                        i += ch.len_utf8();
+                    }
+                    None => return Err(format!("unterminated character at byte {start}")),
+                }
+                if bytes.get(i) != Some(&b'\'') {
+                    return Err(format!("unterminated character at byte {start}"));
+                }
+                i += 1;
+                if let Some(frame) = stack.last_mut() {
+                    frame.next_field = None;
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                let (skip, field) = {
+                    let Some(parent) = stack.last_mut() else {
+                        return Err(format!("unbalanced `{}` at byte {i}", c as char));
+                    };
+                    let field = parent.next_field.take().or_else(|| parent.inherited.clone());
+                    let skip = parent.skip || field.as_deref().is_some_and(is_non_reference_field);
+                    (skip, field)
+                };
+                stack.push(LevelFrame {
+                    skip,
+                    inherited: field,
+                    next_field: None,
+                });
+                depth.push(c);
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                let open = match c {
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => b'{',
+                };
+                if depth.pop() != Some(open) {
+                    return Err(format!("unbalanced `{}` at byte {i}", c as char));
+                }
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                i += 1;
+            }
+            b':' => {
+                if let Some(name) = pending_key.take()
+                    && let Some(frame) = stack.last_mut()
+                {
+                    frame.next_field = Some(name);
+                }
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let (name, next) = read_ident(text, i);
+                take_level_ident(&mut stack, &mut pending_key, text, &name, next)?;
+                i = next;
+            }
+            c if c.is_ascii_digit() || c == b'+' || c == b'-' || c == b'.' => {
+                if let Some(frame) = stack.last_mut() {
+                    frame.next_field = None;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if let Some(open) = depth.last() {
+        return Err(format!("unclosed `{}` at end of text", *open as char));
+    }
+    Ok(out)
+}
+
+fn read_ident(text: &str, i: usize) -> (String, usize) {
+    let bytes = text.as_bytes();
+    let mut j = i;
+    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+        j += 1;
+    }
+    (text[i..j].to_owned(), j)
+}
+
+fn take_level_ident(
+    stack: &mut [LevelFrame],
+    pending_key: &mut Option<String>,
+    text: &str,
+    name: &str,
+    next: usize,
+) -> Result<(), String> {
+    let sig = next_significant(text, next)?;
+    if text.as_bytes().get(sig) == Some(&b':') {
+        *pending_key = Some(name.to_owned());
+    } else if !matches!(text.as_bytes().get(sig), Some(b'(' | b'[' | b'{'))
+        && let Some(frame) = stack.last_mut()
+    {
+        frame.next_field = None;
+    }
+    Ok(())
+}
+
+fn push_level_string(out: &mut Vec<String>, stack: &mut [LevelFrame], value: String) {
+    let frame = stack.last();
+    let skip = frame.is_some_and(|frame| {
+        let field = frame.next_field.as_deref().or(frame.inherited.as_deref());
+        frame.skip || field.is_some_and(is_non_reference_field)
+    });
+    if let Some(frame) = stack.last_mut() {
+        frame.next_field = None;
+    }
+    if !skip {
+        out.push(value);
+    }
+}
+
+/// Index of the next token after whitespace and comments, or `text.len()` at the end.
+fn next_significant(text: &str, mut j: usize) -> Result<usize, String> {
+    let bytes = text.as_bytes();
+    loop {
+        if j >= bytes.len() {
+            return Ok(j);
+        }
+        match bytes[j] {
+            b' ' | b'\t' | b'\n' | b'\r' => j += 1,
+            b'/' if bytes.get(j + 1) == Some(&b'/') => {
+                while j < bytes.len() && bytes[j] != b'\n' {
+                    j += 1;
+                }
+            }
+            b'/' if bytes.get(j + 1) == Some(&b'*') => {
+                let start = j;
+                let mut nest = 1usize;
+                j += 2;
+                while nest > 0 {
+                    match (bytes.get(j), bytes.get(j + 1)) {
+                        (None, _) => return Err(format!("unterminated block comment at byte {start}")),
+                        (Some(b'/'), Some(b'*')) => {
+                            nest += 1;
+                            j += 2;
+                        }
+                        (Some(b'*'), Some(b'/')) => {
+                            nest -= 1;
+                            j += 2;
+                        }
+                        _ => j += 1,
+                    }
+                }
+            }
+            _ => return Ok(j),
+        }
+    }
+}
+
+fn next_significant_is_colon(text: &str, from: usize) -> Result<bool, String> {
+    let at = next_significant(text, from)?;
+    Ok(text.as_bytes().get(at) == Some(&b':'))
+}
+
 /// Decodes one escape starting after the backslash at `i`; returns the character and the next index.
 fn decode_escape(text: &str, i: usize) -> Result<(char, usize), String> {
     let bytes = text.as_bytes();
@@ -920,7 +1200,7 @@ impl<'a> Walk<'a> {
         }
         if is_level {
             self.ev.scans.insert(path.to_owned(), Extraction::Level);
-            for s in ron_string_literals(&text).map_err(malformed)? {
+            for s in level_reference_literals(&text).map_err(malformed)? {
                 self.reference(&s, path, &why, true);
             }
             return Ok(());
@@ -1085,6 +1365,11 @@ mod tests {
             "('ab')",
         ] {
             assert!(ron_string_literals(bad).is_err(), "{bad}");
+            assert_eq!(
+                level_reference_literals(bad).err(),
+                ron_string_literals(bad).err(),
+                "{bad}"
+            );
         }
     }
 
@@ -1093,5 +1378,102 @@ mod tests {
         assert_eq!(normalize_asset_path("assets://ui/a.png"), "ui/a.png");
         assert!(glob_match("assets/textures/**", "textures/a/b.png"));
         assert!(!glob_match("textures/*", "textures/a/b.png"));
+    }
+
+    /// KI-TL-003: a level string is a reference only in a reference position. Map and struct keys,
+    /// and the whole value of a non-reference field (`name`, `text`, `game_rules`, `component`,
+    /// `label`, `title`, `message`, `description`), are not roots. `Some` inherits the field that
+    /// contains it. A positional string with no field name stays a reference.
+    #[test]
+    fn kib_asset_typed_integrity_level_nonreference_strings_are_not_roots() {
+        use regia_core::id::Guid;
+
+        let level = r#"(
+            mesh: "meshes/keep.glb",
+            name: "meshes/skip-name.glb",
+            text: "meshes/skip-text.glb",
+            game_rules: Some("meshes/skip-rules.glb"),
+            label: (inner: "meshes/skip-nested.glb"),
+            environment: Some("meshes/keep-env.glb"),
+            "meshes/skip-key.glb": "meshes/keep-value.glb",
+            spots: ["meshes/keep-pos.glb"],
+            component: "meshes/skip-component.glb",
+            title: "meshes/skip-title.glb",
+            message: "meshes/skip-message.glb",
+            description: "meshes/skip-description.glb",
+            ambient_audio: Some("meshes/keep-audio.glb"),
+            absent: None,
+        )"#;
+        let keep = [
+            "meshes/keep.glb",
+            "meshes/keep-env.glb",
+            "meshes/keep-value.glb",
+            "meshes/keep-pos.glb",
+            "meshes/keep-audio.glb",
+        ];
+        let skip = [
+            "meshes/skip-name.glb",
+            "meshes/skip-text.glb",
+            "meshes/skip-rules.glb",
+            "meshes/skip-nested.glb",
+            "meshes/skip-key.glb",
+            "meshes/skip-component.glb",
+            "meshes/skip-title.glb",
+            "meshes/skip-message.glb",
+            "meshes/skip-description.glb",
+        ];
+        let project = regia_test_utils::TempDir::new("kib-level-refs");
+        let rel = "levels/room.level.ron";
+        let file = project.join("assets").join(rel);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+        regia_test_utils::write_atomic(&file, level.as_bytes()).expect("write");
+        let raw = BTreeMap::from([(rel.to_owned(), level.len() as u64)]);
+        let names: Vec<&str> = keep.into_iter().chain(skip).collect();
+        let cooked: Vec<(AssetId, String)> = names
+            .iter()
+            .enumerate()
+            .map(|(n, path)| (AssetId(Guid::from_u128(n as u128 + 1)), format!("assets/{path}")))
+            .collect();
+        let id_of = |path: &str| {
+            cooked
+                .iter()
+                .find(|(_, cooked_path)| cooked_path == &format!("assets/{path}"))
+                .expect(path)
+                .0
+        };
+        let exclude = |_: &str| false;
+        let inputs = RootInputs {
+            assets_dir: project.join("assets"),
+            raw: &raw,
+            cooked: &cooked,
+            exclude: &exclude,
+        };
+        let ev = resolve_roots(
+            &inputs,
+            &[RootDecl::new(
+                RootKind::StartupLevel,
+                "[project] startup_level",
+                rel,
+            )],
+            false,
+        )
+        .expect("resolve");
+        assert_eq!(ev.scans.get(rel), Some(&Extraction::Level));
+        for path in keep {
+            assert!(
+                ev.cooked.contains_key(&id_of(path)),
+                "{path} is a reference, roots {:?}",
+                ev.cooked.keys().collect::<Vec<_>>()
+            );
+        }
+        for path in skip {
+            assert!(
+                !ev.cooked.contains_key(&id_of(path)),
+                "{path} is not a reference, roots {:?}",
+                ev.cooked.keys().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(ev.counters.strings_examined, keep.len());
+        assert_eq!(ev.counters.references, keep.len());
     }
 }

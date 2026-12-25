@@ -3,7 +3,7 @@
 The frame renderer records its passes in a fixed order (`specs/13` § 5): shadows, light clusters,
 probes, the depth prepass, culling, ambient occlusion, the forward pass, the screen-space and
 outdoor passes, temporal upscaling, translucent layers, the post stack, overlays and gizmos. Between
-them sit five named slots (`specs/13` § 4). A game or tool crate adds its own pass at a slot with
+them sit six named slots (`specs/13` § 4). A game or tool crate adds its own pass at a slot with
 `FrameRenderer::register_pass`; the frame records it into its own command encoder when it reaches
 that slot, so the frame still submits once (ADR-1552).
 
@@ -14,7 +14,8 @@ extension point existed (`passes_that_record_nothing_leave_the_frame_byte_identi
 
 | Slot | Where | Colour target |
 |---|---|---|
-| `after_opaque` | after the forward pass, before the screen-space and outdoor passes | the lit opaque HDR image (linear, times the pre-exposure), on frames with a linear HDR target |
+| `before_blended` | inside the forward pass: after its opaque draws and the sky background, before its blended draws (the sky layer, order-independent transparency, sorted blended draws). With MSAA, opaque color resolves before the hook; writing hooks expand their result to all color samples before blending | the lit opaque HDR image, on frames with a linear HDR target; `depth` holds opaque geometry only |
+| `after_opaque` | after the complete forward pass, including its blended draws and OIT composite, before the screen-space and outdoor passes | the forward HDR image (linear, times the pre-exposure), on frames with a linear HDR target |
 | `after_transparent` | after the HDR translucent layers | the HDR image the post stack will read (temporally upscaled when TAAU or TSR ran) |
 | `before_post` | just before the post stack, on frames that run it | the same HDR image, as the post stack sees it; when a pass writes this frame (`FramePass::writes_color`), a per-frame copy of it, which the post stack then reads (the image itself may be the temporal history or the held-screen cache, ADR-1863) |
 | `after_post` | after the post stack and the display-referred translucent layers | the output image (its own format) |
@@ -55,6 +56,11 @@ overlay pass that darkens the image's border and writes the frame to a PNG.
 
 A pass that returns `Err` is skipped for that frame only: the frame goes on, the error is logged
 and counted. `FrameRenderer::remove_pass(name)` takes a pass out again.
+
+At `before_blended`, declare color writes through `writes()` (or `writes_color(None)`). For
+MSAA, the frame expands a writing pass's resolved result to every color sample before blended
+draws resume. A pass returning false must leave color untouched; observers then keep the original
+sample colors and edges. The readable depth remains multisampled (`depth_multisampled: true`).
 
 Registration errors (`PassRegisterError::code`):
 
@@ -124,7 +130,9 @@ the slots (ADR-2018). Every write makes a new version of its resource: the visib
 resolve writes `color#1`, the subsurface scattering nodes make `color#2` and `color#3`, the forward
 pass reads that and writes `color#4`, the transparency composite makes `color#5` (it records in the
 middle of the forward pass, listed after it), a pass registered at `after_opaque` that writes `color`
-makes `color#6`, and the screen-space passes read that. A read
+makes `color#6`, and the screen-space passes read that. A pass registered at `before_blended` records
+inside the forward pass, so it is listed after `forward` and before the transparency composite, and a
+`color` write there makes the version the composite reads. A read
 binds to the latest version written before it, so read-modify-write chains over one target need
 no renaming, and the order is the recording order. The graph changes only when a pass is
 registered or removed, so a steady frame builds and allocates nothing for it.

@@ -846,7 +846,8 @@ fn mesh_paint_stroke_method(world: &mut World, params: &Value) -> Result<Value, 
     if !stroke.is_empty() {
         let brush = Brush::new(settings.radius, settings.falloff, settings.spacing, settings.flow)
             .map_err(stroke_error)?;
-        let dabs = stroke.dabs(brush).map_err(stroke_error)?;
+        let stroke_settings = crate::brush_stroke::settings_for(world, crate::brush_stroke::BRUSH_MESH);
+        let dabs = stroke.dabs_with(brush, stroke_settings).map_err(stroke_error)?;
         result["dabs"] = json!(dabs.len());
         if let Some(after) = paint_stroke(world, owner, &dabs, facing, &settings) {
             let command = MeshPaintCommand {

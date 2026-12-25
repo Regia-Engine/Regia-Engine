@@ -17,8 +17,11 @@
 //!    renderer drops every window surface (swapchain). The runner then drains window destruction
 //!    events before ending the desktop loop (ADR-10907).
 //! 5. [`ExitStep::DropGpuResources`]: the renderers, then the whole world (every entity,
-//!    resource and system state), so nothing that holds a GPU object is left. The OS windows
-//!    are kept until the end of the sequence.
+//!    resource and system state), so nothing that holds a GPU object is left. The desktop
+//!    runner drops the OS windows after step 4 and pumps their destruction before this step
+//!    (ADR-16433), so the thread is not inside the drop while a window still exists.
+//!    [`run_clean_exit`] keeps the windows until the sequence ends, for a caller whose loop
+//!    has already stopped.
 //! 6. [`ExitStep::DropDevice`]: the GPU device, bounded ([`CleanExitSettings::device_drop_timeout`]).
 //! 7. [`ExitStep::SaveCaches`]: the pipeline cache is written to disk.
 //!
@@ -127,9 +130,12 @@ pub struct CleanExitSettings {
     /// [`crate::FAST_EXIT_DEADLINE_CODE`]). Default [`crate::FAST_EXIT_DEADLINE_CODE`] (5).
     pub watchdog_exit_code: i32,
     /// Hide every OS window as soon as the clean exit starts, right after leaving fullscreen
-    /// (ADR-11044; ADR-10973 hid them after the swapchains dropped), so the quit looks done at once
-    /// and the teardown never shows a window that stopped answering ("not responding" on
-    /// Windows). The windows themselves are still destroyed last. Default true.
+    /// (ADR-11044; ADR-10973 hid them after the swapchains dropped), so the quit looks done at once.
+    /// Hiding alone does not keep the window responsive: Windows marks a window hung when its
+    /// thread has not pumped messages for about five seconds, and a hidden window is still that
+    /// window. The desktop runner therefore drops the window handles after the surfaces and pumps
+    /// destruction before the GPU teardown (ADR-16433). [`run_clean_exit`] still drops the handles
+    /// after the last step. Default true.
     pub hide_windows: bool,
     /// One drop of the world's teardown ([`ExitStep::DropGpuResources`]) still running after this
     /// long is named in a warning while it runs (ADR-10973). Default 500 ms.
@@ -149,6 +155,14 @@ pub struct CleanExitSettings {
     /// thread in the driver) instead of waiting. Its cache writes are atomic, so nothing
     /// half-written is left. Default 500 ms.
     pub compile_wait: Duration,
+    /// Opt-in (ADR-16433): after the last present, do not destroy GPU resources or the device.
+    /// The world's own destructors still run, so a save and the log flush are not skipped. Native
+    /// GPU objects are leaked, and the device (including its memory allocator) is forgotten, so
+    /// the allocator does not free memory that those objects still name. The operating system
+    /// reclaims the device when the process exits. Default false. This does not end the process;
+    /// the host returns from its main so that reclaim runs. Leaving the flag set and continuing
+    /// to render leaks the old device until the process does exit.
+    pub skip_gpu_teardown: bool,
 }
 
 impl Default for CleanExitSettings {
@@ -162,12 +176,145 @@ impl Default for CleanExitSettings {
             slow_drop_warning: Duration::from_millis(500),
             world_drop_deadline: None,
             compile_wait: DEFAULT_COMPILE_WAIT,
+            skip_gpu_teardown: false,
         }
     }
 }
 
 /// Default [`CleanExitSettings::compile_wait`].
 pub const DEFAULT_COMPILE_WAIT: Duration = Duration::from_millis(500);
+
+/// `gpu_shutdown` span stage: swapchain release.
+pub const GPU_STAGE_SURFACE: &str = "surface";
+/// `gpu_shutdown` span stage: pipelines and bind groups.
+pub const GPU_STAGE_PIPELINES: &str = "pipelines";
+/// `gpu_shutdown` span stage: buffers, textures and the other allocations they keep alive.
+pub const GPU_STAGE_BUFFERS: &str = "buffers/textures";
+/// `gpu_shutdown` span stage: device and queue teardown.
+pub const GPU_STAGE_DEVICE: &str = "device/queue";
+
+/// The four shutdown stages, in the order the desktop runner reaches them.
+pub const GPU_SHUTDOWN_STAGES: [&str; 4] = [
+    GPU_STAGE_SURFACE,
+    GPU_STAGE_PIPELINES,
+    GPU_STAGE_BUFFERS,
+    GPU_STAGE_DEVICE,
+];
+
+static STAGE_CAPTURE: AtomicBool = AtomicBool::new(false);
+static STAGE_CAPTURED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+static STAGE_CAPTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+std::thread_local! {
+    /// This thread opted into the live [`StageCapture`]. A helper copies the event-loop
+    /// thread's value; other threads stay out, so a parallel test cannot append.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
+    static STAGE_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread records shutdown stage names into the live [`StageCapture`].
+#[must_use]
+pub fn shutdown_stage_recording() -> bool {
+    STAGE_RECORD.with(std::cell::Cell::get)
+}
+
+/// Opts this thread into or out of the live [`StageCapture`]. The renderer-drop helper copies
+/// the event-loop thread's [`shutdown_stage_recording`] so its stages are recorded and a
+/// parallel test's drop is not.
+pub fn set_shutdown_stage_recording(on: bool) {
+    STAGE_RECORD.with(|cell| cell.set(on));
+}
+
+/// Records GPU shutdown stage names while it is alive. One capture at a time; a second
+/// [`StageCapture::start`] waits. Stage timing is logged either way.
+pub struct StageCapture {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl StageCapture {
+    /// Clears the capture and starts recording stage names on this thread.
+    pub fn start() -> Self {
+        let guard = STAGE_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        STAGE_CAPTURED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        STAGE_CAPTURE.store(true, Ordering::Release);
+        set_shutdown_stage_recording(true);
+        Self { _guard: guard }
+    }
+
+    /// Stage names recorded since [`StageCapture::start`], in enter order.
+    pub fn names(&self) -> Vec<&'static str> {
+        STAGE_CAPTURED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for StageCapture {
+    fn drop(&mut self) {
+        set_shutdown_stage_recording(false);
+        STAGE_CAPTURE.store(false, Ordering::Release);
+        STAGE_CAPTURED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
+fn note_stage(stage: &'static str) {
+    // The flag alone is process-wide. Recording follows the thread that opened the capture
+    // and the helper that copied that choice, so another test's drop does not append.
+    if STAGE_CAPTURE.load(Ordering::Acquire) && shutdown_stage_recording() {
+        STAGE_CAPTURED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(stage);
+    }
+}
+
+/// Times one GPU shutdown stage. Entering it opens an info span named `gpu_shutdown` with the
+/// field `stage`, and dropping it logs `regia exit: gpu stage <name> took <ms> ms`.
+pub struct GpuStageTimer {
+    stage: &'static str,
+    start: Instant,
+    _span: tracing::span::EnteredSpan,
+}
+
+impl GpuStageTimer {
+    /// Starts the stage. Hold the timer across the work it names.
+    #[must_use]
+    pub fn enter(stage: &'static str) -> Self {
+        note_stage(stage);
+        let span = tracing::info_span!(target: "regia_platform", "gpu_shutdown", stage).entered();
+        Self {
+            stage,
+            start: Instant::now(),
+            _span: span,
+        }
+    }
+}
+
+impl Drop for GpuStageTimer {
+    fn drop(&mut self) {
+        let ms = self.start.elapsed().as_secs_f64() * 1e3;
+        tracing::info!(
+            target: "regia_platform",
+            "regia exit: gpu stage {} took {ms:.1} ms",
+            self.stage
+        );
+    }
+}
 
 impl CleanExitSettings {
     /// The time `step` may take before the sequence logs it as over budget.
@@ -434,54 +581,141 @@ enum StuckDrop {
     Call(StuckCall),
 }
 
-fn run_clean_exit_with(app: &mut App, transitions: &[LifecycleEvent], stuck: StuckDrop) -> CleanExitReport {
-    let start = Instant::now();
-    let mut stuck = Some(stuck);
-    let settings = app
-        .world()
-        .get_resource::<CleanExitSettings>()
-        .cloned()
-        .unwrap_or_default();
-    PROGRESS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
-    tracing::info!(target: "regia_platform", "regia exit: clean exit started");
-    crate::lifeline::begin_exit(app.world(), settings.watchdog, settings.watchdog_exit_code);
-    if let Some(deadline) = settings.watchdog {
-        // The handle is dropped, never disarmed: the watchdog also covers the exit handlers.
-        let _ = arm_exit_watchdog(deadline, settings.watchdog_exit_code);
-    }
-    // Pipeline compiles in flight are not waited for past this (ADR-10990).
-    crate::gpu_worker_registry::abandon_compiles_at_exit(settings.compile_wait);
-    let mut hooks = app.world_mut().remove_resource::<ExitHooks>().unwrap_or_default();
-    app.world_mut().insert_resource(CleanExitInProgress);
-    let mut report = CleanExitReport::default();
-    // Off screen at once (ADR-11044): back to windowed first (a fullscreen window must not lose
-    // its swapchain or its visibility while fullscreen), then hidden; the steps below may take
-    // seconds and are not interrupted.
-    if let Some(handles) = app.world().get_resource::<WindowHandles>() {
-        let windows: Vec<&winit::window::Window> = handles.iter().map(|(_, w)| &**w).collect();
-        let (left, how) = leave_fullscreen_and_hide(&windows, settings.hide_windows);
-        report.left_fullscreen += left;
-        report.windows_hidden = how.len();
-        if !how.is_empty() {
-            tracing::info!(
-                target: "regia_platform",
-                "regia exit: {} window(s) hidden [{}]",
-                how.len(),
-                how.join(", ")
-            );
+/// The clean exit paused after the surfaces, with the OS windows already dropped (ADR-16433).
+/// [`finish_clean_exit`] runs the GPU teardown. The desktop runner holds this while the event
+/// loop pumps window destruction, so that teardown does not run on a thread that still owns a window.
+pub(crate) struct CleanExitResume {
+    job: ExitJob,
+}
+
+struct ExitJob {
+    start: Instant,
+    settings: CleanExitSettings,
+    hooks: ExitHooks,
+    report: CleanExitReport,
+    stuck: Option<StuckDrop>,
+    prepared: bool,
+}
+
+impl ExitJob {
+    fn fresh(stuck: StuckDrop) -> Self {
+        Self {
+            start: Instant::now(),
+            settings: CleanExitSettings::default(),
+            hooks: ExitHooks::default(),
+            report: CleanExitReport::default(),
+            stuck: Some(stuck),
+            prepared: false,
         }
     }
-    // The OS windows outlive the device: dropped after the last step.
+}
+
+enum Drive {
+    Done(CleanExitReport),
+    // The resume owns the rest of the exit job. Boxed so this variant does not set the enum's size.
+    Paused(Box<CleanExitResume>),
+}
+
+fn run_clean_exit_with(app: &mut App, transitions: &[LifecycleEvent], stuck: StuckDrop) -> CleanExitReport {
+    match drive(app, transitions, ExitJob::fresh(stuck), false) {
+        Drive::Done(report) => report,
+        Drive::Paused(resume) => finish_clean_exit(app, *resume),
+    }
+}
+
+/// Drops the OS windows after [`ExitStep::DropSurfaces`] and returns the rest of the exit.
+/// The caller pumps the event loop, then [`finish_clean_exit`]. User-data resources are still
+/// in the world: only the window handles are gone.
+pub(crate) fn release_os_windows(app: &mut App, transitions: &[LifecycleEvent]) -> CleanExitResume {
+    match drive(app, transitions, ExitJob::fresh(StuckDrop::Warn), true) {
+        Drive::Paused(resume) => *resume,
+        Drive::Done(report) => CleanExitResume {
+            job: ExitJob {
+                start: Instant::now(),
+                settings: CleanExitSettings::default(),
+                hooks: ExitHooks::default(),
+                report,
+                stuck: None,
+                prepared: true,
+            },
+        },
+    }
+}
+
+/// Runs the steps a [`release_os_windows`] pause left: GPU resources, the device and the cache save.
+pub(crate) fn finish_clean_exit(app: &mut App, resume: CleanExitResume) -> CleanExitReport {
+    if resume.job.report.steps.len() == ExitStep::ALL.len() {
+        return resume.job.report;
+    }
+    match drive(app, &[], resume.job, false) {
+        Drive::Done(report) => report,
+        Drive::Paused(resume) => resume.job.report,
+    }
+}
+
+fn drop_os_windows(app: &mut App) {
+    let world = app.world_mut();
+    let _ = world.remove_resource::<WindowHandles>();
+    let _ = world.remove_resource::<DisplayHandle>();
+}
+
+fn drive(app: &mut App, transitions: &[LifecycleEvent], mut job: ExitJob, release_windows: bool) -> Drive {
+    if !job.prepared {
+        job.settings = app
+            .world()
+            .get_resource::<CleanExitSettings>()
+            .cloned()
+            .unwrap_or_default();
+        PROGRESS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        tracing::info!(target: "regia_platform", "regia exit: clean exit started");
+        crate::lifeline::begin_exit(
+            app.world(),
+            job.settings.watchdog,
+            job.settings.watchdog_exit_code,
+        );
+        if let Some(deadline) = job.settings.watchdog {
+            // The handle is dropped, never disarmed: the watchdog also covers the exit handlers.
+            let _ = arm_exit_watchdog(deadline, job.settings.watchdog_exit_code);
+        }
+        // Pipeline compiles in flight are not waited for past this (ADR-10990).
+        crate::gpu_worker_registry::abandon_compiles_at_exit(job.settings.compile_wait);
+        job.hooks = app.world_mut().remove_resource::<ExitHooks>().unwrap_or_default();
+        app.world_mut().insert_resource(CleanExitInProgress);
+        // Off screen at once (ADR-11044): back to windowed first (a fullscreen window must not lose
+        // its swapchain or its visibility while fullscreen), then hidden; the steps below may take
+        // seconds and are not interrupted.
+        if let Some(handles) = app.world().get_resource::<WindowHandles>() {
+            let windows: Vec<&winit::window::Window> = handles.iter().map(|(_, w)| &**w).collect();
+            let (left, how) = leave_fullscreen_and_hide(&windows, job.settings.hide_windows);
+            job.report.left_fullscreen += left;
+            job.report.windows_hidden = how.len();
+            if !how.is_empty() {
+                tracing::info!(
+                    target: "regia_platform",
+                    "regia exit: {} window(s) hidden [{}]",
+                    how.len(),
+                    how.join(", ")
+                );
+            }
+        }
+        job.prepared = true;
+    }
+    let settings = job.settings.clone();
+    // Kept only on the full path. The release path drops them before the GPU teardown.
     let mut kept_windows: Option<(Option<WindowHandles>, Option<DisplayHandle>)> = None;
     for step in ExitStep::ALL {
+        if job.report.steps.iter().any(|timing| timing.step == step) {
+            continue;
+        }
         let t = Instant::now();
+        let _surface = (step == ExitStep::DropSurfaces).then(|| GpuStageTimer::enter(GPU_STAGE_SURFACE));
         match step {
             ExitStep::LeaveFullscreen => {
                 if let Some(handles) = app.world().get_resource::<WindowHandles>() {
-                    report.left_fullscreen +=
+                    job.report.left_fullscreen +=
                         leave_fullscreen(handles.iter().map(|(_, w)| &**w as &dyn FullscreenWindow));
                 }
             }
@@ -492,7 +726,7 @@ fn run_clean_exit_with(app: &mut App, transitions: &[LifecycleEvent], stuck: Stu
             }
             _ => {}
         }
-        for (_, name, hook) in hooks.hooks.iter_mut().filter(|(s, _, _)| *s == step) {
+        for (_, name, hook) in job.hooks.hooks.iter_mut().filter(|(s, _, _)| *s == step) {
             let th = Instant::now();
             hook(app.world_mut());
             tracing::debug!(
@@ -508,14 +742,14 @@ fn run_clean_exit_with(app: &mut App, transitions: &[LifecycleEvent], stuck: Stu
                 world.remove_resource::<WindowHandles>(),
                 world.remove_resource::<DisplayHandle>(),
             ));
-            report.entities_dropped = world.query::<Entity>().iter(world).count();
+            job.report.entities_dropped = world.query::<Entity>().iter(world).count();
             // The whole world goes, replaced by an empty one (`World::clear_all` would leave
             // bevy's resource cache pointing at despawned entities): its resources one by one,
             // timed and watched, then the rest. Non-send data drops here, on the event-loop
             // thread.
             let taken = std::mem::take(world);
-            let watch = DropWatch::start(&settings, stuck.take().unwrap_or(StuckDrop::Warn));
-            report.slow_drops = drop_world_timed(taken, &watch);
+            let watch = DropWatch::start(&settings, job.stuck.take().unwrap_or(StuckDrop::Warn));
+            job.report.slow_drops = drop_world_timed(taken, &watch);
             watch.finish();
             // The later steps' hooks still read their budgets.
             world.insert_resource(settings.clone());
@@ -540,11 +774,21 @@ fn run_clean_exit_with(app: &mut App, transitions: &[LifecycleEvent], stuck: Stu
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((step, ms));
-        report.steps.push(timing);
+        job.report.steps.push(timing);
+        if release_windows && step == ExitStep::DropSurfaces {
+            drop(_surface);
+            drop_os_windows(app);
+            tracing::info!(
+                target: "regia_platform",
+                "regia exit: OS windows released; GPU teardown waits for the event loop to pump destruction"
+            );
+            return Drive::Paused(Box::new(CleanExitResume { job }));
+        }
     }
     drop(kept_windows);
-    report.total = start.elapsed();
-    let slowest: Vec<String> = report
+    job.report.total = job.start.elapsed();
+    let slowest: Vec<String> = job
+        .report
         .slow_drops
         .iter()
         .map(|(name, t)| format!("{name} {:.1} ms", t.as_secs_f64() * 1e3))
@@ -552,25 +796,25 @@ fn run_clean_exit_with(app: &mut App, transitions: &[LifecycleEvent], stuck: Stu
     tracing::info!(
         target: "regia_platform",
         "regia exit: done in {:.1} ms ({} fullscreen window(s) restored, {} window(s) hidden, {} entities dropped; slowest drops: {})",
-        report.total.as_secs_f64() * 1e3,
-        report.left_fullscreen,
-        report.windows_hidden,
-        report.entities_dropped,
+        job.report.total.as_secs_f64() * 1e3,
+        job.report.left_fullscreen,
+        job.report.windows_hidden,
+        job.report.entities_dropped,
         if slowest.is_empty() { "-".to_owned() } else { slowest.join(", ") }
     );
-    let data = exit_data_json(&report);
+    let data = exit_data_json(&job.report);
     tracing::info!(
         target: "regia::exit",
-        total_ms = report.total.as_secs_f64() * 1e3,
+        total_ms = job.report.total.as_secs_f64() * 1e3,
         data = %data,
         "regia exit: {:.0} ms ({} steps)",
-        report.total.as_secs_f64() * 1e3,
-        report.steps.len()
+        job.report.total.as_secs_f64() * 1e3,
+        job.report.steps.len()
     );
-    for hook in hooks.done.drain(..) {
-        hook(&report);
+    for hook in job.hooks.done.drain(..) {
+        hook(&job.report);
     }
-    report
+    Drive::Done(job.report)
 }
 
 /// The start of the clean exit (ADR-11044): every fullscreen window in `windows` goes back to
@@ -1514,5 +1758,88 @@ mod tests {
         let mut app = App::new();
         request_clean_exit(app.world_mut());
         assert_eq!(app.should_exit(), Some(AppExit::Success));
+    }
+
+    /// ADR-16433: the desktop runner drops the OS windows after the surfaces and before the GPU
+    /// teardown. A user-data resource is still in the world at the pause, and is dropped when
+    /// the teardown finishes. The surface stage is recorded before that teardown.
+    #[test]
+    fn the_window_release_finishes_before_the_gpu_teardown() {
+        let capture = StageCapture::start();
+        let log: Log = Arc::default();
+        let mut app = app(&log);
+        app.init_resource::<WindowHandles>();
+        let saved = Arc::new(AtomicBool::new(false));
+        #[derive(Resource)]
+        struct Saved(Arc<AtomicBool>);
+        impl Drop for Saved {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        app.insert_resource(Saved(saved.clone()));
+
+        let resume = release_os_windows(
+            &mut app,
+            &[LifecycleEvent::Suspended, LifecycleEvent::WillTerminate],
+        );
+
+        assert!(
+            !app.world().contains_resource::<WindowHandles>(),
+            "the OS windows are already released"
+        );
+        assert!(
+            app.world().contains_resource::<SurfaceLog>(),
+            "user data is still alive during the drain"
+        );
+        assert!(
+            app.world().contains_resource::<Saved>(),
+            "a save has not been dropped yet"
+        );
+        assert!(!saved.load(Ordering::SeqCst));
+        let mid = capture.names();
+        assert_eq!(
+            mid.iter().filter(|name| **name == GPU_STAGE_SURFACE).count(),
+            1,
+            "the surface stage ran once before the GPU teardown: {mid:?}"
+        );
+        assert!(
+            !mid.iter()
+                .any(|name| *name == GPU_STAGE_DEVICE || *name == GPU_STAGE_PIPELINES),
+            "GPU stages wait until the drain ends: {mid:?}"
+        );
+
+        let report = finish_clean_exit(&mut app, resume);
+        let steps: Vec<ExitStep> = report.steps.iter().map(|timing| timing.step).collect();
+        assert_eq!(steps, ExitStep::ALL.to_vec());
+        assert!(
+            !app.world().contains_resource::<SurfaceLog>(),
+            "the world is cleared by the second phase"
+        );
+        assert!(saved.load(Ordering::SeqCst), "user data still drops");
+        drop(capture);
+    }
+
+    /// ADR-16433: skipping GPU destruction does not skip a resource destructor.
+    #[test]
+    fn skip_gpu_teardown_still_drops_user_data() {
+        let log: Log = Arc::default();
+        let mut app = app(&log);
+        app.insert_resource(CleanExitSettings {
+            skip_gpu_teardown: true,
+            ..CleanExitSettings::default()
+        });
+        let saved = Arc::new(AtomicBool::new(false));
+        #[derive(Resource)]
+        struct Saved(Arc<AtomicBool>);
+        impl Drop for Saved {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        app.insert_resource(Saved(saved.clone()));
+        let _report = run_clean_exit(&mut app, &[LifecycleEvent::WillTerminate]);
+        assert!(saved.load(Ordering::SeqCst), "the save still runs");
+        assert!(!app.world().contains_resource::<Saved>());
     }
 }

@@ -381,13 +381,32 @@ pub fn annotate(reply: &mut Value, counts: MarkCounts) {
 /// # Errors
 /// A reply without a decodable PNG (an internal error: the screenshot always sends one).
 pub fn draw_over_reply(reply: &mut Value, plan: &MarkPlan) -> Result<(), RpcError> {
+    draw_over_reply_as(reply, plan, crate::image::ReplyEncoding::default())
+}
+
+/// [`draw_over_reply`], then encodes the result as `encoding` asks (`format`, `max_width`,
+/// ADR-16282): the marks land on the full-size capture before any downscale.
+///
+/// # Errors
+/// A reply without a decodable PNG (an internal error: the screenshot always sends one).
+pub(crate) fn draw_over_reply_as(
+    reply: &mut Value,
+    plan: &MarkPlan,
+    encoding: crate::image::ReplyEncoding,
+) -> Result<(), RpcError> {
     let png = reply["png_base64"]
         .as_str()
         .ok_or_else(|| RpcError::internal("screenshot reply without png_base64"))
         .and_then(|b64| crate::image::base64_decode(b64).map_err(RpcError::internal))?;
     let mut img = crate::image::decode_png_rgba_within(&png, u32::MAX).map_err(RpcError::internal)?;
     let counts = draw(&mut img.rgba, img.width, img.height, plan);
-    reply["png_base64"] = json!(crate::image::png_base64(&img).map_err(RpcError::internal)?);
+    let encoded = encoding.encode(&img).map_err(RpcError::internal)?;
+    if let Some(object) = reply.as_object_mut()
+        && let Value::Object(image) = crate::seeing::image_reply(encoded, encoding.format)
+    {
+        object.remove("png_base64");
+        object.extend(image);
+    }
     annotate(reply, counts);
     Ok(())
 }
@@ -410,11 +429,22 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
         Ok(None) => return crate::seeing::screenshot(world, params, id, reply),
         Err(error) => return Outcome::Done(Err(error)),
     };
+    // The capture answers a full-size PNG to draw on; `format` and `max_width` apply after.
+    let encoding = match crate::seeing::reply_encoding(params) {
+        Ok(encoding) => encoding,
+        Err(error) => return Outcome::Done(Err(error)),
+    };
     let mut rest = params.clone();
     rest["overlays"] = Value::Array(others);
+    if let Some(object) = rest.as_object_mut() {
+        object.remove("format");
+        object.remove("max_width");
+    }
     let (forward, answered) = crossbeam_channel::bounded::<Response>(1);
     match crate::seeing::screenshot(world, &rest, id.clone(), forward) {
-        Outcome::Done(Ok(mut value)) => Outcome::Done(draw_over_reply(&mut value, &plan).map(|()| value)),
+        Outcome::Done(Ok(mut value)) => {
+            Outcome::Done(draw_over_reply_as(&mut value, &plan, encoding).map(|()| value))
+        }
         Outcome::Done(Err(error)) => Outcome::Done(Err(error)),
         Outcome::Deferred => {
             let spawned = std::thread::Builder::new()
@@ -429,7 +459,7 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
                         return;
                     }
                     if let Some(value) = response.result.as_mut()
-                        && let Err(error) = draw_over_reply(value, &plan)
+                        && let Err(error) = draw_over_reply_as(value, &plan, encoding)
                     {
                         response = Response::err(response.id.clone(), error);
                     }
@@ -784,6 +814,42 @@ mod tests {
         assert_eq!(drawn, 7 + changed, "the screenshot's own count plus the marks'");
         let mut broken = json!({ "png_base64": "not base64!" });
         assert!(draw_over_reply(&mut broken, &plan).is_err());
+    }
+
+    /// ADR-16282: marks are drawn on the full-size PNG, then the reply is encoded as asked: the
+    /// PNG key is replaced by `jpeg_base64`, the size is the scaled one and `scaled_from` the
+    /// captured one.
+    #[test]
+    fn marks_are_drawn_before_the_jpeg_downscale() {
+        let mut world = World::new();
+        named(&mut world, "Crate", [0.0, 0.0, 0.0]);
+        let plan = plan(&mut world, &["labels"], &json!({}), view()).expect("plan");
+        let img = regia_render::CapturedImage {
+            width: 120,
+            height: 60,
+            rgba: vec![40; 120 * 60 * 4],
+        };
+        let b64 = crate::image::png_base64(&img).expect("png");
+        let mut reply = json!({ "width": 120, "height": 60, "mime": "image/png", "png_base64": b64 });
+        let encoding = crate::image::ReplyEncoding {
+            format: crate::image::ImageFormat::Jpeg,
+            max_width: Some(64),
+        };
+        draw_over_reply_as(&mut reply, &plan, encoding).expect("drawn");
+        assert!(reply.get("png_base64").is_none(), "{reply}");
+        assert_eq!(reply["mime"], "image/jpeg");
+        assert_eq!(
+            (reply["width"].as_u64(), reply["height"].as_u64()),
+            (Some(64), Some(32))
+        );
+        assert_eq!(reply["scaled_from"], json!([120, 60]));
+        assert_eq!(reply["marks"], json!({ "outlines": 0, "labels": 1 }));
+        assert!(
+            reply["overlay_pixels"].as_u64().is_some_and(|n| n > 50),
+            "counted at full size"
+        );
+        let bytes = crate::image::base64_decode(reply["jpeg_base64"].as_str().expect("jpeg")).expect("b64");
+        assert_eq!(&bytes[..2], &[0xFF, 0xD8]);
     }
 
     #[test]

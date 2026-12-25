@@ -233,10 +233,11 @@ pub fn run_in_process(item: &Loaded, oracle: bool) -> TaskOutcome {
         id: item.task.id.clone(),
         title: item.task.title.clone(),
         pass: false,
-        oracle_calls: 0,
         call_budget: item.task.call_budget,
         error: Some(message),
-        checks: Vec::new(),
+        kind: item.task.kind.clone(),
+        errors: Some(1),
+        ..TaskOutcome::default()
     };
     let project = scratch_project(&item.task.id);
     if let Err(e) = std::fs::create_dir_all(&project) {
@@ -256,6 +257,7 @@ pub fn run_in_process(item: &Loaded, oracle: bool) -> TaskOutcome {
 
 /// Hosts the app on this thread and plays the task from a client thread.
 fn host_and_play(item: &Loaded, oracle: bool, project: &Path) -> Result<TaskOutcome> {
+    let started = Instant::now();
     let mut app = build_app(&item.task.setup.target, project)?;
     let done = Arc::new(AtomicBool::new(false));
     std::thread::scope(|scope| {
@@ -276,10 +278,20 @@ fn host_and_play(item: &Loaded, oracle: bool, project: &Path) -> Result<TaskOutc
             bail!("the task did not finish in {} s", TASK_TIMEOUT.as_secs());
         }
         match joined {
-            Ok(outcome) => outcome,
+            Ok(Ok(mut outcome)) => {
+                outcome.wall_ms = Some(elapsed_ms(started));
+                super::v2::note_time_budget(&mut outcome, item.task.time_budget_s);
+                Ok(outcome)
+            }
+            Ok(Err(e)) => Err(e),
             Err(_) => bail!("the client thread panicked"),
         }
     })
+}
+
+/// Milliseconds since `started`. Saturates instead of failing when the duration does not fit.
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// `--probe`: runs JSONL calls from `text` against a fresh `target` and prints every answer.
@@ -365,7 +377,12 @@ pub fn serve(item: &Loaded) -> Result<ExitCode> {
             let outcome = connect(project_ref, &never).and_then(|mut live| prepare(&mut live, &item.task));
             match outcome {
                 Ok((vars, baselines)) => {
-                    let text = json!({ "task": item.task.id, "baselines": baselines, "vars": vars });
+                    let text = json!({
+                        "task": item.task.id,
+                        "baselines": baselines,
+                        "vars": vars,
+                        "started_ms": super::v2::unix_millis_now(),
+                    });
                     if let Err(e) = std::fs::write(baselines_path(project_ref), text.to_string()) {
                         *failure_slot
                             .lock()
@@ -449,7 +466,15 @@ pub fn attach(address: &str, token_file: Option<&Path>) -> Result<Live> {
 /// variables (both empty for a URL, or for another task).
 #[must_use]
 pub fn read_served(address: &str, task_id: &str) -> (Baselines, BTreeMap<String, Value>) {
-    let none = (Baselines::new(), BTreeMap::new());
+    let (baselines, vars, _) = read_served_meta(address, task_id);
+    (baselines, vars)
+}
+
+/// [`read_served`] plus the unix-millisecond stamp `--serve` wrote when the setup finished.
+/// The stamp is `None` when the file has none (a serve from before cost recording).
+#[must_use]
+pub fn read_served_meta(address: &str, task_id: &str) -> (Baselines, BTreeMap<String, Value>, Option<u64>) {
+    let none = (Baselines::new(), BTreeMap::new(), None);
     let Ok(text) = std::fs::read_to_string(baselines_path(Path::new(address))) else {
         return none;
     };
@@ -471,7 +496,8 @@ pub fn read_served(address: &str, task_id: &str) -> (Baselines, BTreeMap<String,
         .as_object()
         .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default();
-    (baselines, vars)
+    let started_ms = value["started_ms"].as_u64();
+    (baselines, vars, started_ms)
 }
 
 /// The task id a served project was prepared for, so `--check-only` can default to it.

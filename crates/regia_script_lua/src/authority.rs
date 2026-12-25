@@ -46,6 +46,8 @@ pub(crate) const SNAPSHOT_BASE_COST: u64 = 64;
 pub(crate) const SNAPSHOT_BYTES_PER_INSTRUCTION: u64 = 256;
 /// Registry key of the mod's cached snapshot table.
 pub(crate) const SNAPSHOT_KEY: &str = "regia.snapshot";
+/// Registry key of the mod's cached rules table (ADR-17231).
+pub(crate) const RULES_KEY: &str = "regia.rules";
 
 /// Which side of a networked game a mod host runs on (ADR-8466).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -169,6 +171,11 @@ pub(crate) struct ModAuthority {
     pub(crate) built: u64,
     /// Snapshot tables built so far.
     pub(crate) builds: u64,
+    /// The active gameplay rules value and its generation (0: none yet; ADR-17231).
+    pub(crate) rules_value: Option<Arc<ScriptValue>>,
+    pub(crate) rules_generation: u64,
+    pub(crate) rules_weight: u64,
+    pub(crate) rules_built: u64,
 }
 
 impl ModAuthority {
@@ -275,6 +282,37 @@ pub(crate) fn snapshot_table(lua: &Lua) -> mlua::Result<Value> {
     if let Some(mut rt) = lua.app_data_mut::<crate::host::ModRuntime>() {
         rt.authority.built = generation;
         rt.authority.builds += 1;
+    }
+    Ok(table)
+}
+
+/// The value of `regia.rules()`: the mod's cached plain-data table for the active gameplay rules,
+/// built once per generation and charged to the running call's budget; `nil` before rules are set
+/// or applied (ADR-17231).
+pub(crate) fn rules_table(lua: &Lua) -> mlua::Result<Value> {
+    let (rules_val, generation, weight, budget) = {
+        let Some(rt) = lua.app_data_ref::<crate::host::ModRuntime>() else {
+            return Ok(Value::Nil);
+        };
+        let Some(rules_val) = rt.authority.rules_value.clone() else {
+            return Ok(Value::Nil);
+        };
+        if rt.authority.rules_built == rt.authority.rules_generation {
+            drop(rt);
+            return lua.named_registry_value::<Value>(RULES_KEY);
+        }
+        (
+            rules_val,
+            rt.authority.rules_generation,
+            rt.authority.rules_weight,
+            rt.budget(),
+        )
+    };
+    budget.charge(SNAPSHOT_BASE_COST.saturating_add(weight / SNAPSHOT_BYTES_PER_INSTRUCTION))?;
+    let table = rules_val.to_lua(lua)?;
+    lua.set_named_registry_value(RULES_KEY, &table)?;
+    if let Some(mut rt) = lua.app_data_mut::<crate::host::ModRuntime>() {
+        rt.authority.rules_built = generation;
     }
     Ok(table)
 }

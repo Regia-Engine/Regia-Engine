@@ -69,6 +69,13 @@ impl SubAssetIds {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ACTIVE: RefCell<Vec<Rc<SubAssetIds>>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -547,6 +554,13 @@ pub(crate) fn with_stable_sub_ids<T, E>(
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PENDING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 

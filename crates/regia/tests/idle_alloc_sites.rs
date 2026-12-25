@@ -73,7 +73,21 @@ struct Record {
 struct Probe;
 thread_local! {
     /// This thread's number, 0 until the thread's first recorded allocation.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TID: Cell<u16> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 static FRAME: AtomicU32 = AtomicU32::new(0);

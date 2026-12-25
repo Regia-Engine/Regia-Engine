@@ -259,6 +259,12 @@ pub struct CursorCalls {
     pub visible_calls: u64,
     /// The value the last `set_cursor_visible` call passed (`false` before the first call).
     pub last_visible: bool,
+    /// Custom cursors created from a [`CursorImage`] (each distinct image once while cached).
+    pub image_creates: u64,
+    /// `set_cursor` calls made for a [`Window::cursor_image`] change (custom or back to default).
+    pub image_calls: u64,
+    /// Whether the last of those calls set a custom image (`false`: the default arrow).
+    pub last_image_custom: bool,
 }
 
 /// A window. Lives on an entity; changes are applied to the OS window in `PostUpdate`.
@@ -296,6 +302,170 @@ pub struct Window {
     pub physical_size: (u32, u32),
     /// Current scale factor (kept up to date by the platform layer).
     pub scale_factor: f64,
+    /// A custom OS cursor image shown over the window; `None` is the system's default arrow.
+    /// Desktop only (Android and iOS have no pointer cursor to replace). Not reflected: the pixels
+    /// are not editor data.
+    #[reflect(ignore)]
+    pub cursor_image: Option<CursorImage>,
+}
+
+/// The largest cursor image side [`CursorImage::new`] accepts, in pixels. Desktop compositors
+/// scale or refuse larger cursors.
+pub const MAX_CURSOR_IMAGE_SIZE: u32 = 256;
+
+/// An RGBA8 cursor image with its hotspot (the pixel that points), for [`Window::cursor_image`].
+///
+/// Built with [`CursorImage::new`], which checks the size, the byte count and the hotspot, so the
+/// platform layer can hand it to the OS without a second check. The pixels are shared: cloning
+/// is cheap, and the same image set on several windows is uploaded to the OS once.
+#[derive(Clone, Eq)]
+pub struct CursorImage {
+    rgba: std::sync::Arc<[u8]>,
+    size: (u32, u32),
+    hotspot: (u32, u32),
+}
+
+/// Why [`CursorImage::new`] refused an image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorImageError {
+    /// A side is 0 or larger than [`MAX_CURSOR_IMAGE_SIZE`].
+    BadSize {
+        /// The size given.
+        size: (u32, u32),
+    },
+    /// The byte count is not `width * height * 4`.
+    BadLength {
+        /// The bytes the size needs.
+        expected: usize,
+        /// The bytes given.
+        actual: usize,
+    },
+    /// The hotspot is not inside the image.
+    HotspotOutside {
+        /// The hotspot given.
+        hotspot: (u32, u32),
+        /// The image size.
+        size: (u32, u32),
+    },
+}
+
+impl CursorImageError {
+    /// A stable machine-readable code for the error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::BadSize { .. } => "cursor_image_bad_size",
+            Self::BadLength { .. } => "cursor_image_bad_length",
+            Self::HotspotOutside { .. } => "cursor_image_hotspot_outside",
+        }
+    }
+}
+
+impl std::fmt::Display for CursorImageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadSize { size } => write!(
+                f,
+                "{}: cursor image is {}x{}; each side must be 1..={MAX_CURSOR_IMAGE_SIZE}",
+                self.code(),
+                size.0,
+                size.1
+            ),
+            Self::BadLength { expected, actual } => write!(
+                f,
+                "{}: cursor image has {actual} bytes; RGBA8 at its size needs {expected}",
+                self.code()
+            ),
+            Self::HotspotOutside { hotspot, size } => write!(
+                f,
+                "{}: cursor hotspot ({}, {}) is outside the {}x{} image",
+                self.code(),
+                hotspot.0,
+                hotspot.1,
+                size.0,
+                size.1
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CursorImageError {}
+
+impl CursorImage {
+    /// An image from tightly packed RGBA8 rows (top row first, straight alpha), `size` as
+    /// `(width, height)` and the `hotspot` pixel as `(x, y)` from the top-left.
+    ///
+    /// # Errors
+    /// [`CursorImageError`] when a side is 0 or above [`MAX_CURSOR_IMAGE_SIZE`], the byte count is
+    /// not `width * height * 4`, or the hotspot is outside the image.
+    pub fn new(
+        rgba: impl Into<std::sync::Arc<[u8]>>,
+        size: (u32, u32),
+        hotspot: (u32, u32),
+    ) -> Result<Self, CursorImageError> {
+        let rgba = rgba.into();
+        let side_ok = |s: u32| (1..=MAX_CURSOR_IMAGE_SIZE).contains(&s);
+        if !side_ok(size.0) || !side_ok(size.1) {
+            return Err(CursorImageError::BadSize { size });
+        }
+        // Both sides are at most 256, so the product fits any usize.
+        let expected = size.0 as usize * size.1 as usize * 4;
+        if rgba.len() != expected {
+            return Err(CursorImageError::BadLength {
+                expected,
+                actual: rgba.len(),
+            });
+        }
+        if hotspot.0 >= size.0 || hotspot.1 >= size.1 {
+            return Err(CursorImageError::HotspotOutside { hotspot, size });
+        }
+        Ok(Self { rgba, size, hotspot })
+    }
+
+    /// The RGBA8 pixels, rows top first.
+    #[must_use]
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+
+    /// `(width, height)` in pixels.
+    #[must_use]
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// The hotspot pixel `(x, y)` from the top-left.
+    #[must_use]
+    pub fn hotspot(&self) -> (u32, u32) {
+        self.hotspot
+    }
+}
+
+impl PartialEq for CursorImage {
+    fn eq(&self, other: &Self) -> bool {
+        // The shared-pixels check first: a window that keeps its image compares in O(1) per frame.
+        self.size == other.size
+            && self.hotspot == other.hotspot
+            && (std::sync::Arc::ptr_eq(&self.rgba, &other.rgba) || self.rgba == other.rgba)
+    }
+}
+
+impl std::hash::Hash for CursorImage {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.size.hash(state);
+        self.hotspot.hash(state);
+        self.rgba.hash(state);
+    }
+}
+
+impl std::fmt::Debug for CursorImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The pixels are left out: a 32x32 image is 4 KiB of bytes in a log line.
+        f.debug_struct("CursorImage")
+            .field("size", &self.size)
+            .field("hotspot", &self.hotspot)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Window {
@@ -314,6 +484,7 @@ impl Default for Window {
             app_id: None,
             physical_size: (0, 0),
             scale_factor: 1.0,
+            cursor_image: None,
         }
     }
 }
@@ -393,6 +564,17 @@ pub struct WindowRefusal {
     pub requested_size: (f64, f64),
     /// The requested mode.
     pub requested_mode: WindowMode,
+}
+
+/// Whether the OS last reported the window hidden from view (winit `Occluded`), kept on every OS
+/// window entity by the window layer. It starts `false`. macOS, iOS, X11 and the web report
+/// occlusion; Windows, Wayland and Android send none and keep it `false`. A minimized window is
+/// [`crate::WindowMinimized`] where the OS answers. Every change also writes a
+/// [`WindowOccluded`](crate::WindowOccluded).
+#[derive(Component, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowOcclusion {
+    /// True when the OS says the window cannot be seen.
+    pub occluded: bool,
 }
 
 /// What the window layer last did with a [`Window`]'s size and mode (ADR-7880). The window layer
@@ -600,7 +782,8 @@ pub fn plan_window_mode(mode: WindowMode, fixed: bool) -> Result<WindowMode, &'s
 pub use crate::window_os::{DisplayHandle, WindowHandles};
 #[cfg(has_window)]
 pub(crate) use crate::window_os::{
-    apply_ime_cursor_area, apply_window_changes, exclusive_focus, refresh_monitors, window_attributes,
+    apply_ime_cursor_area, apply_window_changes, exclusive_focus, focus_windows, refresh_monitors,
+    window_attributes,
 };
 
 #[cfg(test)]

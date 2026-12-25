@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Agent methods for the showcase camera and look controls (ADR-2449): `camera.handheld`,
-//! `camera.photographic_walk`, `scene.season`, `render.foliage_shadow` (book pages
+//! `camera.photographic_walk`, `scene.season`, `season.state`, `render.foliage_shadow` (book pages
 //! `camera-handheld.md`, `camera-photographic-walk.md`, `season.md`, `foliage-shadow.md`).
 //!
 //! Handlers are plain functions over `&mut World`. A world without `CameraPlugin` answers
-//! `UNSUPPORTED` (`F0016`) to the camera methods; one without `SeasonPlugin` to `scene.season`.
+//! `UNSUPPORTED` (`F0016`) to the camera methods; one without `SeasonPlugin` to `scene.season`
+//! and `season.state`.
 //! Categorical mistakes are `F0002` with a lowercase `data.reason` listed on the book pages.
 
 use regia_app::prelude::*;
@@ -527,6 +528,61 @@ fn shadow_json(renderer: &FrameRenderer) -> Value {
     })
 }
 
+fn look_json(look: SeasonLook, held: bool) -> Value {
+    let (mode, reference, target, brightness) = match look.remap {
+        Some(remap) => ("remap", remap.reference, remap.target, remap.brightness),
+        None => ("multiply", [0.0; 3], [0.0; 3], 1.0),
+    };
+    json!({
+        "mode": mode,
+        "tint": look.tint,
+        "density": look.density,
+        "leaf_fall": look.leaf_fall,
+        "held_at_summer": held,
+        "reference": reference,
+        "target": target,
+        "brightness": brightness,
+    })
+}
+
+/// `season.state`: the time of year and each foliage look, including whether the colour is a
+/// multiply or a luminance-preserving remap (ADR-16411). Read only. `kind` limits the reply to
+/// one foliage kind.
+pub fn season_state(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let Some(state) = world.get_resource::<SeasonState>().copied() else {
+        return Err(unsupported(
+            "no season driver in this app",
+            "add regia_framework::season::SeasonPlugin",
+        ));
+    };
+    let kinds = match params.get("kind").filter(|value| !value.is_null()) {
+        None => vec![FoliageKind::Broadleaf, FoliageKind::Evergreen, FoliageKind::Grass],
+        Some(Value::String(name)) => {
+            let kind = FoliageKind::from_name(name).ok_or_else(|| {
+                refused(
+                    "season_unknown_kind",
+                    format!("unknown foliage kind {name:?}"),
+                    "broadleaf, evergreen or grass",
+                )
+            })?;
+            vec![kind]
+        }
+        Some(_) => return Err(RpcError::invalid_params("`kind` must be a string")),
+    };
+    let mut looks = serde_json::Map::new();
+    for kind in kinds {
+        looks.insert(
+            kind.name().into(),
+            look_json(state.look(kind), state.hold_summer[kind as usize]),
+        );
+    }
+    Ok(json!({
+        "year_fraction": state.year_fraction(),
+        "season": state.name(),
+        "looks": looks,
+    }))
+}
+
 /// `render.foliage_shadow`: reads or sets the soft leaf shadow band.
 pub fn render_foliage_shadow(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let softness = non_negative(params, "softness")?;
@@ -669,6 +725,25 @@ mod tests {
         let e = scene_season(app.world_mut(), &json!({ "season": "monsoon" })).expect_err("refused");
         assert_eq!(reason(&e), "season_unknown_name");
         let e = scene_season(app.world_mut(), &json!({ "hold_summer": ["cactus"] })).expect_err("refused");
+        assert_eq!(reason(&e), "season_unknown_kind");
+    }
+
+    #[test]
+    fn season_state_reports_the_remap_and_keeps_summer_neutral() {
+        let mut app = app();
+        let out = season_state(app.world_mut(), &json!({})).expect("read");
+        assert_eq!(out["season"], "summer");
+        assert_eq!(out["looks"]["broadleaf"]["mode"], "remap");
+        assert_eq!(out["looks"]["broadleaf"]["brightness"], 1.0);
+        scene_season(app.world_mut(), &json!({ "season": "autumn" })).expect("autumn");
+        let out = season_state(app.world_mut(), &json!({ "kind": "broadleaf" })).expect("autumn state");
+        assert_eq!(out["looks"]["broadleaf"]["mode"], "remap");
+        let target = out["looks"]["broadleaf"]["target"].as_array().expect("target");
+        let r = target[0].as_f64().expect("r");
+        let g = target[1].as_f64().expect("g");
+        assert!(r / g > 2.0, "authored autumn is orange, {r} / {g}");
+        assert!(out["looks"].get("grass").is_none());
+        let e = season_state(app.world_mut(), &json!({ "kind": "cactus" })).expect_err("kind");
         assert_eq!(reason(&e), "season_unknown_kind");
     }
 }

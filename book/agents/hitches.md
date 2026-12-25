@@ -51,8 +51,9 @@ Device calls are the renderer's process-wide counters:
 | `creates`, `creates_dropped` | Every frame-path create after the warm-up, by `kind` (`pipeline`, `bind_group`, `buffer`, `texture`) and `label`, with `count`, `first_frame` and `last_frame` (measured frames from 0). `creates_dropped` counts creates the renderer's 32-entry create ring overwrote before a frame read it (more than 32 in one frame): counted in `device_calls`, not named |
 | `blocking_poll_sites`, `blocking_poll_sites_unnamed` | Where the measured window's blocking polls (`device_calls.blocking_polls`) were called: one row per `TrackedDevice::poll` call site, `site` (`file:line` of the call) and `count`, most first. The renderer keeps the first 32 distinct sites of the process; waits from later sites are counted in `blocking_poll_sites_unnamed`, not named (ADR-4050) |
 | `work` | The frame's own cost, not its interval (ADR-4947): per measured frame the larger of the CPU work (the display pacer's trace row: the frame's cost without the time blocked in the swapchain) and the GPU frame time, as `p50_ms`, `p99_ms`, `longest_ms`, with `cpu_p50_ms`/`cpu_p99_ms`, `frames` (frames with a pacer row) and `gpu_timed_frames`. On a vsync-paced panel `p99_ms` cannot drop under the refresh interval; `work.p99_ms` can, so it is what the Android `frame_p99` budget reads. `null` where no display pacer runs (desktop, headless) |
-| `spikes` | The 32 worst frames over 2 × p50 with their CPU/GPU time, `bound` (the same class names, per frame) and creates |
+| `spikes` | The 32 worst frames over 2 × p50 with their CPU/GPU time, `acquire_ms` (`Surface::get_current_texture`), `present_ms` (`Queue::present`), `bound` (the same class names, per frame) and creates. `acquire_ms` and `present_ms` are 0 when that interval's window frame published no fresh wait (no window, or the same publication again) |
 | `streaming_waits` | Memory-pressure context over the measured window. The § 2.4 "no frame waits on a load" row has no numeric target, so it is reported here but **not judged** (`pass`/`failures` ignore it): `frames` (measured frames), `texture_held_frames` (frames the texture streamer held back mip uploads, within `MIP_HOLD` of its last out-of-memory signal) and `texture_backing_off_frames` (frames it backed off after a streamed texture failed to allocate), plus `render_residency` (`{ on, waits, timeouts, waiting_cells }`, deltas over the measured window; `null` without the render plugin, and then `render_residency_unavailable` says why: `no_render_plugin`, or `started_after_warmup` when the stream render gate appeared after the warm-up). Nonzero values mean the streamer is under memory pressure: raise texture-memory headroom (pool size, quality) or prewarm. There is no per-frame upload-budget knob behind these counters |
+| `shared_build_waits` | The frame thread's waits on compile work running on other threads, over the measured window (the sample is taken when the warm-up ends, on the thread that advances the report). Reported, **not judged**. `count` / `ms`: waits for a shared GPU object another thread was building (`DevicePipelines`, a started deferred pipeline). `slot_count` / `slot_ms`: waits for a process compile slot while other threads held every slot. A frame that needs an object a worker has already started still waits for that one build; these fields count it. Zeros mean this thread did not wait. |
 | `frame_gen_pacing` | One row per present over the measured window while frame generation is compiled in (ADR-10170; `null` without its pacer: a build without `frame-gen`, a headless app): `rows` (`seq`, `kind` `generated`/`real`/`plain`, `ready_ms`, `target_ms`, `presented_ms`; the newest 2048, `rows_total` and `rows_dropped` count the rest), `source` (`cpu_present_return`: when the present call returned), per kind `generated`/`real`/`plain` the interval from the present before it (`count`, `p50_ms`, `p99_ms`, `max_ms`, `histogram { bucket_ms, counts }`), `real_frame_intervals`, `midpoint_error`, `ready_to_present`, `late_presents` and `input_to_present_estimate_ms`. Reported, not judged. See `book/agents/frame-gen.md` |
 | `pass`, `failures` | The verdict and every judged § 2.4 row missed, in words (the Streaming row is reported in `streaming_waits` but not judged) |
 
@@ -70,6 +71,11 @@ the labels in the table below:
    {"kind": "bind_group", "label": "hist bg", "count": 3, "first_frame": 212, "last_frame": 212},
    {"kind": "bind_group", "label": "post bg", "count": 1, "first_frame": 212, "last_frame": 212}],
  "creates_dropped": 0, "pass": false, "...": "..."}
+```
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"play.hitch_report","params":{"seconds":5,"warmup_s":2}}
+→ {"shared_build_waits": {"count": 0, "ms": 0.0, "slot_count": 1, "slot_ms": 12.5}}
 ```
 
 The counters and `creates` see what the renderer creates through its tracked device
@@ -218,4 +224,19 @@ the `cause` comes from the main and render threads only (worker spans are `backg
 and `unaccounted_ms` with cause `outside_frame` marks time the engine did not measure at all. The
 thresholds an agent can read are in `telemetry.live` (`thresholds.hitch_floor_ms`,
 `pacing_period_ms`, `present_wait_share`). See [Telemetry](telemetry.md#hitch-truth-v051-adr-7898).
+
+## Pipeline creates
+
+A frame that creates a pipeline pays the compile on that frame. `profiler.advise` reports this as
+`pipeline_create_in_frame` with `spike_ms` and no steady `saving_ms`. The steady fix is to warm
+the pipelines before play (`play.hitch_report` `device_calls.pipelines` stays 0 after warm-up).
+
+## Pipelines created after warm-up
+
+`play.hitch_report` adds `late_pipelines` (ADR-16432): one object per pipeline label created after
+the warm-up, `{ "label", "frame" }`, where `frame` is the first measured frame that label was seen.
+`creates` is unchanged and still lists every kind. A pipeline whose descriptor had no label, or an
+empty one, is stored under the calling file and line (`pipelines.rs:493`), so `label` is never an
+empty string. A blank that still reaches the create ring is `<unlabeled>`. `creates_dropped` still
+counts ring entries overwritten before a frame read them; those are not in `late_pipelines`.
 

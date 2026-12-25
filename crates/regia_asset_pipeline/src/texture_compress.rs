@@ -774,6 +774,13 @@ std::thread_local! {
     /// Most band threads one level encode may use on this thread (`usize::MAX`: no cap). An
     /// outer encoder that already runs one job per thread sets it to 1 on its workers, so the
     /// inner block encoders do not spawn their own bands on top (the terrain tile cook).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static BAND_THREAD_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
@@ -853,12 +860,28 @@ fn compress_bc7_chain(mips: &[(u32, u32, Vec<u8>)], with_alpha: bool) -> Vec<Vec
     } else {
         bc7::opaque_fast_settings()
     };
+    // The BC7 rate-distortion post-pass, enabled by the cook's opt-in setting (ADR-16305); the
+    // default leaves every level byte-for-byte unchanged.
+    let rdo_lambda = crate::bc7_rdo::active_bc7_rdo_lambda();
     mips.iter()
         .map(|(w, h, rgba)| {
             let (pw, ph, data) = pad_to_blocks(*w, *h, rgba, 4);
-            encode_banded(pw, ph, &data, 4, band_threads(pw, ph), |w, h, texels| {
+            let mut level = encode_banded(pw, ph, &data, 4, band_threads(pw, ph), |w, h, texels| {
                 bc7::compress_blocks(&settings, &rgba_surface(w, h, texels))
-            })
+            });
+            if rdo_lambda > 0.0 {
+                crate::bc7_rdo::rdo_bc7_level(
+                    &mut level,
+                    rgba,
+                    *w,
+                    *h,
+                    &crate::bc7_rdo::Bc7RdoOptions {
+                        lambda: rdo_lambda,
+                        window_bytes: 32,
+                    },
+                );
+            }
+            level
         })
         .collect()
 }

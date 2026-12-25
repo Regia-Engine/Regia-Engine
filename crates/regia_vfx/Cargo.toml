@@ -18,6 +18,8 @@ regia_scene = { workspace = true }
 regia_render = { workspace = true }
 regia_asset = { workspace = true }
 regia_platform = { workspace = true }
+# Particle material graphs (ADR-16099): `render.graph` cooks a particle-domain graph.
+regia_matgraph = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true }
 serde = { workspace = true }

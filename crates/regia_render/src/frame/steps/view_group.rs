@@ -44,6 +44,10 @@ pub(in crate::frame) struct ViewGroupInputs<'a> {
     pub(in crate::frame) view_pass: bool,
     /// Linear HDR target.
     pub(in crate::frame) linear_hdr: bool,
+    /// The planet sky lights the frame's image light (`FrameModes::planet_ibl`).
+    pub(in crate::frame) planet_ibl: bool,
+    /// Whether the active adapter is an integrated / unified-memory GPU.
+    pub(in crate::frame) integrated_gpu: bool,
     /// The many-light reservoirs this frame writes and their key bits (1 + parity), from
     /// `ManyLightState::begin`; `None` binds the stand-in (ADR-2652).
     pub(in crate::frame) many_light: Option<(wgpu::Buffer, u64)>,
@@ -55,6 +59,8 @@ pub(in crate::frame) struct ViewGroupInputs<'a> {
 pub(in crate::frame) struct ViewGroup {
     /// Size of the SSAO and visibility targets.
     pub(in crate::frame) ssao_size: (u32, u32),
+    /// Size of the contact-shadow target (may be half of `ssao_size` on integrated GPUs).
+    pub(in crate::frame) contact_size: (u32, u32),
     /// SSAO runs.
     pub(in crate::frame) ssao_active: bool,
     /// Layer 0 of the AO texture (white when SSAO is off).
@@ -82,11 +88,13 @@ pub(in crate::frame) struct ViewGroup {
 impl FrameRenderer {
     /// Prepares the AO and visibility targets, begins the probes and builds (or reuses) the
     /// frame's view bind group.
+    #[tracing::instrument(skip_all)]
     pub(in crate::frame) fn frame_view_group(
         &mut self,
         d: &crate::TrackedDevice,
         inputs: &ViewGroupInputs<'_>,
     ) -> Result<ViewGroup, RenderError> {
+        let _span = tracing::info_span!("bind_view_group").entered();
         let &ViewGroupInputs {
             scene,
             target,
@@ -106,6 +114,8 @@ impl FrameRenderer {
             baked_on,
             view_pass,
             linear_hdr,
+            planet_ibl,
+            integrated_gpu,
             many_light: _,
             shared_pipelines,
         } = inputs;
@@ -138,11 +148,13 @@ impl FrameRenderer {
         // The sun trace writes the same texture in place of contact shadows (ADR-2035).
         let sun_traced = sun_variant.writes_visibility();
         let contact_active = contact_wanted && !sun_traced;
+        let contact_size =
+            crate::contact_shadows::contact_shadow_size(ssao_size.0, ssao_size.1, integrated_gpu);
         let contact_bound = if sun_traced {
             self.sun_trace
                 .prepare(d, &mut self.transients, ssao_size.0, ssao_size.1)
         } else if contact_active {
-            self.contact_pass.prepare(d, ssao_size.0, ssao_size.1)?
+            self.contact_pass.prepare(d, contact_size.0, contact_size.1)?
         } else {
             self.pipes.as_ref().expect("pipelines").white_view.clone()
         };
@@ -170,6 +182,12 @@ impl FrameRenderer {
             let (plane, light) = self.studio.ground_uniforms(self.ibl.as_ref(), &directional);
             (light[3] > 0.5).then_some((plane, [light[0], light[1], light[2]]))
         };
+        // The planet sky's own light caps the probes' open-sky stand-in (ADR-14923).
+        let planet_sky = if planet_ibl && scene.ibl {
+            self.outdoor.hemisphere_ambient().map(|[sky, _]| sky)
+        } else {
+            None
+        };
         // ADR-5944 item 9: under the cloud transmittance map the probes' ray hits keep the share
         // of the sun the layer leaves on the ground (1 on every other frame, and when no probe
         // update can run: the weather map's terms are measured only for frames that use them).
@@ -196,6 +214,7 @@ impl FrameRenderer {
                 sun_share: probe_sun_share,
                 fill_light,
                 env_ground,
+                planet_sky,
                 extra_directional: self.lights_views.extra_dir,
                 view_proj,
                 internal_w,
@@ -206,6 +225,7 @@ impl FrameRenderer {
                 ssao_active,
                 view_pass,
                 linear_hdr,
+                integrated_gpu,
                 origin_offset: self.origin_offset,
                 ambient_tint,
             },
@@ -257,6 +277,11 @@ impl FrameRenderer {
             self.view_bgs.clear();
             self.mesh_occluder_far_view_gen = self.mesh_occluder_far_gen;
         }
+        // Reallocated canopy medium clipmap textures drop view groups holding the old views.
+        if self.canopy_medium.view_generation() != self.canopy_medium_view_gen {
+            self.view_bgs.clear();
+            self.canopy_medium_view_gen = self.canopy_medium.view_generation();
+        }
         // The forward pass's blue-noise table (ADR-2652): this frame's, when it uses one.
         let blue_noise_view = self.blue_noise.active().map(|noise| noise.view.clone());
         let Some(tviews) = self.translucent_maps.receiver_views() else {
@@ -301,6 +326,7 @@ impl FrameRenderer {
                 probe_atlas: &self.probe_atlas,
                 studio: &self.studio,
                 outdoor: &self.outdoor,
+                canopy_medium: &self.canopy_medium,
             },
             d,
             &view_bindings::ViewBindInputs {
@@ -322,9 +348,60 @@ impl FrameRenderer {
                 blue_noise: blue_noise_view.as_ref(),
             },
         );
+        if self.view_model_batch.is_empty() || self.view_model_frame_buf.is_none() {
+            self.view_model_bg = None;
+        } else {
+            // Bit 60 of word 1: the overlay's copy of the frame uniform. Bits 63–61 are the
+            // AO, contact and sun-trace flags. Bit 0 of word 0 is the IBL flag.
+            let vm_key = (view_bg_key.0, view_bg_key.1 | (1u64 << 60));
+            self.view_model_bg = Some(view_bindings::frame_view_bind_group(
+                view_bindings::ViewBindFields {
+                    view_bgs: &mut self.view_bgs,
+                    ibl: &self.ibl,
+                    brdf_lut: &self.brdf_lut,
+                    frame_buf: &self.view_model_frame_buf,
+                    dir_buf: &self.dir_buf,
+                    lights_buf: &self.lights_buf,
+                    counts_buf: &self.counts_buf,
+                    indices_buf: &self.indices_buf,
+                    csm_buf: &self.csm_buf,
+                    tiles_buf: &self.tiles_buf,
+                    gi_buf: &self.gi_buf,
+                    gi_grid_buf: &self.gi_grid_buf,
+                    ground_bounce_buf: &self.ground_bounce_buf,
+                    mesh_occluder_buf: &self.mesh_occluder_buf,
+                    mesh_occluder_far_buf: &self.mesh_occluder_far_buf,
+                    ltc_view: &self.ltc_view,
+                    probe_atlas: &self.probe_atlas,
+                    studio: &self.studio,
+                    outdoor: &self.outdoor,
+                    canopy_medium: &self.canopy_medium,
+                },
+                d,
+                &view_bindings::ViewBindInputs {
+                    pipes: &*pipes,
+                    key: vm_key,
+                    ibl_on: scene.ibl,
+                    csm_views,
+                    atlas_view,
+                    ao_layers: &ao_layers,
+                    ao_sampler: &ao_sampler,
+                    contact_bound: &contact_bound,
+                    ddgi_uniform: &ddgi_uniform,
+                    ddgi_data: &ddgi_data,
+                    tviews: &tviews,
+                    reservoirs: inputs
+                        .many_light
+                        .as_ref()
+                        .map_or(&pipes.many_light_stand_in, |(buffer, _)| buffer),
+                    blue_noise: blue_noise_view.as_ref(),
+                },
+            ));
+        }
 
         Ok(ViewGroup {
             ssao_size,
+            contact_size,
             ssao_active,
             ao_bound,
             contact_active,

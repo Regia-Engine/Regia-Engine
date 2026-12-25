@@ -44,6 +44,8 @@ const FORWARD_SURFACE_WEATHER: &str = include_str!("../shaders/forward_surface_w
 const FORWARD_DECALS: &str = include_str!("../shaders/forward_decals.wgsl");
 // Capsule occlusion by characters (ADR-11270).
 const FORWARD_CAPSULES: &str = include_str!("../shaders/forward_capsules.wgsl");
+// Far-field canopy density clipmap lookup (ADR-16450).
+const CANOPY_MEDIUM_SAMPLE: &str = include_str!("../shaders/canopy_medium_sample.wgsl");
 
 fn add_module(
     composer: &mut Composer,
@@ -104,6 +106,7 @@ fn base_composer(overrides: Option<&OverrideMap>) -> Result<Composer, RenderErro
         (FORWARD_SURFACE_WEATHER, "forward_surface_weather.wgsl"),
         (FORWARD_DECALS, "forward_decals.wgsl"),
         (FORWARD_CAPSULES, "forward_capsules.wgsl"),
+        (CANOPY_MEDIUM_SAMPLE, "canopy_medium_sample.wgsl"),
     ] {
         add_module(&mut composer, source, file, overrides)?;
     }
@@ -442,6 +445,14 @@ pub fn cloud_shadow_wgsl() -> &'static str {
     library_snippet_body(CLOUD_SHADOW)
 }
 
+/// The far-field canopy density clipmap lookup (`regia::canopy_medium`, ADR-16450) without its
+/// SPDX and `#define_import_path` lines, for shaders that are not composed against the engine
+/// library (terrain, grass, and impostors splice it verbatim).
+#[must_use]
+pub fn canopy_medium_wgsl() -> &'static str {
+    library_snippet_body(CANOPY_MEDIUM_SAMPLE)
+}
+
 /// The body of a library module for verbatim splicing into a shader that is not composed
 /// against the engine library: the source without its leading `// SPDX-License-Identifier:`
 /// line (ADR-10225; the host file carries its own) and without the `#define_import_path` line
@@ -451,6 +462,20 @@ pub(crate) fn library_snippet_body(source: &str) -> &str {
         .strip_prefix("// SPDX-License-Identifier:")
         .map_or(source, |rest| rest.split_once('\n').map_or("", |(_, body)| body));
     source.split_once('\n').map_or(source, |(_, rest)| rest)
+}
+
+/// `source` as a device with `features` compiles it: without `Features::SHADER_EARLY_DEPTH_TEST`
+/// (Metal under wgpu 30) every `@early_depth_test(force)` is dropped, since the device rejects a
+/// module that carries the attribute. The entry point then depth tests after the fragment stage,
+/// so a caller that relies on forced early depth picks its late-depth path on such a device.
+#[must_use]
+pub fn device_wgsl(features: wgpu::Features, source: &str) -> std::borrow::Cow<'_, str> {
+    const FORCED: &str = "@early_depth_test(force)";
+    if features.contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST) || !source.contains(FORCED) {
+        std::borrow::Cow::Borrowed(source)
+    } else {
+        std::borrow::Cow::Owned(source.replace(FORCED, ""))
+    }
 }
 
 /// A shader source for a stand-alone WGSL string (no `#import`s), with texture and sampler
@@ -472,6 +497,27 @@ pub fn wgsl_source(source: &str) -> wgpu::ShaderSource<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a device without forced early depth loses the attribute; the rest of the source is
+    /// untouched and a source without it is borrowed as is.
+    #[test]
+    fn device_wgsl_drops_forced_early_depth_only_without_the_feature() {
+        let source =
+            "@fragment @early_depth_test(force) fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+        let with = device_wgsl(wgpu::Features::SHADER_EARLY_DEPTH_TEST, source);
+        assert!(matches!(with, std::borrow::Cow::Borrowed(s) if s == source));
+        let without = device_wgsl(wgpu::Features::empty(), source);
+        assert_eq!(
+            without,
+            "@fragment  fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"
+        );
+        assert!(naga::front::wgsl::parse_str(&without).is_ok());
+        let plain = "@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+        assert!(matches!(
+            device_wgsl(wgpu::Features::empty(), plain),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 
     #[test]
     fn composes_library_imports() {

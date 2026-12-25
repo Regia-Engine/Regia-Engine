@@ -59,6 +59,19 @@ use crate::mesh_lod::LodViewport;
 use crate::runtime::{CpuMesh, ExtractedFrame, ExtractedMesh, ExtractedTarget, ExtractedView};
 use crate::skin::{MAX_JOINTS_PER_SKIN, SkinningMethod};
 
+#[cfg(test)]
+thread_local! {
+    /// Full mesh rows fetched and visible-set probes on the calling thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
+    pub(crate) static VISIBILITY_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// The query item every extraction path reads to decide whether an entity draws. Pass it to
 /// [`is_drawn`].
 pub type DrawVisibility = Option<&'static InheritedVisibility>;
@@ -143,6 +156,8 @@ type SkinEntry = (Weak<CpuMesh>, Option<SkinBindBounds>, u64);
 pub struct ViewVisibilityScratch {
     frustums: Vec<(Frustum, u32)>,
     shown: Vec<Entity>,
+    /// Previously set flags with no visible draw in this frame.
+    to_clear: Vec<Entity>,
     /// Entities with an on-screen draw the occlusion result hid.
     occluded_entities: Vec<Entity>,
     /// `(view, entity)`: a draw of the entity passes the view's mask and frustum and the view's
@@ -548,15 +563,60 @@ pub fn update_view_visibility(
     scratch
         .skins
         .retain(|_, (mesh, _, seen)| *seen == run && mesh.strong_count() > 0);
-    let mut writes = 0;
+    if run.is_multiple_of(256) {
+        crate::runtime::trim_identity_table(&mut scratch.bounds);
+        crate::runtime::trim_identity_table(&mut scratch.skins);
+    }
+    // Check membership only for previously set flags. Even a true flag supplied
+    // outside this system is reset. Dense tables need just one byte per hidden
+    // entity, with no entity fetch, change-tick access or binary search.
+    scratch.to_clear.clear();
+    let mut matched = 0;
     let mut count = 0;
-    for (entity, mut view_visibility) in &mut entities {
-        count += 1;
-        let visible = scratch.shown.binary_search(&entity).is_ok();
-        // Read through `Deref` first: only a real change marks the component changed.
-        if view_visibility.0 != visible {
-            view_visibility.0 = visible;
+    let mut check = |entity| {
+        #[cfg(test)]
+        VISIBILITY_WORK.with(|work| {
+            let (rows, probes) = work.get();
+            work.set((rows, probes + 1));
+        });
+        if shown.binary_search(&entity).is_ok() {
+            matched += 1;
+        } else {
+            scratch.to_clear.push(entity);
+        }
+    };
+    if let Ok(tables) = entities.contiguous_iter() {
+        for (ids, flags) in tables {
+            count += ids.len();
+            for (index, flag) in flags.iter().enumerate() {
+                if flag.0 {
+                    check(ids[index]);
+                }
+            }
+        }
+    } else {
+        for (entity, flag) in &entities {
+            count += 1;
+            if flag.0 {
+                check(entity);
+            }
+        }
+    }
+    let mut writes = 0;
+    for &entity in &scratch.to_clear {
+        if let Ok((_, mut flag)) = entities.get_mut(entity) {
+            flag.0 = false;
             writes += 1;
+        }
+    }
+    if matched != shown.len() {
+        for &entity in shown {
+            if let Ok((_, mut flag)) = entities.get_mut(entity)
+                && !flag.0
+            {
+                flag.0 = true;
+                writes += 1;
+            }
         }
     }
     if let Some(mut stats) = stats {

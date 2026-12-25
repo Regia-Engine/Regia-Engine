@@ -124,13 +124,13 @@ fn multi_scatter_fresnel(f0: vec3<f32>, e_avg: f32) -> vec3<f32> {
 // `BIAS_AVERAGE_FIT`, highest power first.
 fn fresnel_bias_average(perceptual: f32) -> f32 {
     let r = clamp(perceptual, 0.0, 0.984375);
-    var acc = 1.2292322;
-    acc = acc * r - 3.8261223;
-    acc = acc * r + 4.299933;
-    acc = acc * r - 1.9304305;
-    acc = acc * r + 0.18521781;
-    acc = acc * r - 0.0021520231;
-    return acc * r + 0.047328003;
+    var acc = 0.76836705;
+    acc = acc * r - 2.27123;
+    acc = acc * r + 2.3012536;
+    acc = acc * r - 0.74550605;
+    acc = acc * r - 0.112312816;
+    acc = acc * r + 0.015362726;
+    return acc * r + 0.04742673;
 }
 
 // The compensated base lobes: the single-scatter specular plus the reciprocal multiple-scattering

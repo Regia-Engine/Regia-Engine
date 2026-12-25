@@ -325,6 +325,13 @@ fn fnv1a(hash: u64, value: u64) -> u64 {
 
 thread_local! {
     /// How many animation-frame durations [`TilesetDef::anim_prefixes`] has read on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PREFIX_FRAME_READS: Cell<u64> = const { Cell::new(0) };
 }
 

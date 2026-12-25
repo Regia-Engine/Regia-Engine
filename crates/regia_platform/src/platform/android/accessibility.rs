@@ -233,6 +233,6 @@ mod tests {
     #[test]
     fn the_android_build_registers_the_adapter() {
         assert_eq!(NAME, "android");
-        assert!(!CREATE_HIDDEN);
+        const { assert!(!CREATE_HIDDEN) };
     }
 }

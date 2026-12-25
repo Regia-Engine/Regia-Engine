@@ -337,7 +337,7 @@ fn glam_vec(v: regia_phys_core::Vec3) -> Vec3 {
 #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 fn local_on(pose: (Vec3, Quat), world: regia_phys_core::Vec3) -> Option<Vec3> {
     let (t, r) = pose;
-    let local = r.inverse() * (glam_vec(world) - t);
+    let local = regia_core::math::det::quat_rotate(r.inverse(), glam_vec(world) - t);
     local.is_finite().then_some(local)
 }
 

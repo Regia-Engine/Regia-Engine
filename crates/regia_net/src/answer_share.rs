@@ -139,7 +139,9 @@ impl AnswerShare {
         share.max(MILLI)
     }
 
-    fn roll(&mut self, now_ms: u64) {
+    /// Starts the second of `now_ms` when it is a new one: the per-second counts reset and idle
+    /// prefixes leave. Idempotent within a second, so the server may call it from every receive.
+    pub(crate) fn roll(&mut self, now_ms: u64) {
         let second = now_ms / 1_000;
         if second == self.second {
             return;
@@ -171,6 +173,11 @@ impl AnswerShare {
         if let Some(b) = self.overflow.as_mut() {
             b.outstanding = 0;
         }
+    }
+
+    /// Source prefixes with a share bucket (idle ones leave at the next second's roll).
+    pub(crate) fn prefixes(&self) -> usize {
+        self.buckets.len()
     }
 
     /// True when an answer to `ip` may be sent at `now_ms`; charges its prefix and the

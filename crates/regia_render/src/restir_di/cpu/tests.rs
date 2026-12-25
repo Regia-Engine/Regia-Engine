@@ -3,7 +3,8 @@
 //! measured numbers are printed (`--nocapture`).
 
 use super::*;
-use crate::restir_di::scene::SyntheticScene;
+use crate::restir_di::light_tree::LightTree;
+use crate::restir_di::scene::{SyntheticScene, corridor_lights};
 
 const W: u32 = 48;
 const H: u32 = 27;
@@ -265,6 +266,141 @@ fn the_same_seed_gives_the_same_frames() -> Result<(), RestirDiError> {
     };
     assert_eq!(run(5)?, run(5)?);
     assert_ne!(run(5)?, run(6)?);
+    Ok(())
+}
+
+#[test]
+fn the_tree_and_power_candidate_sources_are_unbiased() -> Result<(), RestirDiError> {
+    let (scene, clusters) = scene();
+    let tree = LightTree::build(&scene.lights);
+    let settings = RestirDiSettings::candidates_only(8);
+    for candidates in [
+        Candidates::Tree(&tree),
+        Candidates::Power(&tree),
+        Candidates::Clusters(&clusters),
+    ] {
+        let r = evaluate(
+            &scene.gbuffer,
+            &scene.camera,
+            &scene.lights,
+            candidates,
+            &settings,
+            1,
+            256,
+        )?;
+        println!("candidate source {candidates:?}: {r:?}");
+        assert!(r.bias_sigma < 4.0, "bias {} sigma", r.bias_sigma);
+        assert!(r.relative_bias.abs() < 0.03, "relative bias {}", r.relative_bias);
+    }
+    Ok(())
+}
+
+/// A corridor of 37 torches plus one big lamp (ADR-16277): the tree beats power-weighted and
+/// uniform sampling because a far bright light would otherwise win every sample.
+#[test]
+fn the_tree_reduces_error_in_a_corridor() -> Result<(), RestirDiError> {
+    let (width, height) = (48u32, 27u32);
+    let camera = RestirCamera::look_at(
+        [-2.0, 5.0, 8.0],
+        [10.0, 0.0, 8.0],
+        1.0,
+        width as f32 / height as f32,
+        0.1,
+        200.0,
+    );
+    let lights = corridor_lights();
+    let scene = SyntheticScene::with_lights(width, height, camera, None, lights);
+    let tree = LightTree::build(&scene.lights);
+    let clusters = ClusterLists::build(&camera, width as f32 / height as f32, &scene.lights, 256);
+    let settings = RestirDiSettings::candidates_only(8);
+
+    let measure = |candidates: Candidates<'_>| -> Result<f64, RestirDiError> {
+        let r = evaluate(
+            &scene.gbuffer,
+            &scene.camera,
+            &scene.lights,
+            candidates,
+            &settings,
+            1,
+            64,
+        )?;
+        println!(
+            "corridor {candidates:?}: rmse_candidates {:.4}, rmse_uniform {:.4}",
+            r.rmse_candidates, r.rmse_uniform
+        );
+        assert!(r.bias_sigma < 4.0, "bias {} sigma", r.bias_sigma);
+        Ok(r.rmse_candidates)
+    };
+
+    let rmse_tree = measure(Candidates::Tree(&tree))?;
+    let rmse_power = measure(Candidates::Power(&tree))?;
+    let rmse_uniform = measure(Candidates::All)?;
+    let _ = measure(Candidates::Clusters(&clusters))?;
+    assert!(
+        rmse_tree < rmse_power && rmse_tree < rmse_uniform,
+        "tree {rmse_tree} must beat power {rmse_power} and uniform {rmse_uniform}"
+    );
+    Ok(())
+}
+
+/// A reordered or partially replaced light list must not leave a kept reservoir pointing at the
+/// light that moved into its old slot: each previous light maps to its new index, and a light
+/// that is gone maps to `Reservoir::NONE`.
+#[test]
+fn remapping_maps_each_previous_light_to_its_new_slot() {
+    let a = ManyLight::point([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0, 5.0, 0.0);
+    let b = ManyLight::point([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 200.0, 5.0, 0.0);
+    let c = ManyLight::point([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 300.0, 5.0, 0.0);
+    let prev = [a, b, c];
+    // The same order maps to itself.
+    assert_eq!(remap_lights(&prev, &prev), vec![0, 1, 2]);
+    // `b` and `a` swap, `c` keeps its slot.
+    assert_eq!(remap_lights(&prev, &[b, a, c]), vec![1, 0, 2]);
+    // A light that disappears maps to `Reservoir::NONE`; the rest shift down.
+    assert_eq!(remap_lights(&prev, &[b, c]), vec![Reservoir::NONE, 0, 1]);
+}
+
+/// The full estimator over two frames whose light list is permuted in between: the temporal reuse
+/// reads the kept reservoir's light index against the reordered list, so without the remap it
+/// would shade the wrong light. The estimate must stay unbiased against brute force.
+#[test]
+fn reordering_the_light_list_between_frames_stays_unbiased() -> Result<(), RestirDiError> {
+    let scene = SyntheticScene::new(W, H, LIGHTS, 7);
+    // Swap the two halves: every index now names a different, far-away light.
+    let half = scene.lights.len() / 2;
+    let mut permuted = scene.lights[half..].to_vec();
+    permuted.extend_from_slice(&scene.lights[..half]);
+    let truth = mean_luminance(&brute_force(&scene.gbuffer, &scene.camera, &permuted));
+    let tree_a = LightTree::build(&scene.lights);
+    let tree_b = LightTree::build(&permuted);
+    let mut means = Vec::new();
+    for seed in 0..48 {
+        let mut sampler = ReferenceSampler::new(RestirDiSettings::default(), seed)?;
+        sampler.frame(
+            &scene.gbuffer,
+            &scene.camera,
+            &scene.lights,
+            Candidates::Tree(&tree_a),
+        )?;
+        let out = sampler
+            .frame(
+                &scene.gbuffer,
+                &scene.camera,
+                &permuted,
+                Candidates::Tree(&tree_b),
+            )?
+            .radiance;
+        means.push(mean_luminance(&out));
+    }
+    let n = means.len() as f64;
+    let mean = means.iter().sum::<f64>() / n;
+    let se = (means.iter().map(|m| (m - mean).powi(2)).sum::<f64>() / (n - 1.0) / n).sqrt();
+    println!("light reorder: truth {truth}, estimate {mean} ± {se}");
+    assert!(
+        (mean - truth).abs() < 4.0 * se.max(1e-9),
+        "bias {} sigma",
+        (mean - truth).abs() / se
+    );
     Ok(())
 }
 

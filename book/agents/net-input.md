@@ -59,17 +59,29 @@ same home link): its tick syncs arrive late, so its estimate of the server tick 
   runs up to 5 % fast or slow toward a new offset and steps forward only when more than 8 ticks behind
   (`clock_resyncs`). It moves backward only after the server fell silent while the client was polling: when a tick sync
   follows a gap (less the client's own poll gap) longer than the one before by more than 8 ticks (a server that stalled
-  and skipped its ticks instead of catching up), the post-silence syncs hold a steady offset rather than draining a
-  queued burst, and the server's tick then runs behind the estimate by more than 8 ticks, the estimate steps back once
-  to it, at most by the silence (`NetClient::clock_steps_back`, `net.stats` `clock_steps_back`, ADR-14458, ADR-15913).
-  Syncs queued while the client was not polling coalesce in one poll and do not step back. A round trip that grew by
-  more than half of 8 ticks across the gap is a queue on the way down, not a silent server, and slews as before. Ticks
-  `due_input_ticks` already returned are not stamped again; the inputs after the step wait until the estimate passes
-  them.
+  and skipped its ticks instead of catching up), the estimate steps back to the server's tick on the third sync after
+  the silence, judged on the post-silence syncs alone, when those syncs hold a steady offset rather than draining a
+  queued burst and the server's tick runs behind the estimate by more than 8 ticks; the step is at most the silence
+  (`NetClient::clock_steps_back`, `net.stats` `clock_steps_back`, ADR-14458, ADR-15913, ADR-16146). A 2 s or 7 s
+  stall is met about 0.5 s after the server resumes (it was not met for the whole 6 s after the stall before). Syncs
+  queued while the client was not polling coalesce in one poll and do not step back. A round trip that grew by more
+  than half of 8 ticks across the gap, measured both with the client's own uplink queue taken off and as the larger of
+  the smoothed and the latest round trip, is a queue on the way down, not a silent server, and slews as before. After
+  a step back or a re-anchor to or before a tick `due_input_ticks` already returned, it restarts at the new target and
+  the client forgets its inputs, arrivals and in-flight bundles from there, so each of those ticks takes a fresh input
+  and inputs resume within a frame or two. The server keeps the first input of a tick it still holds.
   Until the connection has measured a round trip of its own, the round trip is the handshake's: the shortest of its
   legs, each counted from a flight's first send to the last `receive` that did not hold the answer, less one tick for
   the server's wait (ADR-10096). So the estimate is on the server's tick from the accept on, on any path; before, it
   was the whole one-way delay behind until the first round trip came back (45 ticks for 3 s at 1,500 ms one way).
+  When consecutive tick syncs show the server itself ticking below nominal (`feedback::CLOCK_RATE_SLOW_THRESHOLD`,
+  0.90 — for example a CPU-starved listen host taking 130-500 ms frames at 15-20 Hz instead of 60 Hz; ADR-16869), the
+  filter tracks the server's observed tick rate (`NetClient::clock_rate`, `net.stats` `clock_rate`), holds at `0x`
+  without stepping backward while the server is behind (`NetClient::clock_rate_state`, `net.stats`
+  `clock_rate_state`: `"nominal"`, `"slowed"`, or `"holding"`), bounds `due_input_ticks` to the reachable horizon
+  above the newest confirmed server tick, and recovers smoothly to `1.0x` once nominal syncs return (draining
+  stall-era samples so recovery does not jump forward). Server-stamped sync intervals isolate host slowdown from
+  downstream network jitter and bufferbloat.
 - **Lead.** `input_lead_ticks()` aims for a p5 margin of at least one tick: it rises at once by the deficit, falls by
   one tick after 5 calm seconds and stays two ticks inside the server's input buffer. Before the server's first
   feedback it is two ticks, two measured jitters and the path's one-way delay as the handshake measured it (half its
@@ -101,7 +113,17 @@ same home link): its tick syncs arrive late, so its estimate of the server tick 
   stops handing over inputs still gets its last one sent: a flush sends a held input once it has waited its tick.
   The capacity reading is packet dispersion: two datagrams that left in one poll arrive a serialization apart at
   the server, and the arrival stamp every acknowledgment frame carries shows the spread (the largest sample of 10 s).
-  Once it is known, an untrimmed input send rate over 80 % of it trims the redundancy at once.
+  On a path too fast for the connect train's narrow verdict, the train's own spread is a sample too (ADR-16242): on a
+  jittery link a pair of small input datagrams measures the jitter, and the train of full datagrams keeps the reading
+  at the path's rate. An untrimmed input send rate over 80 % of a delivery probe's packet-train rate (a narrow-path
+  measurement) trims the redundancy at once; over 80 % of a passive dispersion reading alone, it trims only behind a
+  standing queue (a queue delay of 25 ms or more; ADR-16164), so 256-byte inputs at 20 % random loss each way miss no
+  tick. `net.stats` `uplink_trims_unconfirmed` counts the input sends where a passive reading was held back this way (a
+  number on a datagram client, null elsewhere).
+- **Inputs at the join (ADR-16146).** While the delivery probe (ADR-13198) waits for the join's acknowledgments it
+  holds replication, not the essential class: an input bundle lives one tick, so a held bundle too large for the
+  essential floor expired unsent and its older inputs were lost. Essential data leaves whenever the wire deadline and
+  both buckets allow it.
 - **Acknowledged by their datagram (ADR-11160).** A bundle whose datagram the server's transport acknowledged
   arrived, so its inputs leave the history (`unacked_inputs` falls) a round trip after they were sent, without waiting
   for the next feedback (every 250 ms); the feedback still acknowledges the rest.

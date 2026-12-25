@@ -2,14 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://regia.engine/schemas/weather.ron.schema.json",
   "title": "config/weather.ron",
-  "description": "Project weather effects (spec 99 § 7.1, format_version 1). Every field has a default, so a file names only what it changes; a missing file is every default. Unknown fields are an error (weather_config_invalid). RON spells enums bare (Weather, Rain) and options as Some(x) / None; this schema writes them as strings and null. Kept in step with the serde fields by regia_vfx's test `the_json_schema_names_every_field`.",
+  "description": "Project weather effects (spec 99 § 7.1, format_version 2). v2 adds Dust, Ash, Custom(n) and the particulates block. A v1 file still loads (it has no field v2 lacks) and is read as v2. Every field has a default, so a file names only what it changes; a missing file is every default. Unknown fields are an error (weather_config_invalid). RON spells enums bare (Weather, Rain, Dust) and options as Some(x) / None; this schema writes them as strings and null. Custom is an object { \"Custom\": n }. Kept in step with the serde fields by regia_vfx's test `the_json_schema_names_every_field`.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "format_version": {
-      "const": 1,
-      "default": 1,
-      "description": "Format version; a newer one is refused (weather_config_version) and the defaults are kept."
+      "const": 2,
+      "default": 2,
+      "description": "Format version. 1 still loads and is treated as 2. 0 and anything newer than 2 are refused (weather_config_version) and the defaults are kept."
     },
     "presets": {
       "type": "array",
@@ -41,6 +41,9 @@
     },
     "visibility": {
       "$ref": "#/$defs/visibility"
+    },
+    "particulates": {
+      "$ref": "#/$defs/particulates"
     }
   },
   "$defs": {
@@ -132,14 +135,33 @@
           "description": "Air temperature near the ground (°C); clamped to -60..60."
         },
         "precipitation_kind": {
-          "enum": [
-            "Auto",
-            "Rain",
-            "Snow",
-            "Sleet",
-            null
-          ],
-          "description": "What falls; Auto goes by the temperature."
+          "description": "What falls. Auto, Rain, Snow and Sleet are water. Dust and Ash are dry motes. Custom is an index into particulates.custom; a preset whose index is past that list is an error.",
+          "oneOf": [
+            {
+              "enum": [
+                "Auto",
+                "Rain",
+                "Snow",
+                "Sleet",
+                "Dust",
+                "Ash",
+                null
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "Custom": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "Custom"
+              ]
+            }
+          ]
         },
         "gustiness": {
           "type": [
@@ -321,6 +343,65 @@
           "exclusiveMinimum": 0,
           "default": 400.0,
           "description": "Visibility in the heaviest snow (m)."
+        }
+      }
+    },
+    "particulates": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Looks of the dry kinds. Absent fields are the engine defaults.",
+      "properties": {
+        "dust": {
+          "$ref": "#/$defs/look"
+        },
+        "ash": {
+          "$ref": "#/$defs/look"
+        },
+        "custom": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/look"
+          },
+          "description": "Looks addressed by Custom(n). n past this list is an error on a preset."
+        }
+      }
+    },
+    "look": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "One particulate look.",
+      "properties": {
+        "visibility_m": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Horizontal visibility at full intensity (m). Extinction is 3.912 * precipitation^2 / visibility_m."
+        },
+        "tint": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Linear RGB of a lit mote, each channel 0..1."
+        },
+        "fall_m_per_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "How fast the motes settle (m/s)."
+        },
+        "size_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Drawn mote size (mm)."
+        },
+        "opacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Peak opacity of a mote, 0..1."
         }
       }
     }

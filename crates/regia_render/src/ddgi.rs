@@ -23,11 +23,12 @@
 //! traversal. Hart, "Sphere Tracing", 1996: brick traversal. Shoemake, "Uniform Random
 //! Rotations", Graphics Gems III 1992: the per-frame ray rotation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use regia_core::glam::{Mat4, Vec3};
 
 use crate::ddgi_bake::{SdfBrick, bake_brick_oriented, brick_value_count, mean_linear_rgb};
+use crate::key_hash::{KeyMap, KeySet};
 use crate::{FrameMesh, ShadowCast};
 
 /// Bytes of the probes' uniform (`DdgiUniform`), for hosts that bind a stand-in.
@@ -270,7 +271,22 @@ pub struct DdgiSettings {
     /// probe (5.53 MB on the tiers' 4 800) and three more reprojected crease sums per crease in each of their
     /// updates. Every tier writes 1 (`dynamic_gi::TIER_CREASE_GRADIENTS`).
     pub irradiance_gradients: f32,
+    /// Moving-caster hold (ADR-16364): a probe one of whose rays (a ray's hit or its sun shadow ray) met a rigid
+    /// mesh whose model matrix changed since the last frame blends with [`Self::moving_caster_hysteresis`] instead
+    /// of its own hysteresis, when lower, for this many frames after that update. A shadow or a bounce an object
+    /// carries across the probes then follows it in a few updates instead of trailing it for the settled time
+    /// constant (0.97: about 33 updates). Frames, not updates: with an [`Self::update_divisor`] of 8 a hold of 32
+    /// covers about four of a probe's updates. 0 is off, the default: no word more, every probe blends as before.
+    /// Cost: one word per probe, a compare per mesh hit and a workgroup OR per traced probe. An instance set's
+    /// instances never count as moved. No tier writes it.
+    pub moving_caster_frames: u32,
+    /// The hysteresis of a probe [`Self::moving_caster_frames`] holds (default 0.6; at most the probe's own,
+    /// 0 to 1).
+    pub moving_caster_hysteresis: f32,
 }
+
+/// Longest [`DdgiSettings::moving_caster_frames`] hold ([`DdgiSettings::clamped`]).
+const MAX_MOVING_CASTER_FRAMES: u32 = 1024;
 
 /// Default [`DdgiSettings::screen_max`]: the screen lookup region every tier reserved before it
 /// was a setting.
@@ -320,6 +336,8 @@ impl Default for DdgiSettings {
             young_budget: 0,
             ray_scratch: true,
             irradiance_gradients: 0.0,
+            moving_caster_frames: 0,
+            moving_caster_hysteresis: 0.6,
         }
     }
 }
@@ -372,6 +390,9 @@ impl DdgiSettings {
         self.hf_shadow_cone = finite(self.hf_shadow_cone, defaults.hf_shadow_cone);
         self.irradiance_gradients =
             finite(self.irradiance_gradients, defaults.irradiance_gradients).clamp(0.0, 2.0);
+        self.moving_caster_frames = self.moving_caster_frames.min(MAX_MOVING_CASTER_FRAMES);
+        self.moving_caster_hysteresis =
+            finite(self.moving_caster_hysteresis, defaults.moving_caster_hysteresis).clamp(0.0, 1.0);
         self.cascades = self.cascades.min(MAX_CASCADES as u32);
         // `DdgiGpu` creates and binds the brick pool whole, like the probe buffers.
         self.sdf_pool_bytes = self.sdf_pool_bytes.min(u64::from(Self::MAX_BINDING_BYTES));
@@ -507,6 +528,18 @@ impl DdgiSettings {
     pub fn screen_bytes(&self) -> u64 {
         let (w, h) = self.screen_region();
         u64::from(w) * u64::from(h) * SCREEN_WORDS * 4
+    }
+
+    /// Words of the probe data buffer's moving-caster region (ADR-16364, [`Self::moving_caster_frames`]): per probe
+    /// the frame stamp of the last update whose rays met a moved mesh (0: none yet), after the screen lookup; 0
+    /// when off.
+    #[must_use]
+    pub fn moving_caster_words(&self) -> u64 {
+        if self.moving_caster_frames > 0 {
+            self.probe_count()
+        } else {
+            0
+        }
     }
 
     /// Words of the probe data buffer's crease-gradient region (ADR-10722, [`Self::irradiance_gradients`]): per probe
@@ -797,6 +830,8 @@ pub(crate) struct DdgiUniformGpu {
     fill: [f32; 4],
     /// The frame's extra directional lights (ADR-7254): per slot the direction toward the light
     /// (`w` = 1 when on), then illuminance × colour (lux). Unshadowed, as the forward shades them.
+    /// The colour rows' `w` carry the moving-caster hold (ADR-16364): row 1 the region's first word
+    /// over 4 (0 = off), row 3 the hold in frames, row 5 the held hysteresis.
     extra_dir: [[f32; 4]; 2 * crate::MAX_EXTRA_DIRECTIONAL],
 }
 
@@ -1504,32 +1539,34 @@ impl HeightEdits {
 pub(crate) struct DdgiState {
     pub(crate) settings: DdgiSettings,
     frame: u32,
-    bricks: HashMap<u64, BrickSlot>,
-    pending: HashMap<u64, regia_core::tasks::Task<Option<SdfBrick>>>,
-    failed: HashSet<u64>,
-    albedo: HashMap<u64, [f32; 3]>,
+    /// Settled update divisor for this frame (ADR-16455). 0 uses the authored divisor.
+    pub(crate) settled_divisor: u32,
+    bricks: KeyMap<u64, BrickSlot>,
+    pending: KeyMap<u64, regia_core::tasks::Task<Option<SdfBrick>>>,
+    failed: KeySet<u64>,
+    albedo: KeyMap<u64, [f32; 3]>,
     /// Mean linear emissive map per material key (white without a map).
-    emissive_map_mean: HashMap<u64, [f32; 3]>,
+    emissive_map_mean: KeyMap<u64, [f32; 3]>,
     /// Emitter clusters per mesh key (object space).
-    clusters: HashMap<u64, Vec<EmitterCluster>>,
+    clusters: KeyMap<u64, Vec<EmitterCluster>>,
     /// Upload serial and index-list stamp of `clusters` for a counted key (ADR-10462). The
     /// stamp is 0 when those clusters used the upload's index list. A reload keeps the key,
     /// so a new serial drops the clusters and their world memo.
-    counted_cluster_stamps: HashMap<u64, (u64, u64)>,
+    counted_cluster_stamps: KeyMap<u64, (u64, u64)>,
     /// Positions, normals and indices of a counted base key, kept only for the prepare that
     /// read them back so the brick and every emitter variant share one readback (ADR-10462).
     /// Cleared at the end of `prepare_with_sets`. Not kept across frames.
-    counted_pose: HashMap<u64, (u64, crate::asset_upload::CountedGiGeometry)>,
+    counted_pose: KeyMap<u64, (u64, crate::asset_upload::CountedGiGeometry)>,
     /// Object-space bounds per `(mesh key, vertex count)` for [`proxy_candidate`], so a frame
     /// does not walk every vertex of every mesh (that cost 20–50 ms of `ddgi prepare` in a
     /// skirmish). Entries unseen for [`EXTENT_IDLE_FRAMES`] frames are dropped.
-    extents: HashMap<(u64, usize), MeshExtent>,
+    extents: KeyMap<(u64, usize), MeshExtent>,
     /// This frame's emitter list.
     pub(crate) emitters: Vec<EmitterGpu>,
     /// Bricks that did not fit. Retried while their mesh is still drawn; not a permanent failure.
-    parked: HashMap<u64, SdfBrick>,
+    parked: KeyMap<u64, SdfBrick>,
     /// Mesh keys the host opted out of GI proxies (`MeshRenderer::gi_proxy` / `set_gi_proxy_disabled`).
-    gi_proxy_off: HashSet<u64>,
+    gi_proxy_off: KeySet<u64>,
     /// Where a counted mesh's brick reads its geometry (ADR-7721): a draw with no CPU vertices
     /// whose key the source holds is sized by its upload's box and baked from a readback.
     pub(crate) counted: Option<crate::asset_upload::CountedGiSource>,
@@ -1543,14 +1580,21 @@ pub(crate) struct DdgiState {
     /// generation are stale: free space may have grown.
     pool_gen: u64,
     /// Meshes that did not fit at `pool_gen`. Not a permanent failure.
-    unfit: HashMap<u64, UnfitMemo>,
+    unfit: KeyMap<u64, UnfitMemo>,
     /// Brick sizes, so a generation change can retest the fit without another vertex walk.
-    brick_counts: HashMap<(u64, usize, usize), CachedBrickCount>,
+    brick_counts: KeyMap<(u64, usize, usize), CachedBrickCount>,
     /// Times [`brick_value_count`] ran. A full pool must not increase this for a mesh it
     /// already refused.
     #[cfg(test)]
     fit_walks: u64,
     pool_full_logged: bool,
+    /// The update and eviction age at which the pool held no evictable brick. Inside one update a
+    /// brick only gets younger or goes away, so the answer holds until the next update: a full pool
+    /// with many parked bricks scans its bricks once, not once per parked brick.
+    none_evictable: Option<(u32, u32)>,
+    /// Scans of the resident bricks for one to evict.
+    #[cfg(test)]
+    evict_scans: u64,
     /// Bricks waiting for upload: (first value, values).
     pub(crate) uploads: Vec<(u64, Vec<f32>)>,
     pub(crate) instances: Vec<SdfInstanceGpu>,
@@ -1578,7 +1622,7 @@ pub(crate) struct DdgiState {
     ranked_scratch: Vec<RankedEmitter>,
     /// World-space emitter geometry keyed by mesh, so a static emissive mesh is not transformed
     /// again on the next frame.
-    emitter_cache: HashMap<u64, EmitterWorldMemo>,
+    emitter_cache: KeyMap<u64, EmitterWorldMemo>,
     /// Times prepare replaced or grew the instance, list, emitter or sphere scratch.
     #[cfg(test)]
     scratch_growths: u64,
@@ -1589,7 +1633,20 @@ pub(crate) struct DdgiState {
     #[cfg(test)]
     parked_set_builds: u64,
     /// The instances of each instance set the probes list, by set key ([`Self::set_pick`]).
-    set_picks: HashMap<u64, SetPick>,
+    set_picks: KeyMap<u64, SetPick>,
+    /// This frame's placed rigid meshes as (object key, model matrix), sorted by key, and the last frame's
+    /// (ADR-16364): a mesh whose matrix differs from the last frame's is a moved caster. Kept only with
+    /// [`DdgiSettings::moving_caster_frames`] on; swapped each frame, so a steady scene allocates nothing.
+    caster_models: Vec<(u64, [[f32; 4]; 4])>,
+    caster_models_last: Vec<(u64, [[f32; 4]; 4])>,
+}
+
+/// Whether the mesh `key` drew last frame with another matrix than `model` (ADR-16364). `last` is sorted by key;
+/// a key two draws share (a cross-fade's two copies) counts as moved only when every copy differs.
+fn moved_since(last: &[(u64, [[f32; 4]; 4])], key: u64, model: &[[f32; 4]; 4]) -> bool {
+    let start = last.partition_point(|&(k, _)| k < key);
+    let mut copies = last[start..].iter().take_while(|&&(k, _)| k == key).peekable();
+    copies.peek().is_some() && copies.all(|(_, m)| m != model)
 }
 
 /// The instances of one instance set the probes list, kept while what chose them stays.
@@ -1612,28 +1669,32 @@ impl DdgiState {
         Self {
             settings,
             frame: 0,
-            bricks: HashMap::new(),
-            pending: HashMap::new(),
-            failed: HashSet::new(),
-            albedo: HashMap::new(),
-            emissive_map_mean: HashMap::new(),
-            clusters: HashMap::new(),
-            counted_cluster_stamps: HashMap::new(),
-            counted_pose: HashMap::new(),
-            extents: HashMap::new(),
+            settled_divisor: 0,
+            bricks: KeyMap::default(),
+            pending: KeyMap::default(),
+            failed: KeySet::default(),
+            albedo: KeyMap::default(),
+            emissive_map_mean: KeyMap::default(),
+            clusters: KeyMap::default(),
+            counted_cluster_stamps: KeyMap::default(),
+            counted_pose: KeyMap::default(),
+            extents: KeyMap::default(),
             emitters: Vec::new(),
-            parked: HashMap::new(),
-            gi_proxy_off: HashSet::new(),
+            parked: KeyMap::default(),
+            gi_proxy_off: KeySet::default(),
             counted: None,
             free_spans: Vec::new(),
             pool_end: 0,
             pool_capacity,
             pool_gen: 0,
-            unfit: HashMap::new(),
-            brick_counts: HashMap::new(),
+            unfit: KeyMap::default(),
+            brick_counts: KeyMap::default(),
             #[cfg(test)]
             fit_walks: 0,
             pool_full_logged: false,
+            none_evictable: None,
+            #[cfg(test)]
+            evict_scans: 0,
             uploads: Vec::new(),
             instances: Vec::new(),
             lists: Vec::new(),
@@ -1647,14 +1708,16 @@ impl DdgiState {
             sphere_scratch: Vec::new(),
             chosen_scratch: Vec::new(),
             ranked_scratch: Vec::new(),
-            emitter_cache: HashMap::new(),
+            emitter_cache: KeyMap::default(),
             #[cfg(test)]
             scratch_growths: 0,
             #[cfg(test)]
             emitter_transforms: 0,
             #[cfg(test)]
             parked_set_builds: 0,
-            set_picks: HashMap::new(),
+            set_picks: KeyMap::default(),
+            caster_models: Vec::new(),
+            caster_models_last: Vec::new(),
         }
     }
 
@@ -1665,6 +1728,8 @@ impl DdgiState {
     pub(crate) fn restart(&mut self) {
         let frame = self.frame;
         self.frame = 0;
+        // The clock starts over: an update number comes back with other ages.
+        self.none_evictable = None;
         for slot in self.bricks.values_mut() {
             let age = frame.wrapping_sub(slot.last_drawn);
             slot.last_drawn = 0u32.wrapping_sub(age);
@@ -1686,6 +1751,14 @@ impl DdgiState {
         self.settled_frames = 0;
     }
 
+    /// First word of the moving-caster region (ADR-16364, [`DdgiSettings::moving_caster_words`]): after the screen
+    /// lookup, so no other region moves when it is on, at a multiple of 4 (the uniform carries it as an exact f32
+    /// count of 4-word steps, which covers every buffer under the 128 MiB binding).
+    pub(crate) fn moving_caster_base(settings: &DdgiSettings) -> u64 {
+        let (.., end) = Self::data_words(settings);
+        end - settings.moving_caster_words()
+    }
+
     /// First word of each region of the probe data buffer: (irradiance, distance, shading
     /// headers, packed irradiance, screen lookup, end).
     pub(crate) fn data_words(settings: &DdgiSettings) -> (u64, u64, u64, u64, u64, u64) {
@@ -1698,7 +1771,15 @@ impl DdgiState {
         // right after the packed irradiance, before the screen lookup; none without the option.
         let screen = packed + probes * PACKED_IRR_WORDS + settings.gradient_words();
         let (w, h) = settings.screen_region();
-        let end = screen + u64::from(w) * u64::from(h) * SCREEN_WORDS;
+        let screen_end = screen + u64::from(w) * u64::from(h) * SCREEN_WORDS;
+        // The moving-caster stamps (ADR-16364, [`Self::moving_caster_base`]): after the screen lookup, from a multiple
+        // of 4; none without the option.
+        let moving = settings.moving_caster_words();
+        let end = if moving > 0 {
+            screen_end.next_multiple_of(4) + moving
+        } else {
+            screen_end
+        };
         (irr, vis, hdr, packed, screen, end)
     }
 
@@ -2135,7 +2216,7 @@ impl DdgiState {
         {
             self.parked_set_builds += 1;
         }
-        let wanted: HashSet<u64> = meshes
+        let wanted: KeySet<u64> = meshes
             .iter()
             .zip(candidates.iter().copied())
             .filter(|(mesh, candidate)| self.proxy_bit(mesh, *candidate))
@@ -2147,7 +2228,9 @@ impl DdgiState {
                     .map(|(set, _)| set.mesh_key),
             )
             .collect();
-        let keys: Vec<u64> = self.parked.keys().copied().collect();
+        // Stored in key order: the pool's slots follow the order of the stores.
+        let mut keys: Vec<u64> = self.parked.keys().copied().collect();
+        keys.sort_unstable();
         for key in keys {
             let Some(brick) = self.parked.remove(&key) else {
                 continue;
@@ -2209,13 +2292,25 @@ impl DdgiState {
         if let Some(offset) = take_span(&mut self.free_spans, &mut self.pool_end, self.pool_capacity, len) {
             return Some(offset);
         }
+        let asked = (self.frame, self.evict_after());
+        if self.none_evictable == Some(asked) {
+            return None;
+        }
         loop {
-            let key = self
+            #[cfg(test)]
+            {
+                self.evict_scans += 1;
+            }
+            let Some(key) = self
                 .bricks
                 .iter()
                 .filter(|(_, slot)| self.brick_evictable(slot))
                 .min_by_key(|(key, slot)| (slot.last_drawn, *key))
-                .map(|(key, _)| *key)?;
+                .map(|(key, _)| *key)
+            else {
+                self.none_evictable = Some(asked);
+                return None;
+            };
             self.free_brick(key);
             if let Some(offset) = take_span(&mut self.free_spans, &mut self.pool_end, self.pool_capacity, len)
             {
@@ -2460,7 +2555,17 @@ impl DdgiState {
         // Instances: every rigid mesh with a brick; per cascade the ones its rays can reach.
         self.instances.clear();
         self.sphere_scratch.clear();
+        // ADR-16364: the last frame's matrices become the reference, this frame's are gathered anew.
+        let moving_on = s.moving_caster_frames > 0;
+        std::mem::swap(&mut self.caster_models, &mut self.caster_models_last);
+        self.caster_models.clear();
+        if !moving_on {
+            self.caster_models_last.clear();
+        }
         for (mesh, &candidate) in meshes.iter().zip(&candidates) {
+            if moving_on && mesh.joints.is_empty() {
+                self.caster_models.push((mesh.object_key, mesh.model));
+            }
             if self.instances.len() >= MAX_INSTANCES || !self.proxy_bit(mesh, candidate) {
                 continue;
             }
@@ -2489,10 +2594,13 @@ impl DdgiState {
             } else {
                 self.mean_emissive(mesh)
             };
+            // `aabb_max.w` 1: the mesh's matrix changed since the last frame (`ddgi_trace.wgsl` `ray_moved`).
+            // A mesh the last frame did not draw has nothing to differ from.
+            let moved = moving_on && moved_since(&self.caster_models_last, mesh.object_key, &mesh.model);
             self.instances.push(SdfInstanceGpu {
                 w2l: [rows[0], rows[1], rows[2]],
                 aabb_min: [wmin.x, wmin.y, wmin.z, eps],
-                aabb_max: [wmax.x, wmax.y, wmax.z, 0.0],
+                aabb_max: [wmax.x, wmax.y, wmax.z, if moved { 1.0 } else { 0.0 }],
                 brick_origin: [slot.origin[0], slot.origin[1], slot.origin[2], 0.0],
                 brick_voxel: [slot.voxel[0], slot.voxel[1], slot.voxel[2], 0.0],
                 brick: [slot.offset, slot.dims[0], slot.dims[1], slot.dims[2]],
@@ -2501,6 +2609,9 @@ impl DdgiState {
             });
             self.sphere_scratch
                 .push(((wmin + wmax) * 0.5, (wmax - wmin).length() * 0.5));
+        }
+        if moving_on {
+            self.caster_models.sort_unstable_by_key(|&(key, _)| key);
         }
         self.lists.clear();
         let eye_v = Vec3::from_array(eye);
@@ -2664,10 +2775,15 @@ impl DdgiState {
         ]);
         uniform.dims = [s.dims[0], s.dims[1], s.dims[2], cascades];
         uniform.params = [s.hysteresis, s.normal_bias, s.view_bias, s.intensity];
+        let update_divisor = if self.settled_divisor > 0 {
+            self.settled_divisor.clamp(1, DDGI_MAX_UPDATE_DIVISOR)
+        } else {
+            packed_update_divisor(s)
+        };
         uniform.ctrl = [
             RAYS_PER_PROBE,
             self.frame,
-            packed_update_divisor(s),
+            update_divisor,
             u32::from(!s.shading_off_debug)
                 | if heightfield { 2 } else { 0 }
                 | if s.screen_exact_debug { 4 } else { 0 }
@@ -2728,6 +2844,14 @@ impl DdgiState {
                 uniform.extra_dir[2 * i] = [d[0], d[1], d[2], 1.0];
                 uniform.extra_dir[2 * i + 1] = [c[0], c[1], c[2], 0.0];
             }
+        }
+        // ADR-16364: the moving-caster hold rides the colour rows' `w`, which no probe shader read before (as the
+        // ground plane rides spare components, ADR-5716): the region's first word over 4 (exact in an f32; 0 =
+        // off), the hold in frames and the held hysteresis. Off writes nothing: the uniform's bytes stay as they were.
+        if moving_on {
+            uniform.extra_dir[1][3] = (Self::moving_caster_base(s) / 4) as f32;
+            uniform.extra_dir[3][3] = s.moving_caster_frames as f32;
+            uniform.extra_dir[5][3] = s.moving_caster_hysteresis;
         }
         uniform.words = [irr as u32, vis as u32, hdr as u32, packed as u32];
         if s.emitters {
@@ -3200,6 +3324,26 @@ impl YoungParamsGpu {
                 0,
                 0,
             ],
+        }
+    }
+
+    /// The same record as [`Self::of`] with an explicit young-probe cap. A budget of 0 is all
+    /// zero, matching a frame whose authored budget is off.
+    pub(crate) fn with_budget(
+        settings: &DdgiSettings,
+        budget: u32,
+        eye: [f32; 3],
+        view_proj: Option<Mat4>,
+    ) -> Self {
+        if budget == 0 {
+            return Self::default();
+        }
+        let view = view_proj.filter(Mat4::is_finite);
+        let eye = eye.map(|v| if v.is_finite() { v } else { 0.0 });
+        Self {
+            view_proj: view.unwrap_or(Mat4::IDENTITY).to_cols_array_2d(),
+            eye: [eye[0], eye[1], eye[2], if view.is_some() { 1.0 } else { 0.0 }],
+            params: [budget, settings.clone().clamped().spacing.to_bits(), 0, 0],
         }
     }
 }
@@ -4676,6 +4820,12 @@ mod tests {
                 cascades: 1,
                 ..DdgiSettings::default()
             },
+            DdgiSettings {
+                dims: [1024, 1024, 1024],
+                cascades: 4,
+                moving_caster_frames: 24,
+                ..DdgiSettings::default()
+            },
         ] {
             let c = settings.clamped();
             let (_, _, _, _, _, end) = DdgiState::data_words(&c);
@@ -5213,6 +5363,63 @@ mod tests {
         assert!(state.brick_traced(2));
         assert_eq!(state.brick_offset(3), Some(0));
         assert!(state.brick_traced(3));
+    }
+
+    /// A full pool with several parked bricks looks for one to evict once per update, not once per
+    /// parked brick, and still hands the span to the lowest key as soon as the window passes.
+    #[test]
+    fn parked_bricks_share_one_eviction_scan_per_update() {
+        let (vertices, indices, count) = thin_bar();
+        let material = crate::LabMaterial::default();
+        let mut state = DdgiState::new(pool_of(1, 3));
+        let drawn = proxy(1, &vertices, &indices, &material);
+        let waiting: Vec<FrameMesh<'_>> = (2..10)
+            .map(|key| proxy(key, &vertices, &indices, &material))
+            .collect();
+        step(&mut state, &[drawn]);
+        assert_eq!(state.brick_offset(1), Some(0));
+        let values = vec![1.0; usize::try_from(count).expect("a small brick")];
+        for mesh in &waiting {
+            state.parked.insert(
+                mesh.mesh_key,
+                SdfBrick {
+                    origin: [0.0; 3],
+                    voxel: [0.1; 3],
+                    dims: [43, 7, 7],
+                    values: values.clone(),
+                },
+            );
+        }
+        let all: Vec<FrameMesh<'_>> = std::iter::once(drawn).chain(waiting.iter().copied()).collect();
+        let before = state.evict_scans;
+        step(&mut state, &all);
+        assert_eq!(
+            state.parked.len(),
+            waiting.len(),
+            "the drawn brick keeps the pool"
+        );
+        assert_eq!(state.evict_scans - before, 1, "eight parked bricks, one scan");
+
+        // Two more updates without the first mesh are inside its window of three.
+        for _ in 0..2 {
+            let before = state.evict_scans;
+            step(&mut state, &waiting);
+            assert!(state.brick_resident(1));
+            assert_eq!(state.evict_scans - before, 1);
+        }
+        // Then the stale sweep frees its span before the parked bricks are retried: the lowest
+        // waiting key takes it without a scan, and the next key's one scan finds nothing more.
+        let before = state.evict_scans;
+        step(&mut state, &waiting);
+        assert!(!state.brick_resident(1));
+        assert_eq!(state.brick_offset(2), Some(0));
+        assert_eq!(state.parked.len(), waiting.len() - 1);
+        assert_eq!(state.evict_scans - before, 1);
+
+        // A restarted clock repeats update numbers; the answer of the old clock does not count.
+        state.none_evictable = Some((1, 3));
+        state.restart();
+        assert_eq!(state.none_evictable, None);
     }
 
     /// ADR-5716: a foliage material that adopted a sway keeps its maps in its graph's slots, and the
@@ -6315,6 +6522,72 @@ mod tests {
         let wgsl = include_str!("../shaders/ddgi_common.wgsl");
         assert!(wgsl.contains("return ddgi.words.w + ddgi_count() * ddgi.dims.w * DDGI_PACKED_IRR_WORDS;"));
         assert!(wgsl.contains("return f32(((ddgi.ctrl.w >> 27u) & 3u) + 1u) * 0.5;"));
+    }
+
+    #[test]
+    fn a_moved_mesh_flags_its_instance_and_the_uniform_carries_the_moving_caster_hold() {
+        let (vertices, indices, _) = thin_bar();
+        let material = crate::LabMaterial::default();
+        let off = DdgiSettings {
+            bake_on_caller: true,
+            ..DdgiSettings::default()
+        };
+        let on = DdgiSettings {
+            moving_caster_frames: 24,
+            moving_caster_hysteresis: 0.6,
+            ..off.clone()
+        };
+        // Off: no region, the layout ends where it did, and the hold's clamp keeps its range.
+        assert_eq!(DdgiSettings::default().moving_caster_frames, 0);
+        assert_eq!(off.moving_caster_words(), 0);
+        assert_eq!(on.moving_caster_words(), on.probe_count());
+        let (.., screen_off, end_off) = DdgiState::data_words(&off);
+        let (.., screen_on, end_on) = DdgiState::data_words(&on);
+        assert_eq!(screen_on, screen_off, "no other region moves");
+        let base = DdgiState::moving_caster_base(&on);
+        assert_eq!(base % 4, 0);
+        assert_eq!(base, end_off.next_multiple_of(4));
+        assert_eq!(end_on, base + on.probe_count());
+        let wild = DdgiSettings {
+            moving_caster_frames: u32::MAX,
+            moving_caster_hysteresis: f32::NAN,
+            ..DdgiSettings::default()
+        }
+        .clamped();
+        assert_eq!(wild.moving_caster_frames, MAX_MOVING_CASTER_FRAMES);
+        assert_eq!(wild.moving_caster_hysteresis, 0.6);
+
+        let flags = |settings: &DdgiSettings| {
+            let mut state = DdgiState::new(settings.clone());
+            let ground = proxy(1, &vertices, &indices, &material);
+            let mut bar = proxy(9, &vertices, &indices, &material);
+            let mut frames = Vec::new();
+            for x in [0.0, 0.5, 0.5] {
+                bar.model = Mat4::from_translation(Vec3::new(x, 1.0, 0.0)).to_cols_array_2d();
+                step(&mut state, &[ground, bar]);
+                assert_eq!(state.instances.len(), 2);
+                frames.push([state.instances[0].aabb_max[3], state.instances[1].aabb_max[3]]);
+            }
+            (frames, state.uniform.extra_dir)
+        };
+        let (frames, spares) = flags(&off);
+        assert_eq!(frames, vec![[0.0; 2]; 3], "off flags nothing");
+        assert_eq!(
+            [spares[1][3], spares[3][3], spares[5][3]],
+            [0.0; 3],
+            "off leaves the spares 0"
+        );
+        let (frames, spares) = flags(&on);
+        // Frame 1 has no last matrix, frame 2 moves the bar (not the ground), frame 3 holds it still.
+        assert_eq!(frames, vec![[0.0, 0.0], [0.0, 1.0], [0.0, 0.0]]);
+        assert_eq!(spares[1][3], (base / 4) as f32);
+        assert_eq!(spares[1][3] as u64 * 4, base, "the base is exact in an f32");
+        assert_eq!(spares[3][3], 24.0);
+        assert_eq!(spares[5][3], 0.6);
+        let blend = include_str!("../shaders/ddgi_blend.wgsl");
+        assert!(blend.contains("let base = u32(ddgi.extra_dir[1].w) * 4u;"));
+        let trace = include_str!("../shaders/ddgi_trace.wgsl");
+        assert!(trace.contains("let moving_base = u32(ddgi.extra_dir[1].w) * 4u;"));
     }
 
     #[test]

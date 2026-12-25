@@ -1137,6 +1137,28 @@ impl ImpairedNet {
         self.lock().endpoints[ep.0].stats.clone()
     }
 
+    /// Heap bytes held by every endpoint's per-second traffic counters, which gain one entry per
+    /// second of virtual time: a heap measurement of what runs on the network subtracts their
+    /// growth.
+    pub fn stats_heap_bytes(&self) -> usize {
+        self.lock()
+            .endpoints
+            .iter()
+            .map(|e| {
+                let s = &e.stats;
+                [
+                    &s.down_offered_per_s,
+                    &s.up_offered_per_s,
+                    &s.down_offered_datagrams_per_s,
+                    &s.up_offered_datagrams_per_s,
+                ]
+                .iter()
+                .map(|v| v.capacity() * std::mem::size_of::<u64>())
+                .sum::<usize>()
+            })
+            .sum()
+    }
+
     /// The link spec of `ep`.
     pub fn spec(&self, ep: EndpointId) -> LinkSpec {
         self.lock().endpoints[ep.0].spec.clone()

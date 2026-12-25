@@ -16,10 +16,12 @@ use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::fmt;
 
+use regia_app::prelude::bevy_ecs::message::MessageId;
 use regia_app::prelude::*;
 use regia_core::math::Vec2;
 use regia_platform::{
-    ButtonState, CursorMoved, KeyboardInput, MouseButton, MouseButtonInput, MouseMotion, MouseWheel,
+    ButtonState, CursorMoved, KeySynthetic, KeyboardInput, MouseButton, MouseButtonInput, MouseMotion,
+    MouseWheel,
 };
 
 /// A physical key name as reported by the platform layer, e.g. `"KeyW"`: the position of the key,
@@ -52,6 +54,12 @@ impl From<String> for KeyCode {
     }
 }
 
+fn sorted_key_names(keys: &HashSet<KeyCode>) -> Vec<String> {
+    let mut names: Vec<String> = keys.iter().map(|key| key.as_str().to_owned()).collect();
+    names.sort();
+    names
+}
+
 impl fmt::Display for KeyCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -74,11 +82,20 @@ impl Borrow<str> for KeyCode {
 /// The keyboard also answers layout questions for prompts and the rebinding UI
 /// ([`Keyboard::physical_keys`], [`Keyboard::label_of`], [`Keyboard::layout_generation`];
 /// ADR-14602) from the active OS keymap, keys learned from presses, or a preset.
+///
+/// A key the platform marks synthetic ([`regia_platform::KeySynthetic`], ADR-14498) was already
+/// down when it was reported (held across a focus gain). It is not a press. [`Keyboard::held_before_focus`]
+/// stays true until a real press or a release, and a focus loss forgets it without a release edge.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct Keyboard {
     pub(crate) held: HashSet<KeyCode>,
     pub(crate) just_pressed: HashSet<KeyCode>,
     pub(crate) just_released: HashSet<KeyCode>,
+    /// Keys reported down without a press in this app. Not held and not just-pressed.
+    pub(crate) held_before_focus: HashSet<KeyCode>,
+    /// [`KeySynthetic`] message ids collected for this frame. Empty when no system filled them,
+    /// and then every event is a real press or release.
+    pub(crate) synthetic: Vec<MessageId<KeyboardInput>>,
     pub(crate) layout: crate::os_keymap::LayoutState,
 }
 
@@ -98,11 +115,59 @@ impl Keyboard {
         self.just_released.contains(key)
     }
 
+    /// Physical names that went down this frame, sorted so two runs of the same batch agree.
+    /// Allocates the name list; a route trace calls it only while recording.
+    pub fn just_pressed_names(&self) -> Vec<String> {
+        sorted_key_names(&self.just_pressed)
+    }
+
+    /// Physical names that came up this frame, sorted. Allocates; see [`Self::just_pressed_names`].
+    pub fn just_released_names(&self) -> Vec<String> {
+        sorted_key_names(&self.just_released)
+    }
+
+    /// True when `key` was already down when the platform reported it (ADR-14498).
+    ///
+    /// A synthetic press of a key this app is not holding records the key here and does not
+    /// press it. A later real press clears the flag and is an ordinary press. A release of a
+    /// key that was never pressed here clears the flag and is not a release edge.
+    pub fn held_before_focus(&self, key: &str) -> bool {
+        self.held_before_focus.contains(key)
+    }
+
+    /// Physical key names that are held, just pressed, just released, or held since before focus.
+    ///
+    /// Sorted and de-duplicated, so a caller can report a stable list.
+    #[must_use]
+    pub fn reported_keys(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .held
+            .iter()
+            .chain(self.just_pressed.iter())
+            .chain(self.just_released.iter())
+            .chain(self.held_before_focus.iter())
+            .map(|key| key.as_str().to_string())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// True on a frame where any physical key went down (auto-repeat excluded).
+    ///
+    /// The live-dials panel uses this to switch its glyph device to the keyboard without
+    /// listing every key the game might bind.
+    pub fn any_just_pressed(&self) -> bool {
+        !self.just_pressed.is_empty()
+    }
+
     /// Releases every held key (they read just-released this frame): a browser lock loss or
-    /// hidden page swallowed their up events (ADR-11330).
+    /// hidden page swallowed their up events (ADR-11330). Also forgets keys held since before
+    /// focus; those were never pressed here, so they get no release edge.
     pub(crate) fn release_all(&mut self) {
         let held: Vec<KeyCode> = self.held.drain().collect();
         self.just_released.extend(held);
+        self.held_before_focus.clear();
     }
 }
 
@@ -143,7 +208,12 @@ pub(crate) fn focus_change(focus: &mut MessageReader<regia_platform::WindowFocus
 /// cleared at the start of the system, so after it runs they hold exactly this frame's events.
 ///
 /// An unmodified, non-repeat press whose text disagrees with [`Keyboard::label_of`] for its key
-/// corrects the layout lookups and moves [`Keyboard::layout_generation`] (ADR-14602).
+/// corrects the layout lookups and moves [`Keyboard::layout_generation`] (ADR-14602). A synthetic
+/// event and a repeat or release of a key held since before focus do not learn a layout: they
+/// are not a press the user made here (ADR-14498).
+///
+/// `mark_synthetic_keys` must run first in the same frame. Without it, the synthetic id list is
+/// empty and every event is real.
 #[tracing::instrument(target = "regia_input", level = "trace", skip_all)]
 pub fn update_keyboard(
     mut keyboard: ResMut<Keyboard>,
@@ -153,16 +223,48 @@ pub fn update_keyboard(
 ) {
     keyboard.just_pressed.clear();
     keyboard.just_released.clear();
+    let synthetic = std::mem::take(&mut keyboard.synthetic);
     // Focus loss swallows the key-up events: release everything so no key stays stuck.
+    // A key that was only held since before focus was never pressed here, so it is forgotten
+    // with no release edge.
     let focus = focus_change(&mut focus);
     if focus.lost {
         let held: Vec<KeyCode> = keyboard.held.drain().collect();
         keyboard.just_released.extend(held);
+        keyboard.held_before_focus.clear();
     }
-    for input in inputs.read() {
+    for (input, id) in inputs.read_with_id() {
+        let key = KeyCode::new(input.physical_key.as_str());
+        if synthetic.contains(&id) {
+            match input.state {
+                ButtonState::Pressed => {
+                    if !keyboard.held.contains(&key) {
+                        keyboard.held_before_focus.insert(key);
+                    }
+                }
+                ButtonState::Released => {
+                    keyboard.held_before_focus.remove(&key);
+                    if keyboard.held.remove(&key) {
+                        keyboard.just_released.insert(key);
+                    }
+                }
+            }
+            continue;
+        }
+        if keyboard.held_before_focus.contains(&key) {
+            match input.state {
+                ButtonState::Pressed if input.repeat => continue,
+                ButtonState::Pressed => {
+                    keyboard.held_before_focus.remove(&key);
+                }
+                ButtonState::Released => {
+                    keyboard.held_before_focus.remove(&key);
+                    continue;
+                }
+            }
+        }
         last_used.keyboard();
         crate::os_keymap::learn_from(&mut keyboard, input);
-        let key = KeyCode::new(input.physical_key.as_str());
         match input.state {
             ButtonState::Pressed if input.repeat => {
                 keyboard.held.insert(key);
@@ -184,7 +286,18 @@ pub fn update_keyboard(
     if focus.ends_unfocused {
         let held: Vec<KeyCode> = keyboard.held.drain().collect();
         keyboard.just_released.extend(held);
+        keyboard.held_before_focus.clear();
     }
+}
+
+/// `PreUpdate`, immediately before [`update_keyboard`]: copies this frame's [`KeySynthetic`]
+/// ids onto [`Keyboard`] so the update can tell a synthetic event from a real one.
+///
+/// [`crate::InputPlugin`] registers the message and chains this system first. [`update_keyboard`]
+/// alone, with an empty id list, treats every event as real.
+pub(crate) fn mark_synthetic_keys(mut keyboard: ResMut<Keyboard>, mut marks: MessageReader<KeySynthetic>) {
+    keyboard.synthetic.clear();
+    keyboard.synthetic.extend(marks.read().map(|mark| mark.input));
 }
 
 /// Mouse state: buttons, cursor position, motion accumulated this frame and wheel motion.
@@ -199,6 +312,11 @@ pub struct Mouse {
     pub(crate) position: Vec2,
     pub(crate) delta: Vec2,
     pub(crate) wheel: Vec2,
+    /// The wheel motion [`crate::InputSource::MouseWheelAxis`] bindings read: this frame's
+    /// [`Mouse::wheel`], staged across the frame's fixed steps like [`Mouse::delta`].
+    pub(crate) wheel_step: Vec2,
+    /// Whole wheel notches and the button pulses made from them.
+    pub(crate) notches: WheelNotches,
 }
 
 /// How many physical pixels one wheel "line" is when normalising pixel-unit (touchpad) wheel
@@ -206,12 +324,173 @@ pub struct Mouse {
 /// line); project-level tuning can rescale the resulting action values.
 pub const PIXELS_PER_WHEEL_LINE: f32 = 40.0;
 
+/// One axis of the mouse wheel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum WheelAxis {
+    /// Horizontal scrolling (a tilt wheel or a touchpad's sideways swipe).
+    X,
+    /// Vertical scrolling (the ordinary wheel).
+    Y,
+}
+
+impl WheelAxis {
+    /// Row of this axis in the per-axis notch tables.
+    const fn index(self) -> usize {
+        match self {
+            Self::X => 0,
+            Self::Y => 1,
+        }
+    }
+}
+
+/// Which way a wheel notch turned, as the sign of the platform's wheel value. On [`WheelAxis::Y`],
+/// `Positive` is a turn away from the user (wheel up) and `Negative` a turn toward the user (wheel
+/// down). On [`WheelAxis::X`] the sign is the platform's horizontal value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum WheelDirection {
+    /// A positive wheel value (wheel up on the vertical axis).
+    Positive,
+    /// A negative wheel value (wheel down on the vertical axis).
+    Negative,
+}
+
+impl WheelDirection {
+    /// Column of this direction in the per-direction notch tables.
+    const fn index(self) -> usize {
+        match self {
+            Self::Positive => 0,
+            Self::Negative => 1,
+        }
+    }
+}
+
+/// The most notches one direction queues. A flung wheel does not keep an action pulsing after it stops.
+pub const MAX_PENDING_WHEEL_NOTCHES: u32 = 32;
+
+/// A carried fraction this close to a whole notch counts as that notch, so fractional line deltas
+/// that sum to just under 1 still make a notch.
+const NOTCH_SNAP: f32 = 1.0e-4;
+
+/// Whole wheel notches and the one-step button pulses made from them (ADR-16514).
+///
+/// [`update_mouse`] adds each frame's wheel motion: whole lines become notches, and the fraction
+/// is carried to the next event (dropped when the wheel turns the other way). Every fixed step
+/// [`WheelNotches::step`] turns one queued notch per direction into a pulse that lasts that step,
+/// and puts a released step between two pulses of the same direction, so `n` notches are `n`
+/// presses of a bound button action, each seen by the simulation.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct WheelNotches {
+    /// The fraction of a notch carried to the next event, per axis.
+    carry: [f32; 2],
+    /// Whole notches that arrived this frame, per axis and direction.
+    frame: [[u32; 2]; 2],
+    /// Notches still waiting for their pulse, per axis and direction.
+    pending: [[u32; 2]; 2],
+    /// The pulse of the current fixed step, per axis and direction.
+    pulse: [[bool; 2]; 2],
+}
+
+impl WheelNotches {
+    /// Adds one wheel event, in lines.
+    fn add(&mut self, lines: Vec2) {
+        for (axis, amount) in [lines.x, lines.y].into_iter().enumerate() {
+            if !amount.is_finite() || amount == 0.0 {
+                continue;
+            }
+            let carry = &mut self.carry[axis];
+            if *carry != 0.0 && carry.signum() != amount.signum() {
+                *carry = 0.0;
+            }
+            *carry += amount;
+            let snapped = if (*carry - carry.round()).abs() < NOTCH_SNAP {
+                carry.round()
+            } else {
+                *carry
+            };
+            let whole = snapped.trunc();
+            *carry = snapped - whole;
+            if whole == 0.0 {
+                continue;
+            }
+            let direction = usize::from(whole < 0.0);
+            let count = whole.abs().min(MAX_PENDING_WHEEL_NOTCHES as f32) as u32;
+            let frame = &mut self.frame[axis][direction];
+            *frame = frame.saturating_add(count);
+            let pending = &mut self.pending[axis][direction];
+            *pending = pending.saturating_add(count).min(MAX_PENDING_WHEEL_NOTCHES);
+        }
+    }
+
+    /// Advances one fixed step. A direction that pulsed last step releases. Otherwise it pulses
+    /// when a notch is queued.
+    pub(crate) fn step(&mut self) {
+        for (pulse, pending) in self
+            .pulse
+            .iter_mut()
+            .flatten()
+            .zip(self.pending.iter_mut().flatten())
+        {
+            if *pulse {
+                *pulse = false;
+            } else if *pending > 0 {
+                *pending -= 1;
+                *pulse = true;
+            }
+        }
+    }
+
+    /// Whether [`WheelNotches::step`] would change anything.
+    pub(crate) fn active(&self) -> bool {
+        self.pulse.iter().flatten().any(|pulse| *pulse) || self.pending.iter().flatten().any(|n| *n > 0)
+    }
+
+    /// Drops the notches that arrived this frame (the UI took this frame's wheel).
+    pub(crate) fn drop_frame(&mut self) {
+        for (pending, frame) in self
+            .pending
+            .iter_mut()
+            .flatten()
+            .zip(self.frame.iter_mut().flatten())
+        {
+            *pending = pending.saturating_sub(*frame);
+            *frame = 0;
+        }
+    }
+
+    /// Forgets queued notches and the carried fraction. A pulse in progress still releases on the
+    /// next step.
+    fn forget(&mut self) {
+        self.carry = [0.0; 2];
+        self.pending = [[0; 2]; 2];
+    }
+}
+
 impl Mouse {
     /// Releases every held button and drops this frame's relative motion (ADR-11330).
     pub(crate) fn release_all(&mut self) {
         let held: Vec<MouseButton> = self.held.drain().collect();
         self.just_released.extend(held);
         self.delta = Vec2::ZERO;
+        self.wheel_step = Vec2::ZERO;
+        self.notches.forget();
+    }
+
+    /// True during a fixed step on which a wheel notch of `axis` turned in `direction` pulses
+    /// (ADR-16514). Each whole notch is one step-long pulse, with a released step between two
+    /// pulses of the same direction. A [`crate::InputSource::MouseWheel`] binding reads this.
+    pub fn wheel_pulse(&self, axis: WheelAxis, direction: WheelDirection) -> bool {
+        self.notches.pulse[axis.index()][direction.index()]
+    }
+
+    /// Whole wheel notches of `axis` turned in `direction` that arrived this frame. Fractions of a
+    /// notch carry over to the next event.
+    pub fn wheel_notches(&self, axis: WheelAxis, direction: WheelDirection) -> u32 {
+        self.notches.frame[axis.index()][direction.index()]
+    }
+
+    /// Wheel notches of `axis` turned in `direction` still waiting for their pulse.
+    pub fn pending_wheel_notches(&self, axis: WheelAxis, direction: WheelDirection) -> u32 {
+        self.notches.pending[axis.index()][direction.index()]
     }
 
     /// True while `button` is held down.
@@ -270,11 +549,14 @@ pub fn update_mouse(
     mouse.just_released.clear();
     mouse.delta = Vec2::ZERO;
     mouse.wheel = Vec2::ZERO;
-    // Focus loss swallows the button-up events: release every held button.
+    mouse.notches.frame = [[0; 2]; 2];
+    // Focus loss swallows the button-up events: release every held button. Queued wheel notches
+    // were meant for the window that lost focus, so they do not pulse after it.
     let focus = focus_change(&mut focus);
     if focus.lost {
         let held: Vec<MouseButton> = mouse.held.drain().collect();
         mouse.just_released.extend(held);
+        mouse.notches.forget();
     }
     for input in buttons.read() {
         last_used.mouse();
@@ -308,8 +590,11 @@ pub fn update_mouse(
             regia_platform::WheelUnit::Line => 1.0,
             regia_platform::WheelUnit::Pixel => 1.0 / PIXELS_PER_WHEEL_LINE,
         };
-        mouse.wheel += Vec2::new(wheel.delta.0, wheel.delta.1) * scale;
+        let lines = Vec2::new(wheel.delta.0, wheel.delta.1) * scale;
+        mouse.wheel += lines;
+        mouse.notches.add(lines);
     }
+    mouse.wheel_step = mouse.wheel;
     for cursor in cursors.read() {
         mouse.position = Vec2::new(cursor.position.0 as f32, cursor.position.1 as f32);
     }
@@ -471,6 +756,77 @@ fn finite_delta(delta: (f64, f64)) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const Y: usize = 1;
+    const UP: usize = 0;
+    const DOWN: usize = 1;
+
+    /// The pulses of `steps` fixed steps of the Y axis turned in `direction`.
+    fn y_pulses(notches: &mut WheelNotches, direction: usize, steps: usize) -> Vec<bool> {
+        (0..steps)
+            .map(|_| {
+                notches.step();
+                notches.pulse[Y][direction]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn whole_lines_queue_notches_with_a_released_step_between_pulses() {
+        let mut notches = WheelNotches::default();
+        notches.add(Vec2::new(0.0, 3.0));
+        assert_eq!((notches.frame[Y][UP], notches.pending[Y][UP]), (3, 3));
+        assert_eq!(
+            y_pulses(&mut notches, UP, 7),
+            [true, false, true, false, true, false, false]
+        );
+        assert!(!notches.active());
+    }
+
+    #[test]
+    fn fractions_carry_and_snap_to_a_whole_notch() {
+        let mut notches = WheelNotches::default();
+        for _ in 0..10 {
+            notches.add(Vec2::new(0.0, -0.1));
+        }
+        assert_eq!(notches.pending[Y][DOWN], 1, "ten 0.1 lines are one notch");
+        assert_eq!(notches.carry[Y], 0.0);
+    }
+
+    #[test]
+    fn a_reversal_drops_the_carried_fraction() {
+        let mut notches = WheelNotches::default();
+        notches.add(Vec2::new(0.0, 0.75));
+        notches.add(Vec2::new(0.0, -0.5));
+        notches.add(Vec2::new(0.0, 0.5));
+        assert_eq!(notches.pending[Y], [0, 0], "0.75 up was dropped on the turn down");
+    }
+
+    #[test]
+    fn the_queue_is_capped_and_non_finite_motion_is_ignored() {
+        let mut notches = WheelNotches::default();
+        notches.add(Vec2::new(0.0, 1.0e9));
+        notches.add(Vec2::new(f32::NAN, f32::INFINITY));
+        assert_eq!(notches.pending[Y][UP], MAX_PENDING_WHEEL_NOTCHES);
+        assert_eq!(notches.pending[0], [0, 0]);
+    }
+
+    #[test]
+    fn dropping_the_frame_keeps_earlier_notches_and_forget_keeps_the_pulse() {
+        let mut notches = WheelNotches::default();
+        notches.add(Vec2::new(0.0, 2.0));
+        notches.frame = [[0; 2]; 2];
+        notches.add(Vec2::new(0.0, 1.0));
+        notches.drop_frame();
+        assert_eq!(notches.pending[Y][UP], 2, "only this frame's notch is dropped");
+        notches.step();
+        notches.forget();
+        assert!(
+            notches.pulse[Y][UP],
+            "the pulse in progress still releases on the next step"
+        );
+        assert_eq!(y_pulses(&mut notches, UP, 2), [false, false]);
+    }
 
     #[test]
     fn non_finite_pointer_deltas_are_dropped() {

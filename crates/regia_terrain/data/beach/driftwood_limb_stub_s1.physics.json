@@ -1,0 +1,72 @@
+{
+  "bodies": {
+    "driftwood_limb_stub_s1": {
+      "center_of_mass": [
+        -0.10097790005359115,
+        0.1418014066913999,
+        -0.08465510414365898
+      ],
+      "density": 500.0,
+      "hulls": [
+        {
+          "node": "collision_driftwood_limb_stub_s1_0",
+          "triangles": 12,
+          "vertices": 8,
+          "volume": 0.0033531923744024457
+        },
+        {
+          "node": "collision_driftwood_limb_stub_s1_1",
+          "triangles": 20,
+          "vertices": 12,
+          "volume": 0.0005546610903838604
+        },
+        {
+          "node": "collision_driftwood_limb_stub_s1_2",
+          "triangles": 12,
+          "vertices": 8,
+          "volume": 0.01557071790801561
+        },
+        {
+          "node": "collision_driftwood_limb_stub_s1_3",
+          "triangles": 12,
+          "vertices": 8,
+          "volume": 0.0012205979484609917
+        }
+      ],
+      "inertia": {
+        "xx": 0.031849002906691834,
+        "xy": 0.05112399767669067,
+        "xz": -0.08809183447134804,
+        "yy": 0.4691616355397059,
+        "yz": 0.010401721706609,
+        "zz": 0.4562552669099171
+      },
+      "inertia_frame": [
+        0.7596855125848146,
+        -0.10630018952557849,
+        0.038260726241164604,
+        0.6404016774674097
+      ],
+      "mass": 3.54281098043745,
+      "mass_source": "density",
+      "material": "wood",
+      "motion": "dynamic",
+      "principal_inertia": [
+        0.008383646998413454,
+        0.4737805657212793,
+        0.475101692636622
+      ],
+      "slot": "wood",
+      "volume": 0.0070856219608749,
+      "volume_source": "mesh"
+    }
+  },
+  "format": "tincal-physics/1",
+  "fracture": null,
+  "frame": "glTF: +Y up, right-handed, meters; each body's values are in its node's local frame",
+  "materials": {},
+  "units": {
+    "length": "m",
+    "mass": "kg"
+  }
+}

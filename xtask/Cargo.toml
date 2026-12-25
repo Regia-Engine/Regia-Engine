@@ -46,6 +46,8 @@ regia_fluid = { workspace = true }
 regia_audio = { workspace = true }
 regia_media = { workspace = true }
 regia_framework = { workspace = true, features = ["functional-tests", "net"] }
+# `check-formats` hashes the `.regiabundle` container shape (`regia_handoff::container`, ADR-16560).
+regia_handoff = { workspace = true }
 regia_input = { workspace = true }
 regia_matgraph = { workspace = true }
 regia_render = { workspace = true }
@@ -106,6 +108,8 @@ tracing-subscriber = { workspace = true }
 
 # The template ids `templates-check` builds.
 regia_templates = { workspace = true }
+# Live dial format fingerprint (ADR-16389).
+regia_tune = { workspace = true }
 
 [dev-dependencies]
 # Unique temp dirs for the `dist` bundle and `gpu-bench` tests.

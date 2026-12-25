@@ -9,8 +9,8 @@
             hash: "08a0a2e4a850dcc408d44bd1accc9c53dd0befd7cb522010a032791c04a9505f",
         ),
         "agent-task": (
-            version: 1,
-            hash: "7ecbdc7f321d956c6055873041a4fe5556204753e88b9bbe674583425063760b",
+            version: 2,
+            hash: "968ca4a700f20b0e8e5a42e3f7cbd6f0f43f8ae62596eaae074f2c5956ecb9a6",
         ),
         "ai-det-utility": (
             version: 1,
@@ -152,6 +152,10 @@
             version: 1,
             hash: "50137f63206b8b673902dce4e881bc19ce8462fec2b7e6d6c97286b233242c36",
         ),
+        "compressed-payload": (
+            version: 1,
+            hash: "2a12bf6c8fc2736585f933e4eed3c0d5a6572f5154f401691f2968941167c070",
+        ),
         "content-host": (
             version: 1,
             hash: "81c7d020e850459952406d429ab8c29b4cfa4ed351f1ba25ec17c00dce6e5d4c",
@@ -220,9 +224,13 @@
             version: 1,
             hash: "dffb7b016806c2746337f14e3bc64d7afcd08c93cd2d2a20f4bdaec5c7e06710",
         ),
+        "corridor": (
+            version: 1,
+            hash: "b3b8e4687dc71d8a7b0cb690e0d3abcfd84d5cb353f5f8d26f1741631b0fc23a",
+        ),
         "cue": (
-            version: 3,
-            hash: "3ef97c6daa22b22b8e82d221229ad70829b0bc9b309e75ebb8b51030c8f2e6a0",
+            version: 4,
+            hash: "3fdffcaa649afa5e6efa3aea8219f3a82d474dadc330da8ca9b43bed9baeb999",
         ),
         "curves": (
             version: 1,
@@ -416,6 +424,14 @@
             version: 1,
             hash: "ef789624212a5811f736b2cf67b6797c5d3df35d33fedaba288625b74b942753",
         ),
+        "handoff-route": (
+            version: 2,
+            hash: "b882f38541cbd4fd168b36d1ef13a8031b3686333a2a538ef10524ed21949f64",
+        ),
+        "history-markers": (
+            version: 1,
+            hash: "ed84e398a0b1c779bd7eebc149d2dcf98ef799ad906c1b457ca7ecad24c428f4",
+        ),
         "hlod-voxels": (
             version: 1,
             hash: "3be51876b19d356607c1c64c3f88582580ffa7d14e43d8d419567a579163ab65",
@@ -449,8 +465,8 @@
             hash: "f1786be5595f9c1da0385bc6b4fc06104b7d0b5abfb7a8dab4ab0cde07ebc4cc",
         ),
         "input-overrides": (
-            version: 3,
-            hash: "45b3197994b78ba1e5dcbb890bf7c4b26903304ea5941e8552ad6f9983e69295",
+            version: 4,
+            hash: "0112fba2b5510a76d6d01b59afc54934d5f16e2ccbad4c1b6f7a35527b6dab94",
         ),
         "inspector-pins": (
             version: 1,
@@ -489,8 +505,8 @@
             hash: "be07f0d26b40203d902b39d8691225952fa9e593056ae693bdbc75d460ea2a92",
         ),
         "launch-profiles": (
-            version: 1,
-            hash: "5a85b97f9d08764172ca000ec44c2c42e5eef1575970191e6649b0a9aa56f758",
+            version: 2,
+            hash: "77f9d5ddcbef766129b6f126d1eeb03c6de69b8321e5d36b7e0a05c614498ff8",
         ),
         "layer-file": (
             version: 1,
@@ -545,8 +561,8 @@
             hash: "b1b9b195a9533991aebac77fc10ad55591d2c007584b9d20bbf1eb3d989693b2",
         ),
         "luamod": (
-            version: 1,
-            hash: "b805c0b1511babfe7576fec3572106422e148619601a4b2e0329a8b8a44b8ed1",
+            version: 2,
+            hash: "2da3c7612962b4aac0b15a5f58b41e1b321b705269022da100b9c1f59b7efe62",
         ),
         "luastate": (
             version: 2,
@@ -561,16 +577,16 @@
             hash: "1d23b5e4ecdcf81e93611d76a4b7dc619fddbcf548420bed3b78a167c4cbd3d4",
         ),
         "material": (
-            version: 8,
-            hash: "e23ed160e522e655e4f19bb7b14faac07cd0107aab473fbbcff526937663ff09",
+            version: 9,
+            hash: "cbace07e6edc113da7bc8722ce5f94f878a0456e8ba02d60f7d63ff32066bc7e",
         ),
         "matfunc": (
             version: 6,
             hash: "9417fc3c30cc526c055e3081613fa9df3d047e2393bab84262a9ea8b52963b9f",
         ),
         "matgraph": (
-            version: 7,
-            hash: "ba9023cdd6a4ff5b9cf9ed1382fcefc405d40c9d7005557befd3778dc81b16aa",
+            version: 8,
+            hash: "eb1ed69a51debd5d5cd16f23f2c7ba4940bfc2f1618b49ee6103fd9f35f11ea5",
         ),
         "matinst": (
             version: 3,
@@ -605,8 +621,8 @@
             hash: "f03c1a950d11b8120668d327d2992ed1e65a398a7186517e8a17b790cca802ca",
         ),
         "motiondb": (
-            version: 2,
-            hash: "51b7c0d23c4063fbe6c0456ffec444671acb07271a5e6a7d9eb7d11580dd6445",
+            version: 3,
+            hash: "9c78cfbb742fafd223f6350fb7af1701fd13635f9041951963c50cf794e13f07",
         ),
         "motiondb-cooked": (
             version: 4,
@@ -641,8 +657,8 @@
             hash: "2f8cac15b4e1e2757e1a8ca4180b86a300373dc4e0374328082962eca83e8fec",
         ),
         "net-settings": (
-            version: 5,
-            hash: "37ac0649b97f163f1ade9890ef184d14af1d68d40268902dbb6972f7cca51a01",
+            version: 6,
+            hash: "49b786a6b5c64d5364a5a399006c26574cc4703801f6a4038799ded71f065baf",
         ),
         "netcapture": (
             version: 1,
@@ -740,9 +756,13 @@
             version: 2,
             hash: "da7ddffa5ed34081f7c7bcc866b9c130c579a2b85403489d248cc4489233d718",
         ),
+        "playtest-telemetry": (
+            version: 1,
+            hash: "e6c569d6dbd9e221b85e6d3a97caa464bb756abc30ffa75b93120ce219eacf49",
+        ),
         "post-volume": (
-            version: 3,
-            hash: "edc313988bdb276f4b44984dd4f2ae29f475fb0148ef9f2cdc4601761823c41b",
+            version: 4,
+            hash: "e4425e65a6606bfc5df9c5bebb5e28c55dc415072990b3a51a24a3100ce62352",
         ),
         "prefab-instances": (
             version: 1,
@@ -788,9 +808,17 @@
             version: 1,
             hash: "0936b88b10b257533dff6e5f9525bfa52634fafae4b3749f5dfa5b0c6016db4b",
         ),
+        "range-delta": (
+            version: 1,
+            hash: "f5d224d69400aee46667db08a44d8c5cb9c4870ea8dac21b078f3dfd0784c408",
+        ),
         "regia-det-golden-1": (
             version: 1,
             hash: "09ea56b7b5b7dfad540442cd43e9adcf3b30b523eaa31e95db8d7bb5bcdba316",
+        ),
+        "regiabundle": (
+            version: 1,
+            hash: "639c89dae921e48cddea26ab2a9a7caa54c1eeaf3f87c32c5354455501eb3a70",
         ),
         "regiatrace": (
             version: 1,
@@ -869,8 +897,8 @@
             hash: "1dff36c18abd1cb506f7f7709205b4d455e007ce96c07da9641698b84bfe20e9",
         ),
         "server-toml": (
-            version: 4,
-            hash: "cb3eeff283190c32670ee51429854f55449ff2a310e528276bc54e294cc17d74",
+            version: 5,
+            hash: "e04602c316b08039476e3ef342125e1a27bbd99d18677cc1a862f38c31f2f7f2",
         ),
         "session": (
             version: 2,
@@ -921,8 +949,8 @@
             hash: "cd9be3e47e9d38d4b9aea7254da51c08a14831b177b3767306cb509490d102f3",
         ),
         "spring": (
-            version: 1,
-            hash: "a9a00c230902f82c142e900df07bcede0bbb9b9ea48d49e098e1594a93f7c0ad",
+            version: 2,
+            hash: "17546ccb831a2eb14458a980936ffd071da3ac945e1ff223c731cbb32f09f44a",
         ),
         "statetree": (
             version: 3,
@@ -956,9 +984,13 @@
             version: 3,
             hash: "e5a56eddd658a891d6d1d7813939f2f639b979335b545f10e028a61aac75f46c",
         ),
+        "terrain-layer-rules": (
+            version: 1,
+            hash: "4b39f1b13618c967f51a377dfdca2ff7c3f75a83498971c7ba3de2593d3e54c0",
+        ),
         "terrain-layers": (
-            version: 5,
-            hash: "5b6e6ef9eaf0764fcb64b8478c9d2f7e82b63f75fd1438f343cf09e0a3829bcb",
+            version: 6,
+            hash: "0703dd898c32c2872ded1682225cd3af3cbd22a8048c4aa09eba6b15e46d0a09",
         ),
         "terrain-mesh-layers": (
             version: 2,
@@ -1024,6 +1056,10 @@
             version: 1,
             hash: "212bb906356b9e67d9f693818e4455b37b2d9ae9b4ec5e0822546eea43fc3c58",
         ),
+        "tune": (
+            version: 1,
+            hash: "523c8d987af17bd15cd9d371c553d8250f545e340b5a822c03bf34bae9ea0852",
+        ),
         "ui": (
             version: 13,
             hash: "513c807d94c737a53944872151404b1f675b663fbb05e3a8cc66739857893edb",
@@ -1045,8 +1081,8 @@
             hash: "b3da6603b063d9be554ca353cd20ea3b3519656ae445372f8ff2eaf59f3bc919",
         ),
         "validation": (
-            version: 1,
-            hash: "2ef1c6de668048f8dedfd13e19b99c69ad2c7a71c3e3272a879a21ee074418b9",
+            version: 2,
+            hash: "2e4f90f24e6fb6f8a0b33fb85f24a06eeff1aa618daed942f0d7f924afe5ab7f",
         ),
         "vehicle": (
             version: 4,
@@ -1065,8 +1101,8 @@
             hash: "917c61de3d18adbdcda018206ea821f501e1fbe700c920e6749fe070199364b2",
         ),
         "vfx": (
-            version: 9,
-            hash: "2dc06a0cd781ff930d23b42ddac09b23763f2700d8610461c30dbeed5e0f6762",
+            version: 10,
+            hash: "70e7cdedb41c42fa57188c79c0a65fada9f77ba42facb55dae217d52445ba413",
         ),
         "video": (
             version: 1,
@@ -1109,8 +1145,8 @@
             hash: "3688e957ad4ba746560e34a804bde0ece37b633ab13cf8ccfd2b5b944e31743e",
         ),
         "weather": (
-            version: 1,
-            hash: "efcfcbc15631c21064c5fbcb6a03cde70a4636256e806b790710d48c2d3df3dc",
+            version: 2,
+            hash: "a63d2b46f79222571504a8a0e1a322199ac1c1d101bef0c6fabe04c582c15f79",
         ),
         "web-package": (
             version: 1,

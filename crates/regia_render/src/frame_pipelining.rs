@@ -103,8 +103,9 @@ mod tests {
     #[test]
     fn opt_in_features_keep_the_preset() {
         type Opt = fn(&mut crate::RenderProfile);
-        let opts: [(&str, Opt); 12] = [
+        let opts: [(&str, Opt); 13] = [
             ("subsurface_scattering", |p| p.subsurface_scattering = true),
+            ("mesh_blend", |p| p.mesh_blend = true),
             // `render.set_many_light_sampling {"mode":"production"}` (ADR-2652).
             ("many_light_sampling", |p| p.many_light_sampling = true),
             ("blue_noise", |p| p.blue_noise = true),

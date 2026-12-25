@@ -571,6 +571,7 @@ impl LabMaterial {
                 mat.hard_surface.edge_contrast = wear.contrast;
             }
         }
+        mat.mesh_blend_px = asset.mesh_blend_px.unwrap_or(0).min(16);
         mat
     }
 
@@ -1307,7 +1308,7 @@ mod tests {
         assert!((m - 1.68).abs() < 0.002, "{m}");
         // The table's B channel is the height-correlated albedo: 1 when smooth, lower when rough.
         let lut = crate::build_brdf_lut();
-        let b = |x: usize, y: usize| f32::from(lut.rgba[(y * 32 + x) * 4 + 2]) / 255.0;
+        let b = |x: u32, y: u32| lut.texel(x, y)[2];
         assert!(
             b(31, 0) > 0.95 && b(31, 31) < 0.5 && b(31, 31) > 0.3,
             "{} {}",
@@ -1316,7 +1317,7 @@ mod tests {
         );
         // The A channel is the row's hemispherical average: 1 when smooth, about 0.5 at r 0.9,
         // the same along a row.
-        let a = |x: usize, y: usize| f32::from(lut.rgba[(y * 32 + x) * 4 + 3]) / 255.0;
+        let a = |x: u32, y: u32| lut.texel(x, y)[3];
         assert!(
             a(0, 0) > 0.95 && a(5, 28) > 0.4 && a(5, 28) < 0.6,
             "{} {}",

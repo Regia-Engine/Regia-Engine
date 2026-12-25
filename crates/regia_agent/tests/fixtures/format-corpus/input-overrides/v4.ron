@@ -1,0 +1,13 @@
+(
+    format_version: 4,
+    contexts: {
+        "Gameplay": {
+            "NextWeapon": (
+                action: "NextWeapon",
+                input: MouseWheel(axis: Y, direction: Positive),
+                modifiers: [],
+                triggers: [],
+            ),
+        },
+    },
+)

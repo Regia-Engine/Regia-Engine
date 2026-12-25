@@ -20,6 +20,7 @@ use regia_ecs::prelude::*;
 
 use crate::backend::{StepParams, WorldBackend};
 use crate::events::EventBuffer;
+use crate::execution::{PhysicsExecution, PhysicsStepTimes};
 use crate::tracked_sets::{TrackedBodySet, TrackedBroadPhase, TrackedColliderSet, TrackedIslandManager};
 
 // ---------------------------------------------------------------------------
@@ -67,6 +68,9 @@ pub struct PhysicsSettings {
     /// follow the frame rate. Lockstep builds (the `physics-cross-platform-determinism` feature)
     /// refuse it: the policy is forced back to [`StepPolicy::Fixed`] and an error is logged.
     pub step_policy: Option<StepPolicy>,
+    /// Mode, worker threads and parallel thresholds of the step (ADR-16071). Default: strict mode on
+    /// one thread. Copied into the [`PhysicsWorld`] before every scheduled step.
+    pub execution: PhysicsExecution,
 }
 
 impl Default for PhysicsSettings {
@@ -78,6 +82,7 @@ impl Default for PhysicsSettings {
             solver_iterations: 4,
             ccd_substeps: 1,
             step_policy: None,
+            execution: PhysicsExecution::default(),
         }
     }
 }
@@ -182,6 +187,23 @@ impl BodyBudget {
     }
 }
 
+/// Scratch for a run of body removals ([`PhysicsWorld::remove_body_batched`]): the `phys_v2`
+/// removal records waiting for one submission, and the entities whose colliders went with the
+/// removed bodies.
+#[derive(Default)]
+pub(crate) struct BodyRemovalBatch {
+    /// Removed bodies whose `phys_v2` record is not submitted yet, in removal order, each with
+    /// the range of `colliders` that went with it.
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    queued: Vec<(RigidBodyHandle, std::ops::Range<usize>)>,
+    /// The colliders of the removed bodies.
+    colliders: Vec<ColliderHandle>,
+    /// One body's colliders with their sensor flags, read before the colliders go.
+    flags: Vec<(ColliderHandle, Option<bool>)>,
+    /// Entities whose colliders went with a removed body, in removal order.
+    pub(crate) owners: Vec<Entity>,
+}
+
 // ---------------------------------------------------------------------------
 // PhysicsWorld
 // ---------------------------------------------------------------------------
@@ -245,12 +267,20 @@ pub struct PhysicsWorld {
     pub(crate) fixed_elapsed: std::time::Duration,
     /// Wall time of the last `PhysicsPipeline::step` call, in seconds (diagnostics only).
     pub(crate) last_step_secs: f64,
+    /// Split of the last step (diagnostics only).
+    pub(crate) last_step_times: PhysicsStepTimes,
+    /// Mode, worker count and thresholds of the next step.
+    pub(crate) execution: PhysicsExecution,
     /// Non-finite body poses, body fields, velocities, forces and impulses dropped at the
     /// rapier seam since the world was created (ADR-1507): each would otherwise spread NaN
     /// through the solver. Surfaced as [`PhysicsStats::non_finite_inputs`].
     pub(crate) non_finite_inputs: u64,
-    /// Removals recorded by the plugin's observers, drained by [`crate::sync_removed`].
+    /// Removals recorded by the plugin's hooks and observers, drained by [`crate::sync_removed`].
     pub(crate) pending_removals: PendingRemovals,
+    /// Set by `RigidBodyHandle` and `Collider` removal hooks/observers so `apply_force_fields`
+    /// rebuilds its body-membership table without attaching a per-entity `Remove` observer to
+    /// those high-churn components.
+    pub(crate) field_body_membership_dirty: bool,
     /// Query-only colliders (`ColliderRole::QueryOnly`) → their layer's membership bits. Their
     /// rapier collision groups are empty, so the simulation and every pipeline that filters by
     /// groups never sees them; the facade queries test these bits against the query mask.
@@ -262,6 +292,8 @@ pub struct PhysicsWorld {
     pub(crate) twin_of: HashMap<ColliderHandle, ColliderHandle>,
     /// The most recent delivered events and the per-frame count (agent `physics.events`).
     pub(crate) event_log: crate::events::EventLog,
+    /// Scene queries of this frame and their cost; not part of [`PhysicsWorld::state_digest`].
+    pub(crate) query_log: crate::query_batch::QueryLog,
     /// The capture observer and its bookkeeping (spec 15 "Capture hook"); not part of
     /// [`PhysicsWorld::state_digest`].
     #[cfg(feature = "capture")]
@@ -284,6 +316,12 @@ pub struct PhysicsWorld {
     /// Pre-solve contact hook (spec 15 "solver-hooks"): called during the step for each contact
     /// point with its world-space position and unit normal; `false` drops the contact.
     pub(crate) contact_pre_solve: Option<ContactPreSolveHook>,
+    /// Report-only contact rules (ADR-16082).
+    pub(crate) report_only: crate::contact_manifold::ReportOnlyRules,
+    /// Bumped on every rule change so the backend rebuilds its contact pairs.
+    pub(crate) report_only_generation: u64,
+    /// The report-only contacts of the last step.
+    pub(crate) reported_contacts: Vec<crate::contact_manifold::ReportedContact>,
 }
 
 /// A contact pair filter: `Fn(RigidBodyHandle, RigidBodyHandle) -> bool`.
@@ -304,9 +342,10 @@ pub struct BodyMassInfo {
     pub principal_inertia: Vec3,
 }
 
-/// Component removals and despawns recorded the moment they happen (by `Remove` observers
-/// that [`crate::PhysicsPlugin`] registers) and applied by [`crate::sync_removed`] before the
-/// next step.
+/// Component removals and despawns recorded the moment they happen (by the `on_remove` hooks
+/// [`crate::PhysicsPlugin`] installs on the body and collider components and their handles, and
+/// by `Remove` observers for joints, forces and any component whose hook slot was taken) and
+/// applied by [`crate::sync_removed`] before the next step.
 ///
 /// `RemovedComponents` would lose them: the app clears removal messages every frame, and
 /// when the render rate is more than twice the fixed rate (144 Hz display, 60 Hz physics)
@@ -364,6 +403,8 @@ pub struct PhysicsStats {
     pub steps: u64,
     /// Wall time of the last rapier step in milliseconds (0 before the first step).
     pub last_step_ms: f64,
+    /// Where that step spent its time, and the copy of its poses to the components.
+    pub step_times: PhysicsStepTimes,
     /// Non-finite body poses, body fields, velocities, forces and impulses dropped at the
     /// rapier seam since the world was created (ADR-1507). Zero in a healthy app; a growing
     /// count means a host script, a deserialized scene or a networked value is writing NaN
@@ -425,22 +466,41 @@ impl Default for PhysicsWorld {
             step_count: 0,
             fixed_elapsed: std::time::Duration::ZERO,
             last_step_secs: 0.0,
+            last_step_times: PhysicsStepTimes::default(),
+            execution: PhysicsExecution::default(),
             non_finite_inputs: 0,
             pending_removals: PendingRemovals::default(),
+            field_body_membership_dirty: false,
             query_only: HashMap::new(),
             query_twins: HashMap::new(),
             twin_of: HashMap::new(),
             event_log: crate::events::EventLog::default(),
+            query_log: crate::query_batch::QueryLog::default(),
             #[cfg(feature = "capture")]
             capture: crate::capture::RapierCapture::default(),
             backend,
             contact_filter: None,
             contact_pre_solve: None,
+            report_only: crate::contact_manifold::ReportOnlyRules::default(),
+            report_only_generation: 0,
+            reported_contacts: Vec::new(),
         }
     }
 }
 
 impl PhysicsWorld {
+    /// How the next step executes. The scheduled step overwrites it with
+    /// [`PhysicsSettings::execution`]; set it here only for a world stepped by hand
+    /// ([`PhysicsWorld::step_simulation`]).
+    pub fn set_execution(&mut self, execution: PhysicsExecution) {
+        self.execution = execution;
+    }
+
+    /// The execution settings the next step uses (see [`PhysicsExecution::resolved`]).
+    pub fn execution(&self) -> PhysicsExecution {
+        self.execution
+    }
+
     /// The ECS entity that owns a collider, if any (specs/15 § 3 events/queries).
     pub fn entity_of_collider(&self, handle: ColliderHandle) -> Option<Entity> {
         self.collider_entities.get(&handle).copied()
@@ -508,6 +568,11 @@ impl PhysicsWorld {
 
     /// Drops the query-role records of `handle` and removes its complex twin, if any.
     fn forget_query_roles(&mut self, handle: ColliderHandle) {
+        // Most worlds have no query-only colliders or twins: skip the three hashes per collider
+        // a mass removal would otherwise pay.
+        if self.query_only.is_empty() && self.query_twins.is_empty() && self.twin_of.is_empty() {
+            return;
+        }
         self.query_only.remove(&handle);
         self.query_twins.remove(&handle);
         if let Some(twin) = self.twin_of.remove(&handle) {
@@ -643,19 +708,39 @@ impl PhysicsWorld {
     /// [`Self::remove_body`], returning the entities whose colliders went with the body (so
     /// the removal sync can strip their stale `ColliderHandle` components).
     pub(crate) fn remove_body_listing_colliders(&mut self, handle: RigidBodyHandle) -> Vec<Entity> {
+        let mut batch = BodyRemovalBatch::default();
+        self.remove_body_batched(handle, &mut batch);
+        self.finish_body_removals(&mut batch);
+        batch.owners
+    }
+
+    /// Removes a body and its colliders as [`Self::remove_body`] does, appending the entities whose
+    /// colliders went with it to `batch.owners`. The `phys_v2` removal record is queued in `batch`
+    /// and submitted by [`Self::finish_body_removals`], so a mass removal takes the backend state
+    /// lock and invalidates the compatibility views once instead of once per body. Every other
+    /// effect (entity maps, sensor bookkeeping, joints) happens here, so a caller that checks the
+    /// maps between removals sees the same state as with one removal at a time.
+    pub(crate) fn remove_body_batched(&mut self, handle: RigidBodyHandle, batch: &mut BodyRemovalBatch) {
+        // The collider list is reused across the batch; it is cleared once every queued record
+        // that indexes into it has been submitted.
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        if batch.queued.is_empty() {
+            batch.colliders.clear();
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        batch.colliders.clear();
+        let start = batch.colliders.len();
         // The colliders attached to this body (removed with it), from the body's own list:
         // O(colliders on the body), so despawning thousands of bodies stays linear.
         #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-        let attached: Vec<ColliderHandle> = self
-            .bodies
-            .with_untracked(|store| store.set.get(handle).map(|rb| rb.colliders().to_vec()))
-            .unwrap_or_default();
+        if let Some(rb) = self.bodies.store_mut_untracked().set.get(handle) {
+            batch.colliders.extend_from_slice(rb.colliders());
+        }
         #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-        let attached: Vec<ColliderHandle> = self
-            .bodies
-            .get(handle)
-            .map(|rb| rb.colliders().to_vec())
-            .unwrap_or_default();
+        if let Some(rb) = self.bodies.get(handle) {
+            batch.colliders.extend_from_slice(rb.colliders());
+        }
+        let end = batch.colliders.len();
         // Joints on this body go too — snapshot them first: rapier's removal already
         // drops the joints, so looking them up afterwards would come up empty. Most bodies
         // have none; skip the joint-map walk for them.
@@ -689,21 +774,28 @@ impl PhysicsWorld {
             asleep_bodies,
             ..
         } = self;
-        asleep_bodies.remove(&handle);
+        if !asleep_bodies.is_empty() {
+            asleep_bodies.remove(&handle);
+        }
         // Sensor flags must be read before the colliders go.
-        let attached_handles = attached.clone();
+        let attached = &batch.colliders[start..end];
+        let flags = &mut batch.flags;
+        flags.clear();
         #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-        let attached: Vec<(ColliderHandle, Option<bool>)> = colliders.with_untracked(|set| {
-            attached
-                .into_iter()
-                .map(|ch| (ch, sensor_flag_before_removal(set.get(ch))))
-                .collect()
-        });
+        {
+            let set = colliders.untracked_mut();
+            flags.extend(
+                attached
+                    .iter()
+                    .map(|&ch| (ch, sensor_flag_before_removal(set.get(ch)))),
+            );
+        }
         #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-        let attached: Vec<(ColliderHandle, Option<bool>)> = attached
-            .into_iter()
-            .map(|ch| (ch, sensor_flag_before_removal(colliders.get(ch))))
-            .collect();
+        flags.extend(
+            attached
+                .iter()
+                .map(|&ch| (ch, sensor_flag_before_removal(colliders.get(ch)))),
+        );
         #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
         bodies.remove_for_facade(
             handle,
@@ -727,14 +819,15 @@ impl PhysicsWorld {
         if let Some(entity) = body_entities.remove(&handle) {
             body_handles.remove(&entity);
         }
-        let mut collider_owners = Vec::with_capacity(attached.len());
-        for (ch, sensor_flag) in attached {
+        for &(ch, sensor_flag) in flags.iter() {
             if let Some(entity) = collider_entities.remove(&ch) {
-                collider_owners.push(entity);
+                batch.owners.push(entity);
                 // Only drop the reverse entry if it still points at this collider (a rebuilt
                 // collider may already own the entity's slot).
-                if collider_handles.get(&entity) == Some(&ch) {
-                    collider_handles.remove(&entity);
+                if let std::collections::hash_map::Entry::Occupied(entry) = collider_handles.entry(entity)
+                    && *entry.get() == ch
+                {
+                    entry.remove();
                 }
                 if let Some(sensor) = sensor_flag {
                     removed_awaiting_step.insert(ch, (entity, sensor));
@@ -749,13 +842,39 @@ impl PhysicsWorld {
             }
             joint_handles.remove(&entity);
         }
+        // A twin's removal is queued as it is forgotten, so the records queued before it are
+        // submitted first: the backend sees the removals in the same order as one at a time.
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        let twinned = !self.twin_of.is_empty()
+            && batch.colliders[start..end]
+                .iter()
+                .any(|ch| self.twin_of.contains_key(ch));
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        if twinned {
+            self.finish_body_removals(batch);
+        }
         // Twins were attached to the same body and went with it.
-        for &ch in &attached_handles {
+        for &ch in &batch.colliders[start..end] {
             self.forget_query_roles(ch);
         }
         #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-        crate::backend::phys_v2::enqueue_remove_body(self, handle, &attached_handles);
-        collider_owners
+        {
+            batch.queued.push((handle, start..end));
+            if twinned {
+                self.finish_body_removals(batch);
+            }
+        }
+    }
+
+    /// Submits the removal records [`Self::remove_body_batched`] queued, in removal order.
+    pub(crate) fn finish_body_removals(&mut self, batch: &mut BodyRemovalBatch) {
+        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+        if !batch.queued.is_empty() {
+            crate::backend::phys_v2::enqueue_remove_bodies(self, &batch.queued, &batch.colliders);
+            batch.queued.clear();
+        }
+        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+        let _ = (self, batch);
     }
 
     /// Removes one collider from the rapier world and the entity map.
@@ -1066,6 +1185,18 @@ impl PhysicsWorld {
         }
     }
 
+    /// Scene queries ([`WorldQueries`](crate::WorldQueries), [`PhysicsQuery`](crate::PhysicsQuery))
+    /// of the last completed frame: single calls, batches and their cost.
+    pub fn query_stats(&self) -> crate::query_batch::QueryFrameStats {
+        self.query_log.last_frame()
+    }
+
+    /// Wall time of each part of the last step ([`PhysicsStats::step_times`] without the walk over
+    /// the world that [`Self::stats`] makes), cheap enough to read every frame.
+    pub fn last_step_times(&self) -> PhysicsStepTimes {
+        self.last_step_times
+    }
+
     /// Counts of bodies, colliders, joints and contacts, plus the last step's cost.
     ///
     /// Walks every body, collider and contact pair: meant for diagnostics and the agent
@@ -1085,6 +1216,7 @@ impl PhysicsWorld {
                 joints: self.impulse_joints.len(),
                 steps: self.step_count,
                 last_step_ms: self.last_step_secs * 1000.0,
+                step_times: self.last_step_times,
                 non_finite_inputs: self.non_finite_inputs,
                 events_last_frame: self.event_log.events_last_frame(),
                 ..PhysicsStats::default()
@@ -1273,6 +1405,7 @@ mod tests {
         // specs/15 § 5 (ADR-870): the solver defaults.
         assert_eq!(s.solver_iterations, 4);
         assert_eq!(s.ccd_substeps, 1);
+        assert_eq!(s.execution, PhysicsExecution::default());
     }
 
     #[test]
@@ -1324,5 +1457,109 @@ mod tests {
         pw.remove_body(b1);
         assert_eq!(pw.impulse_joints.len(), 0, "the joint went with the body");
         assert!(!pw.joint_handles.contains_key(&joint_entity));
+    }
+
+    /// A world of dynamic boxes on a static floor and static sensor spheres, each body owned by
+    /// its own entity; returns the world and the sensor bodies.
+    fn world_with_sensor_items(items: u32) -> (PhysicsWorld, Vec<RigidBodyHandle>) {
+        use rapier3d::dynamics::RigidBodyBuilder;
+        use rapier3d::geometry::ColliderBuilder;
+        let mut pw = PhysicsWorld::default();
+        fn add(
+            pw: &mut PhysicsWorld,
+            body: rapier3d::dynamics::RigidBody,
+            collider: rapier3d::geometry::Collider,
+            index: u32,
+        ) -> RigidBodyHandle {
+            let bh = pw.bodies.insert(body);
+            let ch = {
+                let PhysicsWorld {
+                    ref mut bodies,
+                    ref mut colliders,
+                    ..
+                } = *pw;
+                colliders.insert_with_parent(collider, bh, bodies)
+            };
+            let e = placeholder_entity(index);
+            pw.register_body(bh, e);
+            pw.register_collider(ch, e);
+            bh
+        }
+        add(
+            &mut pw,
+            RigidBodyBuilder::fixed().build(),
+            ColliderBuilder::cuboid(50.0, 0.5, 50.0).build(),
+            1,
+        );
+        for i in 0..4u32 {
+            add(
+                &mut pw,
+                RigidBodyBuilder::dynamic()
+                    .translation(Vector::new(i as f32 * 2.0, 1.0, 0.0))
+                    .build(),
+                ColliderBuilder::cuboid(0.5, 0.5, 0.5).build(),
+                10 + i,
+            );
+        }
+        let mut sensors = Vec::new();
+        for i in 0..items {
+            sensors.push(add(
+                &mut pw,
+                RigidBodyBuilder::fixed()
+                    .translation(Vector::new(i as f32 * 1.5, 0.3, 4.0))
+                    .build(),
+                ColliderBuilder::ball(0.3).sensor(true).build(),
+                100 + i,
+            ));
+        }
+        pw.step_simulation(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+        (pw, sensors)
+    }
+
+    #[test]
+    fn batched_body_removal_matches_one_at_a_time() {
+        let (mut single, sensors) = world_with_sensor_items(24);
+        let (mut batched, same) = world_with_sensor_items(24);
+        assert_eq!(sensors, same);
+        let gone: Vec<RigidBodyHandle> = sensors.iter().copied().step_by(3).collect();
+
+        let mut owners_single = Vec::new();
+        for &h in &gone {
+            owners_single.extend(single.remove_body_listing_colliders(h));
+        }
+        let mut batch = BodyRemovalBatch::default();
+        for &h in &gone {
+            batched.remove_body_batched(h, &mut batch);
+        }
+        batched.finish_body_removals(&mut batch);
+        assert_eq!(batch.owners, owners_single, "same collider owners, same order");
+        assert_eq!(batch.owners.len(), gone.len());
+
+        for pw in [&mut single, &mut batched] {
+            pw.step_simulation(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+        }
+        assert_eq!(single.bodies.len(), batched.bodies.len());
+        assert_eq!(single.colliders.len(), batched.colliders.len());
+        assert_eq!(single.body_handles.len(), batched.body_handles.len());
+        assert_eq!(single.collider_handles.len(), batched.collider_handles.len());
+        assert_eq!(
+            single.removed_awaiting_step.len(),
+            batched.removed_awaiting_step.len()
+        );
+        assert_eq!(single.state_digest(), batched.state_digest());
+        // The freed slots are reused in the same order.
+        let next_single = single
+            .bodies
+            .insert(rapier3d::dynamics::RigidBodyBuilder::fixed().build());
+        let next_batched = batched
+            .bodies
+            .insert(rapier3d::dynamics::RigidBodyBuilder::fixed().build());
+        assert_eq!(next_single, next_batched);
+        for _ in 0..3 {
+            for pw in [&mut single, &mut batched] {
+                pw.step_simulation(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+            }
+            assert_eq!(single.state_digest(), batched.state_digest());
+        }
     }
 }

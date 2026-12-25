@@ -2,8 +2,8 @@
 
 `regia_phys_core` is the base of Regia physics v2 (spec 142, ADR-14144): the deterministic math, the
 floating-point guard, the state codec and the state hash that every physics layer builds on. It
-depends on no ECS, GPU or engine crate (`libm`, `serde` and `tracing` only; the optional `parallel`
-feature adds `bevy_tasks`), so a headless server or a
+depends on no ECS, GPU or engine crate (`libm`, `serde` and `tracing` only, with or without the
+optional `parallel` feature, which adds no dependency), so a headless server or a
 game's own sim links it alone. `regia_detsim` re-exports its `math`, `float`, `fpu` and `state`
 modules under the old paths, so code written against `regia_detsim::math` keeps compiling and keeps its
 bits.
@@ -490,13 +490,24 @@ read with `World::exec_config`, and are never saved in a snapshot or folded into
 `ExecConfig::worker_count` (default `1`) sets how many workers a Fast step asks for, and
 `ExecConfig::simd_width` (default `SimdWidth::Auto`) picks the contact solver's lane backend: `Auto`
 takes AVX2 8-wide or SSE2 4-wide on x86-64 and NEON 4-wide on aarch64; `W4`, `W8`, `Scalar4` and
-`Scalar8` force one. With multiple workers, `World::step` uses
-`bevy_tasks::ComputeTaskPool` when the first stage has enough contacts for parallel work.
-`World::step_with` accepts a host executor such as `BevyTaskExecutor::new(&pool)`.
-Collision detection counts its candidates, and the solver counts its colored contacts. Each
-stage runs on the calling thread below 4,096. Overflow contacts and collision detection with a
+`Scalar8` force one. The crate creates no threads: the host owns the pool. A host registers its
+pool-backed `TaskExecutor` once with `set_default_executor` (the first registration stays for the
+process; the call returns `false` after that), and with multiple workers `World::step` uses it when a
+stage has enough contacts for parallel work. `regia_physics` registers the engine's compute pool
+(`ComputeExecutor`). With no executor registered, `World::step` runs on the calling thread.
+`World::step_with` takes an executor per call instead.
+Collision detection counts its awake contacts against `ExecConfig::min_parallel_collisions`, and the
+solver counts its colored contacts against `ExecConfig::min_parallel_contacts` (defaults
+`MIN_PARALLEL_COLLISIONS` and `MIN_PARALLEL_CONTACTS`). Each stage runs on the calling thread below its
+threshold. Overflow contacts and collision detection with a
 host pre-solve callback also run on the calling thread. Without the `parallel` feature,
 `World::step` uses the serial executor. A host can supply its own executor through `World::step_with`.
+
+`World::set_stage_clock` gives the world a clock to read between the stages of a step;
+`World::stage_times` then returns the last step's split (`StageTimes`: broad phase, narrow phase,
+solver, finalize, events) in the clock's unit. The core reads no clock of its own, and the times never
+reach the state hash or a snapshot. `regia_physics` installs a clock and reports the split in
+[`physics.stats`](physics.md#world-stats-and-determinism).
 
 `Mode::Strict` runs scalar lane groups on the calling thread and never invokes the task executor.
 Fast defaults to wide groups (`ExecConfig::wide_solver = true`); setting it to `false` uses individual

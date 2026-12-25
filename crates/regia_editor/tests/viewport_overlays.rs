@@ -534,3 +534,283 @@ fn expanded_overlay_backgrounds_contain_their_controls() {
     }
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// One 1600 x 900 frame of `ui`; returns every layer back to front, as it was painted.
+fn layered_frame(
+    ctx: &egui::Context,
+    events: Vec<egui::Event>,
+    ui: impl FnMut(&mut egui::Ui),
+) -> Vec<egui::LayerId> {
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 900.0),
+            )),
+            time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+            events,
+            ..Default::default()
+        },
+        ui,
+    );
+    output.textures_delta.clear();
+    ctx.memory(|m| m.layer_ids().collect())
+}
+
+fn press(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+/// The id `egui::Window::new(title)` gives its window: the title's optional text, not the string.
+fn window_id(title: &str) -> egui::Id {
+    egui::Id::new(egui::IntoAtoms::into_atoms(title).text())
+}
+
+/// The place of `id`'s layer in the paint order.
+fn place(layers: &[egui::LayerId], id: egui::Id) -> usize {
+    layers
+        .iter()
+        .position(|layer| layer.id == id)
+        .unwrap_or_else(|| panic!("{id:?} is not drawn: {layers:?}"))
+}
+
+/// The layers in `layers` that hold a visible area: the toolbars, when only a viewport is drawn.
+fn toolbars(ctx: &egui::Context, layers: &[egui::LayerId]) -> Vec<(egui::Id, egui::Rect)> {
+    let found: Vec<_> = layers
+        .iter()
+        .filter(|layer| layer.order != egui::Order::Background)
+        .filter_map(|layer| Some((layer.id, ctx.memory(|m| m.area_rect(layer.id))?)))
+        .collect();
+    assert_eq!(found.len(), 7, "six groups and the Overlays menu: {found:?}");
+    found
+}
+
+#[test]
+fn dialogs_draw_above_the_viewport_toolbars_even_after_a_toolbar_press() {
+    type Open = fn(&mut World);
+    type Draw = fn(&egui::Context, &mut World);
+    let dialogs: [(&str, Open, Draw); 3] = [
+        (
+            "Save all",
+            |world| {
+                regia_editor::save_all_dialog::open_dialog(
+                    world,
+                    regia_editor::save_all_dialog::SavePurpose::SaveAll,
+                );
+            },
+            |ctx, world| regia_editor::save_all_dialog::dialog_window(ctx, world, &[]),
+        ),
+        (
+            "New level",
+            regia_editor::level_templates::open_dialog,
+            regia_editor::level_templates::dialog_window,
+        ),
+        (
+            "About Regia Engine",
+            regia_editor::about::open_about,
+            regia_editor::about::show,
+        ),
+    ];
+    for (title, open, draw) in dialogs {
+        let root = regia_test_utils::unique_temp_dir("viewport-overlays-dialog-order");
+        let mut world = world(&root);
+        let ctx = egui::Context::default();
+        let mut state = regia_editor::viewport::ViewportPanelState::default();
+        let mut frame = |world: &mut World, events| {
+            layered_frame(&ctx, events, |ui| {
+                regia_editor::viewport::viewport_panel(ui, world, None, &mut state);
+                draw(ui.ctx(), world);
+            })
+        };
+        let mut layers = Vec::new();
+        for _ in 0..3 {
+            layers = frame(&mut world, vec![]);
+        }
+        let toolbars = toolbars(&ctx, &layers);
+
+        open(&mut world);
+        for _ in 0..3 {
+            layers = frame(&mut world, vec![]);
+        }
+        let dialog = window_id(title);
+        let rect = ctx.memory(|m| m.area_rect(dialog)).expect("the dialog is shown");
+        let above_all = |layers: &[egui::LayerId], when: &str| {
+            for (toolbar, at) in &toolbars {
+                assert!(
+                    place(layers, dialog) > place(layers, *toolbar),
+                    "{title} {rect:?} is drawn under the toolbar at {at:?} {when}"
+                );
+            }
+        };
+        above_all(&layers, "when it opens");
+        assert_eq!(
+            ctx.layer_id_at(rect.center()).map(|layer| layer.id),
+            Some(dialog),
+            "{title} takes the pointer at its center"
+        );
+
+        // Pressing a toolbar beside the dialog raises it among the toolbars only.
+        let (_, beside) = toolbars
+            .iter()
+            .find(|(_, at)| !rect.contains(at.left_top() + egui::vec2(3.0, 3.0)))
+            .expect("a toolbar corner outside the dialog");
+        let corner = beside.left_top() + egui::vec2(3.0, 3.0);
+        frame(&mut world, press(corner, true));
+        frame(&mut world, press(corner, false));
+        above_all(&frame(&mut world, vec![]), "after a press on a toolbar");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn a_dialogs_own_popups_and_tooltips_draw_above_it() {
+    let root = regia_test_utils::unique_temp_dir("viewport-overlays-dialog-popup");
+    let mut world = world(&root);
+    let ctx = egui::Context::default();
+    ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let mut state = regia_editor::viewport::ViewportPanelState::default();
+    let mut combo = egui::Rect::NOTHING;
+    let mut hint = egui::Rect::NOTHING;
+    let mut frame = |events| {
+        let layers = layered_frame(&ctx, events, |ui| {
+            regia_editor::viewport::viewport_panel(ui, &mut world, None, &mut state);
+            regia_editor::dialog_chrome::dialog("Popup host").show(ui.ctx(), |ui| {
+                combo = egui::ComboBox::from_id_salt("choice")
+                    .selected_text("one")
+                    .show_ui(ui, |ui| ui.label("two"))
+                    .response
+                    .rect;
+                hint = ui.label("hover me").on_hover_text("a tooltip").rect;
+            });
+        });
+        (layers, combo, hint)
+    };
+    for _ in 0..3 {
+        frame(vec![]);
+    }
+    let (closed, combo, hint) = frame(vec![]);
+    let dialog = window_id("Popup host");
+    let opened = |layers: &[egui::LayerId], order: egui::Order| {
+        let new: Vec<_> = layers
+            .iter()
+            .filter(|layer| layer.order == order && !closed.contains(layer))
+            .collect();
+        assert_eq!(new.len(), 1, "one new {order:?} layer: {layers:?}");
+        new[0].id
+    };
+
+    for _ in 0..6 {
+        frame(vec![egui::Event::PointerMoved(hint.center())]);
+    }
+    let (hovered, ..) = frame(vec![]);
+    let tooltip = opened(&hovered, egui::Order::Tooltip);
+    assert!(place(&hovered, tooltip) > place(&hovered, dialog));
+
+    frame(press(combo.center(), true));
+    frame(press(combo.center(), false));
+    let (clicked, ..) = frame(vec![]);
+    let popup = opened(&clicked, egui::Order::Foreground);
+    assert!(place(&clicked, popup) > place(&clicked, dialog));
+    let list = ctx.memory(|m| m.area_rect(popup)).expect("the list is shown");
+    assert_eq!(
+        ctx.layer_id_at(list.center()).map(|layer| layer.id),
+        Some(popup),
+        "the open list takes the pointer"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_floating_viewports_toolbars_stay_with_its_window() {
+    let root = regia_test_utils::unique_temp_dir("viewport-overlays-floating");
+    let mut world = world(&root);
+    let ctx = egui::Context::default();
+    let mut state = regia_editor::viewport::ViewportPanelState::default();
+    let mut frame = |other: bool| {
+        layered_frame(&ctx, vec![], |ui| {
+            egui::Window::new("Floating viewport")
+                .fixed_pos([40.0, 40.0])
+                .fixed_size([1200.0, 700.0])
+                .show(ui.ctx(), |ui| {
+                    regia_editor::viewport::viewport_panel(ui, &mut world, None, &mut state);
+                });
+            if other {
+                egui::Window::new("Other").show(ui.ctx(), |ui| ui.label("other"));
+            }
+        })
+    };
+    let mut layers = Vec::new();
+    for _ in 0..3 {
+        layers = frame(false);
+    }
+    let host = window_id("Floating viewport");
+    let toolbars: Vec<egui::Id> = layers
+        .iter()
+        .filter(|layer| layer.id != host && layer.order != egui::Order::Background)
+        .filter(|layer| ctx.memory(|m| m.area_rect(layer.id)).is_some())
+        .map(|layer| layer.id)
+        .collect();
+    assert_eq!(toolbars.len(), 7, "six groups and the Overlays menu: {layers:?}");
+    for _ in 0..3 {
+        layers = frame(true);
+    }
+    let other = place(&layers, window_id("Other"));
+    for toolbar in toolbars {
+        let at = place(&layers, toolbar);
+        assert!(at > place(&layers, host), "above the window it belongs to");
+        assert!(at < other, "under the window opened over it");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Headless viewport at the editor's minimum inner size and at the old 800×600 default.
+/// Toolbar areas must not cover each other once measurement settles.
+#[test]
+fn viewport_toolbars_do_not_overlap_at_the_minimum_window() {
+    for (width, height, label) in [
+        (904.0_f32, 240.0, "minimum inner size"),
+        (800.0, 600.0, "800x600"),
+    ] {
+        let root = regia_test_utils::unique_temp_dir("viewport-overlays-min-size");
+        let mut world = world(&root);
+        let ctx = egui::Context::default();
+        let mut state = regia_editor::viewport::ViewportPanelState::default();
+        let mut layers = Vec::new();
+        for _ in 0..6 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, height),
+                    )),
+                    time: Some(ctx.input(|input| input.time) + 1.0 / 60.0),
+                    ..Default::default()
+                },
+                |ui| {
+                    regia_editor::viewport::viewport_panel(ui, &mut world, None, &mut state);
+                },
+            );
+            output.textures_delta.clear();
+            layers = ctx.memory(|memory| memory.layer_ids().collect::<Vec<_>>());
+        }
+        let toolbars = toolbars(&ctx, &layers);
+        for (i, (_, a)) in toolbars.iter().enumerate() {
+            for (_, b) in &toolbars[i + 1..] {
+                let hit = a.intersect(*b);
+                assert!(
+                    hit.width() <= 1.0 || hit.height() <= 1.0,
+                    "{label}: {a:?} overlaps {b:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

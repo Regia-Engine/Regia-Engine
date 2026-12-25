@@ -205,11 +205,14 @@ Audio::capture_dropped_frames	pub fn capture_dropped_frames(&self) -> u64
 Audio::capture_level_db	pub fn capture_level_db(&self) -> Option<(f32, f32)>
 Audio::capture_sample_rate	pub fn capture_sample_rate(&self) -> u32
 Audio::check_mixdown	pub fn check_mixdown(&self, _: &MixdownSettings) -> Result<(), AudioError>
+Audio::clear_cue_starts_per_tick	pub fn clear_cue_starts_per_tick(&mut self, _: &str)
 Audio::clear_voice_debug_mutes	pub fn clear_voice_debug_mutes(&mut self)
 Audio::convolution_stats	pub fn convolution_stats(&mut self) -> Vec<ConvolutionReport>
 Audio::convolution_tier	pub fn convolution_tier(&self) -> ConvolutionTier
 Audio::coupling_weight	pub fn coupling_weight(&self) -> f32
+Audio::cue_starts_per_tick	pub fn cue_starts_per_tick(&self, _: &str) -> Option<u32>
 Audio::current_music	pub fn current_music(&self) -> Option<&str>
+Audio::default_cue_starts_per_tick	pub fn default_cue_starts_per_tick(&self) -> Option<u32>
 Audio::despawn_patch	pub fn despawn_patch(&mut self, _: u64)
 Audio::discarded_held_one_shots	pub fn discarded_held_one_shots(&self) -> u64
 Audio::drain	pub fn drain(&mut self)
@@ -227,6 +230,7 @@ Audio::dsp_state	pub fn dsp_state(&self) -> DspState
 Audio::dsp_step	pub fn dsp_step(&mut self, _: f64)
 Audio::echo_reference_latency_ms	pub fn echo_reference_latency_ms(&self) -> f32
 Audio::echo_reference_tap_enabled	pub fn echo_reference_tap_enabled(&self) -> bool
+Audio::emitter_peak_db	pub fn emitter_peak_db(&self, _: Entity) -> Option<f32>
 Audio::emitter_propagation	pub fn emitter_propagation(&self, _: Entity) -> Option<&Propagation>
 Audio::emitter_propagation_count	pub fn emitter_propagation_count(&self) -> usize
 Audio::emitter_propagation_settings	pub fn emitter_propagation_settings(&self, _: Entity) -> Option<&AudioPropagation>
@@ -239,6 +243,7 @@ Audio::game_pause_source	pub fn game_pause_source(&self) -> GamePauseSource
 Audio::game_paused	pub fn game_paused(&self) -> bool
 Audio::gate_held	pub fn gate_held(&self) -> bool
 Audio::haptics	pub fn haptics(&self) -> GroundHaptics
+Audio::has_snapshot	pub fn has_snapshot(&self, _: &str) -> bool
 Audio::held_one_shots	pub fn held_one_shots(&self) -> usize
 Audio::held_voice_count	pub fn held_voice_count(&self) -> usize
 Audio::held_voice_total	pub fn held_voice_total(&self) -> u64
@@ -265,6 +270,7 @@ Audio::music_stem_levels	pub fn music_stem_levels(&self) -> Vec<(String, f32)>
 Audio::music_stinger	pub fn music_stinger(&mut self, _: &str, _: Option<MusicSync>) -> Result<MusicSchedule, AudioError>
 Audio::music_transition	pub fn music_transition(&mut self, _: &str, _: MusicTransitionRequest) -> Result<MusicSchedule, AudioError>
 Audio::new	pub fn new(_: &AudioSettings) -> Self
+Audio::note_emitter_play	pub fn note_emitter_play(&mut self, _: Entity)
 Audio::one_shot_hold_bounds	pub fn one_shot_hold_bounds(&self) -> crate::OneShotHoldBounds
 Audio::output_generation	pub fn output_generation(&self) -> u64
 Audio::output_meter	pub fn output_meter(&self) -> OutputMeter
@@ -311,7 +317,9 @@ Audio::register_cue	pub fn register_cue(&mut self, _: SoundCue)
 Audio::register_impulse_response	pub fn register_impulse_response(&mut self, _: &str, _: ImpulseResponse) -> Result<(), ConvolutionError>
 Audio::register_music	pub fn register_music(&mut self, _: MusicAsset)
 Audio::register_snapshot	pub fn register_snapshot(&mut self, _: crate::snapshot::AudioSnapshot)
+Audio::rejected_count	pub fn rejected_count(&self) -> u64
 Audio::release_mixdown_ambience	pub fn release_mixdown_ambience(&mut self) -> bool
+Audio::remove_snapshot	pub fn remove_snapshot(&mut self, _: &str, _: Duration) -> bool
 Audio::render_mixdown	pub fn render_mixdown(&mut self, _: usize) -> Result<MixdownBlock, AudioError>
 Audio::render_offline	pub fn render_offline(&mut self, _: usize) -> Result<Vec<f32>, AudioError>
 Audio::render_offline_measured	pub fn render_offline_measured(&mut self, _: usize) -> Result<(Vec<f32>, RenderStats), AudioError>
@@ -337,6 +345,8 @@ Audio::set_bus_layout	pub fn set_bus_layout(&mut self, _: BusLayout) -> Result<(
 Audio::set_bus_mute	pub fn set_bus_mute(&mut self, _: &str, _: bool) -> Result<(), AudioError>
 Audio::set_bus_volume	pub fn set_bus_volume(&mut self, _: &str, _: f32, _: Duration) -> Result<(), AudioError>
 Audio::set_convolution_tier	pub fn set_convolution_tier(&mut self, _: ConvolutionTier)
+Audio::set_cue_starts_per_tick	pub fn set_cue_starts_per_tick(&mut self, _: &str, _: Option<u32>)
+Audio::set_default_cue_starts_per_tick	pub fn set_default_cue_starts_per_tick(&mut self, _: Option<u32>)
 Audio::set_echo_reference_tap	pub fn set_echo_reference_tap(&self, _: bool)
 Audio::set_emitter_propagation	pub fn set_emitter_propagation(&mut self, _: Entity, _: AudioPropagation)
 Audio::set_emitter_voice_layer	pub fn set_emitter_voice_layer(&mut self, _: SoundInstanceId, _: f32, _: f32)
@@ -370,8 +380,12 @@ Audio::set_voice_pitch	pub fn set_voice_pitch(&mut self, _: SoundInstanceId, _: 
 Audio::set_voice_priority	pub fn set_voice_priority(&mut self, _: SoundInstanceId, _: f32) -> Result<(), AudioError>
 Audio::set_voice_stream_placement	pub fn set_voice_stream_placement(&mut self, _: crate::voice_chat::VoicePlacement)
 Audio::set_voice_volume_db	pub fn set_voice_volume_db(&mut self, _: SoundInstanceId, _: f32, _: f32)
+Audio::set_world_seed	pub fn set_world_seed(&mut self, _: u64)
 Audio::set_zone_field	pub fn set_zone_field(&mut self, _: ZoneField)
 Audio::snapshot	pub fn snapshot(&self, _: &str) -> Option<&crate::AudioSnapshot>
+Audio::snapshot_filter_cutoff	pub fn snapshot_filter_cutoff(&self, _: &str) -> Option<f64>
+Audio::snapshot_pushed	pub fn snapshot_pushed(&self, _: &str) -> bool
+Audio::snapshot_send_db	pub fn snapshot_send_db(&self, _: &str, _: &str) -> Option<f32>
 Audio::solve_propagation	pub fn solve_propagation(&self, _: &EmitterFrame, _: &AudioEmitter, _: &AudioPropagation, _: &str) -> Propagation
 Audio::spawn_patch	pub fn spawn_patch(&mut self, _: AudioPatch) -> Result<u64, AudioError>
 Audio::start_asset	pub fn start_asset(&mut self, _: &SoundAsset, _: PlaybackParams) -> Result<SoundInstanceId, AudioError>
@@ -398,6 +412,7 @@ Audio::sync_emitters	pub fn sync_emitters(&mut self, _: &[(Entity, AudioEmitter,
 Audio::sync_propagation	pub fn sync_propagation(&mut self, _: &[(Entity, AudioPropagation)])
 Audio::sync_propagation_owned	pub fn sync_propagation_owned(&mut self, _: Vec<(Entity, AudioPropagation)>)
 Audio::take_cue_captions	pub fn take_cue_captions(&mut self) -> Vec<crate::cue::CueCaptionPlay>
+Audio::take_emitter_play_requests	pub fn take_emitter_play_requests(&mut self) -> Vec<Entity>
 Audio::take_music_beats	pub fn take_music_beats(&mut self) -> Vec<MusicBeat>
 Audio::take_output_errors	pub fn take_output_errors(&mut self) -> Vec<String>
 Audio::take_rumbles	pub fn take_rumbles(&mut self) -> Vec<GroundRumble>
@@ -410,7 +425,9 @@ Audio::virtual_voice_count	pub fn virtual_voice_count(&self) -> usize
 Audio::voice_active	pub fn voice_active(&self) -> bool
 Audio::voice_alive	pub fn voice_alive(&self, _: SoundInstanceId) -> bool
 Audio::voice_budget	pub fn voice_budget(&self) -> Vec<(SoundInstanceId, f32, bool, bool)>
+Audio::voice_budget_stats	pub fn voice_budget_stats(&self) -> crate::VoiceStats
 Audio::voice_debug_muted	pub fn voice_debug_muted(&self, _: SoundInstanceId) -> bool
+Audio::voice_frame_counts	pub fn voice_frame_counts(&self) -> crate::voices::VoiceFrameCounts
 Audio::voice_has_lowpass	pub fn voice_has_lowpass(&self, _: SoundInstanceId) -> bool
 Audio::voice_kinds	pub fn voice_kinds(&self) -> Vec<(&'static str, usize)>
 Audio::voice_limit	pub fn voice_limit(&self) -> usize
@@ -699,7 +716,7 @@ AudioSessionCategory impl Eq	derive(Eq)
 AudioSessionCategory impl PartialEq	derive(PartialEq)
 AudioSessionCategory::as_str	pub fn as_str(self) -> &'static str
 AudioSessionCategory::parse	pub fn parse(_: &str) -> Result<Self, &'static str>
-AudioSettings	pub struct AudioSettings { pub headless: bool, pub buses: BusLayout, pub duck_rules: Vec<DuckRule>, pub voice_limit: Option<usize>, pub virtual_threshold_db: f32, pub sample_rate: u32 }
+AudioSettings	pub struct AudioSettings { pub headless: bool, pub buses: BusLayout, pub duck_rules: Vec<DuckRule>, pub voice_limit: Option<usize>, pub virtual_threshold_db: f32, pub sample_rate: u32, pub output_sample_rate: Option<u32>, pub world_seed: u64 }
 AudioSettings impl Clone	derive(Clone)
 AudioSettings impl Debug	derive(Debug)
 AudioSettings impl Default	impl Default for AudioSettings
@@ -1044,6 +1061,7 @@ CueSoundDef impl Deserialize	derive(Deserialize)
 CueSoundDef impl PartialEq	derive(PartialEq)
 CueSoundDef impl Serialize	derive(Serialize)
 DECLICK_FADE	pub const DECLICK_FADE: Duration
+DEFAULT_CUE_STARTS_PER_TICK	pub const DEFAULT_CUE_STARTS_PER_TICK: u32
 DEFAULT_IR_CROSSFADE_SECS	pub const DEFAULT_IR_CROSSFADE_SECS: f32
 DEFAULT_PAUSE_EXEMPT_BUSES	pub const DEFAULT_PAUSE_EXEMPT_BUSES: [&str; 2]
 DEFAULT_TRUE_PEAK_CEILING_DB	pub const DEFAULT_TRUE_PEAK_CEILING_DB: f32
@@ -1745,6 +1763,7 @@ OfflineBackend	pub struct OfflineBackend { .. }
 OfflineBackend impl Backend	impl Backend for OfflineBackend
 OfflineBackend::mix_load	pub fn mix_load(&self) -> Option<MixLoad>
 OfflineBackend::render	pub fn render(&mut self, _: usize) -> Vec<f32>
+OfflineBackend::render_into	pub fn render_into(&mut self, _: &mut[f32])
 OfflineSettings	pub struct OfflineSettings { pub sample_rate: u32 }
 OfflineSettings impl Clone	derive(Clone)
 OfflineSettings impl Copy	derive(Copy)
@@ -2123,9 +2142,11 @@ SnapshotStack::active	pub fn active(&self) -> Option<&str>
 SnapshotStack::active_snapshot	pub fn active_snapshot(&self) -> Option<&AudioSnapshot>
 SnapshotStack::depth	pub fn depth(&self) -> usize
 SnapshotStack::get	pub fn get(&self, _: &str) -> Option<&AudioSnapshot>
+SnapshotStack::is_pushed	pub fn is_pushed(&self, _: &str) -> bool
 SnapshotStack::pop	pub fn pop(&mut self) -> Result<String, crate::error::AudioError>
 SnapshotStack::push	pub fn push(&mut self, _: &str) -> Result<(), crate::error::AudioError>
 SnapshotStack::register	pub fn register(&mut self, _: AudioSnapshot)
+SnapshotStack::remove	pub fn remove(&mut self, _: &str) -> bool
 SnapshotStack::target_filter_cutoff	pub fn target_filter_cutoff(&self, _: &str) -> Option<f64>
 SnapshotStack::target_mute	pub fn target_mute(&self, _: &str) -> Option<bool>
 SnapshotStack::target_send	pub fn target_send(&self, _: &str, _: &str) -> Option<f32>
@@ -2309,7 +2330,7 @@ StallAction impl Eq	derive(Eq)
 StallAction impl PartialEq	derive(PartialEq)
 StallTarget	pub trait StallTarget { fn sample_clock(&self) -> Option<SampleClock>; fn output_suspended(&self) -> bool; fn watched(&self) -> bool; fn suspend_output(&mut self); fn resume_output(&mut self) -> bool; .. }
 StallTarget::suspend_output_for_recovery	fn suspend_output_for_recovery(&mut self) { .. }
-StealPolicy	pub enum StealPolicy { Oldest, Quietest, None }
+StealPolicy	pub enum StealPolicy { Oldest, Quietest, Random, None }
 StealPolicy impl Clone	derive(Clone)
 StealPolicy impl Copy	derive(Copy)
 StealPolicy impl Debug	derive(Debug)
@@ -2363,6 +2384,17 @@ TireSoundDef impl PartialEq	derive(PartialEq)
 TireSoundDef impl Serialize	derive(Serialize)
 TrackHost	pub trait TrackHost { fn add_sub_track(&mut self, _: TrackBuilder) -> Result<TrackHandle, kira::ResourceLimitReached>; fn add_send_track(&mut self, _: SendTrackBuilder) -> Result<SendTrackHandle, kira::ResourceLimitReached>; .. }
 TrackHost impl TrackHost	impl<B: kira::backend::Backend> TrackHost for AudioManager<B>
+UNDERWATER_SNAPSHOT	pub const UNDERWATER_SNAPSHOT: &str
+UnderwaterAudio	pub struct UnderwaterAudio { pub enabled: bool, pub snapshot: String, pub low_pass_bus: String, pub low_pass_hz: f64, pub reverb_buses: Vec<String>, pub reverb_send_db: f32, pub fade_secs: f32 }
+UnderwaterAudio impl Clone	derive(Clone)
+UnderwaterAudio impl Debug	derive(Debug)
+UnderwaterAudio impl Default	impl Default for UnderwaterAudio
+UnderwaterAudio impl Deserialize	derive(Deserialize)
+UnderwaterAudio impl PartialEq	derive(PartialEq)
+UnderwaterAudio impl Resource	derive(Resource)
+UnderwaterAudio impl Serialize	derive(Serialize)
+UnderwaterAudio::fade	pub fn fade(&self) -> Duration
+UnderwaterAudio::snapshot	pub fn snapshot(&self) -> AudioSnapshot
 UnlockAction	pub enum UnlockAction { None, RequestResume { attempt: u64 }, RequestSuspend, NeedGesture }
 UnlockAction impl Clone	derive(Clone)
 UnlockAction impl Copy	derive(Copy)
@@ -2518,6 +2550,13 @@ VoiceEntry::effective_volume_db	pub fn effective_volume_db(&self) -> f32
 VoiceEntry::inaudible	pub fn inaudible(&self, _: f32) -> bool
 VoiceEntry::live_emitter_pitch	pub fn live_emitter_pitch(&self) -> f32
 VoiceEntry::virtualise	pub fn virtualise(&mut self)
+VoiceFrameCounts	pub struct VoiceFrameCounts { pub candidates: usize, pub scored: usize, pub playing: usize, pub stolen: usize, pub frame_ready: bool }
+VoiceFrameCounts impl Clone	derive(Clone)
+VoiceFrameCounts impl Copy	derive(Copy)
+VoiceFrameCounts impl Debug	derive(Debug)
+VoiceFrameCounts impl Default	derive(Default)
+VoiceFrameCounts impl Eq	derive(Eq)
+VoiceFrameCounts impl PartialEq	derive(PartialEq)
 VoiceInfo	pub struct VoiceInfo { pub id: SoundInstanceId, pub kind: &'static str, pub bus: String, pub cue: Option<String>, pub label: String, pub volume_db: f32, pub real: bool, pub age_secs: f64, pub debug_muted: bool }
 VoiceInfo impl Clone	derive(Clone)
 VoiceInfo impl Debug	derive(Debug)
@@ -2530,7 +2569,9 @@ VoiceKind impl Eq	derive(Eq)
 VoiceKind impl PartialEq	derive(PartialEq)
 VoiceManager	pub struct VoiceManager { .. }
 VoiceManager.entries	pub entries: Vec<VoiceEntry>
+VoiceManager::budget_scans	pub fn budget_scans(&self) -> u64
 VoiceManager::cue_active	pub fn cue_active(&self, _: &str) -> usize
+VoiceManager::frame_counts	pub fn frame_counts(&self) -> VoiceFrameCounts
 VoiceManager::get	pub fn get(&self, _: SoundInstanceId) -> Option<&VoiceEntry>
 VoiceManager::get_mut	pub fn get_mut(&mut self, _: SoundInstanceId) -> Option<&mut VoiceEntry>
 VoiceManager::limit	pub fn limit(&self) -> usize
@@ -2544,6 +2585,19 @@ VoiceManager::reconcile	pub fn reconcile(&mut self) -> ReconcileActions
 VoiceManager::remove	pub fn remove(&mut self, _: SoundInstanceId) -> Option<VoiceEntry>
 VoiceManager::tick	pub fn tick(&mut self, _: f64) -> HashMap<String, u32>
 VoiceManager::virtual_count	pub fn virtual_count(&self) -> usize
+VoiceStats	#[non_exhaustive] pub struct VoiceStats { .. }
+VoiceStats impl Clone	derive(Clone)
+VoiceStats impl Copy	derive(Copy)
+VoiceStats impl Debug	derive(Debug)
+VoiceStats impl Default	derive(Default)
+VoiceStats impl Eq	derive(Eq)
+VoiceStats impl PartialEq	derive(PartialEq)
+VoiceStats.budget_scans	pub budget_scans: u64
+VoiceStats.culled_inaudible	pub culled_inaudible: u64
+VoiceStats.limit	pub limit: usize
+VoiceStats.rate_limited	pub rate_limited: u64
+VoiceStats.real	pub real: usize
+VoiceStats.virtual_voices	pub virtual_voices: usize
 VoiceStreamAnchor	pub struct VoiceStreamAnchor { pub min_distance: f32, pub max_distance: f32, pub rolloff: RolloffCurve, pub air_absorption: bool }
 VoiceStreamAnchor impl Clone	derive(Clone)
 VoiceStreamAnchor impl Component	derive(Component)
@@ -2863,11 +2917,12 @@ acoustics::render_scenario	pub fn render_scenario(_: &CreekScenario, _: RenderMo
 acoustics::reverb_drive	pub fn reverb_drive(_: &RoomEstimate) -> ReverbMix
 acoustics::room_impulse_response	pub fn room_impulse_response(_: &RoomEstimate, _: Vec3, _: u32, _: f32, _: u64) -> Vec<f32>
 acoustics::write_wav_stereo	pub fn write_wav_stereo(_: &Path, _: &[f32], _: &[f32], _: u32, _: f32) -> std::io::Result<()>
-ambience_bed_sync	pub fn ambience_bed_sync(_: Res<regia_app::Time>, _: ResMut<Audio>, _: ResMut<AmbienceBed>, _: Option<Res<SoundAssets>>, _: Option<Res<SceneWind>>, _: Option<Res<SurfaceWeather>>, _: Option<Res<WindField>>)
+ambience_bed_sync	pub fn ambience_bed_sync(_: Res<regia_app::Time>, _: ResMut<Audio>, _: Option<ResMut<AmbienceBed>>, _: Option<Res<SoundAssets>>, _: Option<Res<SceneWind>>, _: Option<Res<SurfaceWeather>>, _: Option<Res<WindField>>)
 ambience_file_sync	pub fn ambience_file_sync(_: Res<regia_app::Time>, _: ResMut<Audio>, _: Option<Res<SoundAssets>>, _: Option<Res<SceneWind>>, _: Option<Res<SurfaceWeather>>, _: Option<Res<WindField>>)
 ambience_migration_sources	pub fn ambience_migration_sources() -> Vec<u32>
 ambience_schema_fingerprint	pub fn ambience_schema_fingerprint() -> String
 ambient_spot_sync	pub fn ambient_spot_sync(_: Commands, _: Res<regia_app::Time>, _: (Res<Audio>, Option<Res<SoundAssets>>), _: (Option<Res<SceneWind>>, Option<Res<SurfaceWeather>>), _: ResMut<AmbienceSpotState>, _: Query<(Entity, &AmbientSpot, Option<&GlobalTransform>, Option<&AudioEmitter>)>, _: Query<(Entity, &mut AmbientCall)>)
+apply_underwater	pub fn apply_underwater(_: &mut Audio, _: &UnderwaterAudio, _: bool) -> bool
 audio_buses_migration_sources	pub fn audio_buses_migration_sources() -> Vec<u32>
 audio_lifecycle	pub fn audio_lifecycle(_: Option<Res<regia_platform::AppLifecycle>>, _: Option<ResMut<Audio>>, _: Option<ResMut<AudioResumeRetry>>, _: Option<ResMut<crate::AudioSession>>)
 audio_propagation_sync	pub fn audio_propagation_sync(_: Option<Res<LevelSettings>>, _: ResMut<Audio>, _: Query<(Entity, Option<&ListenerCoupling>), With<AudioListener>>, _: Query<(Entity, &AudioInteriorVolume, Option<&GlobalTransform>, Option<&Transform>)>, _: Query<(Entity, &AudioPropagation)>)
@@ -3274,6 +3329,7 @@ impacts::impactbank_schema_fingerprint	pub fn impactbank_schema_fingerprint() ->
 interface_transmission	pub fn interface_transmission(_: f32, _: f32) -> f32
 is_loopgen_path	pub fn is_loopgen_path(_: &str) -> bool
 layer_outputs	pub fn layer_outputs(_: &PatchLayerDef, _: &HashMap<String, SmoothedParam>) -> LayerOutputs
+live_output_streams	pub fn live_output_streams() -> usize
 load_target	pub fn load_target(_: &EngineSoundDef, _: f32, _: f32) -> f32
 loopgen_migration_sources	pub fn loopgen_migration_sources() -> Vec<u32>
 loopgen_schema_fingerprint	pub fn loopgen_schema_fingerprint() -> String
@@ -3481,6 +3537,73 @@ step_coupling_weight	pub fn step_coupling_weight(_: f32, _: bool, _: f32) -> f32
 stop_bed_voices	pub fn stop_bed_voices(_: &mut Audio, _: &mut AmbienceBed)
 stream_placement	pub fn stream_placement(_: &VoiceStreamAnchor, _: Vec3, _: &[ListenerFrame]) -> VoicePlacement
 stretch_asset	pub fn stretch_asset(_: &crate::SoundAsset, _: f64, _: f64, _: f32) -> Result<crate::SoundAsset, crate::AudioError>
+surf	pub mod surf
+surf::BoreEvent	pub struct BoreEvent { pub breaking: f32, pub swash: f32, pub foam: f32, pub distance_m: f32, pub azimuth: f32 }
+surf::BoreEvent impl Clone	derive(Clone)
+surf::BoreEvent impl Copy	derive(Copy)
+surf::BoreEvent impl Debug	derive(Debug)
+surf::BoreEvent impl Default	derive(Default)
+surf::BoreEvent impl PartialEq	derive(PartialEq)
+surf::REFERENCE_DIGEST	pub const REFERENCE_DIGEST: u64
+surf::RING_CAP	pub const RING_CAP: usize
+surf::RingPool	pub struct RingPool { .. }
+surf::RingPool::active	pub fn active(&self) -> usize
+surf::RingPool::cap	pub fn cap(&self) -> usize
+surf::RingPool::clear	pub fn clear(&mut self)
+surf::RingPool::new	pub fn new(_: f64, _: usize) -> Self
+surf::RingPool::refused	pub fn refused(&self) -> u64
+surf::RingPool::render	pub fn render(&mut self) -> bool
+surf::RingPool::set_cap	pub fn set_cap(&mut self, _: usize)
+surf::RingPool::spawn	pub fn spawn(&mut self, _: RingSpec, _: StealPolicy) -> bool
+surf::RingPool::stolen	pub fn stolen(&self) -> u64
+surf::RingPool::voice_gain	pub fn voice_gain(&self, _: usize) -> f64
+surf::RingPool::voice_hz	pub fn voice_hz(&self, _: usize) -> f64
+surf::RingSpec	pub struct RingSpec { pub start: f64, pub hz: f64, pub decay: f64, pub gain_l: f64, pub gain_r: f64, pub itd: f64, pub glide: f64 }
+surf::RingSpec impl Clone	derive(Clone)
+surf::RingSpec impl Copy	derive(Copy)
+surf::RingSpec impl Debug	derive(Debug)
+surf::RingSpec impl Default	impl Default for RingSpec
+surf::ShoreBreak	pub struct ShoreBreak { pub breaker_foam: f32, pub shore_foam: f32, pub distance_m: f32, pub azimuth: f32 }
+surf::ShoreBreak impl Clone	derive(Clone)
+surf::ShoreBreak impl Copy	derive(Copy)
+surf::ShoreBreak impl Debug	derive(Debug)
+surf::ShoreBreak impl Default	derive(Default)
+surf::ShoreBreak impl PartialEq	derive(PartialEq)
+surf::SurfEngine	pub struct SurfEngine { .. }
+surf::SurfEngine::clear_inputs	pub fn clear_inputs(&mut self)
+surf::SurfEngine::levels	pub fn levels(&self) -> SurfLevels
+surf::SurfEngine::new	pub fn new(_: f64, _: u32, _: u32, _: StealPolicy) -> Self
+surf::SurfEngine::publish	pub fn publish(&mut self)
+surf::SurfEngine::push_bore	pub fn push_bore(&mut self, _: BoreEvent)
+surf::SurfEngine::push_shore	pub fn push_shore(&mut self, _: ShoreBreak)
+surf::SurfEngine::render_block	pub fn render_block(&mut self, _: &mut[f32], _: &mut[f32])
+surf::SurfEngine::reset_voices	pub fn reset_voices(&mut self)
+surf::SurfEngine::set_bed_gain	pub fn set_bed_gain(&mut self, _: f32)
+surf::SurfEngine::set_enabled	pub fn set_enabled(&mut self, _: bool)
+surf::SurfEngine::set_gain	pub fn set_gain(&mut self, _: f32)
+surf::SurfEngine::set_listener_distance_m	pub fn set_listener_distance_m(&mut self, _: f32)
+surf::SurfEngine::set_sea_state	pub fn set_sea_state(&mut self, _: f32)
+surf::SurfEngine::set_steal_policy	pub fn set_steal_policy(&mut self, _: StealPolicy)
+surf::SurfEngine::set_voice_cap	pub fn set_voice_cap(&mut self, _: u32)
+surf::SurfEngine::set_wind_gain	pub fn set_wind_gain(&mut self, _: f32)
+surf::SurfEngine::set_wind_speed_m_s	pub fn set_wind_speed_m_s(&mut self, _: f32)
+surf::SurfEngine::voice_stats	pub fn voice_stats(&self) -> SurfVoiceStats
+surf::SurfLevels	pub struct SurfLevels { pub enabled: bool, pub near: f32, pub far: f32, pub wind: f32, pub breaking: f32, pub foam: f32, pub swash: f32 }
+surf::SurfLevels impl Clone	derive(Clone)
+surf::SurfLevels impl Copy	derive(Copy)
+surf::SurfLevels impl Debug	derive(Debug)
+surf::SurfLevels impl Default	impl Default for SurfLevels
+surf::SurfLevels impl PartialEq	derive(PartialEq)
+surf::SurfVoiceStats	pub struct SurfVoiceStats { pub active: u32, pub cap: u32, pub stolen: u64, pub refused: u64, pub policy: StealPolicy }
+surf::SurfVoiceStats impl Clone	derive(Clone)
+surf::SurfVoiceStats impl Copy	derive(Copy)
+surf::SurfVoiceStats impl Debug	derive(Debug)
+surf::SurfVoiceStats impl Eq	derive(Eq)
+surf::SurfVoiceStats impl PartialEq	derive(PartialEq)
+surf::bubble_decay	pub fn bubble_decay(_: f64) -> f64
+surf::bubble_hz	pub fn bubble_hz(_: f64) -> f64
+surf::modal_knock	pub fn modal_knock(_: &mut RingPool, _: f64, _: f64, _: StealPolicy) -> u32
+surf::reference_digest	pub fn reference_digest() -> u64
 test_tone_loopgens	pub fn test_tone_loopgens() -> Vec<(&'static str, String)>
 time_stretch	pub fn time_stretch(_: &[f32], _: usize, _: f32) -> Result<Vec<f32>, TimeStretchError>
 true_peak_oversampling	pub const fn true_peak_oversampling(_: u32) -> u32
@@ -4243,6 +4366,44 @@ voice_priority::CRITICAL	pub const CRITICAL: f32
 voice_priority::HIGH	pub const HIGH: f32
 voice_priority::LOW	pub const LOW: f32
 voice_priority::NORMAL	pub const NORMAL: f32
+voice_selection	pub mod voice_selection
+voice_selection::VoiceClock	pub struct VoiceClock { pub cursor_secs: f64, pub sample_rate: u32, pub playing: bool }
+voice_selection::VoiceClock impl Clone	derive(Clone)
+voice_selection::VoiceClock impl Copy	derive(Copy)
+voice_selection::VoiceClock impl Debug	derive(Debug)
+voice_selection::VoiceClock impl PartialEq	derive(PartialEq)
+voice_selection::VoiceRequest	pub struct VoiceRequest { pub kind: VoiceRequestKind, pub position: Vec3, pub priority: f32, pub volume_db: f32, pub curve: RolloffCurve, pub min_distance: f32, pub max_distance: f32 }
+voice_selection::VoiceRequest impl Clone	derive(Clone)
+voice_selection::VoiceRequest impl Debug	derive(Debug)
+voice_selection::VoiceRequestKind	pub enum VoiceRequestKind { Vehicle, Shot, OneShot, Loop }
+voice_selection::VoiceRequestKind impl Clone	derive(Clone)
+voice_selection::VoiceRequestKind impl Copy	derive(Copy)
+voice_selection::VoiceRequestKind impl Debug	derive(Debug)
+voice_selection::VoiceRequestKind impl Eq	derive(Eq)
+voice_selection::VoiceRequestKind impl PartialEq	derive(PartialEq)
+voice_selection::VoiceSelection	pub struct VoiceSelection { pub selected: Vec<usize>, pub stats: VoiceSelectionStats, pub onsets: Vec<u64> }
+voice_selection::VoiceSelection impl Clone	derive(Clone)
+voice_selection::VoiceSelection impl Debug	derive(Debug)
+voice_selection::VoiceSelectionReport	pub struct VoiceSelectionReport { pub stats: VoiceSelectionStats, pub cap: usize, pub workers: usize }
+voice_selection::VoiceSelectionReport impl Clone	derive(Clone)
+voice_selection::VoiceSelectionReport impl Copy	derive(Copy)
+voice_selection::VoiceSelectionReport impl Debug	derive(Debug)
+voice_selection::VoiceSelectionReport impl Default	derive(Default)
+voice_selection::VoiceSelectionReport impl Eq	derive(Eq)
+voice_selection::VoiceSelectionReport impl PartialEq	derive(PartialEq)
+voice_selection::VoiceSelectionReport impl Resource	derive(Resource)
+voice_selection::VoiceSelectionStats	pub struct VoiceSelectionStats { pub candidates: usize, pub active: usize, pub culled: usize, pub selection_only_ns: u64, pub scored: usize, pub playing: usize, pub stolen: usize }
+voice_selection::VoiceSelectionStats impl Clone	derive(Clone)
+voice_selection::VoiceSelectionStats impl Copy	derive(Copy)
+voice_selection::VoiceSelectionStats impl Debug	derive(Debug)
+voice_selection::VoiceSelectionStats impl Default	derive(Default)
+voice_selection::VoiceSelectionStats impl Eq	derive(Eq)
+voice_selection::VoiceSelectionStats impl PartialEq	derive(PartialEq)
+voice_selection::onset_sample	pub fn onset_sample(_: &VoiceClock) -> u64
+voice_selection::select_batched	pub fn select_batched(_: Vec3, _: &[VoiceRequest], _: &[VoiceClock], _: usize, _: f32) -> VoiceSelection
+voice_selection::select_parallel	pub fn select_parallel(_: Vec3, _: &[VoiceRequest], _: usize, _: f32, _: usize) -> VoiceSelection
+voice_selection::select_serial	pub fn select_serial(_: Vec3, _: &[VoiceRequest], _: usize, _: f32) -> VoiceSelection
+voice_selection::select_unbatched	pub fn select_unbatched(_: Vec3, _: &[VoiceRequest], _: &[VoiceClock], _: usize, _: f32) -> VoiceSelection
 wav_cues	pub mod wav_cues
 wav_cues::WavCue	pub struct WavCue { pub id: u32, pub sample_offset: u32, pub name: Option<String>, pub order: u32 }
 wav_cues::WavCue impl Clone	derive(Clone)

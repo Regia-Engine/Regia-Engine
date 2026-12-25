@@ -23,9 +23,22 @@ use tracing::info_span;
 use crate::TrackedDevice;
 
 /// Named slot where plugins may insert extra passes.
+///
+/// Non-exhaustive: a later engine version may add a slot, so a `match` outside this crate needs a
+/// wildcard arm (ADR-16538).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum GraphSlot {
-    /// After the opaque pass.
+    /// Inside the forward pass, after its opaque draws and the sky background and before its
+    /// blended run (the sky layer, order-independent transparency and the sorted blended draws):
+    /// the color holds the lit opaque image without any blended draw, and the depth holds the
+    /// opaque surfaces only. Multisampled frames resolve opaque color for the hook and expand
+    /// a writing hook's result back to all color samples before blending (ADR-16538).
+    /// Read-only observers preserve the original samples.
+    BeforeBlended,
+    /// After the complete forward pass, including its blended draws and OIT composite,
+    /// before screen-space and outdoor passes. Use [`Self::BeforeBlended`] to run before
+    /// transparency.
     AfterOpaque,
     /// After transparent geometry.
     AfterTransparent,

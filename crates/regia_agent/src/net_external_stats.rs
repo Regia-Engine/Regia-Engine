@@ -6,8 +6,8 @@
 //! world, so the engine cannot find the `ExternalReplication` value on its own. The game publishes
 //! `ExternalReplication::stats()` under a label into the `regia_net::NetExternalStats` resource
 //! (`ExternalReplication::publish_stats` or `NetExternalStats::publish`), and this handler reads
-//! the published snapshots: entities, band radii and each client's rate, newest ack and counters,
-//! plus totals over the clients. It opens no socket and changes nothing. Without the resource or a
+//! the published snapshots: entities, band radii and each client's rate, newest ack, counters and
+//! join pacing (ADR-16369), plus totals over the clients. It opens no socket and changes nothing. Without the resource or a
 //! snapshot the answer is an empty list.
 
 use regia_app::prelude::*;
@@ -49,7 +49,7 @@ fn label(params: &Value) -> Result<Option<&str>, RpcError> {
 }
 
 /// One published snapshot as JSON: `ExternalStats` as it serializes (`entities`, `band_radii_m`,
-/// `clients`), with `label`, `tick`, `publishes` and `totals` (sums over the clients) added.
+/// `clients`, `join_wave`), with `label`, `tick`, `publishes` and `totals` (sums over the clients) added.
 pub fn entry_json(label: &str, entry: &ExternalStatsEntry) -> Value {
     // `ExternalStats` is a serde struct of integers, floats and lists: it always writes an object.
     let mut object = match serde_json::to_value(&entry.stats) {
@@ -60,9 +60,17 @@ pub fn entry_json(label: &str, entry: &ExternalStatsEntry) -> Value {
     let sum = |f: fn(&regia_net::external_replication::ExternalClientCounters) -> u64| -> u64 {
         clients.iter().map(|c| f(&c.counters)).sum()
     };
+    let join_sum = |f: fn(&regia_net::external_replication::ExternalJoinStats) -> u64| -> u64 {
+        clients.iter().map(|c| f(&c.join)).sum()
+    };
+    let (join_raw, join_wire) = (join_sum(|j| j.raw_bytes), join_sum(|j| j.wire_bytes));
     let mut tier_sent = [0u64; 3];
+    let mut defer_sent = [0u64; 5];
     for c in clients {
         for (total, n) in tier_sent.iter_mut().zip(c.counters.tier_sent) {
+            *total += n;
+        }
+        for (total, n) in defer_sent.iter_mut().zip(c.counters.defer_sent) {
             *total += n;
         }
     }
@@ -75,10 +83,23 @@ pub fn entry_json(label: &str, entry: &ExternalStatsEntry) -> Value {
         "omitted": sum(|c| c.omitted),
         "tier_held": sum(|c| c.tier_held),
         "tier_sent": tier_sent,
+        "defer_sent": defer_sent,
         "budget_skips": sum(|c| c.budget_skips),
         "acks": sum(|c| c.acks),
         "stale_acks": sum(|c| c.stale_acks),
         "relevant": sum(|c| u64::from(c.relevant)),
+        "charged_bytes": sum(|c| c.charged_bytes),
+        "charge_clamped_bytes": sum(|c| c.charge_clamped_bytes),
+        "multi_sends": sum(|c| c.multi_sends),
+        "merged_baselines": sum(|c| c.merged_baselines),
+        "joining": clients.iter().filter(|c| c.join.joining).count(),
+        "join_busiest_second_bytes": clients.iter().map(|c| c.join.busiest_second_bytes).max().unwrap_or(0),
+        "join_packets": join_sum(|j| j.packets),
+        "join_deflated_packets": join_sum(|j| j.deflated_packets),
+        "join_raw_bytes": join_raw,
+        "join_wire_bytes": join_wire,
+        "join_deflate_ratio": if join_wire == 0 { 1.0 } else { join_raw as f64 / join_wire as f64 },
+        "hidden": sum(|c| u64::from(c.hidden)),
     });
     let mut out = Map::new();
     out.insert("label".into(), json!(label));

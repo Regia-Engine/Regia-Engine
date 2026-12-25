@@ -73,6 +73,13 @@ use regia_scene::Transform;
 thread_local! {
     /// Joint-global composes `drive_ragdolls` ran on this thread (tests run the system directly
     /// on the test thread, so the count is race-free under parallel tests).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static GLOBALS_COMPOSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -85,6 +92,13 @@ fn note_compose() {
 #[cfg(test)]
 thread_local! {
     /// Bench A/B switch: true turns the steady kinematic skip off on this thread (tests only).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static STEADY_SKIP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

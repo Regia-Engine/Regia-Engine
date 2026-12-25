@@ -7,9 +7,10 @@ use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_agent::{AuditEntry, AuditLog, AuditObserver};
 use regia_ecs::prelude::*;
+use regia_ecs::reflect::AppTypeRegistry;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const CAP: usize = 2000;
@@ -34,6 +35,11 @@ pub struct ActivityEntry {
     pub assets: Vec<String>,
     /// `ok`, `error`, `expired`, `deferred`, or `board`.
     pub outcome: String,
+    /// True when this row's edit still has a before/after snapshot in this process.
+    ///
+    /// The snapshot itself is not part of the activity JSON. `editor.activity_diff` reads it.
+    /// Rows loaded from an older audit file stay false.
+    pub has_diff: bool,
 }
 
 impl ActivityEntry {
@@ -47,6 +53,7 @@ impl ActivityEntry {
             entities: Vec::new(),
             assets: Vec::new(),
             outcome: "ok".to_owned(),
+            has_diff: false,
         }
     }
 }
@@ -58,6 +65,12 @@ pub(crate) struct CommandActivity {
     agent_call: bool,
     pending_entities: Vec<u64>,
     pending_assets: Vec<String>,
+    /// Sequence of the edit row that still needs its undo id.
+    awaiting: Option<u64>,
+    /// Undo entry id for a row whose snapshot is pending or ready.
+    undo_ids: HashMap<u64, u64>,
+    /// Before/after snapshots keyed by activity sequence.
+    diffs: HashMap<u64, crate::activity_diff::Snap>,
 }
 
 impl CommandActivity {
@@ -75,14 +88,65 @@ impl CommandActivity {
         entry.assets.sort();
         entry.assets.dedup();
         if self.agent_call {
+            // The agent row is the call, not a second user edit of the same command.
             self.pending_entities.extend(entry.entities);
             self.pending_assets.extend(entry.assets);
         } else {
-            if self.entries.len() == CAP {
-                self.entries.pop_front();
+            let seq = entry.seq;
+            self.push_row(entry);
+            // Only the edit row keeps a diff. Undo and redo rows name the same command
+            // without a second snapshot.
+            if operation == "edit" {
+                self.awaiting = Some(seq);
             }
-            self.entries.push_back(entry);
         }
+    }
+
+    /// Attaches `id` to the edit row `record` just pushed. A later stamp does not move
+    /// an id onto an older row.
+    pub(crate) fn stamp_undo(&mut self, id: u64) {
+        let Some(seq) = self.awaiting.take() else {
+            return;
+        };
+        if self.entries.back().is_some_and(|entry| entry.seq == seq) {
+            self.undo_ids.insert(seq, id);
+        }
+    }
+
+    /// Sequences whose command is known and whose snapshot is not stored yet.
+    pub(crate) fn pending_ids(&self) -> Vec<(u64, u64)> {
+        self.undo_ids
+            .iter()
+            .filter(|(seq, _)| !self.diffs.contains_key(seq))
+            .map(|(seq, id)| (*seq, *id))
+            .collect()
+    }
+
+    /// Stores `snap` for `seq`, or clears the pending id when the command recorded nothing.
+    pub(crate) fn finish(&mut self, seq: u64, snap: crate::activity_diff::Snap) {
+        let kept = if let Some(entry) = self.entries.iter_mut().find(|entry| entry.seq == seq) {
+            let kept = !snap.is_empty();
+            entry.has_diff = kept;
+            kept
+        } else {
+            false
+        };
+        if kept {
+            self.diffs.insert(seq, snap);
+        } else {
+            self.undo_ids.remove(&seq);
+            self.diffs.remove(&seq);
+        }
+    }
+
+    fn push_row(&mut self, entry: ActivityEntry) {
+        if self.entries.len() == CAP
+            && let Some(old) = self.entries.pop_front()
+        {
+            self.diffs.remove(&old.seq);
+            self.undo_ids.remove(&old.seq);
+        }
+        self.entries.push_back(entry);
     }
 }
 
@@ -149,6 +213,10 @@ struct ActivityPanel {
     source: String,
     method: String,
     last_action: Option<u64>,
+    /// Activity sequence whose diff is open in the detail pane. `None` skips the diff.
+    open_diff: Option<u64>,
+    undo_ids: HashMap<u64, u64>,
+    diffs: HashMap<u64, crate::activity_diff::Snap>,
 }
 
 fn begin(world: &mut World) {
@@ -166,10 +234,13 @@ fn recorded(world: &mut World, audit: &AuditEntry<'_>, params: &Value) {
     };
     let mut entry = ActivityEntry::new("agent", who, audit.method.to_owned(), audit.unix_ms);
     entry.outcome = audit.outcome.to_owned();
-    if let Some(mut stack) = world.get_resource_mut::<UndoStack>() {
-        stack.activity.agent_call = false;
-        entry.entities = std::mem::take(&mut stack.activity.pending_entities);
-        entry.assets = std::mem::take(&mut stack.activity.pending_assets);
+    // The command sits inside the stack resource. Take the stack out so the snapshot
+    // can read the world (names, the type registry) without borrowing it twice.
+    let mut stack = world.remove_resource::<UndoStack>();
+    if let Some(held) = stack.as_mut() {
+        held.activity.agent_call = false;
+        entry.entities = std::mem::take(&mut held.activity.pending_entities);
+        entry.assets = std::mem::take(&mut held.activity.pending_assets);
     }
     // Refused requests are observed too; the bounded extraction never keeps a client-supplied list whole.
     let (entities, assets) = regia_agent::audit_targets(params);
@@ -189,11 +260,32 @@ fn recorded(world: &mut World, audit: &AuditEntry<'_>, params: &Value) {
     entry.entities.dedup();
     entry.assets.sort();
     entry.assets.dedup();
-    let mut panel = world.get_resource_or_insert_with(ActivityPanel::default);
-    if panel.entries.len() == CAP {
-        panel.entries.pop_front();
+    // Key off this call's undo link. The stack's audit id stays set for later reads,
+    // and a read must not inherit the previous edit.
+    let undo_id = audit.undo_entry;
+    let snap = undo_id.and_then(|id| {
+        let held = stack.as_ref()?;
+        let registry = world.get_resource::<AppTypeRegistry>()?.clone();
+        let registry = registry.read();
+        held.command(id)
+            .map(|command| crate::activity_diff::capture(world, &registry, command))
+    });
+    if let Some(held) = stack {
+        world.insert_resource(held);
     }
-    panel.entries.push_back(entry);
+    crate::agent_presence::note_agent_touch(world, &entry.entities, audit.method, audit.outcome);
+    let mut panel = world.get_resource_or_insert_with(ActivityPanel::default);
+    let seq = entry.seq;
+    push_panel(&mut panel, entry);
+    if let Some(snap) = snap.filter(|snap| !snap.is_empty()) {
+        if let Some(row) = panel.entries.iter_mut().find(|row| row.seq == seq) {
+            row.has_diff = true;
+        }
+        if let Some(id) = undo_id {
+            panel.undo_ids.insert(seq, id);
+        }
+        panel.diffs.insert(seq, snap);
+    }
 }
 
 /// Installs the optional audit observer and reads the existing, bounded JSONL log once.
@@ -273,10 +365,7 @@ fn load_history(world: &mut World) {
                             .map(str::to_owned)
                             .collect();
                     }
-                    if panel.entries.len() == CAP {
-                        panel.entries.pop_front();
-                    }
-                    panel.entries.push_back(entry);
+                    push_panel(&mut panel, entry);
                 }
             }
         }
@@ -286,19 +375,128 @@ fn load_history(world: &mut World) {
 
 /// Keeps session activity when a level/prefab switch replaces its undo stack.
 pub(crate) fn retain_commands(world: &mut World) {
-    let entries = world
-        .get_resource_mut::<UndoStack>()
-        .map(|mut stack| std::mem::take(&mut stack.activity.entries))
-        .unwrap_or_default();
-    if entries.is_empty() {
+    // Snapshot while the commands are still on the stack. The replacement stack is empty,
+    // so a later lookup of the live command would drop `has_diff`.
+    ensure_diffs(world);
+    let taken = world.get_resource_mut::<UndoStack>().map(|mut stack| {
+        (
+            std::mem::take(&mut stack.activity.entries),
+            std::mem::take(&mut stack.activity.diffs),
+            std::mem::take(&mut stack.activity.undo_ids),
+        )
+    });
+    let Some((entries, diffs, undo_ids)) = taken else {
+        return;
+    };
+    if entries.is_empty() && diffs.is_empty() {
         return;
     }
     let mut panel = world.get_resource_or_insert_with(ActivityPanel::default);
+    panel.diffs.extend(diffs);
+    panel.undo_ids.extend(undo_ids);
     panel.entries.extend(entries);
     panel.entries.make_contiguous().sort_by_key(|entry| entry.seq);
     while panel.entries.len() > CAP {
-        panel.entries.pop_front();
+        if let Some(old) = panel.entries.pop_front() {
+            panel.diffs.remove(&old.seq);
+            panel.undo_ids.remove(&old.seq);
+            if panel.open_diff == Some(old.seq) {
+                panel.open_diff = None;
+            }
+        }
     }
+}
+
+/// Fills user-edit snapshots whose undo id is known and whose JSON is not stored yet.
+pub(crate) fn ensure_diffs(world: &mut World) {
+    let Some(mut stack) = world.remove_resource::<UndoStack>() else {
+        return;
+    };
+    let pending = stack.activity.pending_ids();
+    if pending.is_empty() {
+        world.insert_resource(stack);
+        return;
+    }
+    let Some(registry) = world.get_resource::<AppTypeRegistry>().cloned() else {
+        world.insert_resource(stack);
+        return;
+    };
+    let registry = registry.read();
+    let mut finished = Vec::with_capacity(pending.len());
+    for (seq, id) in pending {
+        let snap = stack
+            .command(id)
+            .map(|command| crate::activity_diff::capture(world, &registry, command))
+            .unwrap_or_default();
+        finished.push((seq, snap));
+    }
+    drop(registry);
+    for (seq, snap) in finished {
+        stack.activity.finish(seq, snap);
+    }
+    world.insert_resource(stack);
+}
+
+/// One activity row and its snapshot, copied so the caller can keep using the world.
+pub(crate) struct ActivityHit {
+    /// RPC method or edit/undo/redo description.
+    pub method: String,
+    /// Connection name or `User`.
+    pub who: String,
+    /// Whether a non-empty snapshot is stored for this row.
+    pub has_diff: bool,
+    /// The stored snapshot, when this row has one.
+    pub snap: Option<crate::activity_diff::Snap>,
+    /// Undo entry id this row was stamped with.
+    pub undo_id: Option<u64>,
+}
+
+/// The activity row `seq` from the panel or the live undo journal.
+pub(crate) fn find_activity(world: &World, seq: u64) -> Option<ActivityHit> {
+    if let Some(hit) = world
+        .get_resource::<ActivityPanel>()
+        .and_then(|panel| hit_from(panel, seq))
+    {
+        return Some(hit);
+    }
+    world
+        .get_resource::<UndoStack>()
+        .and_then(|stack| hit_from_command(&stack.activity, seq))
+}
+
+fn hit_from(panel: &ActivityPanel, seq: u64) -> Option<ActivityHit> {
+    let entry = panel.entries.iter().find(|entry| entry.seq == seq)?;
+    Some(ActivityHit {
+        method: entry.method.clone(),
+        who: entry.who.clone(),
+        has_diff: entry.has_diff,
+        snap: panel.diffs.get(&seq).cloned(),
+        undo_id: panel.undo_ids.get(&seq).copied(),
+    })
+}
+
+fn hit_from_command(activity: &CommandActivity, seq: u64) -> Option<ActivityHit> {
+    let entry = activity.entries.iter().find(|entry| entry.seq == seq)?;
+    Some(ActivityHit {
+        method: entry.method.clone(),
+        who: entry.who.clone(),
+        has_diff: entry.has_diff,
+        snap: activity.diffs.get(&seq).cloned(),
+        undo_id: activity.undo_ids.get(&seq).copied(),
+    })
+}
+
+fn push_panel(panel: &mut ActivityPanel, entry: ActivityEntry) {
+    if panel.entries.len() == CAP
+        && let Some(old) = panel.entries.pop_front()
+    {
+        panel.diffs.remove(&old.seq);
+        panel.undo_ids.remove(&old.seq);
+        if panel.open_diff == Some(old.seq) {
+            panel.open_diff = None;
+        }
+    }
+    panel.entries.push_back(entry);
 }
 
 fn activity(world: &mut World, params: &Value) -> Result<Value, RpcError> {
@@ -325,6 +523,7 @@ fn activity(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         None => "",
         Some(value) => value.as_str().ok_or_else(|| invalid("method must be text"))?,
     };
+    ensure_diffs(world);
     let mut entries: Vec<_> = world
         .get_resource::<ActivityPanel>()
         .into_iter()
@@ -372,7 +571,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     description: "Method/command substring filter.",
                 },
             ],
-            result: "{entries: [{seq, unix_ms, source, who, method, entities, assets, outcome}], next}",
+            result: "{entries: [{seq, unix_ms, source, who, method, entities, assets, outcome, has_diff}], next}",
             mutating: false,
             permission: Permission::Read,
         },
@@ -458,6 +657,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
                     .flatten()
                     .filter_map(Value::as_u64)
                 {
+                    crate::agent_presence::activity_dot(ui, world, bits);
                     let entity = crate::command::resolve_entity(world, bits);
                     if crate::agent_parity::action_enabled(
                         ui,
@@ -475,13 +675,86 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
                         world.resource_mut::<ActivityPanel>().last_action = Some(frame);
                     }
                 }
+                if entry["has_diff"].as_bool() == Some(true) {
+                    let seq = entry["seq"].as_u64().unwrap_or(0);
+                    // After the row's entity buttons, so Tab still reaches "Select entity" first.
+                    let label = format!("{} {seq}", tr!("ed-activity-panel-diff", "Diff"));
+                    if ui.button(label).clicked()
+                        && world.resource::<ActivityPanel>().last_action != Some(frame)
+                    {
+                        world.resource_mut::<ActivityPanel>().open_diff = Some(seq);
+                        world.resource_mut::<ActivityPanel>().last_action = Some(frame);
+                    }
+                }
                 for asset in entry["assets"].as_array().into_iter().flatten() {
                     ui.label(asset.as_str().unwrap_or(""));
                 }
             });
         }
     });
+    // The detail is outside the scroll and only when a row is open, so a closed panel does no diff work.
+    let open = world
+        .get_resource::<ActivityPanel>()
+        .and_then(|panel| panel.open_diff);
+    if let Some(seq) = open {
+        draw_diff(ui, world, seq, frame);
+    }
     ui.ctx().data_mut(|d| d.insert_temp(offsets_id, offsets));
+}
+
+/// The open row's before/after, using the same `editor.activity_diff` result as the agent.
+fn draw_diff(ui: &mut egui::Ui, world: &mut World, seq: u64, frame: u64) {
+    let sentence = match crate::activity_diff::later_undo(world, seq) {
+        crate::activity_diff::LaterUndo::Only => {
+            tr!(
+                "ed-activity-panel-diff-only",
+                "editor.undo_to undoes this entry only"
+            )
+        }
+        crate::activity_diff::LaterUndo::Later(count) => tr!(
+            "ed-activity-panel-diff-later",
+            "editor.undo_to also undoes { $count } later entries",
+            count = count
+        ),
+        crate::activity_diff::LaterUndo::Unapplied => tr!(
+            "ed-activity-panel-diff-unapplied",
+            "This entry is on the redo branch. editor.undo_to only restores applied history, linearly."
+        ),
+    };
+    match crate::activity_diff::activity_diff(world, &json!({"seq": seq})) {
+        Ok(value) => {
+            ui.label(sentence);
+            for entity in value["entities"].as_array().into_iter().flatten() {
+                ui.label(entity["change"].as_str().unwrap_or(""));
+                let bits = entity["id"].as_u64().unwrap_or(0);
+                let resolved = crate::command::resolve_entity(world, bits);
+                if crate::agent_parity::action_enabled(
+                    ui,
+                    resolved.is_some(),
+                    &crate::agent_parity::ACTIVITY_SELECT,
+                    Some(format!("Select entity {bits}")),
+                )
+                .clicked()
+                    && world.resource::<ActivityPanel>().last_action != Some(frame)
+                    && let Some(entity) = resolved
+                {
+                    world
+                        .get_resource_or_insert_with(crate::selection::Selection::default)
+                        .select(entity, crate::selection::SelectMode::Replace);
+                    world.resource_mut::<ActivityPanel>().last_action = Some(frame);
+                }
+            }
+        }
+        Err(error) => {
+            let code = error
+                .data
+                .as_ref()
+                .and_then(|data| data.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("activity_no_diff");
+            ui.label(code);
+        }
+    }
 }
 
 /// Frames after which the panel forgets its remembered offsets (a time zone change is picked up).

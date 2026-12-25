@@ -25,6 +25,11 @@
 //! - [`casters`]: casters outside the frame's mesh list (a shared draw's proxy, persistent
 //!   instance sets), the refit-or-rebuild choice, the masked-caster proxy and the rule for
 //!   skipping unread shadow maps (ADR-2310).
+//! - [`cutout`]: conservative per-triangle cutout classification from an alpha texture's
+//!   min/max mip pyramid (ADR-16294).
+//! - [`cutout_mask`]: the ray-query mask table (ADR-16426). A device with a texture binding
+//!   array samples albedo alpha at the hit; any other device keeps the fixed coverage proxy.
+//!   Opaque triangles can be split into their own geometry, and fully transparent ones dropped.
 //!
 //! Nothing here runs in a frame unless the profile asks for it.
 
@@ -33,11 +38,14 @@ pub mod adapters;
 pub mod apple;
 pub mod bvh;
 pub mod casters;
+pub mod cutout;
+pub mod cutout_mask;
 pub mod probe;
 pub mod shadow;
 pub mod sun_trace;
 pub mod variant;
 
+pub use accel::BlasGeometry;
 pub use accel::{
     AccelBuildStats, AccelError, AccelInstance, AccelMesh, AccelPlan, AccelPlanError, AccelPlanner, BlasPlan,
     GpuAccel, GpuAccelMesh, TlasInstancePlan, tlas_transform,
@@ -52,6 +60,11 @@ pub use bvh::{BvhError, BvhNode, BvhTriangle, ShadowBvh, any_hit, triangle_cover
 pub use casters::{
     MASKED_COVERAGE, SceneChange, SceneSignature, SharedTraceCasters, SunMapReaders, TraceCasterInstance,
     TraceCasterMesh, classify_scene_change, sun_map_keep_mask,
+};
+pub use cutout::{AlphaPyramid, CutoutClass};
+pub use cutout_mask::{
+    CUTOUT_MASK_CAPACITY, CutoutMaskTier, CutoutPrimitiveMap, CutoutSplit, cutout_accepts, cutout_mask_tier,
+    interpolate_hit_uv, nearest_alpha_byte, nearest_texel, split_cutout_triangles,
 };
 #[cfg(feature = "test-hooks")]
 pub use probe::record_device_report_for_test;

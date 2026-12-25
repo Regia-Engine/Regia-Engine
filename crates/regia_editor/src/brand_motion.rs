@@ -279,11 +279,19 @@ pub fn settings(ctx: &egui::Context) -> MotionSettings {
     ctx.data(|d| d.get_temp(settings_key())).unwrap_or_default()
 }
 
-/// Whether `style` already follows `settings`.
-fn style_follows(style: &egui::Style, settings: &MotionSettings) -> bool {
-    let min_text = settings.min_text_points();
+/// Whether `style` already follows `settings` and the active theme's metric tokens.
+fn style_follows(
+    style: &egui::Style,
+    settings: &MotionSettings,
+    metrics: &crate::design_tokens::ThemeMetrics,
+) -> bool {
+    let min_text = metrics.min_text_points * settings.text_scale.clamp(0.5, 4.0);
+    let target = match settings.density {
+        Density::Compact => metrics.target_compact,
+        Density::Comfortable => metrics.target_comfortable,
+    };
     style.animation_time == 0.0
-        && style.spacing.interact_size.y == settings.density.target_points()
+        && style.spacing.interact_size.y == target
         && style.interaction.tooltip_delay == settings.tooltip_delay.secs()
         && style.interaction.tooltip_grace_time == settings.tooltip_delay.grace_secs()
         && style
@@ -293,12 +301,16 @@ fn style_follows(style: &egui::Style, settings: &MotionSettings) -> bool {
 }
 
 /// Gives every egui style of `ctx` the motion and density rules: no state-change animation
-/// (`animation_time` 0), controls [`Density::target_points`] tall, every text style at least
-/// [`MotionSettings::min_text_points`], the preferred tooltip delay with the kit's warm-up, and no scroll
-/// animation under reduced motion. Stores `settings` for [`settings`].
+/// (`animation_time` 0), controls sized by the theme's density target tokens, every text style at
+/// least the theme's minimum text token times text scale, the preferred tooltip delay with the
+/// kit's warm-up, and no scroll animation under reduced motion. Stores `settings` for [`settings`].
 pub fn apply_style(ctx: &egui::Context, settings: MotionSettings) {
-    let min_text = settings.min_text_points();
-    let target = settings.density.target_points();
+    let metrics = crate::theme::ui_tokens(ctx).metrics;
+    let min_text = metrics.min_text_points * settings.text_scale.clamp(0.5, 4.0);
+    let target = match settings.density {
+        Density::Compact => metrics.target_compact,
+        Density::Comfortable => metrics.target_comfortable,
+    };
     ctx.all_styles_mut(|style| {
         style.animation_time = 0.0;
         style.spacing.interact_size.y = target;
@@ -325,8 +337,9 @@ pub fn sync(ctx: &egui::Context, world: &mut World) {
         .get_resource::<EditorPreferences>()
         .map(MotionSettings::from_prefs)
         .unwrap_or_default();
+    let metrics = crate::theme::tokens(world).metrics;
     let stored: Option<MotionSettings> = ctx.data(|d| d.get_temp(settings_key()));
-    if stored != Some(wanted) || !style_follows(&ctx.global_style(), &wanted) {
+    if stored != Some(wanted) || !style_follows(&ctx.global_style(), &wanted, &metrics) {
         apply_style(ctx, wanted);
     }
     if world.get_resource::<MotionSettings>() != Some(&wanted) {
@@ -691,7 +704,9 @@ pub fn fade_overlays(ctx: &egui::Context) {
             )
         };
         blur_radii = (window_radius, menu_radius);
-        let frosted = crate::theme::frosted_overlay_fill(window_fill);
+        let token_metrics = crate::theme::ui_tokens(ctx).metrics;
+        let [r, g, b, _] = window_fill.to_srgba_unmultiplied();
+        let frosted = egui::Color32::from_rgba_unmultiplied(r, g, b, token_metrics.frosted_alpha);
         // An overlay without a known area (no rect to blur) keeps its opaque fill.
         blurred.extend(
             drawn
@@ -730,15 +745,18 @@ pub fn fade_overlays(ctx: &egui::Context) {
             });
         }
     }
+    let blur_points = crate::theme::ui_tokens(ctx).metrics.backdrop_blur_points;
     let marker = |layer: egui::LayerId, opacity: f32| {
-        let radius = if layer.order == egui::Order::Middle {
-            blur_radii.0
-        } else {
-            blur_radii.1
-        };
+        // Pane toolbars share the windows' order but draw the menu frame.
+        let radius =
+            if layer.order == egui::Order::Middle && !crate::viewport_overlays::is_pane_layer(ctx, layer) {
+                blur_radii.0
+            } else {
+                blur_radii.1
+            };
         crate::overlay_backdrop::BackdropMarker {
             opacity,
-            blur_points: BACKDROP_BLUR_POINTS,
+            blur_points,
             corner_radius: [radius.nw, radius.ne, radius.se, radius.sw].map(f32::from),
         }
     };

@@ -539,6 +539,9 @@ pub fn tick(world: &mut World) {
     crate::terrain_source_import::tick_job(world);
     // Terrain ▸ Overview (ADR-8596): a returned bake ends its job.
     crate::terrain_overview_job::tick_job(world);
+    crate::terrain_erosion_job::tick_job(world);
+    crate::terrain_cover::tick_job(world);
+    crate::terrain_rules::tick_job(world);
     // The content scale proof's progress and report identity events (CT-32, ADR-8684).
     crate::content_scale_jobs::tick(world);
     crate::cloth_panel::tick_paint_job(world);

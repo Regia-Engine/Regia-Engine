@@ -203,13 +203,16 @@ grab a ledge).
 
 ### Full-body IK and hand grips as graph nodes
 
-`.animgraph.ron` v5 (ADR-10498) adds two graph nodes. `FullBodyIk` moves several end effectors at
-once: hands, feet, the head. Each effector is a chain from `root` down to `tip`, with a `target`
-(a vec3 parameter or a socket), an optional `pole` and an optional `weight_param`. Chains may share
-joints, such as two arms rooted at the spine. Each pass solves every effector's chain in list order,
-and the node stops once every tip is within `tolerance` or after `passes` passes (default 4, at most
-32). When goals conflict, the effector listed last wins the shared joints. An effector weight below
-1 moves the goal toward where the inner graph left the tip, so 0.5 reaches halfway.
+`.animgraph.ron` v5 (ADR-10498, ADR-16563) adds two graph nodes. `FullBodyIk` moves several end
+effectors at once: hands, feet, the head. Each effector is a chain from `root` down to `tip`, with
+a `target` (a vec3 parameter or a socket), an optional `pole` and an optional `weight_param`.
+Chains may share joints, such as two arms rooted at the spine or pelvis. Each pass solves all live
+effectors in canonical order (independent of list order), stopping once every tip is within
+`tolerance` or after `passes` passes (default 4, at most 32). When chains share rotating joints and
+their goals conflict, the solver settles on a weighted sub-base centroid and `so(3)` rotation
+compromise (symmetric for equal weights) instead of letting the last-listed effector win. An
+effector weight below 1 moves the goal toward where the inner graph left the tip (so 0.5 reaches
+halfway) and weights that effector's share of any shared-joint compromise.
 
 `HandGrip` puts a hand on a grip carried by another joint, such as a rifle's foregrip or the other
 hand on a two-handed sword. The grip frame is the `attach` joint's transform times `offset` and

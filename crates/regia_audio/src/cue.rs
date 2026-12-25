@@ -19,8 +19,14 @@ use crate::sound::{PlaybackParams, SoundAsset};
 /// `docs/formats/audio-cue-v1.md`); a file without one is v1. v2 (ADR-272) adds the optional
 /// `version`, `filter_cutoff_hz` and `filter_offset_octaves` fields; every v1 file loads
 /// unchanged because each new field defaults to the old behavior. v3 (ADR-1697) adds the optional
-/// `caption` (a sound caption the cue sends once per play); v1 and v2 files load unchanged.
-pub const CUE_VERSION: u32 = 3;
+/// `caption` (a sound caption the cue sends once per play); v1 and v2 files load unchanged. v4
+/// (ADR-16443) adds the [`StealPolicy::Random`] variant. Older files load unchanged. A file that
+/// names `Random` with a version below 4 is refused, so an older reader that stops at the version
+/// field never has to parse the new variant.
+pub const CUE_VERSION: u32 = 4;
+
+/// The first `.cue.ron` version that may name [`StealPolicy::Random`].
+const RANDOM_STEAL_VERSION: u32 = 4;
 
 /// How a cue walks its entries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +48,11 @@ pub enum StealPolicy {
     Oldest,
     /// Stop the quietest instance of this cue and start the new one.
     Quietest,
+    /// Stop one live instance of this cue chosen by [`crate::Audio`]'s world seed.
+    ///
+    /// The draw uses a generator seeded from that seed on its own stream, in live-voice order,
+    /// so the same seed and the same play sequence always steal the same voice.
+    Random,
     /// Refuse the new play.
     None,
 }
@@ -313,7 +324,17 @@ impl SoundCueDef {
                 ),
             ));
         }
-        ron::from_str(text).map_err(|e| AudioError::load("cue", e))
+        let def: Self = ron::from_str(text).map_err(|e| AudioError::load("cue", e))?;
+        if def.steal == StealPolicy::Random && def.version < RANDOM_STEAL_VERSION {
+            return Err(AudioError::load(
+                "cue",
+                format!(
+                    "`steal: Random` needs cue format version {RANDOM_STEAL_VERSION}; the file says version {}",
+                    def.version
+                ),
+            ));
+        }
+        Ok(def)
     }
 
     /// Serializes the definition to pretty RON (`.cue.ron`).
@@ -321,8 +342,8 @@ impl SoundCueDef {
         ron::ser::to_string_pretty(self, regia_core::ron_pretty()).map_err(|e| AudioError::load("cue", e))
     }
 
-    /// Migrates v1 cue text to the current version. Every v2 field defaults to the v1 behavior,
-    /// so this is load, stamp the version, re-save.
+    /// Migrates v1, v2 or v3 cue text to the current version. Later fields and variants are
+    /// optional or new, so this is load, stamp the version, re-save.
     pub fn migrate_ron(text: &str) -> Result<String, AudioError> {
         let mut def = Self::from_ron(text)?;
         def.version = CUE_VERSION;
@@ -400,10 +421,11 @@ pub fn cue_schema_fingerprint() -> String {
     ])
 }
 
-/// The versions a built-in migration step leaves (`from` side): v1 and v2 → v3
-/// ([`SoundCueDef::migrate_ron`]; v3 adds only the optional `caption`).
+/// The versions a built-in migration step leaves (`from` side): v1, v2 and v3 → v4
+/// ([`SoundCueDef::migrate_ron`]; v3 adds the optional `caption`, v4 the
+/// [`StealPolicy::Random`] variant).
 pub fn cue_migration_sources() -> Vec<u32> {
-    vec![1, 2]
+    vec![1, 2, 3]
 }
 
 /// Pure selection state of one cue: enforces mode, no-repeat and variation ranges.
@@ -808,7 +830,20 @@ mod tests {
     fn the_fingerprint_names_the_caption_fields() {
         let fingerprint = cue_schema_fingerprint();
         assert!(fingerprint.contains("planned_ms"), "{fingerprint}");
-        assert_eq!(cue_migration_sources(), vec![1, 2]);
+        assert!(fingerprint.contains("Random"), "{fingerprint}");
+        assert_eq!(cue_migration_sources(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn random_steal_needs_cue_version_4() {
+        let v3 = r#"(version: 3, name: "x", sounds: [(sound: "a.ogg")], steal: Random)"#;
+        let err = SoundCueDef::from_ron(v3).expect_err("v3 cannot name Random");
+        assert!(err.to_string().contains("version 4"), "{err}");
+        let v4 = r#"(version: 4, name: "x", sounds: [(sound: "a.ogg")], steal: Random)"#;
+        let def = SoundCueDef::from_ron(v4).expect("v4");
+        assert_eq!(def.steal, StealPolicy::Random);
+        let back = SoundCueDef::from_ron(&def.to_ron().expect("save")).expect("reload");
+        assert_eq!(back.steal, StealPolicy::Random);
     }
 
     #[test]

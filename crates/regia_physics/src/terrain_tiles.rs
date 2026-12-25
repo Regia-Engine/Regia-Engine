@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rapier3d::geometry::ColliderHandle as RapierColliderHandle;
 use regia_core::math::Vec3;
+use regia_core::math::det::quat_rotate;
 use regia_ecs::prelude::*;
 use regia_scene::level::{LevelId, LevelMember};
 use regia_scene::stream_grid::CellCoord;
@@ -865,7 +866,7 @@ fn build_tile(
     let tile = Collider {
         shape,
         offset: Transform {
-            translation: collider.offset.translation + collider.offset.rotation * center,
+            translation: collider.offset.translation + quat_rotate(collider.offset.rotation, center),
             ..collider.offset
         },
         sensor: collider.sensor,

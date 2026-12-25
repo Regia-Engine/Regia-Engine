@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Weather data the renderer, physics and audio read without depending on `regia_vfx`
 //! (spec 99, ADR-1847): the wind near the ground, the state of wet or snowy surfaces and the
-//! extinction of the falling rain and snow. Data only: no systems live here.
+//! extinction of the falling rain and snow, and a lightning flash lighting the sky. Data only: no
+//! systems live here.
 //! `regia_vfx::weather` fills these resources while the project's effects are on
 //! (`config/weather.ron`); a host or an agent may also insert and set them by hand.
 
@@ -165,6 +166,44 @@ pub struct WeatherAir {
     pub extinction_per_m: f32,
 }
 
+/// A lightning flash lighting the sky this frame: the radiance the lit cloud and air add to the
+/// sky dome, and where the light comes from.
+///
+/// The renderer adds `radiance` to the sky background (strongest toward `source`), to the cloud
+/// and fog ambient light, and lights surfaces with its hemisphere as a shadowless directional fill
+/// from `source` (`π × radiance`, the image light's flash). Zero radiance, or no resource, is no
+/// flash. `regia_vfx::weather` writes it while a strike is live ([`SkyFlash::NONE`] otherwise).
+#[derive(Resource, Reflect, Clone, Copy, Debug, Default, PartialEq)]
+#[reflect(Resource, Default)]
+pub struct SkyFlash {
+    /// Linear RGB radiance the flash adds to the sky (cd/m²). Negative or non-finite channels
+    /// read as zero.
+    pub radiance: [f32; 3],
+    /// World position the flash comes from (the strike's channel, meters).
+    pub source: [f32; 3],
+}
+
+impl SkyFlash {
+    /// No flash.
+    pub const NONE: Self = Self {
+        radiance: [0.0; 3],
+        source: [0.0; 3],
+    };
+
+    /// The radiance with negative and non-finite channels set to zero.
+    #[must_use]
+    pub fn sanitized_radiance(&self) -> [f32; 3] {
+        self.radiance
+            .map(|c| if c.is_finite() { c.max(0.0) } else { 0.0 })
+    }
+
+    /// `true` while the flash adds light (any channel of [`Self::sanitized_radiance`] above 0).
+    #[must_use]
+    pub fn is_lit(&self) -> bool {
+        self.sanitized_radiance().iter().any(|c| *c > 0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +224,18 @@ mod tests {
         };
         assert_eq!(off.active(), None, "Off reads as no wind, the values are kept");
         assert_eq!(off.speed(), 5.0);
+    }
+
+    #[test]
+    fn sky_flash_sanitizes_its_radiance() {
+        assert!(!SkyFlash::NONE.is_lit());
+        assert_eq!(SkyFlash::default(), SkyFlash::NONE);
+        let flash = SkyFlash {
+            radiance: [f32::NAN, -1.0, 2.0],
+            source: [0.0; 3],
+        };
+        assert_eq!(flash.sanitized_radiance(), [0.0, 0.0, 2.0]);
+        assert!(flash.is_lit());
     }
 
     /// Spec 99 § 3.3: the foliage call turns the weather's wind into an explicit choice.

@@ -18,7 +18,7 @@
 //!   deterministic sample simulation, and the `lockstep_bot` processes for a real-socket match.
 //!   A plan runs the `lockstep-mix` profiles through it ([`lockstep_scenario`], ADR-8209).
 //! - [`report`]: measurements, bars, `result.json` and `summary.md`.
-//! - [`timed`]: the time harness (ADR-8185): ECS worlds with client prediction over the real
+//! - `timed` (feature `ecs`): the time harness (ADR-8185): ECS worlds with client prediction over the real
 //!   transport in virtual microseconds, with per-client clock rates, sub-tick delivery and RTT
 //!   steps and ramps; reports corrections, resyncs, input lead error and missing inputs.
 //! - [`vectors`]: per-system state vectors (one word per system and tick) stepped through the lockstep
@@ -29,6 +29,9 @@
 //!   `lockstep_bot` host and its seat processes on two operating systems, and the judge.
 //! - [`lockstep_resume`]: a scripted virtual-time lockstep seat rejoin that proves what the
 //!   seat's return showed, beside the `+rejoin` row of [`lockstep`].
+//! - [`load`]: the load bot and headless load server (ADR-16178) for rehearsing a public stress test:
+//!   up to a few hundred real-socket clients from one machine, direct or through a relay, joining and
+//!   leaving on a schedule, with a JSON + text summary of tick cost, bandwidth, joins and refusals.
 //!
 //! `cargo xtask net-soak` runs a plan through the `net_soak` test of `regia_test_utils`
 //! (`crates/regia_test_utils/tests/net_soak.rs`), which calls [`run_plan`] with that crate's counting
@@ -38,6 +41,7 @@
 
 pub mod game;
 pub mod impair;
+pub mod load;
 pub mod lockstep;
 pub mod lockstep_resume;
 pub mod lockstep_save;

@@ -17,10 +17,14 @@ use std::sync::Arc;
 use regia_app::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::GRAVITY;
 use crate::sampler::TerrainMap;
 
 /// Version of the serialized [`ShoreField`] ([`ShoreField::to_bytes`]).
-pub const SHORE_FORMAT_VERSION: u32 = 1;
+///
+/// 2 adds the travel-time field ([`ShoreField::travel_time`], [`ShoreField::travel_dir`]); a
+/// v1 field is refused and re-baked (a derived cache, spec 87 § 2.3).
+pub const SHORE_FORMAT_VERSION: u32 = 2;
 
 /// Magic bytes in front of a serialized [`ShoreField`].
 pub const SHORE_MAGIC: [u8; 4] = *b"RGSH";
@@ -48,6 +52,21 @@ pub const MIN_KH: f32 = 1.0e-4;
 /// The depth a point outside every shore field counts as (deep water: waves unscaled); the GPU
 /// pads the shore texture with it.
 pub const SHORE_DEEP: f32 = 1.0e30;
+
+/// Travel time (s) where no shore is reachable (a wet texel with no shoreline in the field).
+pub const TRAVEL_TIME_FAR: f32 = 1.0e6;
+
+/// The swell period (s) the travel-time bake uses when the caller gives none (about an 8 s ocean
+/// swell; the shallow-limit speed `√(g h)` is independent of the period, so the field only differs
+/// by it in intermediate depth).
+pub const DEFAULT_SWELL_PERIOD: f32 = 8.0;
+
+/// Meters out from the shoreline over which the swell's phase and direction blend toward the
+/// travel-time field (ADR-16308 § 4); offshore of this the swell is unchanged.
+pub const SHORE_REFRACT_BAND: f32 = 200.0;
+
+/// Safety cap on the fast-sweeping rounds of the eikonal solver; a field converges in far fewer.
+const MAX_FAST_SWEEPS: usize = 256;
 
 /// Breaker foam starts where a wave's shoaled amplitude reaches this fraction of the breaking cap.
 pub const BREAKER_ONSET: f32 = 0.7;
@@ -93,6 +112,10 @@ pub struct ShoreBakeDesc {
     pub max: [f32; 2],
     /// Wanted texel (m); raised to [`MIN_SHORE_CELL`] and until [`MAX_SHORE_SIZE`] fits.
     pub cell: f32,
+    /// The swell's period (s) the travel-time field is baked for; its linear-theory crest speed
+    /// decides how fast a front crosses each depth. A finite positive value; [`DEFAULT_SWELL_PERIOD`]
+    /// when unknown.
+    pub period: f32,
 }
 
 /// The bed under one point of a [`ShoreField`] ([`ShoreField::sample`]).
@@ -102,6 +125,29 @@ pub struct ShoreSample {
     pub distance: f32,
     /// Water depth (m): the level minus the bed; negative on land.
     pub depth: f32,
+}
+
+/// The travel time and crest direction at one point of a [`ShoreField`]
+/// ([`ShoreField::travel`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ShoreTravel {
+    /// Seconds a crest takes from this point to the nearest shore at the local crest speed.
+    pub time: f32,
+    /// Unit direction a crest travels (shoreward, the negative of the travel-time gradient);
+    /// `[0, 0]` where there is no shore.
+    pub dir: [f32; 2],
+}
+
+/// The travel-time refraction blend at one point of a [`ShoreField`] (ADR-16308 § 4):
+/// the travel time and crest direction with how far the swell blends toward them there.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ShoreRefraction {
+    /// Blend weight 0..=1 (1 at the shoreline, 0 at and beyond [`SHORE_REFRACT_BAND`], 0 on land).
+    pub weight: f32,
+    /// Seconds a crest takes from this point to the nearest shore ([`ShoreTravel::time`]).
+    pub time: f32,
+    /// Unit direction a crest travels ([`ShoreTravel::dir`]).
+    pub dir: [f32; 2],
 }
 
 /// Summary numbers of a field (agent `water.state`).
@@ -138,6 +184,12 @@ pub struct ShoreField {
     pub distance: Vec<f32>,
     /// Level minus bed per texel, row-major, m: + water, − land.
     pub depth: Vec<f32>,
+    /// Seconds a crest takes from each wet texel to the nearest shore at the local crest speed,
+    /// row-major; 0 on land (the shore itself) and where no shoreline exists in the field.
+    pub travel_time: Vec<f32>,
+    /// Unit direction a crest travels per texel (shoreward, the negative of the travel-time
+    /// gradient), row-major; `[0, 0]` on land and where the gradient vanishes.
+    pub travel_dir: Vec<[f32; 2]>,
 }
 
 /// The shore field of a plane body, on the body's entity (spec 87 § 2.2).
@@ -145,6 +197,9 @@ pub struct ShoreField {
 pub struct WaterShore {
     /// The baked field (shared with the GPU upload).
     pub field: Arc<ShoreField>,
+    /// The swell period (s) the field's travel time was baked for (ADR-16308); a swell whose
+    /// dominant period differs re-bakes.
+    pub period: f32,
 }
 
 impl ShoreField {
@@ -160,6 +215,9 @@ impl ShoreField {
         }
         if !desc.min.iter().chain(&desc.max).all(|v| v.is_finite()) {
             return Err(ShoreError::NotFinite("shore.rect"));
+        }
+        if !(desc.period.is_finite() && desc.period > 0.0) {
+            return Err(ShoreError::NotFinite("shore.period"));
         }
         let span = [desc.max[0] - desc.min[0], desc.max[1] - desc.min[1]];
         if !(span[0] > 0.0 && span[1] > 0.0) {
@@ -197,6 +255,7 @@ impl ShoreField {
             }
         }
         let distance = signed_distance(&depth, w, h, cell);
+        let (travel_time, travel_dir) = travel_time_field(&depth, w, h, cell, desc.period);
         Ok(Self {
             format_version: SHORE_FORMAT_VERSION,
             origin: desc.min,
@@ -205,11 +264,14 @@ impl ShoreField {
             level: desc.level,
             distance,
             depth,
+            travel_time,
+            travel_dir,
         })
     }
 
     /// Bakes a field from a terrain's bilinear height over `min..max` at the map's sample spacing
-    /// (at least [`MIN_SHORE_CELL`]).
+    /// (at least [`MIN_SHORE_CELL`]), for the swell of period `period` (s) the travel-time field
+    /// uses (ADR-16308).
     ///
     /// # Errors
     ///
@@ -219,6 +281,7 @@ impl ShoreField {
         level: f32,
         min: [f32; 2],
         max: [f32; 2],
+        period: f32,
     ) -> Result<Self, ShoreError> {
         let spacing = map.world_width() / (map.width().max(2) - 1) as f32;
         Self::bake(
@@ -227,6 +290,7 @@ impl ShoreField {
                 min,
                 max,
                 cell: spacing,
+                period,
             },
             |x, z| map.sample_bilinear(x, z),
         )
@@ -238,7 +302,12 @@ impl ShoreField {
     pub fn is_consistent(&self) -> bool {
         let (w, h) = (self.size[0] as usize, self.size[1] as usize);
         let n = w.saturating_mul(h);
-        w >= 2 && h >= 2 && self.distance.len() >= n && self.depth.len() >= n
+        w >= 2
+            && h >= 2
+            && self.distance.len() >= n
+            && self.depth.len() >= n
+            && self.travel_time.len() >= n
+            && self.travel_dir.len() >= n
     }
 
     /// The bed at world `(x, z)`, bilinear between texel centers; `None` outside the field.
@@ -271,6 +340,74 @@ impl ShoreField {
         Some(ShoreSample {
             distance: lerp(&self.distance),
             depth: lerp(&self.depth),
+        })
+    }
+
+    /// The travel time and crest direction at world `(x, z)`, bilinear between texel centers;
+    /// `None` outside the field or when it is inconsistent.
+    #[must_use]
+    pub fn travel(&self, x: f32, z: f32) -> Option<ShoreTravel> {
+        let u = (x - self.origin[0]) / self.cell;
+        let v = (z - self.origin[1]) / self.cell;
+        let (w, h) = (self.size[0] as usize, self.size[1] as usize);
+        let n = w.saturating_mul(h);
+        if w < 2 || h < 2 || self.travel_time.len() < n || self.travel_dir.len() < n {
+            return None;
+        }
+        let wmax = (w - 1) as f32;
+        let hmax = (h - 1) as f32;
+        if !(u >= 0.0 && v >= 0.0 && u <= wmax && v <= hmax) {
+            return None;
+        }
+        let i0 = (u.floor() as usize).min(w - 2);
+        let j0 = (v.floor() as usize).min(h - 2);
+        let fu = u - i0 as f32;
+        let fv = v - j0 as f32;
+        let at = |i: usize, j: usize| j * w + i;
+        let lerp = |a: &[f32]| {
+            let top = a[at(i0, j0)] + (a[at(i0 + 1, j0)] - a[at(i0, j0)]) * fu;
+            let bottom = a[at(i0, j0 + 1)] + (a[at(i0 + 1, j0 + 1)] - a[at(i0, j0 + 1)]) * fu;
+            top + (bottom - top) * fv
+        };
+        let lerp2 = |a: &[[f32; 2]]| {
+            let top = [
+                a[at(i0, j0)][0] + (a[at(i0 + 1, j0)][0] - a[at(i0, j0)][0]) * fu,
+                a[at(i0, j0)][1] + (a[at(i0 + 1, j0)][1] - a[at(i0, j0)][1]) * fu,
+            ];
+            let bottom = [
+                a[at(i0, j0 + 1)][0] + (a[at(i0 + 1, j0 + 1)][0] - a[at(i0, j0 + 1)][0]) * fu,
+                a[at(i0, j0 + 1)][1] + (a[at(i0 + 1, j0 + 1)][1] - a[at(i0, j0 + 1)][1]) * fu,
+            ];
+            [
+                top[0] + (bottom[0] - top[0]) * fv,
+                top[1] + (bottom[1] - top[1]) * fv,
+            ]
+        };
+        let dir = lerp2(&self.travel_dir);
+        let len = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
+        let dir = if len > 1.0e-6 {
+            [dir[0] / len, dir[1] / len]
+        } else {
+            [0.0, 0.0]
+        };
+        Some(ShoreTravel {
+            time: lerp(&self.travel_time),
+            dir,
+        })
+    }
+
+    /// The travel-time refraction blend at world `(x, z)` (ADR-16308 § 4): the travel time and
+    /// crest direction ([`Self::travel`]) with the blend weight ([`shore_refract_weight`]) from
+    /// the signed shoreline distance ([`Self::sample`]). `None` outside the field or when it is
+    /// inconsistent.
+    #[must_use]
+    pub fn refract(&self, x: f32, z: f32) -> Option<ShoreRefraction> {
+        let distance = self.sample(x, z)?.distance;
+        let travel = self.travel(x, z)?;
+        Some(ShoreRefraction {
+            weight: shore_refract_weight(distance),
+            time: travel.time,
+            dir: travel.dir,
         })
     }
 
@@ -356,6 +493,8 @@ impl ShoreField {
             || field.size[1] < 2
             || field.distance.len() != n
             || field.depth.len() != n
+            || field.travel_time.len() != n
+            || field.travel_dir.len() != n
             || !(field.cell.is_finite() && field.cell > 0.0)
             || field.format_version != SHORE_FORMAT_VERSION
         {
@@ -475,6 +614,179 @@ fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
     }
 }
 
+/// The wave number `k` solving the linear-theory dispersion `ω² = g k tanh(k h)` (Dean and
+/// Dalrymple, *Water Wave Mechanics*, ch. 3) at angular frequency `omega` in water `depth` deep:
+/// Eckart's (1952) approximation `k₀ / √(tanh(k₀ h))` refined by one Newton step. `depth` is
+/// clamped to a few centimetres so the shallow limit stays finite; as `h → 0` the phase speed
+/// `ω / k` tends to `√(g h)`.
+#[must_use]
+pub fn wave_number(omega: f32, depth: f32) -> f32 {
+    let k0 = omega * omega / GRAVITY;
+    let h = depth.max(0.01);
+    let k = k0 / (k0 * h).tanh().sqrt();
+    let t = (k * h).tanh();
+    let f = GRAVITY * k * t - omega * omega;
+    let df = GRAVITY * (t + k * h * (1.0 - t * t));
+    k - f / df
+}
+
+/// The phase (crest) speed `ω / k` in water `depth` deep (m/s): `√(g h)` in the shallows, the
+/// deep-water `g / ω` far out.
+#[must_use]
+pub fn wave_speed(omega: f32, depth: f32) -> f32 {
+    omega / wave_number(omega, depth)
+}
+
+/// The travel time `T` (s) from each wet texel to the nearest shore at the local crest speed, and
+/// the unit direction a crest travels there (shoreward, the negative of `∇T`; `[0, 0]` where there
+/// is no shore). Solves the eikonal equation `|∇T| = 1 / c(h)` on the wet texels with `T = 0` on
+/// the shore (dry texels and the wet texels that touch them), by fast sweeping (Zhao 2005,
+/// "A fast sweeping method for eikonal equations", Math. Comp. 74): four alternating Gauss-Seidel
+/// sweeps of the Godunov upwind update, repeated until a round changes nothing. `c(h)` is the
+/// linear-theory phase speed [`wave_speed`] for the swell of period `period` (s).
+///
+/// A grid with no shoreline (all wet or all dry) has no travel time: both arrays come back zero.
+/// The result is a pure, fixed-order function of the depths (IEEE `f32`, no heap ordering).
+#[must_use]
+pub fn travel_time_field(
+    depth: &[f32],
+    w: usize,
+    h: usize,
+    cell: f32,
+    period: f32,
+) -> (Vec<f32>, Vec<[f32; 2]>) {
+    let n = w.saturating_mul(h);
+    if w < 2 || h < 2 || depth.len() < n {
+        return (vec![0.0; n], vec![[0.0; 2]; n]);
+    }
+    let omega = std::f32::consts::TAU / period.max(1.0e-3);
+    let wet: Vec<bool> = depth[..n].iter().map(|d| *d > 0.0).collect();
+    // The shoreline: wet texels with a dry 4-neighbor inside the field (the field edge is not a
+    // shore; outside the rectangle the bed is simply unknown).
+    let dry = |i: isize, j: isize| {
+        i >= 0 && j >= 0 && i < w as isize && j < h as isize && !wet[j as usize * w + i as usize]
+    };
+    let mut has_shore = false;
+    for j in 0..h {
+        for i in 0..w {
+            if wet[j * w + i]
+                && (dry(i as isize - 1, j as isize)
+                    || dry(i as isize + 1, j as isize)
+                    || dry(i as isize, j as isize - 1)
+                    || dry(i as isize, j as isize + 1))
+            {
+                has_shore = true;
+            }
+        }
+    }
+    if !has_shore {
+        return (vec![0.0; n], vec![[0.0; 2]; n]);
+    }
+    // Time to cross one texel at the local speed, and `T = 0` on dry texels, FAR on wet.
+    let mut cross = vec![0.0f32; n];
+    let mut t = vec![0.0f32; n];
+    for (i, &is_wet) in wet.iter().enumerate() {
+        if is_wet {
+            let c = wave_speed(omega, depth[i].max(0.01));
+            cross[i] = cell / c.max(1.0e-3);
+            t[i] = TRAVEL_TIME_FAR;
+        }
+    }
+    fast_sweep(&mut t, &wet, &cross, w, h);
+    // Crest direction = −∇T, by central differences, unit; zero where the gradient vanishes.
+    let mut dir = vec![[0.0f32; 2]; n];
+    for j in 0..h {
+        for i in 0..w {
+            let idx = j * w + i;
+            if !wet[idx] {
+                continue;
+            }
+            let left = if i > 0 { t[idx - 1] } else { t[idx] };
+            let right = if i + 1 < w { t[idx + 1] } else { t[idx] };
+            let down = if j > 0 { t[idx - w] } else { t[idx] };
+            let up = if j + 1 < h { t[idx + w] } else { t[idx] };
+            let gx = (right - left) / (2.0 * cell);
+            let gz = (up - down) / (2.0 * cell);
+            let len = (gx * gx + gz * gz).sqrt();
+            if len > 1.0e-9 {
+                dir[idx] = [-gx / len, -gz / len];
+            }
+        }
+    }
+    (t, dir)
+}
+
+/// One upwind update of the eikonal equation (the Godunov solver, Zhao 2005): the time the front
+/// reaches a texel whose earlier neighbours are `a` (along x) and `b` (along z), `f` the time to
+/// cross one texel at the local speed. `a` or `b` at [`TRAVEL_TIME_FAR`] means "no neighbour known
+/// that way yet".
+fn arrival(a: f32, b: f32, f: f32) -> f32 {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    if lo >= TRAVEL_TIME_FAR {
+        return TRAVEL_TIME_FAR;
+    }
+    if hi - lo >= f {
+        return lo + f;
+    }
+    let d = hi - lo;
+    0.5 * (lo + hi + (2.0 * f * f - d * d).sqrt())
+}
+
+/// Fast sweeping (Zhao 2005): four alternating Gauss-Seidel sweeps of [`arrival`], repeated until a
+/// round leaves every wet texel unchanged. Monotone (`T` only decreases), so it converges to the
+/// upwind solution; [`MAX_FAST_SWEEPS`] is a safety cap, never reached on a bounded field.
+fn fast_sweep(t: &mut [f32], wet: &[bool], cross: &[f32], w: usize, h: usize) {
+    let mut update = |i: usize, j: usize| -> bool {
+        let idx = j * w + i;
+        if !wet[idx] {
+            return false;
+        }
+        let a = (if i > 0 { t[idx - 1] } else { TRAVEL_TIME_FAR }).min(if i + 1 < w {
+            t[idx + 1]
+        } else {
+            TRAVEL_TIME_FAR
+        });
+        let b = (if j > 0 { t[idx - w] } else { TRAVEL_TIME_FAR }).min(if j + 1 < h {
+            t[idx + w]
+        } else {
+            TRAVEL_TIME_FAR
+        });
+        let v = arrival(a, b, cross[idx]);
+        if v < t[idx] {
+            t[idx] = v;
+            true
+        } else {
+            false
+        }
+    };
+    for _ in 0..MAX_FAST_SWEEPS {
+        let mut changed = false;
+        for j in 0..h {
+            for i in 0..w {
+                changed |= update(i, j);
+            }
+        }
+        for j in 0..h {
+            for i in (0..w).rev() {
+                changed |= update(i, j);
+            }
+        }
+        for j in (0..h).rev() {
+            for i in (0..w).rev() {
+                changed |= update(i, j);
+            }
+        }
+        for j in (0..h).rev() {
+            for i in 0..w {
+                changed |= update(i, j);
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
 /// Linear theory's shoaling coefficient for wave number `k` (deep water) at depth `h`:
 /// `1 / √(tanh(kh) · (1 + 2kh / sinh(2kh)))`, with `kh` clamped to [`MIN_KH`]..; 1 at and above
 /// [`DEEP_KH`] (mirrors `water_body.wgsl` `shoal_coefficient`).
@@ -528,6 +840,19 @@ pub fn shore_foam(distance: f32, band: f32) -> f32 {
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// How far the swell blends toward the travel-time field `distance` meters out from the shoreline:
+/// 1 at the shore, 0 at and beyond [`SHORE_REFRACT_BAND`], 0 on land (mirrors `water_body.wgsl`
+/// `shore_refract_weight`).
+#[must_use]
+pub fn shore_refract_weight(distance: f32) -> f32 {
+    // `!(distance >= 0.0)` is true for NaN as well as for land. A bare `<` would
+    // treat NaN as water and blend a crest that has no shoreline.
+    if distance.is_nan() || distance < 0.0 {
+        return 0.0;
+    }
+    1.0 - smoothstep(0.0, SHORE_REFRACT_BAND, distance)
 }
 
 #[cfg(test)]
@@ -585,6 +910,7 @@ mod tests {
             min: [0.0, -10.0],
             max: [100.0, 10.0],
             cell: 1.0,
+            period: DEFAULT_SWELL_PERIOD,
         };
         let field = ShoreField::bake(&desc, |x, _| (50.0 - x) * 0.1).expect("bake");
         assert_eq!(field.size, [101, 21]);
@@ -618,6 +944,7 @@ mod tests {
             min: [-40.0, -40.0],
             max: [40.0, 40.0],
             cell: 0.5,
+            period: DEFAULT_SWELL_PERIOD,
         };
         // Bed z = r² / 80: the rim at the level is r = 20.
         let field = ShoreField::bake(&desc, |x, z| (x * x + z * z) / 80.0).expect("bake");
@@ -642,6 +969,7 @@ mod tests {
             min: [0.0, 0.0],
             max: [4000.0, 100.0],
             cell: 0.1,
+            period: DEFAULT_SWELL_PERIOD,
         };
         let field = ShoreField::bake(&desc, |_, _| -3.0).expect("bake");
         assert!(field.size[0] <= MAX_SHORE_SIZE && field.size[1] >= 2);
@@ -684,6 +1012,7 @@ mod tests {
                 min: [0.0, 0.0],
                 max,
                 cell: MIN_SHORE_CELL,
+                period: DEFAULT_SWELL_PERIOD,
             };
             let field = ShoreField::bake(&desc, |x, _| x * 0.01 - 2.0).expect("bake");
             assert!(field.size[0] <= MAX_SHORE_SIZE && field.size[1] <= MAX_SHORE_SIZE);
@@ -708,6 +1037,7 @@ mod tests {
             min: [0.0, 0.0],
             max: [20.0, 10.0],
             cell: 1.0,
+            period: DEFAULT_SWELL_PERIOD,
         };
         let field = ShoreField::bake(&desc, |x, _| 10.0 - x).expect("bake");
         let bytes = field.to_bytes();
@@ -719,12 +1049,12 @@ mod tests {
             bytes
         );
         let mut other = bytes.clone();
-        other[4..8].copy_from_slice(&2u32.to_le_bytes());
+        other[4..8].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(
             ShoreField::from_bytes(&other),
             Err(ShoreError::Version {
-                found: 2,
-                expected: 1
+                found: 1,
+                expected: 2
             })
         );
         assert_eq!(
@@ -743,7 +1073,8 @@ mod tests {
         // 3 × 3 samples over 20 m: the middle row is high.
         let heights = vec![-2.0, -2.0, -2.0, 3.0, 3.0, 3.0, -2.0, -2.0, -2.0];
         let map = TerrainMap::from_heights(3, 3, heights, 20.0, 1.0, 0.0).expect("map");
-        let field = ShoreField::bake_terrain(&map, 0.0, [-10.0, -10.0], [10.0, 10.0]).expect("bake");
+        let field = ShoreField::bake_terrain(&map, 0.0, [-10.0, -10.0], [10.0, 10.0], DEFAULT_SWELL_PERIOD)
+            .expect("bake");
         assert_eq!(field.cell, 10.0);
         let mid = field.sample(0.0, 0.0).expect("inside");
         let edge = field.sample(0.0, -10.0).expect("inside");
@@ -758,7 +1089,8 @@ mod tests {
         // 11 × 11 samples over 1 m: spacing 0.1 m, a ridge along x = 0.
         let heights = (0..121).map(|i| if i % 11 == 5 { 1.0 } else { -1.0 }).collect();
         let map = TerrainMap::from_heights(11, 11, heights, 1.0, 1.0, 0.0).expect("map");
-        let field = ShoreField::bake_terrain(&map, 0.0, [-0.5, -0.5], [0.5, 0.5]).expect("bake");
+        let field = ShoreField::bake_terrain(&map, 0.0, [-0.5, -0.5], [0.5, 0.5], DEFAULT_SWELL_PERIOD)
+            .expect("bake");
         assert_eq!(field.cell, MIN_SHORE_CELL);
         assert_eq!(field.size, [5, 5], "1 m at 0.25 m: 4 cells, 5 texels");
         assert!(field.sample(0.5, 0.5).is_some(), "the far corner is inside");
@@ -818,6 +1150,8 @@ mod tests {
             level: 0.0,
             distance: vec![0.0; 5],
             depth: vec![1.0, 1.0, 1.0, 1.0, 9.0],
+            travel_time: vec![0.0; 5],
+            travel_dir: vec![[0.0; 2]; 5],
         };
         assert!(long.is_consistent());
         let stats = long.stats();
@@ -835,6 +1169,8 @@ mod tests {
             level: 0.0,
             distance: Vec::new(),
             depth: Vec::new(),
+            travel_time: Vec::new(),
+            travel_dir: Vec::new(),
         };
         assert!(!bad.is_consistent());
         let stats = bad.stats();
@@ -850,5 +1186,157 @@ mod tests {
         assert!(zero.sample(0.0, 0.0).is_none());
         assert!(edt(&[true], 2, 2).is_empty());
         assert!(edt(&[], 0, 0).is_empty());
+    }
+
+    /// The wave number solves the linear dispersion relation at every depth, the crest speed hits
+    /// the shallow `√(g h)` and deep `g / ω` limits, and deeper water is faster.
+    #[test]
+    fn wave_number_solves_the_dispersion_relation() {
+        let omega = std::f32::consts::TAU / 8.0;
+        for h in [0.05f32, 0.5, 2.0, 10.0, 500.0] {
+            let k = wave_number(omega, h);
+            let lhs = 9.81 * k * (k * h).tanh();
+            assert!(
+                (lhs - omega * omega).abs() < 1.0e-3 * omega * omega,
+                "h {h}: {lhs} vs {}",
+                omega * omega
+            );
+        }
+        let shallow = wave_speed(omega, 0.05);
+        assert!((shallow - (9.81f32 * 0.05).sqrt()).abs() < 0.15, "{shallow}");
+        let deep = wave_speed(omega, 500.0);
+        assert!((deep - 9.81 / omega).abs() < 1.0e-2, "{deep}");
+        assert!(wave_speed(omega, 10.0) > wave_speed(omega, 1.0));
+    }
+
+    /// A straight beach of a uniform slope bakes fronts parallel to the shoreline: the travel time
+    /// is constant along the shore and grows monotonically offshore, and crests head shoreward.
+    #[test]
+    fn straight_beach_fronts_are_parallel_to_the_shore() {
+        let desc = ShoreBakeDesc {
+            level: 0.0,
+            min: [0.0, 0.0],
+            max: [200.0, 100.0],
+            cell: 1.0,
+            period: 10.0,
+        };
+        // Bed rising toward +x: depth (100 − x) / 20, the shoreline along x = 100.
+        let field = ShoreField::bake(&desc, |x, _| (x - 100.0) / 20.0).expect("bake");
+        // Fronts are lines of constant x: the travel time is the same all along the shore.
+        let a = field.travel(60.0, 10.0).expect("inside");
+        let b = field.travel(60.0, 90.0).expect("inside");
+        assert!((a.time - b.time).abs() < 0.1, "{a:?} {b:?}");
+        // It grows offshore (smaller x, further from the shore at x = 100).
+        let near = field.travel(95.0, 50.0).expect("inside");
+        let far = field.travel(20.0, 50.0).expect("inside");
+        assert!(near.time >= 0.0 && far.time > near.time, "{near:?} {far:?}");
+        // Crests head shoreward (+x).
+        let mid = field.travel(50.0, 50.0).expect("inside");
+        assert!(mid.dir[0] > 0.5, "{mid:?}");
+        // On land there is no travel time or direction.
+        let land = field.travel(120.0, 50.0).expect("inside");
+        assert_eq!(land.time, 0.0);
+        assert_eq!(land.dir, [0.0, 0.0]);
+    }
+
+    /// Around a circular island the fronts are circles, so waves wrap round to the lee side with a
+    /// crest direction that points at the island everywhere.
+    #[test]
+    fn circular_island_fronts_wrap_round_to_the_lee_side() {
+        let desc = ShoreBakeDesc {
+            level: 0.0,
+            min: [-200.0, -200.0],
+            max: [200.0, 200.0],
+            cell: 2.0,
+            period: 10.0,
+        };
+        // A circular island of radius 100 (dry inside, water outside).
+        let field = ShoreField::bake(&desc, |x, z| 5.0 - 0.05 * (x * x + z * z).sqrt()).expect("bake");
+        let a = field.travel(140.0, 0.0).expect("inside"); // upwind side
+        let b = field.travel(0.0, 140.0).expect("inside"); // across
+        let c = field.travel(-140.0, 0.0).expect("inside"); // lee side
+        assert!((a.time - b.time).abs() < 1.0, "{a:?} {b:?}");
+        assert!((a.time - c.time).abs() < 1.0, "{a:?} {c:?}");
+        // Waves reach the lee side: a non-zero travel time and a shoreward crest direction.
+        assert!(c.time > 0.0);
+        assert!(c.dir[0] > 0.5, "{c:?}"); // heads back toward the island (+x, toward the origin)
+        let at = field.travel(0.0, 140.0).expect("inside");
+        assert!(at.dir[1] < -0.5, "{at:?}"); // −z, toward the origin
+    }
+
+    /// Every travel time is finite and non-negative, dry texels hold none, and along a fixed line
+    /// the time never rises toward the shore.
+    #[test]
+    fn travel_time_is_finite_monotonic_and_has_no_nan() {
+        let desc = ShoreBakeDesc {
+            level: 0.0,
+            min: [0.0, 0.0],
+            max: [100.0, 40.0],
+            cell: 1.0,
+            period: 8.0,
+        };
+        // Shore along x = 60, water for x < 60.
+        let field = ShoreField::bake(&desc, |x, _| (x - 60.0) / 20.0).expect("bake");
+        assert!(field.travel_time.iter().all(|t| t.is_finite() && *t >= 0.0));
+        let (w, h) = (field.size[0] as usize, field.size[1] as usize);
+        for j in 0..h {
+            for i in 0..w {
+                let idx = j * w + i;
+                if field.depth[idx] <= 0.0 {
+                    assert_eq!(field.travel_time[idx], 0.0, "dry texel ({i}, {j})");
+                    assert_eq!(field.travel_dir[idx], [0.0, 0.0]);
+                }
+            }
+        }
+        // Monotone: along a fixed z the travel time never rises toward the shore (x = 60).
+        let z = 20;
+        let mut last = f32::INFINITY;
+        for x in 0..60 {
+            let s = field.travel(x as f32, z as f32).expect("inside");
+            assert!(
+                s.time <= last + 1.0e-3,
+                "travel time rises toward the shore at x {x}: {} > {last}",
+                s.time
+            );
+            last = s.time;
+        }
+        // No shoreline (all water) gives an empty field, not NaN.
+        let all_wet = ShoreField::bake(&desc, |_, _| -500.0).expect("bake");
+        assert!(all_wet.travel_time.iter().all(|t| *t == 0.0));
+        assert!(all_wet.travel_dir.iter().all(|d| *d == [0.0, 0.0]));
+    }
+
+    /// The refraction blend weight is 1 at the shore, 0 at and beyond [`SHORE_REFRACT_BAND`] and
+    /// 0 on land, and [`ShoreField::refract`] hands back the travel time and direction with the
+    /// weight from the distance.
+    #[test]
+    fn refraction_weight_and_refract_sample_the_field() {
+        assert_eq!(shore_refract_weight(0.0), 1.0);
+        assert_eq!(shore_refract_weight(SHORE_REFRACT_BAND), 0.0);
+        assert_eq!(shore_refract_weight(2.0 * SHORE_REFRACT_BAND), 0.0);
+        assert_eq!(shore_refract_weight(-1.0), 0.0);
+        assert_eq!(shore_refract_weight(f32::NAN), 0.0);
+        let mid = shore_refract_weight(0.5 * SHORE_REFRACT_BAND);
+        assert!((0.0..1.0).contains(&mid) && mid > 0.0 && mid < 1.0, "{mid}");
+
+        let desc = ShoreBakeDesc {
+            level: 0.0,
+            min: [0.0, 0.0],
+            max: [200.0, 40.0],
+            cell: 1.0,
+            period: 10.0,
+        };
+        // Shore along x = 100, water for x < 100.
+        let field = ShoreField::bake(&desc, |x, _| (x - 100.0) / 20.0).expect("bake");
+        let near = field.refract(95.0, 20.0).expect("inside");
+        let far = field.refract(20.0, 20.0).expect("inside");
+        // Nearer the shore the blend is stronger and the travel time smaller.
+        assert!(near.weight > far.weight, "{near:?} {far:?}");
+        assert!(far.time > near.time, "{near:?} {far:?}");
+        // Crests head shoreward (+x).
+        assert!(near.dir[0] > 0.5, "{near:?}");
+        // On land there is no refraction (distance <= 0 -> weight 0).
+        let land = field.refract(120.0, 20.0).expect("inside");
+        assert_eq!(land.weight, 0.0);
     }
 }

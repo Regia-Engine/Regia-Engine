@@ -63,6 +63,10 @@ file; the ones you need now are:
 - `Regia.toml`: the project manifest;
 - `assets/levels/main.level.ron`: the startup level the editor opens.
 
+## Write a brief
+
+`regia new` also writes `brief.md` at the project root. It is plain Markdown with suggested headings (Goal, how the player wins and loses, controls, look and sound, platforms, limits, and what is not in this version). Fill those lines in your own words. The editor and a hosted agent read it with `project.brief`. A project that has no `brief.md` still runs; the Agent panel's **Create brief** writes the same headings.
+
 ## 2. Run it
 
 ```console

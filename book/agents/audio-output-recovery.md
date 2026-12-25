@@ -43,12 +43,16 @@ Call `audio.list_emitters` with `{}` (read permission). Its additive `output` ob
   "resume_count": 1,
   "bus_rebuild_count": 0,
   "persistent_loops": 1,
-  "persistent_patches": 1
+  "persistent_patches": 1,
+  "rejected_plays": 0
 }
 ```
 
 Counts describe ownership, including suspended and virtual loops. `real_voices` and
 `virtual_voices` describe registered voices; patch layers are separate from those counts.
+`rejected_plays` counts queued one-shots the mixer refused (a full mixer, a missing bus); it only grows,
+and the log carries one WARN per streak of refusing drains, so a burst of 10,000 refused shots shows here rather
+than as 10,000 log lines.
 After a lifecycle `Suspended`, expect `output.suspended = true`, `real_voices = 0` for the
 persistent loop and unchanged persistent ownership. After `Resumed`, expect one additional
 resume and the same ownership. A second resume does not increment it or duplicate playback.

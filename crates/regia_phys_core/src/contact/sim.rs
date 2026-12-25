@@ -39,6 +39,8 @@
 //! [`crate::Snapshot`]. [`ContactSim::collide`] is the per-step entry point; it runs the same scalar
 //! code in [`crate::Mode::Strict`] and [`crate::Mode::Fast`].
 
+use core::cell::RefCell;
+
 use crate::body::Material;
 use crate::geom::shape::{Shape, ShapeKind};
 use crate::geom::tri_source::TriangleSource;
@@ -327,6 +329,79 @@ impl Default for CollideSettings {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MultiManifolds(pub(crate) Vec<Manifold>);
 
+/// Most boxes of each kind a thread keeps for reuse. It bounds the memory held after a burst of
+/// ended contacts.
+const SPARE_LIMIT: usize = 256;
+
+/// Boxed storage of ended triangle-source contacts, emptied and kept for the next contact that
+/// needs it. Only capacity carries over, so what a box held before never reaches a result.
+#[expect(
+    clippy::vec_box,
+    reason = "contacts hold these as boxes; keeping the boxes reuses their allocations too"
+)]
+struct SpareStorage {
+    mesh_caches: Vec<Box<MeshContactCache>>,
+    lists: Vec<Box<MultiManifolds>>,
+}
+
+thread_local! {
+    /// A body that hops off a height field ends its contact and starts a new one on landing. The
+    /// new contact takes the old one's boxes from here instead of allocating them again. Contacts
+    /// end on the stepping thread, so a serial step finds them on the thread that collides.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
+    static SPARE_STORAGE: RefCell<SpareStorage> = const {
+        RefCell::new(SpareStorage {
+            mesh_caches: Vec::new(),
+            lists: Vec::new(),
+        })
+    };
+}
+
+/// A reset triangle cache from this thread's spare storage, or a new one.
+fn take_spare_mesh_cache() -> Box<MeshContactCache> {
+    SPARE_STORAGE
+        .try_with(|spare| spare.borrow_mut().mesh_caches.pop())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// An empty manifold list from this thread's spare storage, if one is kept.
+fn take_spare_list() -> Option<Box<MultiManifolds>> {
+    SPARE_STORAGE
+        .try_with(|spare| spare.borrow_mut().lists.pop())
+        .ok()
+        .flatten()
+}
+
+/// Empties `list` and keeps it on this thread while there is room; otherwise it is dropped.
+fn keep_spare_list(mut list: Box<MultiManifolds>) {
+    list.0.clear();
+    let _ = SPARE_STORAGE.try_with(|spare| {
+        let mut spare = spare.borrow_mut();
+        if spare.lists.len() < SPARE_LIMIT {
+            spare.lists.push(list);
+        }
+    });
+}
+
+/// Resets `cache` and keeps it on this thread while there is room; otherwise it is dropped.
+fn keep_spare_mesh_cache(mut cache: Box<MeshContactCache>) {
+    cache.reset_keeping_capacity();
+    let _ = SPARE_STORAGE.try_with(|spare| {
+        let mut spare = spare.borrow_mut();
+        if spare.mesh_caches.len() < SPARE_LIMIT {
+            spare.mesh_caches.push(cache);
+        }
+    });
+}
+
 /// The persistent interaction between two shapes (`b3Contact`, the narrowphase part).
 ///
 /// Ordered hot-first for `prepare_layout`, `prepare_group`, and `store_group`; cold triangle-source
@@ -399,6 +474,17 @@ impl ContactSim {
             cached_rotation_a: Quaternion::IDENTITY,
             cached_rotation_b: Quaternion::IDENTITY,
             ..Self::default()
+        }
+    }
+
+    /// Hands the boxed triangle cache and manifold list of a contact that ends to this thread's
+    /// spare storage, leaving both `None`. A contact that starts later on this thread reuses them.
+    pub(crate) fn release_storage(&mut self) {
+        if let Some(cache) = self.mesh_cache.take() {
+            keep_spare_mesh_cache(cache);
+        }
+        if let Some(list) = self.multi_manifolds.take() {
+            keep_spare_list(list);
         }
     }
 
@@ -741,10 +827,26 @@ impl ContactSim {
                 };
                 let world_bounds_b = b.shape.compute_aabb(xf_b).inflate(SPECULATIVE_DISTANCE);
                 let is_fast = body_a.is_fast || body_b.is_fast;
-                let mut prev = self.manifolds().to_vec();
-                let mesh_cache = self
-                    .mesh_cache
-                    .get_or_insert_with(|| Box::new(MeshContactCache::default()));
+                // Reuse the contact's own list for the old and new manifolds, or a spare one.
+                let mut spare = None;
+                let mut list = match self.multi_manifolds.as_deref_mut() {
+                    Some(multi) => core::mem::take(&mut multi.0),
+                    None => {
+                        spare = take_spare_list();
+                        spare
+                            .as_deref_mut()
+                            .map(|spare| core::mem::take(&mut spare.0))
+                            .unwrap_or_default()
+                    }
+                };
+                let carried_one = self.manifold_count == 1;
+                if self.manifold_count <= 1 {
+                    list.clear();
+                    if self.manifold_count == 1 {
+                        list.push(self.manifold);
+                    }
+                }
+                let mesh_cache = self.mesh_cache.get_or_insert_with(take_spare_mesh_cache);
                 let mut mix = MeshMaterialMix::default();
                 let hit = compute_mesh_manifolds(
                     source_a,
@@ -757,22 +859,14 @@ impl ContactSim {
                     self.flags,
                     is_fast,
                     mesh_cache,
-                    &mut prev,
+                    &mut list,
                     &mut mix,
                 );
                 if hit {
-                    self.manifold_count = prev.len();
-                    if prev.len() > 1 {
-                        self.manifold = prev[0];
-                        match self.multi_manifolds.as_deref_mut() {
-                            Some(multi) => multi.0 = prev,
-                            None => self.multi_manifolds = Some(Box::new(MultiManifolds(prev))),
-                        }
-                    } else {
-                        self.manifold = prev[0];
-                        if let Some(multi) = self.multi_manifolds.as_deref_mut() {
-                            multi.0.clear();
-                        }
+                    self.manifold_count = list.len();
+                    self.manifold = list[0];
+                    if list.len() == 1 {
+                        list.clear();
                     }
                     self.friction = mix.friction;
                     self.restitution = mix.restitution;
@@ -785,6 +879,23 @@ impl ContactSim {
                     }
                 } else if self.manifold_count > 0 {
                     self.resize_manifolds(0);
+                }
+                // The list goes back even when one manifold is enough, so its capacity is kept. A
+                // list that never held a manifold is not attached, so the contact's storage is the
+                // same whether the list was new or spare.
+                match self.multi_manifolds.as_deref_mut() {
+                    Some(multi) => multi.0 = list,
+                    None if hit || carried_one => {
+                        let mut boxed = spare.unwrap_or_default();
+                        boxed.0 = list;
+                        self.multi_manifolds = Some(boxed);
+                    }
+                    None => {
+                        if let Some(mut boxed) = spare {
+                            boxed.0 = list;
+                            keep_spare_list(boxed);
+                        }
+                    }
                 }
                 hit
             }

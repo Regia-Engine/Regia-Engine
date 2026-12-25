@@ -8,7 +8,7 @@ for the history panel, touched details, jump-to navigation and transaction metho
 
 | Method | What it does |
 |---|---|
-| `editor.history {}` | `{ undo, redo, undo_depth, redo_depth, dirty, cap, remapped }`: `undo` and `redo` list what each step would do, next first ("Transform gizmo", "Set PointLight.intensity", "Delete 2 entities"); `dirty` is whether the level differs from its last save; `cap` is the history limit (500); `remapped` counts entity ids that an undo or redo changed. Read only. |
+| `editor.history {}` | `{ undo, redo, undo_depth, redo_depth, dirty, cap, remapped, entries, index, transaction }`: `undo` and `redo` list what each step would do, next first ("Transform gizmo", "Set PointLight.intensity", "Delete 2 entities"); `entries` carries `{ entry, index, description, applied, documents, touched, author, utc_unix_ms }` where `author` is `{ kind: "user" \| "agent" \| "collaborator" \| "tool", client?, session?, turn?, participant? }`; `dirty` is whether the level differs from its last save; `cap` is the history limit (500); `remapped` counts entity ids that an undo or redo changed. Read only. |
 | `editor.spawn { name?, translation?, rotation?, scale?, parent? }` | Creates an entity in the open level (default name "New entity", at the origin, a root). With `parent`, the create and the parenting are one entry. Returns `{ entity, guid, name, parent, undoable }`. |
 | `editor.delete { entities?, clear_references? }` | Deletes entities with their subtrees as one entry (`entities` absent = the selection). The result lists `referrers` (entity fields elsewhere that pointed at them) and `cleared`; `clear_references: true` clears those fields in the same entry. Undo brings them back with the same guids, components, level, parent and place among their siblings. Deleted entities leave the selection. An empty list is `F0002` with `data.hierarchy_error` `hierarchy_no_entities`. |
 | `editor.reparent { entity, parent? }` | Moves an entity under `parent`, or to the root when `parent` is absent or `null`, as one entry. It is the outliner's move ([hierarchy drag and drop](editor-hierarchy.md)): `entities` moves several at once and the world pose is kept unless `keep_world: false`. A cycle or the current parent is an `invalid_params` error (`data.reparent_error`), with no entry. |
@@ -28,6 +28,21 @@ every `editor.*` call that takes an entity, and the undo entries recorded before
 reaching the entity. Results always report the current id. Hosted scene-edit calls also follow
 this map in the edit world. Scene read calls and runtime/play worlds use current ids: after an
 undo, look the entity up again with `scene.query_entities` before making those calls.
+
+## Authored history entries
+
+Every retained entry on `editor.history` carries:
+
+- `author`: `{ kind, client?, session?, turn?, participant? }`, where `kind` is `"user"` for local
+  editor UI edits, `"agent"` for hosted sessions (with `client`, `session`, and `turn` while a turn
+  is open) or external agent clients, `"collaborator"` (with `participant`) for remote co-editing
+  edits, and `"tool"` (with `client`) for out-of-process scoped tools.
+- `utc_unix_ms`: creation time in UTC Unix milliseconds.
+
+The Undo History panel shows an author column ("You", the agent's configured name, a collaborator's
+display name, or tool name) and UTC timestamp beside every row. Because the undo stack lives in
+memory, entries do not persist across editor restarts; for durable multi-document checkpoints, use
+[History markers](history-markers.md).
 
 ## Dirty and saved
 

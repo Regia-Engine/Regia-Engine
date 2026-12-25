@@ -15,7 +15,7 @@
 
 use std::path::Path;
 
-use regia_scene::level::{LevelAtmosphere, LevelLook, LevelTimeOfDay};
+use regia_scene::level::{LevelAtmosphere, LevelLook, LevelTimeOfDay, SkyBody};
 use regia_terrain::noise::fbm2;
 use regia_terrain::{LayerDesc, ScatterClass, ScatterExclusion, ScatterMeshRef, ScatterSet, TerrainLayers};
 use serde::Serialize;
@@ -87,26 +87,48 @@ pub fn encode_gray16(width: u32, height: u32, samples: &[u16]) -> Result<Vec<u8>
     Ok(out)
 }
 
+/// Top of the grass layer's altitude band, metres: one metre into the snow band, so every
+/// gentle slope below the snow line is covered by grass. Ground that no layer covers falls back
+/// to layer 0 at full weight, and the first non-zero weight of any other layer then takes the
+/// whole pixel; with grass ending at 70 m, the hillside between 70 m and the snow line switched
+/// from fallback grass to pure rock on the 0.35 rad iso-slope line.
+const GRASS_TOP_M: f32 = 86.0;
+
 fn layers() -> TerrainLayers {
-    let layer =
-        |name: &str, albedo: [f32; 3], slope: (f32, f32), alt: (f32, f32), triplanar: bool| LayerDesc {
-            name: name.into(),
-            albedo,
-            roughness: 0.9,
-            tiling: 0.4,
-            slope_min: slope.0,
-            slope_max: slope.1,
-            altitude_min: alt.0,
-            altitude_max: alt.1,
-            blend_sharpness: 0.15,
-            triplanar,
-            ..LayerDesc::ground()
-        };
+    let layer = |name: &str,
+                 albedo: [f32; 3],
+                 slope: (f32, f32),
+                 alt: (f32, f32),
+                 triplanar: bool,
+                 height_blend: f32| LayerDesc {
+        name: name.into(),
+        albedo,
+        roughness: 0.9,
+        tiling: 0.4,
+        slope_min: slope.0,
+        slope_max: slope.1,
+        altitude_min: alt.0,
+        altitude_max: alt.1,
+        blend_sharpness: 0.15,
+        triplanar,
+        height_blend,
+        ..LayerDesc::ground()
+    };
+    // No height blend on grass and rock: their 0.35–0.55 rad overlap is a ramp tens of metres
+    // wide on the example's slopes, and height blend would pull it into a strip a few metres
+    // wide, which reads as a line from a distance.
     TerrainLayers {
         layers: vec![
-            layer("grass", [0.9, 1.0, 0.85], (0.0, 0.55), (-10.0, 70.0), false),
-            layer("rock", [1.0, 0.98, 0.95], (0.35, 1.6), (-10.0, 200.0), true),
-            layer("snow", [0.97, 0.99, 1.0], (0.0, 0.9), (85.0, 200.0), false),
+            layer(
+                "grass",
+                [0.9, 1.0, 0.85],
+                (0.0, 0.55),
+                (-10.0, GRASS_TOP_M),
+                false,
+                0.0,
+            ),
+            layer("rock", [1.0, 0.98, 0.95], (0.35, 1.6), (-10.0, 200.0), true, 0.0),
+            layer("snow", [0.97, 0.99, 1.0], (0.0, 0.9), (85.0, 200.0), false, 0.0),
         ],
         ..TerrainLayers::default()
     }
@@ -235,6 +257,20 @@ fn manifest() -> Manifest {
     }
 }
 
+/// The scene's night light: the Earth's moon, rising in the east 25° up, about half a degree
+/// across with grey regolith (albedo 0.12). No authored fill, so its light on the ground is the
+/// sunlight it reflects (about 0.3 lux full, opposite the setting sun) and a dusk or night forest
+/// is dim but not black.
+fn night_moon() -> SkyBody {
+    SkyBody {
+        direction: [0.906, 0.423, 0.0],
+        angular_diameter_deg: 0.52,
+        tint: [0.12, 0.12, 0.12],
+        bands: 0.0,
+        fill_lux: None,
+    }
+}
+
 fn sky() -> SkyFile {
     SkyFile {
         version: SKY_VERSION,
@@ -244,6 +280,7 @@ fn sky() -> SkyFile {
                 day_of_year: 80,
                 latitude_deg: 46.0,
             }),
+            sky_body: Some(night_moon()),
             ..LevelAtmosphere::default()
         },
         look: LevelLook::default(),
@@ -555,4 +592,116 @@ pub fn write_feature_scene(dir: &Path) -> Result<(), String> {
         crate::write_atomic(&dir.join(rel), &bytes)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The example ground sampled at every interior heightfield texel: (altitude m, slope rad)
+    /// from central differences, the same slope the shader's slope pyramid starts from.
+    fn ground() -> (Vec<(f32, f32)>, usize, [f32; 2]) {
+        let n = SIDE as usize;
+        let samples = heightfield_samples();
+        let height = |row: usize, col: usize| f32::from(samples[row * n + col]) / 65535.0 * HEIGHT_SCALE;
+        let cell = WORLD_WIDTH / (n - 1) as f32;
+        let mut out = Vec::with_capacity(n * n);
+        let mut range = [f32::MAX, f32::MIN];
+        for row in 0..n {
+            for col in 0..n {
+                let h = height(row, col);
+                range = [range[0].min(h), range[1].max(h)];
+                let (r0, r1) = (row.saturating_sub(1), (row + 1).min(n - 1));
+                let (c0, c1) = (col.saturating_sub(1), (col + 1).min(n - 1));
+                let dx = (height(row, c1) - height(row, c0)) / ((c1 - c0) as f32 * cell);
+                let dz = (height(r1, col) - height(r0, col)) / ((r1 - r0) as f32 * cell);
+                out.push((h, dx.hypot(dz).atan()));
+            }
+        }
+        (out, n, range)
+    }
+
+    #[test]
+    fn every_example_slope_below_the_snow_line_is_covered_by_a_layer() {
+        // Uncovered ground falls back to layer 0 at full weight, and the first non-zero weight of
+        // another layer then takes the whole pixel: the fallback edge is a hard line however soft
+        // the bands are.
+        let stack = layers();
+        let (ground, _, range) = ground();
+        let snow_line = stack.layers[2].altitude_min;
+        let uncovered = ground
+            .iter()
+            .filter(|(h, _)| *h < snow_line + 2.0)
+            .filter(|(h, slope)| {
+                stack
+                    .layers
+                    .iter()
+                    .map(|l| l.weight_in(*slope, *h, Some(range)))
+                    .sum::<f32>()
+                    <= 0.0
+            })
+            .count();
+        assert_eq!(
+            uncovered, 0,
+            "{uncovered} example texels below the snow line fall back to layer 0"
+        );
+    }
+
+    #[test]
+    fn example_grass_meets_rock_without_a_texel_step() {
+        // Between two neighbouring 4 m texels the grass weight may change by at most half,
+        // wherever snow is absent: the authored 0.15 rad slope ramps spread the grass-to-rock
+        // change over several texels, a fallback edge jumps by 1.
+        let stack = layers();
+        let (ground, n, range) = ground();
+        let weights: Vec<Vec<f32>> = ground
+            .iter()
+            .map(|(h, slope)| stack.weights_in(*slope, *h, Some(range)))
+            .collect();
+        let mut steps = Vec::new();
+        for row in 0..n {
+            for col in 0..n {
+                let here = &weights[row * n + col];
+                for next in [(row, col + 1), (row + 1, col)] {
+                    if next.0 >= n || next.1 >= n {
+                        continue;
+                    }
+                    let there = &weights[next.0 * n + next.1];
+                    if here[2].max(there[2]) < 0.05 && (here[0] - there[0]).abs() > 0.5 {
+                        steps.push((row, col, ground[row * n + col]));
+                    }
+                }
+            }
+        }
+        assert!(
+            steps.is_empty(),
+            "{} grass/rock texel steps, first (row, col, (altitude, slope)) {:?}",
+            steps.len(),
+            steps.first()
+        );
+    }
+
+    #[test]
+    fn example_height_blend_leaves_zero_weight_continuously() {
+        // Shader height blend: key = w + hb·(h − ½), layers within `depth` of the highest key
+        // share the pixel, depth = mix(0.5, 0.12, max hb). A layer at weight 0 against one at
+        // weight 1 stays 0 for any heights only while hb_a/2 + hb_b/2 < 1 − depth.
+        let stack = layers();
+        let max_hb = stack.layers.iter().map(|l| l.height_blend).fold(0.0f32, f32::max);
+        let depth = 0.5 + (0.12 - 0.5) * max_hb;
+        for a in &stack.layers {
+            for b in &stack.layers {
+                if a.name != b.name {
+                    let reach = 0.5 * a.height_blend + 0.5 * b.height_blend;
+                    assert!(
+                        reach < 1.0 - depth,
+                        "{} and {} height blends reach {reach} >= {}",
+                        a.name,
+                        b.name,
+                        1.0 - depth
+                    );
+                }
+            }
+        }
+    }
 }

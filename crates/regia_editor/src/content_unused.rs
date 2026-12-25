@@ -535,9 +535,7 @@ fn delete_dialog(ctx: &egui::Context, world: &mut World) {
     };
     let mut close = false;
     let mut confirmed = false;
-    egui::Window::new(tr!("ed-content-unused-confirm-title", "Delete unused assets"))
-        .collapsible(false)
-        .resizable(false)
+    crate::dialog_chrome::dialog(tr!("ed-content-unused-confirm-title", "Delete unused assets"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             ui.label(tr!(
@@ -557,15 +555,13 @@ fn delete_dialog(ctx: &egui::Context, world: &mut World) {
                     ));
                 }
             });
-            ui.horizontal(|ui| {
-                if ui
-                    .button(tr!("ed-content-unused-confirm-delete", "Delete"))
+            crate::dialog_chrome::footer(ui, |ui| {
+                if crate::dialog_chrome::danger(ui, &tr!("ed-content-unused-confirm-delete", "Delete"))
                     .clicked()
                 {
                     confirmed = true;
                 }
-                if ui
-                    .button(tr!("ed-content-unused-confirm-cancel", "Cancel"))
+                if crate::dialog_chrome::secondary(ui, &tr!("ed-content-unused-confirm-cancel", "Cancel"))
                     .clicked()
                     || ui.input(|i| i.key_pressed(egui::Key::Escape))
                 {

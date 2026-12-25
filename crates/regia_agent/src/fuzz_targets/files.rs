@@ -669,6 +669,18 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
                 load: regia_net::testing::state_frame_fuzz::load,
             },
         },
+        // The same apply path on a spawn burst whose records refer to the frame's spawn template
+        // (ADR-16196): the recorded burst frame applied after the frames before it.
+        FuzzTarget {
+            name: "net.state_frame_template",
+            format: None,
+            format_version: regia_net::NET_PROTOCOL_VERSION,
+            round_trip: false,
+            input: FuzzInput::Bytes {
+                fixture: regia_net::testing::state_frame_fuzz::fixture_templates,
+                load: regia_net::testing::state_frame_fuzz::load_templates,
+            },
+        },
         // The standalone snapshot delta codec (sec-decode-z 2): a full packet then a delta against it, through one
         // decoder. Each input also goes through with its CRCs made right, so a mutation reaches the body decoder.
         FuzzTarget {
@@ -678,6 +690,22 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             round_trip: false,
             input: FuzzInput::Bytes {
                 fixture: snapshot_delta_fixture,
+                load: |b| {
+                    let _ = snapshot_delta_load(&snapshot_delta_resealed(b));
+                    snapshot_delta_load(b)
+                },
+            },
+        },
+        // Deflated snapshot packets (version 3, ADR-16369): the full packet of a repetitive world deflated, then a
+        // raw delta against it, through one decoder. The resealed pass fixes the outer CRC-32, so a mutation reaches
+        // the bounded inflate and the inflated-body CRC.
+        FuzzTarget {
+            name: "net.snapshot_delta_deflated",
+            format: None,
+            format_version: u32::from(regia_net::snapshot_delta::DEFLATED_PACKET_VERSION),
+            round_trip: false,
+            input: FuzzInput::Bytes {
+                fixture: snapshot_delta_deflated_fixture,
                 load: |b| {
                     let _ = snapshot_delta_load(&snapshot_delta_resealed(b));
                     snapshot_delta_load(b)
@@ -806,6 +834,35 @@ fn snapshot_delta_fixture() -> Vec<u8> {
     out.extend(
         encoder
             .encode(regia_net::NetTick(11), &second, ack, 4096)
+            .unwrap_or_default(),
+    );
+    out
+}
+
+/// A deflated full packet of 48 entities with repeating fields, followed by a raw delta against it that updates one
+/// entity. Empty if the full packet does not deflate smaller, which the registry's fixture check catches.
+fn snapshot_delta_deflated_fixture() -> Vec<u8> {
+    let Ok(schema) = snapshot_delta_schema() else {
+        return Vec::new();
+    };
+    let mut encoder = regia_net::SnapshotEncoder::new(schema);
+    let first = regia_net::WorldSnapshot::new((1..=48).map(|id| snapshot_delta_entity(id, 0)).collect());
+    let mut second_entities: Vec<_> = (1..=48).map(|id| snapshot_delta_entity(id, 0)).collect();
+    if let Some(entity) = second_entities.first_mut() {
+        *entity = snapshot_delta_entity(1, 5);
+    }
+    let second = regia_net::WorldSnapshot::new(second_entities);
+    let Some(mut out) = encoder
+        .encode(regia_net::NetTick(10), &first, None, 64 * 1024)
+        .ok()
+        .and_then(|full| regia_net::snapshot_delta::deflate_packet(&full, 1))
+    else {
+        return Vec::new();
+    };
+    let ack = Some(regia_net::Seq(1));
+    out.extend(
+        encoder
+            .encode(regia_net::NetTick(11), &second, ack, 64 * 1024)
             .unwrap_or_default(),
     );
     out

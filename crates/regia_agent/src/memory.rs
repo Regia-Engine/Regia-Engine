@@ -107,7 +107,23 @@ pub(crate) fn report(world: &mut World, params: &Value) -> Result<Value, RpcErro
     };
     let mut out = report_json(&inputs);
     add_footprint(&mut out, regia_platform::memory_footprint());
+    add_low_memory_events(&mut out, world);
     Ok(out)
+}
+
+/// `low_memory_events` for this process (ADR-16401). Zeros when the renderer has not installed
+/// the ledger.
+fn add_low_memory_events(report: &mut Value, world: &World) {
+    let (count, last_unix_ms) = world
+        .get_resource::<regia_render::quality::LowMemoryLedger>()
+        .map(|ledger| (ledger.count(), ledger.last_unix_ms()))
+        .unwrap_or((0, None));
+    if let Some(object) = report.as_object_mut() {
+        object.insert(
+            "low_memory_events".into(),
+            json!({ "count": count, "last_unix_ms": last_unix_ms }),
+        );
+    }
 }
 
 /// Adds Apple's footprint and the iOS jetsam headroom to `process` (ADR-10755); both keys are
@@ -566,5 +582,19 @@ mod tests {
         assert_eq!(v["gpu"]["available"], false);
         assert_eq!(v["gpu"]["backend"], "Metal");
         assert_eq!(v["gpu"]["device_allocated_bytes"], 612u64 << 20);
+    }
+
+    #[test]
+    fn report_lists_low_memory_events() {
+        let mut world = World::new();
+        let empty = report(&mut world, &json!({})).expect("report");
+        assert_eq!(empty["low_memory_events"]["count"], 0);
+        assert!(empty["low_memory_events"]["last_unix_ms"].is_null());
+        let mut ledger = regia_render::quality::LowMemoryLedger::default();
+        assert!(!ledger.record(1_700_000_000_000, false));
+        world.insert_resource(ledger);
+        let filled = report(&mut world, &json!({})).expect("report");
+        assert_eq!(filled["low_memory_events"]["count"], 1);
+        assert_eq!(filled["low_memory_events"]["last_unix_ms"], 1_700_000_000_000u64);
     }
 }

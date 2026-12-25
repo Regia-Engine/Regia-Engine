@@ -532,3 +532,93 @@ Under `cook: Warn` the scan records the refusal instead of stopping: the source 
 with the refusal code as its reason, unmeasured metrics stay unknown, a `source_lint_incomplete`
 warning names the field, and the report is not complete. The other sources are scanned. `cook: Fail`
 and package still stop. Clip-lint budgets and checked-arithmetic refusals have no policy field.
+
+## 14. Write check after agent writes (ADR-16385)
+
+Status: proposed, not built. Lane AGWRITECHECK.
+
+**Problem.** An agent that writes a scene learns about a broken reference, a bad kind, an invalid logic graph or an
+over-budget asset only when it asks (`kinds.lint`, `editor.missing_references`, `editor.logic_validate`,
+`editor.asset_validate`, `editor.project_health`) or when play fails. Most agents do not ask. The checks exist; what is
+missing is running them on the write and putting the findings in the write's own result.
+
+**Write check.** After a mutating agent call commits (`scene.apply_edits`, `scene.spawn`, `scene.set_property`,
+`scene.add_component`, their `editor.*` forms, `editor.spawn_prefab`, `editor.edit_asset`, `editor.edit_material`), the
+editor runs the existing checks with `Trigger::Agent` and `Scope::Changed(<paths and entities the call touched>)`:
+
+1. kinds lint of the touched entities on the live world (the `kinds.lint` rules, without a file round trip);
+2. references: entity fields that name a despawned or missing entity, asset handles that do not resolve
+   (`editor.missing_references` limited to the touched set);
+3. logic graphs attached to touched entities (`editor.logic_validate` rules);
+4. asset validators on touched asset paths (the § 4 runner, `Scope::Changed`).
+
+The result of the write gains an optional key:
+
+```json
+"check": {
+  "ran": true,
+  "findings": [{"code": "missing_reference", "severity": "error", "entity": 4211, "path": null,
+                "text": "Door.key_item names entity 4199, which no longer exists",
+                "hint": "set Door.key_item or despawn the door"}],
+  "errors": 1, "warnings": 0, "duration_us": 830, "truncated": false
+}
+```
+
+Finding fields are the existing `Finding { code, severity, text, hint }` plus `entity` and `path` (either may be null).
+At most 50 findings are returned (`truncated: true` past that); the Problems panel shows all. `check` is absent when the
+policy is `Off`. A `dry_run` call runs the check against the staged result, so an agent can see findings before it
+commits. The check never mutates and never fails the write; the write's `applied_all` / `failed_at` keep their meaning.
+
+**Aggregate method.** `scene.check { scope?: "changed" | "level" | "project", entities?: [id], paths?: [string] }`
+(read permission) returns the same `check` object for a wider scope. `level` checks the open level; `project` runs the
+§ 4 runner over the project plus every level's kinds and references. This is the call an agent makes before play.
+
+**Policy.** `config/validation.ron` version 2 adds an optional field:
+
+```ron
+write_check: (mode: Report, block_play_on: Error),   // mode: Off | Report | Block
+```
+
+- `Off`: no check on writes; `scene.check` still works.
+- `Report` (default): findings in the write result and the Problems panel.
+- `Block`: as `Report`, and `editor.play` refuses with `play_check_failed` while any finding at or above
+  `block_play_on` (`Error` | `Warning`) is open for the open level; the error data carries the first 10 findings.
+  A human pressing Play in the editor sees the same list and a "Play anyway" button; the agent passes
+  `{"ignore_check": true}` to `editor.play` (needs the `edit` permission, logged in the audit entry).
+
+**Cost bound.** The check runs on the editor thread for scene checks of the touched set (target ≤ 2 ms for 100
+touched entities, measured by a bench in the lane) and on the validation worker for asset validators, whose findings
+arrive in the next result or through `editor.problems_panel` if the write returned first (`check.pending: true`).
+
+**Error codes.** `play_check_failed` (new). Finding codes reuse the existing kinds-lint, reference, logic and validator
+codes; this section adds none.
+
+**Frozen format impact.** `config/validation.ron` goes to `format_version: 2` with the optional `write_check` field.
+A v1 file reads unchanged with `write_check` defaulted; `regia upgrade-project` rewrites the version; the format doc
+`docs/formats/validation-ron.md` gains a v2 section; the lane runs `cargo xtask check-formats --update` and adds the
+fuzz hash for the v2 sample. No other frozen format changes. The agent result gains `check`, which follows the agent
+result key checklist (schema entry, snapshot, guide example).
+
+**Agent-guide page.** New section "Checks on every write" in `book/agents/asset-validators.md` (how to read `check`,
+`scene.check` before play, `Block` and `ignore_check`), with COVERAGE rows for `scene.check` and the `check` key.
+
+**Tests and acceptance.**
+
+1. Unit: each of the four checks on a fixture world returns the expected finding for one planted fault and none on the
+   clean fixture.
+2. Agent protocol: `scene.apply_edits` that despawns an entity another entity references returns `check.errors == 1`
+   with code and entity; the same call with `dry_run: true` returns the same finding and changes nothing.
+3. Agent protocol: under `Block`, `editor.play` returns `play_check_failed`; after the fix it starts; with
+   `ignore_check: true` it starts and the audit entry records it.
+4. Format: a v1 `validation.ron` loads with `write_check` defaulted; `regia upgrade-project` writes v2;
+   `cargo xtask check-formats` passes.
+5. Bench: 100 touched entities, scene checks ≤ 2 ms on the test machine (recorded in the work report).
+6. Bench task: the agent benchmark (spec 23, "Agent benchmark v2") gains a task whose checks pass only if the agent
+   fixes a planted broken reference reported by `check`.
+
+**Effort.** One build change, 7–10 h calendar on one work sessions with mini-pc or the test machine builds: about 3 h for the
+touched-set plumbing and result key, 2 h for policy and the v2 format, 2 h for tests and the guide section, the rest
+for build waits.
+
+**Overlap.** IDEASSPARK's plan-then-approve flow (spec 23) runs before a write; this check runs after it. A plan
+preview may call `scene.check` on the staged result through `dry_run`.

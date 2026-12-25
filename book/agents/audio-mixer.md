@@ -68,7 +68,7 @@ plus `changed` (false when nothing differed: no undo entry) and `undo_depth`.
 ## Cue editor
 
 Panel **Cue Editor** (id `cue_editor`). Open a project-relative `.cue.ron`; the panel lists the variations with
-weights (edit, add, remove), the pick mode (random, shuffle, sequential), the steal policy (oldest, quietest, none),
+weights (edit, add, remove), the pick mode (random, shuffle, sequential), the steal policy (oldest, quietest, random, none),
 the instance limit, the base volume, the volume range, the pitch range, a low-pass filter row (cutoff in Hz with an
 octave offset; off = no filter) and a caption row (the Fluent key a play sends, its kind, priority and planned
 length), and an **Audition** button. It reads and writes the file through `SoundCueDef::from_ron` and `to_ron`, the

@@ -5,6 +5,12 @@
             version: 1,
             file: "v1.ron",
             origin: "frozen copy of the fuzz-target fixture of regia_script_lua::fuzz",
+            exercises: "v1 migrates to v2 (ADR-16075): the manifest gains parallel_tick, off",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "hand-written v2 manifest (ADR-16075): the v1 fixture with parallel_tick set",
             exercises: "the current version: what the loader writes today must stay readable",
         ),
     ],

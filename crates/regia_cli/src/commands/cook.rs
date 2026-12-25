@@ -84,7 +84,7 @@ pub struct CookArgs {
     #[arg(long, value_name = "FILE", conflicts_with_all = ["stats", "size_report", "pack_report"])]
     pub ids: Option<PathBuf>,
     /// Derive alternative pak directories from cached texture mips, e.g. LOW=1024, HIGH=2048,
-    /// ULTRA=0 (full chain). Repeatable; writes texture_tiers/<NAME>/ beside the ordinary paks.
+    /// ULTRA=0 (full chain). Repeatable; writes `texture_tiers/<NAME>/` beside the ordinary paks.
     #[arg(long = "texture-tier", value_name = "NAME=MAX_EDGE_PX", conflicts_with_all = ["stats", "size_report", "pack_report"])]
     pub texture_tier: Vec<regia_asset_pipeline::texture_tiers::TextureTier>,
     /// `cache prune | stats`: maintain the shared cook cache instead of cooking.

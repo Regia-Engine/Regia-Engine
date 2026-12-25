@@ -1013,8 +1013,11 @@ pub fn terrain_panel(ui: &mut egui::Ui, world: &mut World) {
     ui.separator();
     brush_controls(ui, world);
     crate::terrain_mask::panel_ui(ui, world, entity);
+    crate::terrain_cover::panel(ui, world, entity);
+    crate::terrain_rules::panel(ui, world, entity);
     crate::terrain_region::panel(ui, world);
     crate::terrain_spline::panel(ui, world);
+    crate::terrain_corridor::panel(ui, world);
     crate::water_spline::panel(ui, world);
     ui.separator();
     ui.heading(tr!("ed-terrain-panel-heightmap", "Heightmap"));
@@ -1062,6 +1065,9 @@ pub fn terrain_panel(ui: &mut egui::Ui, world: &mut World) {
     ui.separator();
     // The source's registered overview, baked as a cancellable job (ADR-8596).
     crate::terrain_overview_job::panel_ui(ui, world);
+    ui.separator();
+    // Whole-terrain or region erosion as a cancellable job, with its by-product maps (ADR-16079).
+    crate::terrain_erosion_job::panel_ui(ui, world, entity);
     ui.separator();
     crate::terrain_layers::layers_ui(ui, world, entity);
     ui.separator();
@@ -1135,118 +1141,140 @@ pub fn brush_controls(ui: &mut egui::Ui, world: &mut World) {
     let root = world
         .get_resource::<crate::agent_ext::EditorProject>()
         .and_then(|p| p.root.clone());
-    let mut tool = world.get_resource_or_insert_with(crate::terrain_tool::TerrainTool::default);
-    ui.heading(tr!("ed-terrain-panel-brush", "Brush"));
-    brush_mode_controls(ui, &mut tool);
-    match &mut tool.brush.shape {
-        BrushShape::Circle { radius } => {
-            ui.add(
-                egui::Slider::new(radius, 0.01..=4096.0)
-                    .logarithmic(true)
-                    .clamping(egui::SliderClamping::Never)
-                    .text(tr!("ed-terrain-panel-size", "Size")),
-            );
-        }
-        BrushShape::Rectangle { width, length } => {
-            ui.add(
-                egui::Slider::new(width, 0.01..=4096.0)
-                    .logarithmic(true)
-                    .clamping(egui::SliderClamping::Never)
-                    .text(tr!("ed-terrain-panel-size", "Size")),
-            );
-            ui.add(
-                egui::Slider::new(length, 0.01..=4096.0)
-                    .logarithmic(true)
-                    .clamping(egui::SliderClamping::Never)
-                    .text(tr!("ed-terrain-panel-length", "Length")),
-            );
-        }
-    }
-    if tool.paint_mask {
-        ui.add(
-            egui::Slider::new(&mut tool.brush.alpha, 0.0..=1.0)
-                .text(tr!("ed-terrain-panel-strength", "Strength")),
-        )
-        .on_hover_text(tr!(
-            "ed-terrain-panel-mask-strength-hint",
-            "Region mask brush opacity; hold Shift to subtract from the mask."
-        ));
-    } else if tool.paint_density {
-        ui.add(
-            egui::Slider::new(&mut tool.density_target, 0.0..=1.0)
-                .text(tr!("ed-terrain-panel-strength", "Strength")),
-        )
-        .on_hover_text(tr!(
-            "ed-terrain-panel-target-grass-density-the-minus",
-            "Target grass density; the minus and equals shortcuts adjust this value."
-        ));
-    } else if tool.paint_scatter {
-        ui.add(
-            egui::Slider::new(
-                &mut tool.scatter_density,
-                0.001..=regia_terrain::MAX_PAINT_DENSITY,
-            )
-            .logarithmic(true)
-            .text(tr!("ed-terrain-panel-strength", "Strength")),
-        )
-        .on_hover_text(tr!(
-            "ed-terrain-panel-scatter-instances-per-square-meter",
-            "Scatter instances per square meter."
-        ));
-    } else {
-        match &mut tool.brush.mode {
-            BrushMode::Raise { amount } | BrushMode::Lower { amount } | BrushMode::Noise { amount, .. } => {
+    let stroke_id = {
+        let mut tool = world.get_resource_or_insert_with(crate::terrain_tool::TerrainTool::default);
+        ui.heading(tr!("ed-terrain-panel-brush", "Brush"));
+        brush_mode_controls(ui, &mut tool);
+        match &mut tool.brush.shape {
+            BrushShape::Circle { radius } => {
                 ui.add(
-                    egui::Slider::new(amount, 0.01..=1000.0)
+                    egui::Slider::new(radius, 0.01..=4096.0)
                         .logarithmic(true)
-                        .text(tr!("ed-terrain-panel-strength", "Strength")),
+                        .clamping(egui::SliderClamping::Never)
+                        .text(tr!("ed-terrain-panel-size", "Size")),
                 );
             }
-            _ => {
+            BrushShape::Rectangle { width, length } => {
                 ui.add(
-                    egui::Slider::new(&mut tool.brush.alpha, 0.0..=1.0)
-                        .text(tr!("ed-terrain-panel-strength", "Strength")),
+                    egui::Slider::new(width, 0.01..=4096.0)
+                        .logarithmic(true)
+                        .clamping(egui::SliderClamping::Never)
+                        .text(tr!("ed-terrain-panel-size", "Size")),
+                );
+                ui.add(
+                    egui::Slider::new(length, 0.01..=4096.0)
+                        .logarithmic(true)
+                        .clamping(egui::SliderClamping::Never)
+                        .text(tr!("ed-terrain-panel-length", "Length")),
                 );
             }
         }
-    }
-    ui.add(
-        egui::Slider::new(&mut tool.brush.hardness, 0.0..=1.0)
-            .text(tr!("ed-terrain-panel-falloff", "Falloff")),
-    )
-    .on_hover_text(tr!(
-        "ed-terrain-panel-full-strength-inner-radius-0",
-        "Full-strength inner radius: 0 fades from the center, 1 has a hard edge."
-    ));
-    let curves = [
-        BrushFalloff::Smooth,
-        BrushFalloff::Linear,
-        BrushFalloff::Sphere,
-        BrushFalloff::Tip,
-    ];
-    let mut curve = curves.iter().position(|&v| v == tool.brush.falloff).unwrap_or(0);
-    let curve_enabled = !tool.paint_scatter && !tool.paint_density && !tool.cut_holes;
-    if ui
-        .add_enabled(
-            curve_enabled,
-            egui::Slider::new(&mut curve, 0..=3)
-                .text(tr!("ed-terrain-panel-falloff-curve", "Falloff curve"))
-                .custom_formatter(|v, _| match v.round().clamp(0.0, 3.0) as usize {
-                    0 => tr!("ed-terrain-panel-falloff-smooth", "Smooth"),
-                    1 => tr!("ed-terrain-panel-falloff-linear", "Linear"),
-                    2 => tr!("ed-terrain-panel-falloff-sphere", "Sphere"),
-                    _ => tr!("ed-terrain-panel-falloff-tip", "Tip"),
-                }),
+        if tool.paint_mask {
+            ui.add(
+                egui::Slider::new(&mut tool.brush.alpha, 0.0..=1.0)
+                    .text(tr!("ed-terrain-panel-strength", "Strength")),
+            )
+            .on_hover_text(tr!(
+                "ed-terrain-panel-mask-strength-hint",
+                "Region mask brush opacity; hold Shift to subtract from the mask."
+            ));
+        } else if tool.paint_density {
+            ui.add(
+                egui::Slider::new(&mut tool.density_target, 0.0..=1.0)
+                    .text(tr!("ed-terrain-panel-strength", "Strength")),
+            )
+            .on_hover_text(tr!(
+                "ed-terrain-panel-target-grass-density-the-minus",
+                "Target grass density; the minus and equals shortcuts adjust this value."
+            ));
+        } else if tool.paint_scatter {
+            ui.add(
+                egui::Slider::new(
+                    &mut tool.scatter_density,
+                    0.001..=regia_terrain::MAX_PAINT_DENSITY,
+                )
+                .logarithmic(true)
+                .text(tr!("ed-terrain-panel-strength", "Strength")),
+            )
+            .on_hover_text(tr!(
+                "ed-terrain-panel-scatter-instances-per-square-meter",
+                "Scatter instances per square meter."
+            ));
+        } else {
+            match &mut tool.brush.mode {
+                BrushMode::Raise { amount }
+                | BrushMode::Lower { amount }
+                | BrushMode::Noise { amount, .. } => {
+                    ui.add(
+                        egui::Slider::new(amount, 0.01..=1000.0)
+                            .logarithmic(true)
+                            .text(tr!("ed-terrain-panel-strength", "Strength")),
+                    );
+                }
+                _ => {
+                    ui.add(
+                        egui::Slider::new(&mut tool.brush.alpha, 0.0..=1.0)
+                            .text(tr!("ed-terrain-panel-strength", "Strength")),
+                    );
+                }
+            }
+        }
+        ui.add(
+            egui::Slider::new(&mut tool.brush.hardness, 0.0..=1.0)
+                .text(tr!("ed-terrain-panel-falloff", "Falloff")),
         )
-        .changed()
-    {
-        tool.brush.falloff = curves[curve];
-    }
-    if !tool.paint_scatter && !tool.paint_density && !tool.cut_holes {
-        erosion_controls(ui, &mut tool);
-        brush_source_controls(ui, &mut tool, root.as_deref());
-        flatten_controls(ui, &mut tool);
-    }
+        .on_hover_text(tr!(
+            "ed-terrain-panel-full-strength-inner-radius-0",
+            "Full-strength inner radius: 0 fades from the center, 1 has a hard edge."
+        ));
+        let curves = [
+            BrushFalloff::Smooth,
+            BrushFalloff::Linear,
+            BrushFalloff::Sphere,
+            BrushFalloff::Tip,
+        ];
+        let mut curve = curves.iter().position(|&v| v == tool.brush.falloff).unwrap_or(0);
+        let curve_enabled = !tool.paint_scatter && !tool.paint_density && !tool.cut_holes;
+        if ui
+            .add_enabled(
+                curve_enabled,
+                egui::Slider::new(&mut curve, 0..=3)
+                    .text(tr!("ed-terrain-panel-falloff-curve", "Falloff curve"))
+                    .custom_formatter(|v, _| match v.round().clamp(0.0, 3.0) as usize {
+                        0 => tr!("ed-terrain-panel-falloff-smooth", "Smooth"),
+                        1 => tr!("ed-terrain-panel-falloff-linear", "Linear"),
+                        2 => tr!("ed-terrain-panel-falloff-sphere", "Sphere"),
+                        _ => tr!("ed-terrain-panel-falloff-tip", "Tip"),
+                    }),
+            )
+            .changed()
+        {
+            tool.brush.falloff = curves[curve];
+        }
+        if !tool.paint_scatter && !tool.paint_density && !tool.cut_holes {
+            erosion_controls(ui, &mut tool);
+            brush_source_controls(ui, &mut tool, root.as_deref());
+            flatten_controls(ui, &mut tool);
+        }
+        if tool.paint_density {
+            crate::brush_stroke::BRUSH_GRASS
+        } else if tool.paint_scatter {
+            crate::brush_stroke::BRUSH_SCATTER
+        } else {
+            crate::brush_stroke::BRUSH_TERRAIN
+        }
+    };
+    crate::brush_stroke::stroke_section(ui, world, stroke_id);
+    egui::CollapsingHeader::new(tr!("ed-terrain-panel-brush-stroke-mesh-paint", "Mesh paint"))
+        .id_salt("brush-stroke-mesh-paint")
+        .show(ui, |ui| {
+            crate::brush_stroke::stroke_section(ui, world, crate::brush_stroke::BRUSH_MESH);
+        });
+    egui::CollapsingHeader::new(tr!("ed-terrain-panel-brush-stroke-foliage", "Foliage"))
+        .id_salt("brush-stroke-foliage")
+        .show(ui, |ui| {
+            crate::brush_stroke::stroke_section(ui, world, crate::brush_stroke::BRUSH_FOLIAGE);
+        });
 }
 
 /// Sculpt/paint mode choice in the Terrain panel's Brush section (mirrors `editor.terrain_brush_set`).
@@ -1803,8 +1831,11 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, Handler)> {
     methods.extend(crate::terrain_create::methods());
     methods.extend(crate::terrain_source_import::methods());
     methods.extend(crate::terrain_overview_job::methods());
+    methods.extend(crate::terrain_erosion_job::methods());
     methods.extend(crate::terrain_paint_layers::methods());
     methods.extend(crate::terrain_mask::methods());
+    methods.extend(crate::terrain_cover::methods());
+    methods.extend(crate::terrain_rules::methods());
     methods
 }
 

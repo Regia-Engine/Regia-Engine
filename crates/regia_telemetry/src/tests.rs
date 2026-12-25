@@ -1779,6 +1779,70 @@ fn late_pipelines_name_their_target_and_count_per_site_when_rate_limited() {
     );
 }
 
+/// ADR-16325: pipelines a warm job built after warm-up (a warm-copy renderer's first forward
+/// set, a deferred variant) are async completions the frame did not wait for. They are reported
+/// as the `pipeline_async_completed` info event, not the `pipeline_after_warmup` warning, and
+/// still counted per site under `warm_worker` in the window summary.
+#[test]
+fn warm_worker_pipelines_after_warmup_are_async_completions_not_warnings() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = match regia_render::RenderDevice::headless() {
+        Ok(device) => device,
+        Err(err) => panic!("no GPU: {err}"),
+    };
+    let queue = regia_render::PipelineWarmQueue::new(0);
+    let cap = capture_held(|| {
+        let mut t = Telemetry::new(TelemetryOptions {
+            warmup_fallback_frames: 10,
+            ..opts()
+        });
+        let mut now = 0.0;
+        run(&mut t, None, &mut now, 20, 16.0);
+        queue.push(regia_render::WarmTier::Map, "late worker test", |device| {
+            late_pipeline(device, wgpu::TextureFormat::Rgba16Float, 1);
+            Ok(())
+        });
+        assert_eq!(queue.run_inline(&device, regia_render::WarmTier::Map), 1);
+        let mut s = sample(now, 16.0);
+        s.pipelines = 1;
+        now += 0.016;
+        frame_step(&mut t, Some(s), None, None, now, FrameInputs::default());
+        t.request_summary("level_end");
+        run(&mut t, None, &mut now, 1, 16.0);
+    });
+    let stream = cap.of(target::STREAM);
+    let ours = |e: &&Captured| {
+        e.data["creates"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c["label"] == "late target test"))
+    };
+    assert!(
+        !stream
+            .iter()
+            .filter(ours)
+            .any(|e| e.data["kind"] == "pipeline_after_warmup"),
+        "a warm-worker creation raised the frame-thread warning"
+    );
+    let completed: Vec<_> = stream
+        .iter()
+        .filter(ours)
+        .filter(|e| e.data["kind"] == "pipeline_async_completed")
+        .collect();
+    assert_eq!(completed.len(), 1, "{stream:?}");
+    assert_eq!(completed[0].level, tracing::Level::INFO);
+    assert_eq!(completed[0].data["creates"][0]["thread"], "warm_worker");
+    let summary = cap
+        .of(target::FRAME_SUMMARY)
+        .into_iter()
+        .find(|s| s.data["reason"] == "level_end")
+        .map(|s| s.data["created_after_warmup"].clone())
+        .unwrap_or(Value::Null);
+    assert!(
+        summary["warm_worker"].as_u64().is_some_and(|n| n >= 1),
+        "{summary}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // v0.5.1 hitch truth (a partner game tester items telemetry-hitch-floor, focus-guard-fullscreen; ADR-7898)
 // ---------------------------------------------------------------------------------------------
@@ -1870,6 +1934,41 @@ fn a_stale_wait_publication_does_not_make_a_present_wait() {
         step_with(&mut t, &mut now, 14.2, Some(stale), None, None);
     });
     assert_eq!((t.counts().hitches, t.counts().present_waits), (1, 0));
+}
+
+#[test]
+fn only_the_acquire_inside_the_hitched_interval_outranks_creation_counts() {
+    let mut t = Telemetry::new(opts());
+    let mut now = 0.0;
+    let mut runner = regia_app::RunnerState::new(false, false, false, false, 100.0);
+    runner.surface_access = regia_app::SurfaceAccess::Poll;
+    let capture = with_capture(|| {
+        for i in 1..=110 {
+            let ms = if i == 102 || i == 106 { 1001.0 } else { 16.0 };
+            let acquire = if i >= 101 { 986.0 } else { 0.0 };
+            now += f64::from(ms) / 1000.0;
+            let mut frame = sample(now, ms);
+            frame.buffers = 1;
+            let mut window = waits(i.min(101), acquire, 0.0);
+            // The final window is just one of the acquires summed in the frame split.
+            window.last_acquire_ms = (i >= 101).then_some(712.0);
+            let inputs = FrameInputs {
+                runner: Some(&runner),
+                waits: Some(window),
+                ..FrameInputs::default()
+            };
+            frame_step(&mut t, Some(frame), None, None, now, inputs);
+        }
+    });
+    let events = capture.of(target::HITCH);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].data["cause"], "surface_acquire");
+    assert_eq!(events[0].data["interval_acquire_ms"], 986.0);
+    assert_eq!(events[1].data["interval_acquire_ms"], 0.0);
+    assert_eq!(events[1].data["cause"], "gpu_resource_create");
+    assert_eq!(events[0].data["runner"]["surface_access"], "poll");
+    assert_eq!(events[1].data["last_acquire_ms"], 712.0);
+    assert_eq!(t.live().last_acquire_ms, Some(712.0));
 }
 
 #[test]
@@ -2269,7 +2368,7 @@ fn event_wait_belongs_to_this_interval_and_is_not_update_work() {
     assert_eq!(interval.json()["largest"]["update"], "this");
     assert!(interval.json()["previous_update"].get("event_wait").is_none());
     assert_eq!(
-        cause::hitch_cause(&sample(1.0, 100.0), 16.0, None, Some(&interval)),
+        cause::hitch_cause(&sample(1.0, 100.0), 16.0, 0.0, None, Some(&interval)),
         "event_wait"
     );
     let mut breakdown = breakdown::Breakdown::new();

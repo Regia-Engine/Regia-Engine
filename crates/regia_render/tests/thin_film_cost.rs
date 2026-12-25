@@ -33,6 +33,13 @@ static SITES: Mutex<Vec<(String, Backtrace)>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// Set while this thread records a stack: the recording's own allocations are not recorded.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static IN_RECORD: Cell<bool> = const { Cell::new(false) };
 }
 

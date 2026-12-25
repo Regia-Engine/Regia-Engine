@@ -421,6 +421,13 @@ impl ThemePanel {
 
     /// Opens a `.theme.ron` file (older versions are migrated on load) as the draft.
     pub fn open_path(&mut self, path: &Path) -> Result<(), PanelError> {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(regia_ui::design_tokens::DESIGN_TOKENS_SUFFIX))
+        {
+            return self.open_design_tokens_path(path, None);
+        }
         let text = std::fs::read_to_string(path)
             .map_err(|e| PanelError::new("io_error", format!("{}: {e}", path.display())))
             .map_err(|e| self.fail(e))?;
@@ -443,6 +450,63 @@ impl ThemePanel {
         self.error = None;
         self.revision += 1;
         Ok(())
+    }
+
+    /// Loads a `.tokens.ron` design token file into the Theme panel's working theme set and opens
+    /// `mode` (or the file's `default_mode` when `None`) as the draft (ADR-15346).
+    ///
+    /// # Errors
+    /// `io_error` or `parse_error` if the token file cannot be read or resolved.
+    pub fn open_design_tokens_path(&mut self, path: &Path, mode: Option<&str>) -> Result<(), PanelError> {
+        let token_file = regia_ui::design_tokens::DesignTokenFile::load_file(path)
+            .map_err(|e| {
+                let code = match e {
+                    regia_ui::design_tokens::DesignTokenError::Io(_) => "io_error",
+                    _ => "parse_error",
+                };
+                PanelError::new(code, e.to_string())
+            })
+            .map_err(|e| self.fail(e))?;
+        crate::design_tokens::materialize_tokens_into_ui_set(&token_file, &mut self.set)
+            .map_err(|e| PanelError::new("parse_error", e.to_string()))
+            .map_err(|e| self.fail(e))?;
+        let target_name = match mode {
+            Some(m) => format!("{}-{m}", token_file.name),
+            None => token_file.name.clone(),
+        };
+        let file = self
+            .set
+            .get(&target_name)
+            .cloned()
+            .ok_or_else(|| PanelError::new("unknown_theme", format!("no mode `{target_name}`")))
+            .map_err(|e| self.fail(e))?;
+        self.undo.clear();
+        self.redo.clear();
+        self.serial = next_serial();
+        self.kept.clear();
+        self.selection = StyleSelection::default();
+        self.pin = None;
+        self.saved = file.to_ron_string().ok();
+        self.draft = Some(file);
+        self.path = Some(path.to_path_buf());
+        self.error = None;
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Projects the Theme panel's working game-UI theme set into the shared
+    /// [`regia_ui::design_tokens::DesignTokenFile`] model (ADR-15346).
+    ///
+    /// # Errors
+    /// `no_draft` when no theme is open, or `parse_error` if the active set fails to resolve.
+    pub fn to_design_tokens(&self) -> Result<regia_ui::design_tokens::DesignTokenFile, PanelError> {
+        let name = self
+            .draft
+            .as_ref()
+            .map(|d| d.name.as_str())
+            .ok_or_else(|| PanelError::new("no_draft", "open a theme first"))?;
+        regia_ui::design_tokens::DesignTokenFile::from_ui_theme_set(name, &self.set)
+            .map_err(|e| PanelError::new("parse_error", e.to_string()))
     }
 
     /// Starts a new empty theme that extends `parent` (the § 6.7 re-skin workflow).

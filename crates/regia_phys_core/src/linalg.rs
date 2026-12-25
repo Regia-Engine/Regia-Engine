@@ -764,6 +764,14 @@ impl Transform {
             q: self.q.inv_mul(b.q),
         }
     }
+
+    /// Compose two transforms: `self * b` (transform `b` from `self`'s local frame into world space).
+    pub fn mul_transform(self, b: Self) -> Self {
+        Self {
+            p: self.apply(b.p),
+            q: self.q.mul_quat(b.q).normalize(),
+        }
+    }
 }
 
 impl StateHash for Transform {

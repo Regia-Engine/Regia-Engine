@@ -33,6 +33,12 @@ name = "regia-pie-fixture"
 path = "src/bin/pie_fixture.rs"
 doc = false
 
+# Headless dial host: registers two dials and serves tune.* on REGIA_AGENT_DIR.
+[[bin]]
+name = "tune_dev_host"
+path = "src/bin/tune_dev_host.rs"
+doc = false
+
 [features]
 # Link the engine through `regia_dylib` so a hot-reloaded game shares one copy (specs/20 § 1).
 # The binary also needs `-C prefer-dynamic` and the toolchain lib dir on the dynamic loader path.
@@ -95,6 +101,8 @@ regia_gen = { workspace = true }
 regia_render = { workspace = true, features = ["dev-assets"] }
 # The DCC feed panel, read-only rules and bake (specs/60 § 6).
 regia_agent = { workspace = true, features = ["dcc-feed-assets"] }
+# The Live Tuning dock rebuilds a `.tune.ron` patch from `tune.list` (ADR-16404).
+regia_tune = { workspace = true }
 # `release.verify`, `release.diff`, `release.sign_status` and `release.upload_dry_run` stay on the
 # editor side because they need the pipeline-only release-packaging crate: a runtime crate must not
 # link the pipeline layer (ADR-10356).
@@ -155,6 +163,10 @@ image = { workspace = true }
 # their own reply channels (`regia_agent::protocol::Response` senders are crossbeam's). Approved
 # workspace utility (docs/03), already in the graph via regia_agent. MIT OR Apache-2.0.
 crossbeam-channel = { workspace = true }
+# The editor's line icons (ADR-16115): resvg rasterizes the bundled SVG icons at the drawn pixel
+# size (tiny-skia and usvg through its re-exports). Workspace pin already in the graph through the
+# asset pipeline's SVG import (ADR-3350); Apache-2.0 OR MIT.
+resvg = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # Loaded-module enumeration for the hot-reload dynamic-std probe (`hot_reload::load`);

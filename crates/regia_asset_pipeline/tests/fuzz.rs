@@ -55,6 +55,20 @@ const VALIDATION_RON: &str = r#"(
     ],
 )"#;
 
+const VALIDATION_V2_RON: &str = r#"(
+    format_version: 2,
+    validate_on_save: true,
+    cook: Warn,
+    exclude: ["assets/dev/**"],
+    roots: ["assets/levels/**"],
+    limits: (max_texture_dimension: 4096, texture_power_of_two: false, mesh_triangle_budget: 200000, max_path_len: 200),
+    rules: [
+        PathStyle(id: "lowercase", glob: "assets/**", style: SnakeCase, severity: Error),
+        SizeBudget(id: "texture-cap", kind: Texture, max_bytes: 16777216, severity: Warning),
+    ],
+    write_check: (mode: Block, block_play_on: Warning),
+)"#;
+
 const FRACTURE_RON: &str = "(format_version: 1, source_volume: 0.16666667, chunks: [(site: (0.25, 0.25, 0.25), \
      positions: [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)], \
      indices: [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3], interior_start: 4, volume: 0.16666667, \
@@ -112,6 +126,9 @@ fn import_rules_never_panic() {
 fn validation_rules_never_panic() {
     fuzz_text_loader(VALIDATION_RON, 0x5A11_D001, N / 4, validation_load);
     fuzz_text_values_loader(VALIDATION_RON, 0x5A11_D002, N / 4, validation_load);
+    validation_load(VALIDATION_V2_RON).expect("the v2 fixture loads");
+    fuzz_text_loader(VALIDATION_V2_RON, 0x5A11_D003, N / 4, validation_load);
+    fuzz_text_values_loader(VALIDATION_V2_RON, 0x5A11_D004, N / 4, validation_load);
 }
 
 #[test]

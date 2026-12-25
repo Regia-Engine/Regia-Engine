@@ -41,12 +41,19 @@ commands.entity(rock).insert(scheme);
   `FrameRenderer::prewarm_material_scheme(device, mesh, scheme, levels)`, or insert a
   `MaterialQualityPrewarm { levels }` resource (served on the next frame with a render device).
   `MaterialQualityStats::pipelines_since_level_change` is 0 after a switch to a warmed level.
+- **Per view.** A render-to-texture camera can draw schemes at its own level, for that view only:
+  `TextureViewSettings { material_level: Some(MaterialQualityLevel::Low), .. }`, or
+  `TextureViewSettings::with_texture(size).low_detail()` (a scope or lens picture with the low-detail
+  materials while the window keeps its own, ADR-16463). The window and the other views are unchanged.
+  `view_material_swaps` in `render.material_quality` (`TextureViewStats::material_swaps`) counts the meshes
+  the last rendered views drew with their own level. Warm that level with `MaterialQualityPrewarm` too:
+  the view warm covers the window's level only.
 - In Rust: `FrameRenderer::set_material_scheme_level(MaterialQualityLevel::Low)` (through
   `RuntimeRenderer`); `material_scheme_level()` reads it back. `MaterialQualityStats` holds the counters.
 
 | Method | Permission | What it does |
 |---|---|---|
-| `render.material_quality` | read | `{ level, follow_shadows, drawn_level, schemed_entities, meshes_swapped, empty_schemes, resolutions, level_changes, pipelines_since_level_change, prewarm }`. |
+| `render.material_quality` | read | `{ level, follow_shadows, drawn_level, schemed_entities, meshes_swapped, empty_schemes, resolutions, level_changes, pipelines_since_level_change, view_material_swaps, prewarm }`. |
 | `render.set_material_quality` | edit_scene | `{ level?, follow_shadows? }` (at least one); answers `{ before, after }`. |
 | `render.prewarm_material_quality` | edit_scene | `{ levels: [...] }`; queues a warm of every drawn schemed mesh at those levels; answers `{ queued }`. |
 

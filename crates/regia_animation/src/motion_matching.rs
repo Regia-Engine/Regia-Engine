@@ -91,10 +91,11 @@ use warp::ArcLengthArrays;
 
 pub use animator::{AnimatorMotionMatch, apply_stage, drive_animators_from_motion_matching};
 pub use asset::{
-    COOKED_MOTIONDB_VERSION, EntrySource, MOTIONDB_FORMAT_VERSION, MotionDatabaseSource, NormalizationSource,
-    PoseJointSource, SampleWeightsSource, SchemaSource, SpanKindSource, SpanSource, WeightsSource,
-    cooked_motiondb_migration_sources, cooked_motiondb_schema_fingerprint, migrate_cooked_motiondb,
-    motiondb_migration_sources, motiondb_schema_fingerprint,
+    COOKED_MOTIONDB_VERSION, CustomFeatureChannel, CustomFeatureValue, EntrySource, MAX_CUSTOM_FEATURE_DIMS,
+    MOTIONDB_FORMAT_VERSION, MotionDatabaseSource, NormalizationSource, PoseJointSource, SampleWeightsSource,
+    SchemaSource, SpanKindSource, SpanSource, WeightsSource, cooked_motiondb_migration_sources,
+    cooked_motiondb_schema_fingerprint, migrate_cooked_motiondb, motiondb_migration_sources,
+    motiondb_schema_fingerprint,
 };
 pub use contacts::{
     ContactSettings, FootLock, FootLockSettings, FootLocker, MotionMatchFootLocks, player_feet,

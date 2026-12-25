@@ -30,10 +30,14 @@ debug = "line-tables-only"
 strip = "none"
 
 # Cargo applies `[patch]` only from the root manifest of a build, so the engine's own patch table
-# does not reach this game: these lines give it the engine's copies of naga and wgpu-hal
+# does not reach this game: these lines give it the engine's patched copies of egui, egui-wgpu,
+# naga, wgpu-hal and winit
 # (vendor/*/REGIA-PATCHES.md in the engine, ADR-12561). Without them a native build stops with
 # `engine_patch_table_missing` (ADR-14772) unless regia's `upstream-wgpu-hal` feature is on.
 # `regia upgrade-project --engine-source` repoints them with the engine dependencies.
 [patch.crates-io]
+egui = { path = "{{engine}}/vendor/egui" }
+egui-wgpu = { path = "{{engine}}/vendor/egui-wgpu" }
 naga = { path = "{{engine}}/vendor/naga" }
 wgpu-hal = { path = "{{engine}}/vendor/wgpu-hal" }
+winit = { path = "{{engine}}/vendor/winit" }

@@ -165,6 +165,97 @@ pub fn preferred_placement(world: &World, record: &WindowRecord, monitors: &[Mon
     placement
 }
 
+/// Logical geometry for the main window's first frame (ADR-16562).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchGeometry {
+    /// Inner size, logical points.
+    pub size: (u32, u32),
+    /// Outer position, logical points. `None` leaves placement to the window system.
+    pub position: Option<(i32, i32)>,
+    /// Minimum inner size, logical points.
+    pub min_inner: (u32, u32),
+    /// Index into `monitors` (`None` when none were known).
+    pub monitor: Option<usize>,
+    /// Open maximized.
+    pub maximized: bool,
+    /// Open full screen on `monitor`.
+    pub fullscreen: bool,
+    /// No monitor was known, so the host should correct the size on the first configure.
+    pub monitor_unknown: bool,
+}
+
+/// Logical size and position for the next main window.
+///
+/// `scales[i]` is the physical-pixels-per-point of `monitors[i]`. The startup-display preference
+/// picks the monitor the same way [`preferred_placement`] does. The size itself comes from
+/// [`crate::window_state::launch_window`], in logical points.
+#[must_use]
+pub fn initial_launch(
+    world: &World,
+    record: Option<&crate::window_state::WindowRecord>,
+    monitors: &[crate::window_state::MonitorInfo],
+    scales: &[f64],
+) -> LaunchGeometry {
+    use crate::window_state::{LaunchInput, SavedPhysical, WindowRecord, launch_window, place};
+    let blank = WindowRecord {
+        monitor: None,
+        position: None,
+        size: (1, 1),
+        fullscreen: false,
+        maximized: false,
+        level: None,
+        asset_tabs: Vec::new(),
+    };
+    let source = record.unwrap_or(&blank);
+    let mut probe = source.clone();
+    let mut force_center = false;
+    match preference(world, "window.start_monitor", "last_used").as_str() {
+        "primary" => {
+            probe.monitor = None;
+            force_center = record.is_some();
+        }
+        "fixed" => {
+            let monitor = preference(world, "window.fixed_monitor", "");
+            force_center = probe.position.is_none() || probe.monitor.as_deref() != Some(monitor.as_str());
+            probe.monitor = Some(monitor);
+        }
+        _ => {}
+    }
+    let placed = place(&probe, monitors);
+    let named_hit = probe
+        .monitor
+        .as_ref()
+        .is_some_and(|name| monitors.iter().any(|monitor| monitor.name.as_ref() == Some(name)));
+    if record.is_some() && !named_hit && !monitors.is_empty() {
+        force_center = true;
+    }
+    let monitor = placed.monitor.and_then(|index| monitors.get(index));
+    let scale = placed
+        .monitor
+        .and_then(|index| scales.get(index).copied())
+        .unwrap_or(1.0);
+    let saved = record.map(|saved| SavedPhysical {
+        size_px: saved.size,
+        position_px: if force_center { None } else { saved.position },
+        force_center,
+    });
+    let output = launch_window(LaunchInput {
+        monitor_px: monitor.map(|monitor| monitor.size),
+        monitor_origin_px: monitor.map(|monitor| monitor.position).unwrap_or((0, 0)),
+        scale,
+        saved,
+    });
+    LaunchGeometry {
+        size: output.size,
+        position: output.position,
+        min_inner: output.min_inner,
+        monitor: placed.monitor,
+        maximized: record.is_some_and(|saved| saved.maximized),
+        fullscreen: record.is_some_and(|saved| saved.fullscreen),
+        monitor_unknown: monitor.is_none(),
+    }
+}
+
 /// Previous process outcome, installed before project startup loading.
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct PreviousSession {
@@ -355,11 +446,20 @@ fn window_state(world: &mut World, _: &Value) -> Result<Value, RpcError> {
     let monitors: Vec<Value> = world.get_resource::<AvailableMonitors>().map(|inventory| {
         inventory.monitors.iter().map(|monitor| json!({"name": monitor.name, "position": monitor.position, "size": monitor.size, "primary": monitor.primary})).collect()
     }).unwrap_or_default();
+    let metrics = world
+        .get_resource::<crate::window_state::WindowMetrics>()
+        .copied();
+    let monitor = world
+        .get_resource::<crate::window_state::ObservedWindow>()
+        .and_then(|observed| observed.monitor.clone());
     Ok(
         json!({ "title": title, "unsaved": unsaved(world), "floating_windows": windows, "monitors": monitors,
         "start_monitor": preference(world, "window.start_monitor", "last_used"),
         "fixed_monitor": preference(world, "window.fixed_monitor", ""),
-        "dialog_button_order": if accept_first(world) { "accept_first" } else { "accept_last" } }),
+        "dialog_button_order": if accept_first(world) { "accept_first" } else { "accept_last" },
+        "size": metrics.map(|metrics| json!([metrics.logical_size.0, metrics.logical_size.1])),
+        "scale": metrics.map(|metrics| metrics.scale),
+        "monitor": monitor }),
     )
 }
 
@@ -372,16 +472,17 @@ pub fn recovery_dialog(ctx: &egui::Context, world: &mut World) {
     let dirty = unsaved(world);
     let safe = crate::safe_mode::enabled(world);
     let mut choice = None;
-    egui::Window::new(tr!("ed-window-session-reopen-documents", "Reopen previous documents?"))
-        .collapsible(false).resizable(false).show(ctx, |ui| {
+    crate::dialog_chrome::dialog(tr!("ed-window-session-reopen-documents", "Reopen previous documents?"))
+        .show(ctx, |ui| {
             ui.label(tr!("ed-window-session-unclean-exit", "The previous session ended unexpectedly. Reopen its saved documents or continue without reopening them."));
             if safe { ui.label(tr!("ed-window-session-safe-mode-reopen", "Reopening is disabled in safe mode. Restart normally to reopen these documents.")); }
             if dirty { ui.label(tr!("ed-window-session-save-before-reopen", "Save or close unsaved documents before reopening the previous session.")); }
-            ui.horizontal(|ui| {
+            crate::dialog_chrome::footer(ui, |ui| {
                 let actions = if first { ["reopen", "skip"] } else { ["skip", "reopen"] };
                 for action in actions {
-                    let definition = if action == "reopen" { &crate::agent_parity::SESSION_REOPEN } else { &crate::agent_parity::SESSION_SKIP };
-                    if crate::agent_parity::action_enabled(ui, action != "reopen" || (!dirty && !safe), definition, None).clicked() { choice = Some(action); }
+                    let (definition, kind) = if action == "reopen" { (&crate::agent_parity::SESSION_REOPEN, crate::controls::ButtonKind::Primary) } else { (&crate::agent_parity::SESSION_SKIP, crate::controls::ButtonKind::Secondary) };
+                    let enabled = action != "reopen" || (!dirty && !safe);
+                    if ui.add_enabled_ui(enabled, |ui| crate::agent_parity::action_button_styled(ui, definition, kind, None)).inner.clicked() { choice = Some(action); }
                 }
             });
         });
@@ -398,9 +499,9 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
             MethodSchema {
                 name: "editor.window_state",
                 tool: "editor_window_state",
-                description: "Read the main and floating OS window titles and effective window preferences.",
+                description: "Read the main and floating OS window titles, logical size, scale and effective window preferences.",
                 params: &[],
-                result: "{ title, unsaved, floating_windows, monitors, start_monitor, fixed_monitor, dialog_button_order }",
+                result: "{ title, unsaved, floating_windows, monitors, start_monitor, fixed_monitor, dialog_button_order, size, scale, monitor }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -523,6 +624,35 @@ mod tests {
         set(&mut world, "window.fixed_monitor", "Gone");
         assert_eq!(preferred_placement(&world, &saved, &monitors), primary);
         assert_eq!(preferred_placement(&world, &saved, &[]).monitor, None);
+    }
+
+    #[test]
+    fn initial_launch_centers_a_fixed_monitor_in_logical_points() {
+        let world = world(Path::new("project"));
+        let monitors = [MonitorInfo {
+            name: Some("Main".into()),
+            position: (0, 0),
+            size: (3024, 1964),
+            primary: true,
+        }];
+        let fresh = initial_launch(&world, None, &monitors, &[2.0]);
+        assert_eq!(fresh.size, (1280, 800));
+        assert_eq!(fresh.position, Some((116, 91)));
+        assert!(!fresh.monitor_unknown);
+        assert_eq!(fresh.min_inner, (904, 240));
+
+        let mut saved = record();
+        saved.monitor = Some("Main".into());
+        saved.size = (2560, 1600);
+        saved.position = Some((200, 100));
+        let kept = initial_launch(&world, Some(&saved), &monitors, &[2.0]);
+        assert_eq!(kept.size, (1280, 800));
+        assert_eq!(kept.position, Some((100, 50)));
+
+        let unknown = initial_launch(&world, None, &[], &[]);
+        assert!(unknown.monitor_unknown);
+        assert_eq!(unknown.size, (1440, 900));
+        assert_eq!(unknown.position, None);
     }
 
     #[test]

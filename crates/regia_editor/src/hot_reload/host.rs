@@ -233,6 +233,12 @@ pub struct HotReloadHost {
     /// relinked the engine) is refused too, not only a relink by the reload's own build
     /// (`specs/20` § 1, ADR-5627).
     engine_baseline: Option<u64>,
+    /// Diagnostics of the report `finish` last published. Not a field of
+    /// `ReloadReport`: adding one would break every report literal.
+    last_diagnostics: Vec<super::build_game::BuildDiagnostic>,
+    /// Diagnostics the next `finish` takes. A finish with nothing staged
+    /// clears `last_diagnostics`, so a later refusal does not repeat an old error.
+    staged_diagnostics: Vec<super::build_game::BuildDiagnostic>,
 }
 
 /// How often a source watch that failed to open (or lost its watcher) is opened again.
@@ -300,6 +306,8 @@ impl HotReloadHost {
             retry_snapshot: None,
             watch_retry_at: None,
             engine_baseline,
+            last_diagnostics: Vec::new(),
+            staged_diagnostics: Vec::new(),
         }
     }
 
@@ -362,6 +370,26 @@ impl HotReloadHost {
     #[must_use]
     pub fn report_serial(&self) -> u64 {
         self.report_serial
+    }
+
+    /// Diagnostics of the last published report, in the `agent.build_game` shape
+    /// (`level`, `message`, `code`, `file`, `line`, `column`, `suggestion`). Cargo's
+    /// parser fills level, message, file and line; the other three are null.
+    #[must_use]
+    pub fn diagnostics_json(&self) -> serde_json::Value {
+        serde_json::Value::Array(
+            self.last_diagnostics
+                .iter()
+                .map(|diagnostic| {
+                    regia_agent::diag_push::build_diagnostic_value(
+                        &diagnostic.level,
+                        &diagnostic.message,
+                        diagnostic.file.as_deref(),
+                        diagnostic.line,
+                    )
+                })
+                .collect(),
+        )
     }
 
     /// The currently loaded game's export table and generation, when one is running. PIE
@@ -575,12 +603,14 @@ impl HotReloadHost {
             Ok(built) => built,
             Err(failure) => {
                 let detail = failure.to_string();
-                if failure.is_cancelled() || flight.cancel.is_cancelled() {
+                let cancelled = failure.is_cancelled() || flight.cancel.is_cancelled();
+                if cancelled {
                     // A cancel also drops a build owed by a request made while this one ran.
                     self.compile_owed = false;
                     tracing::info!(target: "regia_editor", generation = flight.generation, "game build cancelled");
                 } else {
                     tracing::error!(target: "regia_editor", "{detail}");
+                    self.staged_diagnostics = failure.diagnostics;
                 }
                 return Some(self.finish(self.keep_old(flight.started, ReloadPhase::BuildFailed, detail)));
             }
@@ -595,6 +625,7 @@ impl HotReloadHost {
         for warning in &built.warnings {
             tracing::warn!(target: "regia_editor", file = warning.file.as_deref().unwrap_or(""), "{}", warning.message);
         }
+        self.staged_diagnostics = built.warnings.clone();
         self.note_mapped();
         match load_game_exports(&built.copied, host_abi_hash()) {
             Ok(exports) => Some(self.swap_in(
@@ -687,6 +718,7 @@ impl HotReloadHost {
             |failure| {
                 let detail = failure.to_string();
                 tracing::error!(target: "regia_editor", "{detail}");
+                self.staged_diagnostics = failure.diagnostics;
                 (ReloadPhase::BuildFailed, detail)
             },
         )?;
@@ -700,6 +732,7 @@ impl HotReloadHost {
         for warning in &built.warnings {
             tracing::warn!(target: "regia_editor", file = warning.file.as_deref().unwrap_or(""), "{}", warning.message);
         }
+        self.staged_diagnostics = built.warnings.clone();
         self.note_mapped();
         match load_game_exports(&built.copied, host_abi_hash()) {
             Ok(exports) => Ok(Prepared {
@@ -941,6 +974,7 @@ impl HotReloadHost {
     }
 
     fn finish(&mut self, report: ReloadReport) -> ReloadReport {
+        self.last_diagnostics = std::mem::take(&mut self.staged_diagnostics);
         self.last_report = Some(report.clone());
         self.report_serial = self.report_serial.saturating_add(1);
         let path = self.config.status_path();
@@ -1436,6 +1470,45 @@ mod tests {
         assert!(!report.old_code_running);
         assert_eq!(report.phase, ReloadPhase::Refused);
         assert!(report.detail.contains("hot-dylib"), "{report:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A staged cargo error is the diagnostics array on the next report, with file and line.
+    #[test]
+    fn a_staged_build_error_is_the_diagnostics_array() {
+        let dir = regia_test_utils::unique_temp_dir("hot_diag_array");
+        let mut host = HotReloadHost::new(HotReloadConfig {
+            manifest_path: dir.join("Cargo.toml"),
+            package: "hot_fixture".to_string(),
+            crate_dir: dir.join("game"),
+            target_dir: dir.join("target"),
+            hot_dir: dir.join("hot"),
+        });
+        host.staged_diagnostics = vec![super::super::build_game::BuildDiagnostic {
+            level: "error".to_string(),
+            message: "cannot find type `Mover`".to_string(),
+            file: Some("src/lib.rs".to_string()),
+            line: Some(12),
+        }];
+        let _ = host.finish(host.keep_old(
+            std::time::Instant::now(),
+            ReloadPhase::BuildFailed,
+            "cannot find type `Mover`".to_string(),
+        ));
+        let diagnostics = host.diagnostics_json();
+        assert_eq!(diagnostics[0]["level"], "error");
+        assert_eq!(diagnostics[0]["message"], "cannot find type `Mover`");
+        assert_eq!(diagnostics[0]["file"], "src/lib.rs");
+        assert_eq!(diagnostics[0]["line"], 12);
+        assert!(diagnostics[0]["code"].is_null());
+        assert!(diagnostics[0]["column"].is_null());
+        assert!(diagnostics[0]["suggestion"].is_null());
+        let _ = host.finish(host.keep_old(
+            std::time::Instant::now(),
+            ReloadPhase::Refused,
+            "later refusal".to_string(),
+        ));
+        assert_eq!(host.diagnostics_json(), serde_json::json!([]));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

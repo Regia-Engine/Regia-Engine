@@ -64,7 +64,10 @@ impl Plugin for AudioPlugin {
             .init_resource::<AudioActiveCamera>()
             .register_type::<AudioListenerFollow>()
             .add_message::<regia_asset::SourceAssetChanged>()
-            .add_systems(Update, crate::sounds::reload_sound_files)
+            .add_systems(
+                Update,
+                crate::sounds::reload_sound_files.in_set(regia_app::UpdateAnchor::ReloadSoundFiles),
+            )
             .register_type::<AudioListener>()
             .register_type::<AudioEmitter>()
             .register_type::<crate::voice::VoiceStreamAnchor>()
@@ -78,54 +81,69 @@ impl Plugin for AudioPlugin {
             .register_type::<crate::coupling::AudioInteriorVolume>()
             .add_message::<regia_scene::streaming::OriginShifted>()
             .add_message::<crate::music::MusicBeat>()
-            .add_systems(Update, drain_one_shots)
+            .add_systems(
+                Update,
+                drain_one_shots.in_set(regia_app::UpdateAnchor::DrainOneShots),
+            )
             // Video players' PCM feeds onto their buses (ADR-1670).
             .init_resource::<crate::media_feed::MediaAudioRegistry>()
-            .add_systems(Update, crate::media_feed::attach_media_feeds)
+            .add_systems(
+                Update,
+                crate::media_feed::attach_media_feeds.in_set(regia_app::UpdateAnchor::AttachMediaFeeds),
+            )
             .add_systems(
                 PostUpdate,
                 (
-                    audio_sync.in_set(PostUpdateSet::AudioSync),
+                    audio_sync
+                        .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioSync),
                     // Interruptions first, so the gate sees this frame's pause (spec 140 § 6.4).
                     crate::audio_session_update
                         .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioSession)
                         .before(audio_output_gate),
-                    audio_output_gate.in_set(PostUpdateSet::AudioSync),
+                    audio_output_gate
+                        .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioOutputGate),
                     // A live output whose clock stopped is reopened (ADR-8830); after the gate,
                     // so a pause the gate makes this frame is seen as a suspend.
                     crate::stall::audio_stall_watchdog
                         .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioStall)
                         .after(audio_output_gate)
                         .after(audio_sync),
                     audio_resume_retry
                         .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioResume)
                         .after(audio_output_gate),
                     crate::propagation_sync::audio_propagation_sync
                         .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioPropagation)
                         .before(audio_sync),
                     crate::propagation_sync::ground_haptics
                         .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::GroundHaptics)
                         .after(audio_sync),
                     crate::audio::send_music_beats
                         .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::SendMusicBeats)
                         .after(audio_sync),
                 ),
             )
             .add_systems(Lifecycle, audio_lifecycle)
-            // Ambience that follows the weather, point spots and their calls (ADR-2442); each
-            // system runs only while its resource or a spot exists.
+            // Ambience that follows the weather, point spots and their calls (ADR-2442). Each
+            // system returns before writing when its resource or spot is absent, so `PostUpdate`
+            // has no run condition from this group.
             .init_resource::<crate::ambience::AmbienceSpotState>()
             .add_systems(
                 PostUpdate,
                 (
-                    crate::ambience::ambience_bed_sync
-                        .run_if(resource_exists::<crate::ambience::AmbienceBed>),
-                    crate::ambience::ambience_bed_cleanup.after(crate::ambience::ambience_bed_sync),
-                    crate::ambience::ambient_spot_sync.run_if(
-                        any_with_component::<crate::ambience::AmbientSpot>
-                            .or_else(any_with_component::<crate::ambience::AmbientCall>),
-                    ),
-                    crate::ambience::ambience_file_sync,
+                    crate::ambience::ambience_bed_sync.in_set(regia_app::PostAnchor::AmbienceBed),
+                    crate::ambience::ambience_bed_cleanup
+                        .after(crate::ambience::ambience_bed_sync)
+                        .in_set(regia_app::PostAnchor::AmbienceCleanup),
+                    crate::ambience::ambient_spot_sync.in_set(regia_app::PostAnchor::AmbientSpot),
+                    crate::ambience::ambience_file_sync.in_set(regia_app::PostAnchor::AmbienceFile),
                 )
                     .before(PostUpdateSet::AudioSync),
             )
@@ -134,8 +152,8 @@ impl Plugin for AudioPlugin {
             .add_systems(
                 PostUpdate,
                 crate::patch_binding::patch_binding_sync
-                    .run_if(any_with_component::<crate::patch_binding::AudioPatchSource>)
-                    .before(PostUpdateSet::AudioSync),
+                    .before(PostUpdateSet::AudioSync)
+                    .in_set(regia_app::PostAnchor::PatchBinding),
             );
     }
 }
@@ -960,8 +978,28 @@ impl AudioResumeRetry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regia_app::{App, TimeUpdateStrategy};
+    use regia_app::{App, PostUpdate, TimeUpdateStrategy};
+    use regia_ecs::ecs::schedule::Schedules;
     use std::time::Duration;
+
+    /// The ambience and patch systems guard themselves. A run condition on any of them would
+    /// force every `PostUpdate` system onto one thread.
+    #[test]
+    fn ambience_and_patch_systems_have_no_run_condition() {
+        let mut app = App::new();
+        app.add_plugins(AudioPlugin);
+        let schedules = app.world().resource::<Schedules>();
+        let schedule = schedules.get(PostUpdate).expect("PostUpdate");
+        let mut found = 0;
+        for (_, system, conditions) in schedule.graph().systems.iter() {
+            let name = system.name().shortname().to_string();
+            if name == "ambience_bed_sync" || name == "ambient_spot_sync" || name == "patch_binding_sync" {
+                assert!(conditions.is_empty(), "{name} still has a run condition");
+                found += 1;
+            }
+        }
+        assert_eq!(found, 3);
+    }
 
     #[test]
     fn output_action_covers_all_transitions() {

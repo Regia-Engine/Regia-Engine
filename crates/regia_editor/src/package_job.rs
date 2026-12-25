@@ -2059,13 +2059,41 @@ mod tests {
 
     thread_local! {
         /// Makes `Worker::spawn` fail as if the OS refused a thread.
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         pub(super) static FAIL_WORKER_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// How many owner lock files a "concurrent sweep" unlinks right after they are opened and
         /// before they are locked.
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static UNLINK_BEFORE_LOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         /// A tag a "new run" prepares in the output folder of the released lock, between its
         /// release's two steps; the run's guard lands in `RACED_RUN`.
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static PREPARE_ON_RELEASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static RACED_RUN: std::cell::RefCell<Option<OutputGuard>> = const { std::cell::RefCell::new(None) };
     }
 

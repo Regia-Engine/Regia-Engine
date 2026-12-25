@@ -84,6 +84,13 @@ fn the_grid_phase_follows_the_usual_delivery_and_ignores_a_stray_callback() {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PROBES: Cell<u64> = const { Cell::new(0) };
 }
 

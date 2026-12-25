@@ -46,6 +46,24 @@ fn lay01_title_tracks_level_switch_unsaved_edit_and_save() {
             .contains("grove.level.ron")
     );
     assert_eq!(state["unsaved"], false);
+    assert!(state["size"].is_null());
+    assert!(state["scale"].is_null());
+    assert!(state["monitor"].is_null());
+    world.insert_resource(regia_editor::window_state::WindowMetrics {
+        scale: 2.0,
+        logical_size: (1440, 900),
+    });
+    world.insert_resource(regia_editor::window_state::ObservedWindow {
+        monitor: Some("Built-in".into()),
+        position: Some((0, 0)),
+        size: (2880, 1800),
+        fullscreen: false,
+        maximized: false,
+    });
+    let measured = call(&mut world, "editor.window_state", json!({}));
+    assert_eq!(measured["size"], json!([1440, 900]));
+    assert_eq!(measured["scale"], 2.0);
+    assert_eq!(measured["monitor"], "Built-in");
     let entity = world.spawn(regia_scene::Transform::default()).id();
     let mut command = SetTransform::capture(
         &world,

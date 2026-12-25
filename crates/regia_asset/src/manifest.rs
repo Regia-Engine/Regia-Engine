@@ -12,7 +12,21 @@ use thiserror::Error;
 use crate::id::AssetId;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MANIFEST_PATH_COMPARES: Cell<u64> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MANIFEST_NEGATIVE_HITS: Cell<u64> = const { Cell::new(0) };
 }
 

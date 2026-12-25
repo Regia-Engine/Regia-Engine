@@ -142,7 +142,7 @@ pub fn apply_display_params(
         display.view_mode = ViewMode::from_name(name).ok_or_else(|| {
             RpcError::invalid_params(format!(
                 "unknown view_mode `{name}` (lit, unlit, wireframe_only, lit_wireframe, lighting_only, \
-                 light_complexity, overdraw, or a buffer view such as base_color)"
+                 light_complexity, overdraw, scatter_lod, or a buffer view such as base_color)"
             ))
         })?;
     }

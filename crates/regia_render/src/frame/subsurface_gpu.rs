@@ -26,7 +26,8 @@ use super::{
 use crate::RenderDevice;
 use crate::pipeline_warm::DeferredPipeline;
 use crate::subsurface::{
-    SUBSURFACE_PROFILES, SUBSURFACE_TAPS, SubsurfaceStats, SubsurfaceUnsupported, kernel_table,
+    SUBSURFACE_PROFILES, SUBSURFACE_TAPS, SkinScatterPath, SubsurfaceStats, SubsurfaceUnsupported,
+    kernel_table_for,
 };
 
 /// The light that scatters (rgb) and 1 (alpha): a filtered read's alpha is its share on these pixels.
@@ -603,6 +604,8 @@ pub(super) struct SubsurfaceInputs<'a> {
     pub(super) noise_index: f32,
     pub(super) trims: bool,
     pub(super) main_view: bool,
+    /// Skin row of the blur (ADR-15479). [`SkinScatterPath::PreIntegrated`] keeps the Gaussian taps.
+    pub(super) skin_scatter: SkinScatterPath,
 }
 
 /// Records the scattering draws and the blur into the HDR image. Returns what they drew, `None`
@@ -643,6 +646,7 @@ pub(super) fn record_subsurface(
         noise_index,
         trims,
         main_view,
+        skin_scatter,
     } = *inputs;
     let (Some(scatter), Some(bgl), Some(sampler), Some(color)) = (
         frame.scatter.as_ref(),
@@ -778,7 +782,7 @@ pub(super) fn record_subsurface(
 
     // The blur, from the scattering surface's pixels only.
     let params = ScatterUniform {
-        taps: kernel_table(),
+        taps: kernel_table_for(skin_scatter),
         view: [
             unjittered_proj.z_axis.z,
             unjittered_proj.w_axis.z,

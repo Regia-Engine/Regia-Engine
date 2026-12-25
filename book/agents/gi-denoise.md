@@ -52,6 +52,7 @@ this spread). Every run is bit-reproducible.
 | `pan` | the camera, `pan_px` per frame | reprojection; a new column enters every frame |
 | `disocclusion` | the box, `box_speed` per frame | history rejection behind the box |
 | `light_step` | the light: 25 % → 100 % at `step_frame` | lag |
+| `moving_shadow` | the shadow band sweeps at `shadow_speed` per frame (no box) | trail/lead by age, still error, reference-differenced flicker |
 
 The scores, all relative to the truth's mean luminance:
 
@@ -65,11 +66,17 @@ The scores, all relative to the truth's mean luminance:
 | `shadow_edge_error` | mean absolute error within 2 px of a shadow edge | low; compare `raw_shadow_edge_error` |
 | `disoccluded_rel_rmse` | error on pixels with no history this frame | low (spatial filter only) |
 | `lag_frames` | frames after the light change until the mean is within 10 % | small |
+| `moving_shadow_trail` | `moving_shadow`: relative mean error of lit pixels by frames since they lit (age 0 = this frame) | low; the short-average detector (below) lowers the later ages |
+| `moving_shadow_lead` | the same for pixels newly shadowed | low |
+| `moving_shadow_still` | `moving_shadow`: relative error of interior pixels unchanged for 10 frames | as low as `static` |
+| `moving_shadow_flicker` | `moving_shadow`: `mean(|Δout − Δref|) / mean(ref)` (the truth's own change cancels) | near 0 |
 | `mean_history` | average history length | near `max_history` on a still view |
 
 At the default settings (64×48, one sample per pixel): `static` 1.27 → 0.076 error and 1.0 →
 0.012 flicker, bias −1.5 %, leak 0; `pan` 0.14 (worst frame 0.17); disoccluded pixels 0.25;
-`light_step` lag 2 frames (9 with `antilag_sigma` 0). The tests in `crates/regia_render/tests/gi_denoise.rs` hold these
+`light_step` lag 2 frames (9 with `antilag_sigma` 0); `moving_shadow` 1.14 → 0.24 (about 4.7×,
+less than the 5× of a still scene because the residual is the shadow's trail) with still-interior
+error 0.077. The tests in `crates/regia_render/tests/gi_denoise.rs` hold these
 with margin.
 
 ## `seeing.gi_denoise_check`
@@ -78,20 +85,22 @@ with margin.
 {"method": "seeing.gi_denoise_check", "params": {}}
 ```
 
-runs all four scenarios at the defaults. Parameters, all optional:
+runs all five scenarios at the defaults. Parameters, all optional:
 
-- `scenario`: `"static"`, `"pan"`, `"disocclusion"`, `"light_step"`, `"all"` (default), or an
-  array of them.
+- `scenario`: `"static"`, `"pan"`, `"disocclusion"`, `"light_step"`, `"moving_shadow"`, `"all"`
+  (default), or an array of them.
 - `settings`: any of `alpha_color`, `alpha_moments`, `max_history`, `depth_tolerance`,
   `normal_tolerance`, `atrous_iterations` (0–6), `sigma_depth`, `depth_epsilon`, `sigma_normal`,
   `sigma_luminance`, `variance_radius` (0–4), `spatial_variance_frames`,
-  `history_from_first_pass`, `antilag_sigma` (0 turns anti-lag off), `antilag_block` (2–32).
-  Unset fields keep the defaults; the result echoes the settings used.
+  `history_from_first_pass`, `antilag_sigma` (0 turns anti-lag off), `antilag_block` (2–32), and
+  the short-average change detector `fast_frames` (0 turns it off, the default; 3 is the measured
+  operating point), `fast_band` (default 3 standard errors), `fast_floor` (default 0.05),
+  `fast_restart` (default 1). Unset fields keep the defaults; the result echoes the settings used.
 - `backend`: `"cpu"` (default, the reference) or `"gpu"` (the compute twin on the app's render
   device, so the scores are the target GPU's own; it blocks on one readback per frame, so do not
   run it during a hitch measurement).
 - `width` (16–512), `height` (12–512), `frames`, `warmup`, `spp` (1–64), `seed`, `pan_px`,
-  `box_speed`, `step_frame`, `box_irradiance`: scenario overrides. `width × height × frames` is
+  `box_speed`, `step_frame`, `shadow_speed`, `box_irradiance`: scenario overrides. `width × height × frames` is
   capped at 1 048 576 (the call runs on the app's thread).
 - `blue_noise`: `true` draws the scenario's noise from the [spatiotemporal blue-noise
   table](blue-noise.md) instead of the hash.
@@ -125,9 +134,9 @@ The Rust API returns the same codes from `GiDenoiseError::code()`, plus
 
 `GiDenoiseGpu::denoise` takes the same input as `GiDenoiser::denoise` and returns the same output.
 It uploads the frame, runs the passes in one compute pass, and reads the result back (blocking);
-the history stays on the GPU. It holds 160 bytes per pixel plus 16 bytes per 2×2 anti-lag
+the history stays on the GPU. It holds 176 bytes per pixel plus 16 bytes per 2×2 anti-lag
 square (`GiDenoiseGpu::gpu_bytes`: input, history, temporal and the two ping-pong buffers, then
-one `vec4` for each 2×2 square). A 64×48 frame is 503 808 bytes.
+one `vec4` for each 2×2 square). A 64×48 frame is 552 960 bytes.
 `crates/regia_render/tests/gi_denoise_gpu.rs` runs both on every scenario and requires the GPU
 to stay within 0.1 % mean and 2 % per pixel of the CPU (the drivers' `exp` and `pow` differ in
 the last bits), with identical history lengths. Those runs turn anti-lag off: it is a threshold

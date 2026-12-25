@@ -89,8 +89,9 @@ fn offset(
         let ngust = intensity * (0.55 + 0.45 * sin(nw + nphase));
         let namp = min(max(sway.x, 0.0) * speed * ngust, 0.5 * sway.y);
         let nh = clamp((world.y - origin.y) / sway.y, 0.0, 1.0);
-        let nbend = namp * nh * nh;
-        let ndrop = namp * namp * nh * nh * nh / (2.0 * sway.y);
+        let nh2 = nh * nh;
+        let nbend = namp * nh2;
+        let ndrop = (nbend * namp) * (nh / (2.0 * sway.y));
         let seed = bitcast<u32>(sway.x) ^ (bitcast<u32>(sway.y) * 0x9E3779B1u);
         let band = 2.6 + 2.0 * fsw_unit(fsw_pcg(seed ^ 0xf10a77e5u));
         let ndetail = dot(world, vec3<f32>(1.7, 0.9, 2.3));
@@ -104,8 +105,9 @@ fn offset(
     let gust = 0.7 + 0.2 * sin(w + phase) + 0.1 * sin(3.0 * w + 1.7 * phase);
     let amp = min(max(sway.x, 0.0) * speed * gust, 0.5 * sway.y);
     let h = clamp((world.y - origin.y) / sway.y, 0.0, 1.0);
-    let bend = amp * h * h;
-    let drop = amp * amp * h * h * h / (2.0 * sway.y);
+    let h2 = h * h;
+    let bend = amp * h2;
+    let drop = (bend * amp) * (h / (2.0 * sway.y));
     let detail = dot(world, vec3<f32>(1.7, 0.9, 2.3));
     let flutter = max(sway.z, 0.0) * clamp(red, 0.0, 1.0) * (speed / (speed + 5.0))
         * sin(7.0 * w + detail);

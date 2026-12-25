@@ -1,17 +1,18 @@
-# Terrain formats (frozen v4 layers, v3 scatter, v1 water/deform)
+# Terrain formats (frozen v6 layers, v3 scatter, v1 water/deform)
 
 All terrain asset formats listed below use the RON (Rusty Object Notation) encoding. The layers, scatter and holes files
 begin with a `version` field (water planes and craters/scorch lists have none); loaders reject unknown versions with a clear error (spec 04 § 7).
-The formats are frozen per spec 26 § 1 and spec 12 § 4a. The layers format is at **v4**. A v1
-file migrates v1 → v2 (texture slots and blend knobs), v2 → v3 (`orm_texture: None`), then v3 → v4
-(the weather response: `weather: None` per layer, `puddles: true`). The defaults render the
-previous look. `regia upgrade-project --write` re-saves older files at v4.
+The formats are frozen per spec 26 § 1 and spec 12 § 4a. The layers format is at **v6**. A v1
+file migrates v1 → v2 (texture slots and blend knobs), v2 → v3 (`orm_texture: None`), v3 → v4
+(the weather response: `weather: None` per layer, `puddles: true`), v4 → v5 (`porosity_from_orm`),
+then v5 → v6 (optional `aspect`/`curvature` filters). The defaults render the
+previous look. `regia upgrade-project --write` re-saves older files at v6.
 
 ## 1. Terrain layers (`.terrain.layers.ron`)
 
 ```ron
 TerrainLayers(
-    version: 5,
+    version: 6,
     wetness_default: 0.0,        // 0..=1 default wet/dry
     layers: [
         LayerDesc(
@@ -42,6 +43,22 @@ TerrainLayers(
                 // texel's porosity from the ORM map's blue channel (0 sheds a film, 1 soaks).
                 porosity_from_orm: false,
             )),
+            // v6 additions (a migrated v5 file carries None): optional aspect and curvature
+            // selections (ADR-16307). `None` leaves the layer unconstrained, so a v5 file renders
+            // the same.
+            aspect: Some((
+                min_deg: 350.0,              // range start, degrees clockwise from +Z (north), 0..360
+                max_deg: 10.0,               // range end; below min_deg wraps past 360 (350–10 = north)
+                fade_deg: 5.0,               // soft edge outside the range, degrees
+                invert: false,               // select the complement arc instead
+            )),
+            curvature: Some((
+                radius_m: 4.0,               // neighbourhood radius N, metres
+                min: 0.3,                    // band start, -1 (hollow) ..= 1 (ridge)
+                max: 1.0,                    // band end
+                fade: 0.1,                   // soft edge outside the band, curvature units
+                invert: false,
+            )),
         ),
     ],
     // v4 addition (a migrated v3 file carries true): flat ground may hold puddles in rain.
@@ -68,6 +85,16 @@ TerrainLayers(
   maps authored that way are never reinterpreted. Terrain is not metallic, so the blue channel
   is otherwise unread. A layer without an ORM map keeps the porosity of its roughness. Only wet
   frames read it. A v4 file migrates by its version alone (`regia upgrade-project --write`).
+- `aspect` (v6, ADR-16307) selects by the compass direction the slope faces (the downhill bearing,
+  degrees clockwise from +Z north), a soft-edged range that wraps past 360 (`min_deg: 350,
+  max_deg: 10` covers north and excludes south), with `invert`. Flat ground faces no direction, so
+  an aspect selection releases as the slope flattens. `curvature` (v6) selects by ridge/hollow
+  curvature `tanh(4·(h − mean of the four axis neighbours)/N)` measured over `radius_m` metres: +1
+  on a ridge, −1 in a hollow, 0 on a plane or a constant slope, a soft-edged band with `invert`.
+  Both default `None`, so a v5 file renders the same after migration. The photoreal WGSL splat
+  (`layer_weight` in `terrain.wgsl`) and the reference albedo bake (`weights_full`) evaluate the
+  same filters as `LayerDesc::weight_at`. A `None` filter is skipped, so a stack with both unset
+  is unchanged. The `density.aspect` and `density.curvature` procgen nodes use the same formulas.
 - File name: any name that ends in `terrain.layers.ron`, in any letter case (`terrain.layers.ron`,
   `ground.terrain.layers.ron`, `Cliff.Terrain.Layers.ron`). The cook, the live loader and
   `regia upgrade-project` all use this one rule (ADR-7978), so a map folder's plain

@@ -229,8 +229,11 @@ Find the code in the failed step's event, `regia setup status --json` or the `re
 | `engine_dir_not_empty` | The engine folder holds other files | Choose an empty or new folder |
 | `engine_version_mismatch` | The tools and source archives are different versions | Download both archives of the same release |
 | `path_profile_unknown` | No shell profile the `path` step knows | Show the user the printed line to add |
-| `connect_client_unknown` | `--client` named an unsupported MCP client | Use `claude-code`, `generic-stdio`, or `generic-http` |
-| `connect_config_unparsable` | Existing `.mcp.json` is not a valid JSON object; nothing was written | Fix the syntax of `.mcp.json` and run `regia setup connect` again |
+| `connect_client_unknown` | `--client` named an unsupported MCP client | Use `claude-code`, `generic-stdio`, `generic-http`, `codex`, `gemini-cli`, or `vscode` |
+| `connect_config_unparsable` | An existing client file is not valid JSON or TOML; nothing was written | Fix the syntax and run `regia setup connect` again |
+| `connect_home_unset` | `--scope user` needs a home directory and none is set | Set `USERPROFILE` on Windows or `HOME` elsewhere, or use `--scope project` |
+| `connect_scope_invalid` | `--scope` is not `project` or `user` | Use `--scope project` (the default) or `--scope user` |
+| `connect_flag_mismatch` | `--vscode-legacy` does not apply to this client or scope, or `--scope user` has no writer for this client | Drop the flag, or pass `--client vscode` with `--scope project` |
 | `licence_not_accepted` | No license record for this release | The user runs `regia licence accept` in their terminal |
 | `licence_needs_user` | `regia licence accept` was not run by a person at a terminal | The user runs it themselves |
 | `licence_changed` | This release's license differs from the accepted one | Show the new summary; the user accepts again |

@@ -26,8 +26,8 @@ pub struct IblMaps {
     pub irradiance: IblImage,
     /// Specular mips, finest first.
     pub prefilter: Vec<IblImage>,
-    /// RG stores scale and bias. BA are 1.
-    pub brdf: IblImage,
+    /// The split-sum DFG table ([`build_brdf_lut`]).
+    pub brdf: BrdfLut,
     /// Unclipped RGBA16F texels of the irradiance and prefilter mips, when the bake keeps them
     /// (the studio gradient and equirect environments: 8-bit would band a smooth ramp seen
     /// in a mirror, and clip an HDR image). `None`: the upload widens the RGBA8 images.
@@ -184,43 +184,120 @@ pub fn build_studio_ibl(sky: [f32; 3], ground: [f32; 3]) -> IblMaps {
     }
 }
 
-/// The split-sum DFG table the forward pass samples (`brdf_lut`): 32×32 RGBA8, X = n·v,
-/// Y = perceptual roughness, R = scale, G = bias (the image-based specular), B = the directional
-/// albedo of the direct single-scatter GGX lobe with F = 1 ([`directional_albedo_ggx`]: the
-/// height-correlated Smith term the punctual BRDF uses), which sets the punctual energy
-/// compensation, A = that lobe's hemispherical average `E_avg = 2 ∫ E(μ) μ dμ` (constant along a
-/// row), which sets how much of the missing energy a coloured conductor returns over several
-/// bounces. The reference path tracer reads the same bytes (`specs/27` § 1.1).
-#[must_use]
-pub fn build_brdf_lut() -> IblImage {
-    let brdf_size = 32u32;
-    let mut brdf = vec![0u8; (brdf_size * brdf_size * 4) as usize];
-    for y in 0..brdf_size {
-        let roughness = (y as f32 + 0.5) / brdf_size as f32;
-        // E(μ) along the row, then its cosine-weighted average (midpoint rule over the same μ).
-        let e: Vec<f32> = (0..brdf_size)
-            .map(|x| directional_albedo_ggx((x as f32 + 0.5) / brdf_size as f32, roughness))
-            .collect();
-        let e_avg = 2.0
-            * e.iter()
-                .enumerate()
-                .map(|(x, e)| e * (x as f32 + 0.5) / brdf_size as f32)
-                .sum::<f32>()
-            / brdf_size as f32;
-        for x in 0..brdf_size {
-            let nov = (x as f32 + 0.5) / brdf_size as f32;
-            let (scale, bias) = integrate_brdf(nov.clamp(0.05, 1.0), roughness.clamp(0.05, 1.0));
-            let i = ((y * brdf_size + x) * 4) as usize;
-            brdf[i] = to_u8(scale);
-            brdf[i + 1] = to_u8(bias);
-            brdf[i + 2] = to_u8(e[x as usize]);
-            brdf[i + 3] = to_u8(e_avg);
-        }
+/// Texels per side of the split-sum DFG table ([`build_brdf_lut`]).
+pub const BRDF_LUT_SIZE: u32 = 32;
+
+/// Samples per texel of the DFG table. With visible-normal sampling the estimator's weight is
+/// bounded by 1, so 1024 Hammersley samples hold every channel within about 0.003 of a
+/// 65 536-sample reference over n·v ≥ 0.2 (`dfg_accuracy_tests`).
+const DFG_SAMPLES: u32 = 1024;
+
+mod dfg_table_f16;
+use dfg_table_f16::DFG_TABLE_F16;
+
+/// The split-sum DFG table the forward pass samples (`brdf_lut`), uploaded as `Rgba16Float`.
+///
+/// [`BRDF_LUT_SIZE`]² texels, X = n·v, Y = perceptual roughness, both at texel centers
+/// `(i + 0.5) / size`. R = scale, G = bias (the image-based specular is `F0 × scale + bias`),
+/// B = the directional albedo of the single-scatter GGX lobe with F = 1 ([`directional_albedo_ggx`],
+/// so B = R + G), which sets the punctual energy compensation, A = that lobe's hemispherical
+/// average `E_avg = 2 ∫ E(μ) μ dμ` (constant along a row), which sets how much of the missing
+/// energy a colored conductor returns over several bounces. The reference path tracer reads the
+/// same values (`specs/27` § 1.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrdfLut {
+    /// Texels per side.
+    pub size: u32,
+    /// Row-major `[scale, bias, E, E_avg]`, each already rounded to binary16 so CPU readers see
+    /// exactly what the GPU texture holds.
+    pub texels: Vec<[f32; 4]>,
+}
+
+impl BrdfLut {
+    /// The texel at column `x` (n·v) and row `y` (perceptual roughness).
+    #[must_use]
+    pub fn texel(&self, x: u32, y: u32) -> [f32; 4] {
+        self.texels[(y * self.size + x) as usize]
     }
-    IblImage {
-        width: brdf_size,
-        height: brdf_size,
-        rgba: brdf,
+
+    /// Little-endian `Rgba16Float` bytes, 8 per texel, row-major: the texture upload.
+    #[must_use]
+    pub fn rgba16f(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.texels.len() * 8);
+        for t in &self.texels {
+            for c in t {
+                out.extend_from_slice(&f16_bits(*c).to_le_bytes());
+            }
+        }
+        out
+    }
+}
+
+/// The split-sum DFG table ([`BrdfLut`]). Scale and bias integrate the GGX lobe with the
+/// height-correlated Smith term (the one the punctual BRDF uses), estimated by sampling the
+/// visible normals (Heitz 2018), 1024 per texel, α = max(perceptual²,
+/// [`crate::hard_surface::MIN_GGX_ALPHA`]) as the shader clamps it.
+///
+/// The integration (`compute_brdf_lut`, about 1 M sample evaluations) costs about 27 ms in an
+/// optimized x86-64 build and 90 ms unoptimized, so the table ships baked as binary16 bits
+/// (`ibl/dfg_table_f16.rs`) and this only decodes them. The baked table is also the same on every
+/// platform, whose libm `sin`/`cos` differ in the last bit. The test
+/// `the_baked_dfg_table_matches_the_integrator` recomputes the table and holds every baked value
+/// within one binary16 step of it.
+#[must_use]
+pub fn build_brdf_lut() -> BrdfLut {
+    let texels = DFG_TABLE_F16
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|t| t.map(f16_value))
+        .collect();
+    BrdfLut {
+        size: BRDF_LUT_SIZE,
+        texels,
+    }
+}
+
+/// The integrator behind the baked table: `BRDF_LUT_SIZE`² texels of `split_sum_ggx` at
+/// `DFG_SAMPLES`, `E_avg` per row, every channel rounded to binary16.
+#[cfg(test)]
+fn compute_brdf_lut() -> BrdfLut {
+    let size = BRDF_LUT_SIZE;
+    let mut texels = Vec::with_capacity((size * size) as usize);
+    for y in 0..size {
+        let perceptual = (y as f32 + 0.5) / size as f32;
+        let row: Vec<(f32, f32)> = (0..size)
+            .map(|x| split_sum_ggx((x as f32 + 0.5) / size as f32, perceptual, DFG_SAMPLES))
+            .collect();
+        // E(μ) along the row, then its cosine-weighted average (midpoint rule over the same μ).
+        let e_avg = 2.0
+            * row
+                .iter()
+                .enumerate()
+                .map(|(x, (s, b))| (s + b) * (x as f32 + 0.5) / size as f32)
+                .sum::<f32>()
+            / size as f32;
+        texels.extend(row.iter().map(|&(s, b)| [s, b, s + b, e_avg].map(round_to_f16)));
+    }
+    BrdfLut { size, texels }
+}
+
+/// `v` rounded to the nearest binary16 value.
+#[cfg(test)]
+fn round_to_f16(v: f32) -> f32 {
+    f16_value(f16_bits(v))
+}
+
+/// The value of IEEE 754 binary16 bits.
+pub(crate) fn f16_value(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1f);
+    let mant = f32::from(h & 0x3ff);
+    match exp {
+        0 => sign * mant * 2f32.powi(-24),
+        31 if h & 0x3ff == 0 => sign * f32::INFINITY,
+        31 => f32::NAN,
+        e => sign * (1.0 + mant / 1024.0) * 2f32.powi(e - 15),
     }
 }
 
@@ -327,12 +404,23 @@ fn prefilter_specular(r: [f32; 3], roughness: f32) -> [f32; 3] {
 
 /// Directional albedo `E(μ)` of the punctual single-scatter GGX lobe with F = 1 and the
 /// height-correlated Smith masking-shadowing term (`pbr_lighting.wgsl::v_smith_ggx_correlated`),
-/// at n·v = `n_dot_v` and perceptual roughness `perceptual` (α = max(perceptual², [`crate::hard_surface::MIN_GGX_ALPHA`]), as
-/// the shader clamps it). Estimated by sampling the visible normals (Heitz 2018) with weight
-/// G2 / G1(v), 256 Hammersley samples.
+/// at n·v = `n_dot_v` and perceptual roughness `perceptual` (α = max(perceptual²,
+/// [`crate::hard_surface::MIN_GGX_ALPHA`]), as the shader clamps it): the sum of the split-sum
+/// scale and bias, the DFG table's B channel, with the table's sample count.
 #[must_use]
 pub fn directional_albedo_ggx(n_dot_v: f32, perceptual: f32) -> f32 {
-    const N: u32 = 256;
+    let (scale, bias) = split_sum_ggx(n_dot_v, perceptual, DFG_SAMPLES);
+    scale + bias
+}
+
+/// Split-sum `(scale, bias)` of the GGX lobe with the height-correlated Smith term at n·v =
+/// `n_dot_v` and perceptual roughness `perceptual`: `scale = ∫ (1 − Fc) f cos`, `bias = ∫ Fc f cos`
+/// with `Fc = (1 − v·h)⁵` (Karis 2013), so `F0 × scale + bias` is the lobe's albedo under Schlick
+/// Fresnel. Estimated over `samples` Hammersley points by sampling the visible normals (Heitz 2018,
+/// "Sampling the GGX Distribution of Visible Normals", JCGT 7(4)): the estimator's weight is
+/// G2 / G1(v) = (1 + Λ(v)) / (1 + Λ(v) + Λ(l)), bounded by 1, so the estimate stays tight even at
+/// grazing view where half-vector sampling's weight `v·h / (n·h n·v)` blows up.
+fn split_sum_ggx(n_dot_v: f32, perceptual: f32, samples: u32) -> (f32, f32) {
     let a = (perceptual * perceptual).max(crate::hard_surface::MIN_GGX_ALPHA);
     let mu = n_dot_v.clamp(1e-3, 1.0);
     let v = [(1.0 - mu * mu).max(0.0).sqrt(), 0.0, mu];
@@ -342,7 +430,7 @@ pub fn directional_albedo_ggx(n_dot_v: f32, perceptual: f32) -> f32 {
         0.5 * ((1.0 + a * a * t2).sqrt() - 1.0)
     };
     let lv = lambda(mu);
-    // Stretched view (Heitz 2018, "Sampling the GGX Distribution of Visible Normals", JCGT 7(4)).
+    // Stretched view and an orthonormal basis around it.
     let vh = normalize([a * v[0], a * v[1], v[2]]);
     let len_sq = vh[0] * vh[0] + vh[1] * vh[1];
     let t1 = if len_sq > 0.0 {
@@ -351,18 +439,14 @@ pub fn directional_albedo_ggx(n_dot_v: f32, perceptual: f32) -> f32 {
     } else {
         [1.0, 0.0, 0.0]
     };
-    let t2 = [
-        vh[1] * t1[2] - vh[2] * t1[1],
-        vh[2] * t1[0] - vh[0] * t1[2],
-        vh[0] * t1[1] - vh[1] * t1[0],
-    ];
-    let mut sum = 0.0;
-    for i in 0..N {
-        let [u1, u2] = hammersley(i, N);
+    let t2 = cross(vh, t1);
+    let s = 0.5 * (1.0 + vh[2]);
+    let (mut scale, mut bias) = (0.0f32, 0.0f32);
+    for i in 0..samples {
+        let [u1, u2] = hammersley(i, samples);
         let r = u1.sqrt();
         let phi = 2.0 * PI * u2;
         let p1 = r * phi.cos();
-        let s = 0.5 * (1.0 + vh[2]);
         let p2 = (1.0 - s) * (1.0 - p1 * p1).max(0.0).sqrt() + s * r * phi.sin();
         let p3 = (1.0 - p1 * p1 - p2 * p2).max(0.0).sqrt();
         let nh = [
@@ -370,37 +454,18 @@ pub fn directional_albedo_ggx(n_dot_v: f32, perceptual: f32) -> f32 {
             p1 * t1[1] + p2 * t2[1] + p3 * vh[1],
             p1 * t1[2] + p2 * t2[2] + p3 * vh[2],
         ];
+        // Unstretch to the half vector.
         let h = normalize([a * nh[0], a * nh[1], nh[2].max(1e-6)]);
+        let v_dot_h = dot(v, h).clamp(0.0, 1.0);
         let l = reflect(v, h);
         if l[2] > 0.0 {
-            sum += (1.0 + lv) / (1.0 + lv + lambda(l[2]));
-        }
-    }
-    sum / N as f32
-}
-
-/// Returns (scale, bias) for `F0 * scale + bias`.
-fn integrate_brdf(n_dot_v: f32, roughness: f32) -> (f32, f32) {
-    let v = [(1.0 - n_dot_v * n_dot_v).sqrt(), 0.0, n_dot_v];
-    let n = [0.0, 0.0, 1.0];
-    let mut scale = 0.0;
-    let mut bias = 0.0;
-    for i in 0..SAMPLES {
-        let xi = hammersley(i, SAMPLES);
-        let h = importance_sample_ggx(xi, roughness, n);
-        let l = reflect(v, h);
-        let n_dot_l = l[2].max(0.0);
-        let n_dot_h = h[2].max(0.0);
-        let v_dot_h = dot(v, h).max(0.0);
-        if n_dot_l > 0.0 && n_dot_h > 0.0 {
-            let g = geometry_smith(n_dot_v, n_dot_l, roughness);
-            let g_vis = (g * v_dot_h) / (n_dot_h * n_dot_v);
+            let w = (1.0 + lv) / (1.0 + lv + lambda(l[2]));
             let fc = (1.0 - v_dot_h).powi(5);
-            scale += (1.0 - fc) * g_vis;
-            bias += fc * g_vis;
+            scale += (1.0 - fc) * w;
+            bias += fc * w;
         }
     }
-    let inv = 1.0 / SAMPLES as f32;
+    let inv = 1.0 / samples as f32;
     (scale * inv, bias * inv)
 }
 
@@ -417,16 +482,6 @@ pub(crate) fn cosine_hemisphere(xi: [f32; 2]) -> [f32; 3] {
     let r = xi[0].sqrt();
     let phi = 2.0 * PI * xi[1];
     [r * phi.cos(), r * phi.sin(), (1.0 - xi[0]).max(0.0).sqrt()]
-}
-
-fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
-    geometry_schlick(n_dot_v, roughness) * geometry_schlick(n_dot_l, roughness)
-}
-
-fn geometry_schlick(n_dot: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let k = a * 0.5;
-    n_dot / (n_dot * (1.0 - k) + k).max(1e-5)
 }
 
 pub(crate) fn reflect(v: [f32; 3], n: [f32; 3]) -> [f32; 3] {
@@ -524,11 +579,11 @@ mod tests {
 
     #[test]
     fn brdf_scale_drops_as_roughness_rises() {
-        let (smooth, _) = integrate_brdf(1.0, 0.1);
-        let (rough, rough_bias) = integrate_brdf(1.0, 0.9);
+        let (smooth, _) = split_sum_ggx(1.0, 0.1, DFG_SAMPLES);
+        let (rough, rough_bias) = split_sum_ggx(1.0, 0.9, DFG_SAMPLES);
         assert!(smooth > rough, "smooth {smooth} rough {rough}");
         assert!(rough_bias > 0.0);
-        assert!(smooth <= 1.05);
+        assert!(smooth <= 1.0);
     }
 }
 
@@ -593,6 +648,192 @@ pub(crate) fn rgba8_to_rgba16f(rgba: &[u8]) -> Vec<u8> {
         })
         .collect();
     rgb_to_rgba16f(&texels)
+}
+
+#[cfg(test)]
+mod dfg_accuracy_tests {
+    use super::build_brdf_lut;
+
+    /// The shipped table decoded to floats, row-major, `size²` texels.
+    fn shipped_texels() -> (u32, Vec<[f32; 4]>) {
+        let lut = build_brdf_lut();
+        (lut.size, lut.texels)
+    }
+
+    /// Smith Λ of the GGX distribution at cosine `c` (Heitz 2014, eq. 72).
+    fn lambda(c: f64, alpha: f64) -> f64 {
+        let c = c.max(1e-12);
+        let tan2 = (1.0 - c * c) / (c * c);
+        0.5 * ((1.0 + alpha * alpha * tan2).sqrt() - 1.0)
+    }
+
+    /// Reference `(scale, bias)` of the split sum at `n_dot_v` and GGX `alpha`, in f64: an
+    /// `m × m` midpoint grid over the inverse CDF of the GGX normal distribution (the half-vector
+    /// estimator of Karis 2013), weighted by the height-correlated Smith G2 (Heitz 2014). This is
+    /// a second integration, independent of the visible-normal sampling the table uses.
+    fn reference_scale_bias(n_dot_v: f64, alpha: f64, m: u32) -> (f64, f64) {
+        let v = [(1.0 - n_dot_v * n_dot_v).max(0.0).sqrt(), 0.0, n_dot_v];
+        let lv = lambda(n_dot_v, alpha);
+        let a2 = alpha * alpha;
+        let (mut scale, mut bias) = (0.0f64, 0.0f64);
+        for j in 0..m {
+            let u = (f64::from(j) + 0.5) / f64::from(m);
+            let cos_t = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt();
+            let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+            for i in 0..m {
+                let phi = std::f64::consts::TAU * (f64::from(i) + 0.5) / f64::from(m);
+                let h = [sin_t * phi.cos(), sin_t * phi.sin(), cos_t];
+                let v_dot_h = v[0] * h[0] + v[1] * h[1] + v[2] * h[2];
+                let n_dot_l = 2.0 * v_dot_h * h[2] - v[2];
+                if n_dot_l <= 0.0 || v_dot_h <= 0.0 {
+                    continue;
+                }
+                let g2 = 1.0 / (1.0 + lv + lambda(n_dot_l, alpha));
+                let w = g2 * v_dot_h / (cos_t * n_dot_v);
+                let fc = (1.0 - v_dot_h).powi(5);
+                scale += (1.0 - fc) * w;
+                bias += fc * w;
+            }
+        }
+        let n = f64::from(m) * f64::from(m);
+        (scale / n, bias / n)
+    }
+
+    /// Reference values of all four channels at the table's texel centers.
+    fn reference_texels(size: u32) -> Vec<[f64; 4]> {
+        let mut out = Vec::with_capacity((size * size) as usize);
+        for y in 0..size {
+            let perceptual = (f64::from(y) + 0.5) / f64::from(size);
+            let alpha = (perceptual * perceptual).max(f64::from(crate::hard_surface::MIN_GGX_ALPHA));
+            let row: Vec<(f64, f64)> = (0..size)
+                .map(|x| reference_scale_bias((f64::from(x) + 0.5) / f64::from(size), alpha, 256))
+                .collect();
+            let e_avg = 2.0
+                * row
+                    .iter()
+                    .enumerate()
+                    .map(|(x, (s, b))| (s + b) * (x as f64 + 0.5) / f64::from(size))
+                    .sum::<f64>()
+                / f64::from(size);
+            out.extend(row.iter().map(|&(s, b)| [s, b, s + b, e_avg]));
+        }
+        out
+    }
+
+    /// Every channel of the shipped table against the reference. Over n·v ≥ 0.2 each channel
+    /// stays within 0.005 (max) and 0.001 (mean); the two grazing columns below that, where both
+    /// estimators are noisiest, stay within 0.025.
+    #[test]
+    fn the_dfg_table_matches_a_high_sample_reference() {
+        let (size, shipped) = shipped_texels();
+        let reference = reference_texels(size);
+        let names = ["scale", "bias", "E", "E_avg"];
+        let mut failures = Vec::new();
+        for (c, name) in names.iter().enumerate() {
+            let (mut max_all, mut max_lit, mut sum_lit, mut n_lit) = (0.0f64, 0.0f64, 0.0f64, 0u32);
+            for (i, (s, r)) in shipped.iter().zip(&reference).enumerate() {
+                let err = (f64::from(s[c]) - r[c]).abs();
+                max_all = max_all.max(err);
+                let n_dot_v = ((i as u32 % size) as f64 + 0.5) / f64::from(size);
+                if n_dot_v >= 0.2 {
+                    max_lit = max_lit.max(err);
+                    sum_lit += err;
+                    n_lit += 1;
+                }
+            }
+            let mean_lit = sum_lit / f64::from(n_lit);
+            eprintln!("{name}: max {max_all:.5} (n·v ≥ 0.2: max {max_lit:.5}, mean {mean_lit:.5})");
+            if max_lit > 0.005 || mean_lit > 0.001 || max_all > 0.025 {
+                failures.push(format!(
+                    "{name}: max {max_all:.5}, n·v ≥ 0.2 max {max_lit:.5} mean {mean_lit:.5}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "DFG table off the reference: {failures:?}");
+    }
+
+    /// The mirror limit: a smooth surface seen head-on reflects everything, scale + bias → 1,
+    /// and the bias (the Fresnel tail) → 0.
+    #[test]
+    fn a_smooth_surface_seen_head_on_reflects_everything() {
+        let (size, shipped) = shipped_texels();
+        let corner = shipped[(size - 1) as usize];
+        assert!((corner[0] + corner[1] - 1.0).abs() <= 0.01, "corner {corner:?}");
+        assert!(corner[1] <= 0.005, "corner {corner:?}");
+        assert!((corner[2] - 1.0).abs() <= 0.01, "corner {corner:?}");
+    }
+}
+
+#[cfg(test)]
+mod dfg_bake_tests {
+    use super::{BRDF_LUT_SIZE, DFG_TABLE_F16, build_brdf_lut, compute_brdf_lut, f16_bits};
+
+    /// Rust source of `ibl/dfg_table_f16.rs` for the binary16 bits `bits`, 13 values per line
+    /// (rustfmt's layout at `max_width = 110`).
+    fn dfg_table_source(bits: &[u16]) -> String {
+        let mut s = String::from(
+            "// SPDX-License-Identifier: MPL-2.0\n\
+             //! The split-sum DFG table (`build_brdf_lut`), baked from `compute_brdf_lut`. Generated by the\n\
+             //! test `the_baked_dfg_table_matches_the_integrator`, which writes a fresh copy when the\n\
+             //! integrator changes; do not edit by hand.\n\n\
+             /// `BRDF_LUT_SIZE`² texels, row-major, `[scale, bias, E, E_avg]` each as IEEE 754 binary16 bits.\n",
+        );
+        s.push_str(&format!(
+            "pub(super) const DFG_TABLE_F16: [u16; {}] = [\n",
+            bits.len()
+        ));
+        for line in bits.chunks(13) {
+            let items: Vec<String> = line.iter().map(|b| format!("0x{b:04x},")).collect();
+            s.push_str(&format!("    {}\n", items.join(" ")));
+        }
+        s.push_str("];\n");
+        s
+    }
+
+    /// The baked table is the integrator's output: every binary16 value is within one step of a
+    /// fresh `compute_brdf_lut` (one step, not zero, because libm `sin`/`cos` differ in the last
+    /// f32 bit between platforms). All values are non-negative, so the distance between the bit
+    /// patterns is the distance in binary16 steps. On a larger gap the test writes the regenerated
+    /// source to a temp dir; copy it over `src/ibl/dfg_table_f16.rs` and run rustfmt.
+    #[test]
+    fn the_baked_dfg_table_matches_the_integrator() {
+        let fresh: Vec<u16> = compute_brdf_lut()
+            .texels
+            .iter()
+            .flatten()
+            .map(|&v| f16_bits(v))
+            .collect();
+        assert_eq!(fresh.len(), (BRDF_LUT_SIZE * BRDF_LUT_SIZE * 4) as usize);
+        assert_eq!(fresh.len(), DFG_TABLE_F16.len());
+        let worst = DFG_TABLE_F16
+            .iter()
+            .zip(&fresh)
+            .map(|(&b, &f)| b.abs_diff(f))
+            .max()
+            .unwrap_or(0);
+        let one_step = DFG_TABLE_F16
+            .iter()
+            .zip(&fresh)
+            .filter(|&(&b, &f)| b.abs_diff(f) == 1)
+            .count();
+        eprintln!("baked vs fresh DFG table: worst {worst} binary16 steps, {one_step} values one step off");
+        if worst > 1 {
+            let path = regia_test_utils::unique_temp_dir("dfg-table-bake").join("dfg_table_f16.rs");
+            let wrote = std::fs::write(&path, dfg_table_source(&fresh));
+            panic!(
+                "the baked DFG table is {worst} binary16 steps off the integrator; regenerated source: {} ({wrote:?})",
+                path.display()
+            );
+        }
+    }
+
+    /// The upload bytes are the baked bits, unchanged: decoding to f32 and re-encoding is exact.
+    #[test]
+    fn the_upload_bytes_are_the_baked_bits() {
+        let bytes = build_brdf_lut().rgba16f();
+        let baked: Vec<u8> = DFG_TABLE_F16.iter().flat_map(|b| b.to_le_bytes()).collect();
+        assert_eq!(bytes, baked);
+    }
 }
 
 #[cfg(test)]

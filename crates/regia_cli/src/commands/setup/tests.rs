@@ -2104,3 +2104,439 @@ fn android_platform_tools_and_ndk_install_through_sdkmanager_when_present() {
     assert_eq!(code, EXIT_FAILED, "{out}");
     assert!(out.contains("setup_step_manual"), "{out}");
 }
+
+fn project_dir(fake: &Fake, name: &str) -> std::path::PathBuf {
+    let project = fake.root.join(name);
+    std::fs::create_dir_all(&project).expect("mkdir project");
+    std::fs::write(project.join("Regia.toml"), "[project]\n").expect("write Regia.toml");
+    project
+}
+
+/// The `.codex`, `.gemini` and VS Code writers keep unrelated keys, back up before an overwrite, and
+/// `--remove` restores the fixture. Cursor has no writer.
+#[test]
+fn documented_clients_merge_round_trip_and_honor_scope() {
+    let mut fake = Fake::ready_linux("connect_clients");
+    fake.engine();
+    let project = project_dir(&fake, "my_game");
+    let proj = project.display().to_string();
+
+    let codex_original = "# zeta stays\n[mcp_servers.zeta]\ncommand = \"zeta\" # keep\n\n\
+        [mcp_servers.alpha]\ncommand = \"alpha\"\n";
+    let codex_path = project.join(".codex").join("config.toml");
+    std::fs::create_dir_all(codex_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&codex_path, codex_original).expect("fixture");
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--mode",
+            "copilot",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_NEEDS_USER, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&codex_path).expect("read"),
+        codex_original
+    );
+    assert!(!codex_path.with_extension("toml.bak").exists());
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--mode",
+            "copilot",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(out.contains("mcp_servers.regia"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&codex_path).expect("read"),
+        codex_original
+    );
+    assert!(!codex_path.with_extension("toml.bak").exists());
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    let merged = std::fs::read_to_string(&codex_path).expect("merged");
+    assert!(merged.starts_with(codex_original), "{merged}");
+    assert!(merged.contains("command = \"regia\"\n"), "{merged}");
+    assert!(merged.contains("args = [\"agent\", \"--stdio\"]\n"), "{merged}");
+    assert!(!merged.contains(&fake.regia_exe().display().to_string()));
+    let bak = std::fs::read_to_string(codex_path.with_extension("toml.bak")).expect("bak");
+    assert_eq!(bak, codex_original);
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(codex_path.with_extension("toml.bak")).expect("bak"),
+        codex_original,
+        "an identical write does not replace the backup"
+    );
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--remove",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&codex_path).expect("removed"),
+        codex_original
+    );
+
+    let gemini_original = "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \
+        \"zeta\": {\"command\": \"z\"},\n    \"alpha\": {\"command\": \"a\"}\n  }\n}\n";
+    let gemini_path = project.join(".gemini").join("settings.json");
+    std::fs::create_dir_all(gemini_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&gemini_path, gemini_original).expect("fixture");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "gemini-cli",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(out.contains("gemini mcp add regia regia agent --stdio"), "{out}");
+    let gemini_merged = std::fs::read_to_string(&gemini_path).expect("gemini");
+    assert!(gemini_merged.contains("\"theme\": \"dark\""), "{gemini_merged}");
+    assert!(
+        gemini_merged.contains("\"zeta\": {\"command\": \"z\"}"),
+        "{gemini_merged}"
+    );
+    assert!(
+        gemini_merged.contains("\"alpha\": {\"command\": \"a\"}"),
+        "{gemini_merged}"
+    );
+    let parsed: Value = serde_json::from_str(&gemini_merged).expect("json");
+    assert_eq!(parsed["mcpServers"]["regia"]["command"], "regia");
+    assert_eq!(parsed["mcpServers"]["regia"]["args"][1], "--stdio");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "gemini-cli",
+            "--remove",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&gemini_path).expect("restored"),
+        gemini_original
+    );
+
+    let vscode_original = "{\n  \"mcpServers\": {\n    \"zeta\": {\"command\": \"z\"},\n    \
+        \"alpha\": {\"command\": \"a\"}\n  }\n}\n";
+    let vscode_path = project.join(".mcp.json");
+    std::fs::write(&vscode_path, vscode_original).expect("fixture");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "vscode",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(out.contains("chat.mcp.workspaceRootConfig.enabled"), "{out}");
+    let vscode_merged = std::fs::read_to_string(&vscode_path).expect("vscode");
+    assert!(
+        vscode_merged.contains("\"zeta\": {\"command\": \"z\"}"),
+        "{vscode_merged}"
+    );
+    let parsed: Value = serde_json::from_str(&vscode_merged).expect("json");
+    assert_eq!(parsed["mcpServers"]["regia"]["type"], "stdio");
+    assert_eq!(parsed["mcpServers"]["regia"]["command"], "regia");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "vscode",
+            "--remove",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&vscode_path).expect("restored"),
+        vscode_original
+    );
+
+    let legacy_original = "{\n  \"editor.fontSize\": 14,\n  \"servers\": {\n    \
+        \"zeta\": {\"type\": \"stdio\", \"command\": \"z\"},\n    \
+        \"alpha\": {\"type\": \"stdio\", \"command\": \"a\"}\n  }\n}\n";
+    let legacy_path = project.join(".vscode").join("mcp.json");
+    std::fs::create_dir_all(legacy_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&legacy_path, legacy_original).expect("fixture");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--vscode-legacy",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_USAGE, "{out}");
+    assert!(out.contains("connect_flag_mismatch"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&legacy_path).expect("untouched"),
+        legacy_original
+    );
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "vscode",
+            "--scope",
+            "user",
+            "--vscode-legacy",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_USAGE, "{out}");
+    assert!(out.contains("connect_flag_mismatch"), "{out}");
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "vscode",
+            "--vscode-legacy",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(out.contains("2027-02"), "{out}");
+    let legacy_merged = std::fs::read_to_string(&legacy_path).expect("legacy");
+    assert!(
+        legacy_merged.contains("\"editor.fontSize\": 14"),
+        "{legacy_merged}"
+    );
+    assert!(legacy_merged.contains("\"zeta\": {\"type\": \"stdio\", \"command\": \"z\"}"));
+    let parsed: Value = serde_json::from_str(&legacy_merged).expect("json");
+    assert_eq!(parsed["servers"]["regia"]["type"], "stdio");
+    assert!(parsed["mcpServers"].is_null());
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "vscode",
+            "--vscode-legacy",
+            "--remove",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&legacy_path).expect("restored"),
+        legacy_original
+    );
+
+    let user_codex = fake.home().join(".codex").join("config.toml");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "codex",
+            "--scope",
+            "user",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(user_codex.is_file(), "{}", user_codex.display());
+    let user_text = std::fs::read_to_string(&user_codex).expect("user");
+    assert!(user_text.contains("[mcp_servers.regia]"), "{user_text}");
+
+    let copilot_home = fake.home().join("copilot-custom");
+    fake.env
+        .insert("COPILOT_HOME".into(), copilot_home.display().to_string());
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "vscode",
+            "--scope",
+            "user",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    let copilot_file = copilot_home.join("mcp-config.json");
+    let copilot_text = std::fs::read_to_string(&copilot_file).expect("copilot");
+    let parsed: Value = serde_json::from_str(&copilot_text).expect("json");
+    assert_eq!(parsed["mcpServers"]["regia"]["args"][0], "agent");
+
+    for client in ["cursor", "grok"] {
+        let (code, out) = setup(
+            &fake,
+            &[
+                "connect",
+                "--project",
+                &proj,
+                "--client",
+                client,
+                "--yes",
+                "--json",
+            ],
+        );
+        assert_eq!(code, EXIT_USAGE, "{client}: {out}");
+        assert!(out.contains("connect_client_unknown"), "{client}: {out}");
+    }
+}
+
+/// A Windows host resolves the user file through `USERPROFILE`.
+#[test]
+fn documented_client_user_scope_uses_userprofile_on_windows() {
+    let fake = Fake::new("connect_win", "windows");
+    let project = project_dir(&fake, "my_game");
+    let proj = project.display().to_string();
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj,
+            "--client",
+            "gemini-cli",
+            "--scope",
+            "user",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    let path = fake.home().join(".gemini").join("settings.json");
+    assert!(path.is_file(), "{}", path.display());
+    let text = std::fs::read_to_string(&path).expect("settings");
+    assert!(text.contains("\"regia\""), "{text}");
+    assert!(!fake.root.join("my_game").join(".gemini").exists());
+}
+
+/// The setup step for a documented client is done once the project file matches a fresh render.
+#[test]
+fn connect_codex_step_is_done_when_the_project_file_matches() {
+    let fake = Fake::ready_linux("connect_codex_step");
+    fake.engine();
+    let (code, out) = setup(
+        &fake,
+        &[
+            "run",
+            "--steps",
+            "project,connect",
+            "--yes",
+            "--json",
+            "--answer",
+            "mode=copilot",
+            "--answer",
+            "client=codex",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    let after = plan_doc(&fake, &["--answer", "mode=copilot", "--answer", "client=codex"]);
+    assert_eq!(row(&after, "connect")["state"], "done", "{after}");
+}

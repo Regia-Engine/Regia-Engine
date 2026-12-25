@@ -538,6 +538,21 @@ impl FrameRenderer {
         self.ddgi.settings != before
     }
 
+    /// Records why the internal resolution was chosen (ADR-16436). The next view copies the
+    /// token into [`crate::FrameExtent::resolution_reason`].
+    pub fn set_resolution_reason(&mut self, reason: crate::resolution_policy::ResolutionReason) {
+        self.resolution_reason = reason;
+    }
+
+    /// Settled probes traced per frame (ADR-16455).
+    ///
+    /// `None` uses the Apple-GPU hint on an Apple adapter and the authored cadence elsewhere.
+    /// `Some(0)` keeps the authored cadence on every adapter. `Some(n)` caps settled probes at
+    /// `n` on every adapter and does not turn the young-probe select on.
+    pub fn set_probe_updates_per_frame(&mut self, probes: Option<u32>) {
+        self.ddgi.probe_updates_per_frame = probes;
+    }
+
     /// The quality tier last applied by [`Self::set_dynamic_gi_tier`].
     #[must_use]
     pub fn dynamic_gi_tier(&self) -> crate::DynamicGiTier {

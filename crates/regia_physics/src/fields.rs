@@ -30,6 +30,7 @@
 //! (Wikipedia, "Drag (physics)", "Terminal velocity"); the semi-implicit velocity update is the
 //! standard symplectic Euler step (Wikipedia, "Semi-implicit Euler method").
 
+use regia_core::math::det::{quat_mul, quat_rotate};
 use regia_core::math::{Affine3A, Quat, Vec3};
 use regia_ecs::ecs::component::ComponentIdFor;
 use regia_ecs::prelude::*;
@@ -302,7 +303,7 @@ pub struct FieldEffect {
 impl FieldVolume {
     /// Whether world point `p` is inside the volume placed at `pose`.
     pub fn contains(&self, pose: &FieldPose, p: Vec3) -> bool {
-        let local = pose.rotation.inverse() * (p - pose.position);
+        let local = quat_rotate(pose.rotation.inverse(), p - pose.position);
         match self {
             FieldVolume::Global => true,
             FieldVolume::Sphere { radius } => {
@@ -356,7 +357,7 @@ impl ForceField {
         let mut e = FieldEffect::default();
         match &self.kind {
             FieldKind::Directional { vector } => {
-                e.accel = pose.rotation * *vector * to_accel;
+                e.accel = quat_rotate(pose.rotation, *vector) * to_accel;
             }
             FieldKind::Radial { strength, falloff } => {
                 let to_center = pose.position - body.position;
@@ -372,7 +373,7 @@ impl ForceField {
                 max_speed,
                 falloff,
             } => {
-                let axis_w = (pose.rotation * *axis).normalize_or_zero();
+                let axis_w = quat_rotate(pose.rotation, *axis).normalize_or_zero();
                 let r = body.position - pose.position;
                 let r_perp = r - axis_w * r.dot(axis_w);
                 let d = r_perp.length();
@@ -393,7 +394,7 @@ impl ForceField {
                 }
             }
             FieldKind::Gravity { gravity } => {
-                e.gravity = Some(pose.rotation * *gravity);
+                e.gravity = Some(quat_rotate(pose.rotation, *gravity));
             }
             FieldKind::LinearDrag { coefficient } => {
                 e.lin_drag = coefficient.max(0.0) * to_accel;
@@ -412,7 +413,7 @@ impl ForceField {
                 e.ang_drag = coefficient.max(0.0) * inv_inertia;
             }
             FieldKind::ImpulsePad { impulse } => {
-                e.pad_dv = pose.rotation * *impulse * to_accel;
+                e.pad_dv = quat_rotate(pose.rotation, *impulse) * to_accel;
             }
         }
         Some(e)
@@ -534,20 +535,23 @@ pub fn any_force_field(fields: Query<(), With<ForceField>>) -> bool {
 }
 
 /// The removals [`clear_pad_occupancy`] watches: any one of these components leaving an entity.
-type FieldRemovals = Remove<(ForceField, RigidBodyHandle, Collider, CollisionLayer, ChildOf)>;
+/// `RigidBodyHandle` and `Collider` removals set `PhysicsWorld::field_body_membership_dirty`
+/// from their `on_remove` hooks instead of triggering an observer system on every despawned body.
+type FieldRemovals = Remove<(ForceField, CollisionLayer, ChildOf)>;
 
 /// The plugin's one removal observer for force fields (ADR-10860): one observer, as before the
 /// body-table cache, so registering [`PhysicsPlugin`](crate::PhysicsPlugin) spawns no extra
 /// observer entity and the entities spawned after it keep the ids they had.
 ///
-/// - A removed [`ForceField`] forgets its impulse-pad occupancy (the run condition keeps
-///   [`apply_force_fields`] from running while no field exists, so the scratch could not refresh
-///   itself). Only that field's pairs go: the other pads keep their occupants, so removing or
-///   unloading one field does not re-fire every pad a body still stands in.
-/// - A removed [`RigidBodyHandle`], [`Collider`], [`CollisionLayer`] or [`ChildOf`] marks the
-///   cached field body table stale, even while no force field exists. Change ticks handle
-///   additions and edits when the system next runs. Removing only a `Collider` from a field's
-///   entity does not forget that pad's occupants.
+/// - A removed [`ForceField`] forgets its impulse-pad occupancy. [`apply_force_fields`] returns
+///   before writing forces while no field exists, so the scratch is not rebuilt on those steps.
+///   Only that field's pairs go: the other pads keep their occupants, so removing or unloading
+///   one field does not re-fire every pad a body still stands in.
+/// - A removed [`CollisionLayer`] or [`ChildOf`] marks the cached field body table stale here,
+///   and removed [`RigidBodyHandle`] and [`Collider`] components set
+///   `PhysicsWorld::field_body_membership_dirty` from their `on_remove` hooks, even while no
+///   force field exists. Change ticks handle additions and edits when the system next runs.
+///   Removing only a `Collider` from a field's entity does not forget that pad's occupants.
 pub fn clear_pad_occupancy(
     on: On<FieldRemovals>,
     force_field: ComponentIdFor<ForceField>,
@@ -675,7 +679,7 @@ pub fn localize_under_parent(pose: FieldPose, parent: Affine3A) -> (Vec3, Quat) 
     let (_, parent_rotation, _) = parent.to_scale_rotation_translation();
     (
         parent.inverse().transform_point3(pose.position),
-        parent_rotation.inverse() * pose.rotation,
+        quat_mul(parent_rotation.inverse(), pose.rotation),
     )
 }
 
@@ -709,6 +713,19 @@ pub fn apply_force_fields(
     child_colliders: ChildCollidersQuery,
     membership_changes: FieldMembershipChanges,
 ) {
+    // No force field: write no force. A membership change sets the dirty flag so the body table
+    // is rebuilt when a field appears. The check is in the body because a run condition would
+    // run every fixed-step system on one thread, and leaving the system unrun would keep
+    // `Changed` filters unread across those steps.
+    if std::mem::take(&mut physics.field_body_membership_dirty) {
+        scratch.body_membership_dirty = true;
+    }
+    if fields.is_empty() {
+        if !membership_changes.is_empty() {
+            scratch.body_membership_dirty = true;
+        }
+        return;
+    }
     let _span = debug_span!("apply_force_fields").entered();
     let dt = fixed.step().as_secs_f32();
     let requested = level.map(|l| l.gravity).unwrap_or(settings.gravity);

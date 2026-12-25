@@ -327,7 +327,7 @@ method: agent.hello
   cost: light
   param: client string optional
   param: model string optional
-  result: { protocol, engine, app, pid, os, instance_id, uptime_ms, tracy, tracy_port, build_kind, host_user, session_id, methods, capabilities, shots_ron_version, frame }
+  result: { protocol, engine, app, pid, os, instance_id, uptime_ms, tracy, tracy_port, build_kind, host_user, session_id, methods, capabilities, shots_ron_version, frame, endpoint_conflict: { pid } }
   errors: none
 
 method: agent.hot_reload
@@ -336,7 +336,7 @@ method: agent.hot_reload
   mutating: true
   cost: light
   param: dry_run boolean optional
-  result: { job } | { dry_run, ... }; the job's result: { accepted, phase, generation, detail, toast, elapsed_ms, types, instances, scripts_rebuilt, scripts_dropped } | { cancelled, detail } after agent.job_cancel
+  result: { job } | { dry_run, ... }; the job's result: { accepted, phase, generation, detail, toast, elapsed_ms, types, instances, scripts_rebuilt, scripts_dropped, diagnostics: [{ level, message, code?, file?, line?, column?, suggestion? }] } | { cancelled, detail } after agent.job_cancel
   errors: editor_not_running hot_reload_busy hot_reload_no_game hot_reload_no_report
 
 method: agent.job_cancel
@@ -422,6 +422,17 @@ method: agent.schema
   cost: light
   param: method string optional
   result: { protocol, limits, methods: [{ name, tool, description, params, result, mutating, permission, example, errors, limits, cost }] }
+  errors: F0003
+
+method: agent.steps
+  permission: read
+  tool: steps
+  mutating: false
+  cost: light
+  limit: {"kind":"items","max":64,"param":"steps"}
+  param: steps array required
+  param: timeout_ms integer optional
+  result: { ok, completed, failed_step, permission, results: [{ step, method, result | error }] }; ok false when a step failed: failed_step is its index and its entry carries the error
   errors: F0003
 
 method: agent.toolsets
@@ -1399,12 +1410,41 @@ method: anim.set_param
   result: { entity, name, type, before, after }
   errors: F0003
 
+method: anim.spring_limits_get
+  permission: read
+  tool: anim_spring_limits_get
+  mutating: false
+  cost: light
+  param: chain string optional
+  param: entity integer required
+  param: joint string optional
+  result: { entity, chains: [{ name, joints, joint_limits: [{ joint, cone_half_angle, twist_min, twist_max }] }] } | { entity, chain, joint, cone_half_angle, twist_min, twist_max }
+  errors: F0003
+
+method: anim.spring_limits_set
+  permission: play
+  tool: anim_spring_limits_set
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":3.141592653589793,"min":-3.141592653589793,"param":"twist_max"}
+  limit: {"kind":"range","max":3.141592653589793,"min":-3.141592653589793,"param":"twist_min"}
+  limit: {"kind":"range","max":3.141592653589793,"min":0.0,"param":"cone_half_angle"}
+  param: chain string required
+  param: clear boolean optional
+  param: cone_half_angle number optional
+  param: entity integer required
+  param: joint string required
+  param: twist_max number optional
+  param: twist_min number optional
+  result: { entity, chain, joint, cone_half_angle, twist_min, twist_max, joint_limits: [{ joint, cone_half_angle, twist_min, twist_max }] }
+  errors: F0003
+
 method: anim.spring_list
   permission: read
   tool: anim_spring_list
   mutating: false
   cost: light
-  result: { count, rigs: [{ entity, enabled, frozen, reduced, step_hz, steps_last_frame, problems, colliders, chains: [{ name, joints, enabled, bound, stiffness, damping, gravity_dir, gravity_power, hit_radius, colliders, positions }] }] }
+  result: { count, rigs: [{ entity, enabled, frozen, reduced, step_hz, steps_last_frame, problems, colliders, chains: [{ name, joints, enabled, bound, stiffness, damping, gravity_dir, gravity_power, hit_radius, colliders, joint_limits: [{ joint, cone_half_angle, twist_min, twist_max }], positions }] }] }
   errors: none
 
 method: anim.spring_reset
@@ -2120,7 +2160,7 @@ method: audio.list_emitters
   tool: audio_list_emitters
   mutating: false
   cost: light
-  result: { emitters: [{ entity, name, sound, cue, autoplay, looping, volume_db, pitch, priority, min_distance, max_distance, fade_start, spatial_blend, cone_inner_degrees, cone_outer_degrees, cone_outer_gain, air_absorption, doppler_factor, occlusion, bus, voices, occlusion_amount, rock_m, zone_scale, routed, binaural, hrtf_rate, position }], listeners: [{ entity, position, forward, velocity, hrtf, hrtf_rate }], sounds, cues, loopgens: { registered, loops, cache }, reverb, real_voices, virtual_voices, output: { suspended, suspend_count, resume_count, persistent_loops, persistent_patches, bus_rebuild_count }, rejected_values, streams: { playing, starved, underruns, starved_secs } }
+  result: { emitters: [{ entity, name, sound, cue, autoplay, looping, volume_db, pitch, priority, min_distance, max_distance, fade_start, spatial_blend, cone_inner_degrees, cone_outer_degrees, cone_outer_gain, air_absorption, doppler_factor, occlusion, bus, voices, occlusion_amount, rock_m, zone_scale, routed, binaural, hrtf_rate, position }], listeners: [{ entity, position, forward, velocity, hrtf, hrtf_rate }], sounds, cues, loopgens: { registered, loops, cache }, reverb, real_voices, virtual_voices, output: { suspended, suspend_count, resume_count, persistent_loops, persistent_patches, bus_rebuild_count, rejected_plays }, rejected_values, streams: { playing, starved, underruns, starved_secs } }
   errors: F0013
 
 method: audio.list_zones
@@ -2581,6 +2621,34 @@ method: audio.state
   result: { focus_policy: { mode, db? }, persisted_focus_policy: { mode, db? } | null, focus: { focused, ever_focused, holding, duck_db }, output: { suspended, gate_held, headless, suspend_count, resume_count, throttle } }
   errors: F0013
 
+method: audio.surf_enable
+  permission: play
+  tool: audio_surf_enable
+  mutating: true
+  cost: light
+  param: enabled boolean optional
+  param: gain number optional
+  param: steal string optional
+  param: voice_limit integer optional
+  result: { enabled, gain, voice_limit, steal }
+  errors: surf_bad_params surf_unavailable
+
+method: audio.surf_levels
+  permission: read
+  tool: audio_surf_levels
+  mutating: false
+  cost: light
+  result: { enabled, near, far, wind, breaking, foam, swash }
+  errors: surf_bad_params surf_unavailable
+
+method: audio.surf_voices
+  permission: read
+  tool: audio_surf_voices
+  mutating: false
+  cost: light
+  result: { active, cap, stolen, refused, policy }
+  errors: surf_bad_params surf_unavailable
+
 method: audio.time_stretch_probe
   permission: play
   tool: audio_time_stretch_probe
@@ -2663,7 +2731,7 @@ method: audio.voice_budget
   param: start string optional
   param: stop boolean optional
   param: voice integer optional
-  result: { limit, started: id | null, voices: [{ id, priority, protected, real }] }
+  result: { limit, started: id | null, voices: [{ id, priority, protected, real }], stats: { real, virtual, culled_inaudible, rate_limited, budget_scans, cue_starts_per_tick: n | null } }
   errors: F0013 audio_sound_not_found audio_voice_not_found audio_voice_start_failed
 
 method: audio.voice_loopback_start
@@ -2698,6 +2766,48 @@ method: audio.voice_place
   param: pan number optional
   result: { placement: { mode: center | unresolved | spatial, gain?, pan?, cutoff_hz? } }
   errors: F0013
+
+method: audio.voice_selection
+  permission: read
+  tool: audio_voice_selection
+  mutating: false
+  cost: light
+  result: { ran, candidates, scored, playing, stolen, active, culled, selection_only_ns, cap, workers }
+  errors: none
+
+method: beach_lab.crater_flood
+  permission: edit_scene
+  tool: beach_lab_crater_flood
+  mutating: true
+  cost: heavy
+  result: { volume_before_m3, volume_after_sync_m3, volume_after_m3, rel_error, sync_rel_error, depth_m, wetness, generation, started_dry, flooded }
+  errors: beach_lab_flood
+
+method: beach_lab.driftwood
+  permission: edit_scene
+  tool: beach_lab_driftwood
+  mutating: true
+  cost: light
+  result: { floats, rolled, pieces: [{ key, name_hash, mass_kg, hull_count, floats, rolled, com_y_before, com_y_after }] }
+  errors: beach_lab_import
+
+method: beach_lab.load
+  permission: edit_scene
+  tool: beach_lab_load
+  mutating: true
+  cost: light
+  result: { driftwood, pebbles, sea_density }
+  errors: beach_lab_import
+
+method: beach_lab.pebble_cost
+  permission: edit_scene
+  tool: beach_lab_pebble_cost
+  mutating: true
+  cost: heavy
+  param: count integer required
+  param: steps integer optional
+  result: { count, steps, asleep_at_spawn, awake_after_impulse, p50_ms, p95_ms, ready }
+  errors: beach_lab_bad_count beach_lab_bad_steps
 
 method: biome.areas
   permission: read
@@ -4343,6 +4453,21 @@ method: demo.record_stop
   result: { queued, pending }
   errors: demo_bad_path demo_no_demo demo_not_installed
 
+method: demo.screenshot_at
+  permission: play
+  tool: demo_screenshot_at
+  mutating: true
+  cost: heavy
+  limit: {"kind":"range","max":4096.0,"min":1.0,"param":"height"}
+  limit: {"kind":"range","max":4096.0,"min":1.0,"param":"width"}
+  limit: {"kind":"range","max":4294967295.0,"min":0.0,"param":"tick"}
+  param: camera integer optional
+  param: height integer optional
+  param: tick integer required
+  param: width integer optional
+  result: { path, tick, seek_ms, keyframe_tick, steps_to_replay, camera, width, height }
+  errors: F0011 demo_busy demo_no_demo demo_no_keyframe demo_not_installed demo_tick_out_of_range
+
 method: demo.scrub_bar
   permission: play
   tool: demo_scrub_bar
@@ -4900,6 +5025,56 @@ method: editor.asset_library
   result: list: {entries: [{entry, roots, assets}], errors}; add/use: {job}; agent.job_status result: add {entry, roots, assets}, use {roots, paths, imported}
   errors: editor_not_running library_busy library_io library_no_project library_package library_params library_path library_unconfigured
 
+method: editor.brush_stroke
+  permission: edit_scene
+  tool: brush_stroke
+  mutating: true
+  cost: heavy
+  limit: {"kind":"items","max":4096,"param":"points"}
+  limit: {"kind":"items","max":4096,"param":"pressures"}
+  param: apply boolean optional
+  param: brush string optional
+  param: entity integer optional
+  param: points array required
+  param: pressures array optional
+  param: radius number optional
+  param: spacing number optional
+  param: strength number optional
+  result: { brush, dabs: [{ position, pressure, radius, strength }], applied }
+  errors: brush_stroke_bad_value brush_stroke_no_target brush_stroke_unknown editor_not_running
+
+method: editor.brush_stroke_set
+  permission: edit_scene
+  tool: brush_stroke_set
+  mutating: true
+  cost: light
+  param: brush string required
+  param: jitter number optional
+  param: jitter_seed integer optional
+  param: lazy number optional
+  param: min_size number optional
+  param: mirror_x boolean optional
+  param: mirror_y boolean optional
+  param: mirror_z boolean optional
+  param: origin array optional
+  param: pressure_size boolean optional
+  param: pressure_strength boolean optional
+  param: radial_axis integer optional
+  param: radial_count integer optional
+  param: spacing number optional
+  param: stabilizer number optional
+  result: { brush, settings }
+  errors: brush_stroke_bad_value brush_stroke_unknown editor_not_running
+
+method: editor.brush_stroke_state
+  permission: read
+  tool: brush_stroke_state
+  mutating: false
+  cost: light
+  param: brush string optional
+  result: { brushes: { <id>: settings }, pen: { pressure, tilt, rotation, from_device } }
+  errors: brush_stroke_bad_value brush_stroke_unknown editor_not_running
+
 method: editor.viewport_overlays
   permission: edit_scene
   tool: viewport_overlays
@@ -4949,7 +5124,7 @@ method: executor.get
   tool: executor_get
   mutating: false
   cost: light
-  result: { executor, requested, pending, platform_default, switched_schedules, switches }
+  result: { executor, requested, pending, platform_default, switched_schedules, switches, deterministic_parallel: { threads, applied_threads, schedules: [{ schedule, mode, systems, waves, widest_wave, pool_systems, work_us, wait_us, commit_us, parallel_jobs }], jobs: [{ schedule, name, work_us, wait_us, pooled }], rejected: [{ schedule, reason, pairs }] } }
   errors: none
 
 method: executor.set
@@ -4958,8 +5133,10 @@ method: executor.set
   mutating: true
   cost: light
   limit: {"kind":"bytes","max":32,"param":"executor"}
+  limit: {"kind":"range","max":256.0,"min":0.0,"param":"threads"}
   param: executor string required
-  result: { executor, requested, pending, platform_default, switched_schedules, switches }
+  param: threads integer optional
+  result: { executor, requested, pending, platform_default, switched_schedules, switches, deterministic_parallel: { threads, applied_threads, schedules, jobs, rejected } }
   errors: none
 
 method: feedback.capture
@@ -5241,8 +5418,28 @@ method: foliage.dynamics
   tool: foliage_dynamics
   mutating: false
   cost: light
-  result: { tier, device_tier, budgets: { name, t1_plants, t1_modes, bones, t2_plants, pushers, grass_blades, trample_texels, trample_texel_m, wind_volume, wind_cell_m, wind_every_second_tick, gpu_ms }, counts: { t0, t1, t2, pushers, contacts, dropped_pushers, dropped_contacts, dropped_ticks, pass_through, overflow_t1, promoted, demoted, fading }, gpu_ms: { wind, pushers, modal, bones, trample, bounds }, shadow: { foliage_moving, foliage_still, foliage_pages }, settings: { tier, forced_tier, budgets, t1_distance_m, t0_modes, field_drives_sway } }
+  result: { tier, device_tier, budgets: { name, t1_plants, t1_modes, bones, t2_plants, pushers, grass_blades, trample_texels, trample_texel_m, wind_volume, wind_cell_m, wind_every_second_tick, gpu_ms }, counts: { t0, t1, t2, pushers, contacts, dropped_pushers, dropped_contacts, dropped_ticks, pass_through, overflow_t1, promoted, demoted, fading }, gpu_ms: { measured, wind, pushers, modal, bones, trample, bounds (each null while measured is false) }, shadow: { foliage_moving, foliage_still, foliage_pages }, settings: { tier, forced_tier, budgets, t1_distance_m, t0_modes, field_drives_sway }, field_sway: null | { wind: null | [x, z], sampled_at: [x, y, z], tick }, passes: null | { frame, completed, update_cpu_ms, trample_cpu_ms, wind, pushers, modal, bones, contact, trample, bounds (each { ran, runs, items, changed }) } }
   errors: F0003
+
+method: foliage.leaf_shade
+  permission: read
+  tool: foliage_leaf_shade
+  mutating: false
+  cost: light
+  limit: {"kind":"items","max":12288,"param":"indices"}
+  limit: {"kind":"items","max":4096,"param":"positions"}
+  limit: {"kind":"range","max":4.0,"min":-4.0,"param":"puff"}
+  limit: {"kind":"range","max":4.0,"min":0.0,"param":"ao_strength"}
+  limit: {"kind":"range","max":4.0,"min":0.0,"param":"normal_blend"}
+  param: ao_strength number optional
+  param: indices array optional
+  param: light array optional
+  param: normal_blend number optional
+  param: positions array required
+  param: puff number optional
+  param: view array optional
+  result: { sky_min, sky_max, front: { reflected, through }, back: { reflected, through }, puff_delta }
+  errors: foliage_bad_mesh
 
 method: foliage.plant
   permission: read
@@ -5282,6 +5479,7 @@ method: foliage.set_dynamics
   mutating: true
   cost: light
   param: budgets object optional
+  param: field_drives_sway boolean optional
   param: t0_modes integer optional
   param: t1_distance_m number optional
   param: tier string optional
@@ -5525,6 +5723,55 @@ method: geometry.body_probe
   result: { support: { floor: { y, kind, layer, triangle }, ceiling }, band: { lo, hi }, covered, fits, query_bits_version }
   errors: body_probe_bad_params body_probe_bad_point body_probe_corrupt body_probe_unreadable
 
+method: handoff.cancel
+  permission: play
+  tool: handoff_cancel
+  mutating: true
+  cost: light
+  result: { cancelled }
+  errors: handoff_io handoff_not_running invalid_value unknown_field
+
+method: handoff.receive
+  permission: play
+  tool: handoff_receive
+  mutating: true
+  cost: light
+  param: dest_dir string optional
+  param: key_hex string optional
+  param: uri string optional
+  result: { started }
+  errors: handoff_bad_params handoff_busy handoff_expired handoff_io invalid_value unknown_field
+
+method: handoff.serve
+  permission: play
+  tool: handoff_serve
+  mutating: true
+  cost: light
+  param: chunk_size integer optional
+  param: game_display_name string required
+  param: game_id string required
+  param: idle_timeout_secs integer optional
+  param: kind string required
+  param: kind_version integer required
+  param: min_game_version string required
+  param: name string required
+  param: package_id string required
+  param: packages object optional
+  param: path string required
+  param: port integer optional
+  param: rules_id string required
+  param: sha256 string optional
+  result: { uri, port, expiry_unix, qr: { size }, short_code }
+  errors: handoff_bad_params handoff_busy handoff_io invalid_value unknown_field
+
+method: handoff.status
+  permission: read
+  tool: handoff_status
+  mutating: false
+  cost: light
+  result: { running, role, events, scanner, camera_permission, inbox }
+  errors: handoff_io invalid_value unknown_field
+
 method: import.materialx_report
   permission: read
   tool: import_materialx_report
@@ -5554,8 +5801,16 @@ method: input.assists
   param: gamepad number optional
   param: player number optional
   param: set object optional
-  result: { assists: { <action>: { mode, min_hold_secs, repeat, cooldown_steps } }, players, gamepads, toggled_on, triggered_this_frame, live, persisted }
+  result: { assists: { <action>: { mode, min_hold_secs, repeat, cooldown_steps } }, players, gamepads, toggled_on, triggered_this_frame, fixed_press_frames: { <action>: [frame] }, live, persisted }
   errors: input_assist_bad_params input_assist_bad_value input_assist_unknown_action
+
+method: input.devices
+  permission: read
+  tool: input_devices
+  mutating: false
+  cost: light
+  result: { devices, gamepad_backend, spacemouse }
+  errors: F0013
 
 method: input.glyph
   permission: read
@@ -5577,6 +5832,15 @@ method: input.haptics
   param: vibration_scale number optional
   result: { rumble_scale, vibration_scale, live, persisted, gamepads: [{ device, name }] }
   errors: input_haptics_bad_params input_haptics_bad_scale
+
+method: input.joysticks
+  permission: edit_scene
+  tool: input_joysticks
+  mutating: true
+  cost: light
+  param: raw_for_mapped boolean optional
+  result: { devices: [{ device, name, mapping, os_name, vendor_id, product_id, axis_codes: [{ axis, code, hex }], button_codes: [{ button, code, hex }], raw_axes: [{ code, hex, value }], raw_buttons: [{ code, hex, value, pressed }] }], raw_for_mapped, live }
+  errors: input_joysticks_bad_params input_joysticks_no_input
 
 method: input.keyboard_keymap
   permission: read
@@ -5696,6 +5960,40 @@ method: input.rebind_state
   result: { pending: { context, action, mode, slot, step, total, prompt, captured, confirm_conflicts } | null, planned: { context, action, input, conflicts, can_swap } | null, allowed_overlaps: [{ context, actions }], outcome: { context, action, input, conflicts, slot } | null, persist_error, plan_error, persist_blocked, contexts: { name: [{ action, kind, binding, overridden, modes, slots: { keyboard_mouse, gamepad: { binding, tuning, has_dead_zone } }, conflicts }] } }
   errors: F0003 F0013 input_not_installed rebind_unknown_context
 
+method: input.route_query
+  permission: read
+  tool: input_route_query
+  mutating: false
+  cost: light
+  param: action string optional
+  param: limit integer optional
+  param: physical string optional
+  param: since_frame integer optional
+  param: until_frame integer optional
+  result: { enabled, records: [{ frame, step, device, physical, edge, route: [{ stage, name, result, priority, mode, widget }], action, consumer: { stage, name, widget } }] }
+  errors: input_trace_bad_params input_trace_not_installed input_trace_off
+
+method: input.route_trace
+  permission: edit_scene
+  tool: input_route_trace
+  mutating: true
+  cost: light
+  param: devices array optional
+  param: enable boolean required
+  param: frames integer optional
+  result: { enabled, frames, devices, records }
+  errors: input_trace_bad_params input_trace_not_installed
+
+method: input.route_why
+  permission: read
+  tool: input_route_why
+  mutating: false
+  cost: light
+  param: action string required
+  param: frames integer optional
+  result: { seen, text, record: { frame, step, device, physical, edge, route: [{ stage, name, result, priority, mode, widget }], action, consumer: { stage, name, widget } }, bindings }
+  errors: input_trace_bad_params input_trace_not_installed input_trace_off unknown_action
+
 method: input.spacemouse_inject
   permission: play
   tool: spacemouse_inject
@@ -5727,6 +6025,16 @@ method: input.spacemouse_status
   cost: light
   result: { backend, connected, devices, state, injected_frames_left, config, toggles, linux_udev_rule }
   errors: F0013
+
+method: input.state
+  permission: read
+  tool: input_state
+  mutating: false
+  cost: light
+  limit: {"kind":"items","max":64,"param":"keys"}
+  param: keys array optional
+  result: { os_gamepad_backend_opens, keys: [{ key, pressed, just_pressed, just_released, held_before_focus }] }
+  errors: input_not_installed
 
 method: input.touch_controls
   permission: read
@@ -5778,7 +6086,7 @@ method: lagcomp.history
   mutating: false
   cost: light
   param: entity integer required
-  result: { entity, ticks: [{ tick, cut, shapes: [{ tag, kind, position, rotation, size }] }] }
+  result: { entity, ticks: [{ tick, cut, bits, shapes: [{ tag, kind, position, rotation, size }] }] }
   errors: none
 
 method: lagcomp.last_queries
@@ -5787,7 +6095,7 @@ method: lagcomp.last_queries
   mutating: false
   cost: light
   param: limit integer optional
-  result: { queries: [{ kind, shooter, server_tick, rewound_tick, clamped, origin, direction, radius, hit, shapes, verdict }] }
+  result: { queries: [{ kind, shooter, server_tick, rewound_tick, clamped, origin, direction, radius, hit, shapes, verdict, bits_mask, bits_equals, bits_filtered }] }
   errors: none
 
 method: lagcomp.raycast
@@ -5795,13 +6103,15 @@ method: lagcomp.raycast
   tool: lagcomp_raycast
   mutating: false
   cost: light
+  param: bits_equals integer optional
+  param: bits_mask integer optional
   param: direction array required
   param: local integer optional
   param: max_dist number optional
   param: origin array required
   param: peer integer required
   param: tick number optional
-  result: { hit: { entity, net_id, tag, point, normal, distance, rewound_tick, alive } | null, rewound_tick }
+  result: { hit: { entity, net_id, tag, point, normal, distance, rewound_tick, alive, bits } | null, rewound_tick }
   errors: lagcomp_dev_only
 
 method: lagcomp.rewound_shapes
@@ -6035,7 +6345,7 @@ method: lifecycle.get
   tool: lifecycle_get
   mutating: false
   cost: light
-  result: { state, resume_count, drill: { pending, completed }, audit: { clean, suspends, resumes, live, windows, created_total, dropped_total, violation_count, violations: [{ code, event, resumes, live, windows, created_total, dropped_total }], submits_while_suspended }, platform_caps: { can_quit, fixed_window }, surfaces: { live, created_total, dropped_total, lost_streak } | null }
+  result: { state, resume_count, drill: { pending, completed }, audit: { clean, suspends, resumes, live, windows, created_total, dropped_total, violation_count, violations: [{ code, event, resumes, live, windows, created_total, dropped_total }], submits_while_suspended }, platform_caps: { can_quit, fixed_window }, surfaces: { live, created_total, dropped_total, lost_streak } | null, audio: { live_output_streams } }
   errors: none
 
 method: lobby.chat
@@ -6082,7 +6392,7 @@ method: lobby.hub_status
   mutating: false
   cost: light
   param: hub string optional
-  result: { hubs: [{ label, sessions, lobbies, listed, invites, generations: { directory, presence }, state_bytes, bytes_sent: { directory, chat, other }, expired, refused, relay_allocations, servers_online, draining, players: [{ member, handle, presence, lobby? }], games: [{ id, owner, owner_handle, visibility, max_members, member_count, joinable, data }] }] }
+  result: { hubs: [{ label, sessions, lobbies, listed, invites, generations: { directory, presence }, state_bytes, bytes_sent: { directory, chat, other }, expired, refused, refusals: { recent: [{ code, member?, at_ms? }], dropped }, relay_allocations, servers_online, draining, notice, session_cap, lobby_cap, players: [{ member, handle, presence, lobby? }], games: [{ id, owner, owner_handle, visibility, max_members, member_count, joinable, data }] }] }
   errors: hub_bad_params hub_unknown
 
 method: lobby.join
@@ -6659,6 +6969,15 @@ method: material.compile
   result: { name, ok, key, graph_hash, cache_hit, switches, vertex_stage, uses_uv1, uses_time, params: [{ name, slot, type }], textures: [{ name, slot, binding, color_space }], node_types, wgsl_lines, wgsl?, vertex_wgsl?, errors: [{ node, message }], cache }
   errors: F0003
 
+method: material.detail
+  permission: read
+  tool: material_detail
+  mutating: false
+  cost: light
+  param: entity integer required
+  result: { entity, mode, origin, uv_scale, fade_start, fade_end, uv_scale_b, slope_start, slope_width, height_start, height_width, triplanar_slope, triplanar_width, albedo_strength, normal_strength, roughness_strength }
+  errors: F0003
+
 method: material.graph_fallback
   permission: read
   tool: material_graph_fallback
@@ -6701,6 +7020,30 @@ method: material.rough_transmission
   cost: light
   param: entity integer required
   result: { entity, roughness, active, unsupported, ior, spread_radians, forward_taps }
+  errors: F0003
+
+method: material.set_detail
+  permission: edit_scene
+  tool: material_set_detail
+  mutating: true
+  cost: light
+  param: albedo_strength number optional
+  param: entity integer required
+  param: fade_end number optional
+  param: fade_start number optional
+  param: height_start number optional
+  param: height_width number optional
+  param: mode string optional
+  param: normal_strength number optional
+  param: origin array optional
+  param: roughness_strength number optional
+  param: slope_start number optional
+  param: slope_width number optional
+  param: triplanar_slope number optional
+  param: triplanar_width number optional
+  param: uv_scale array optional
+  param: uv_scale_b array optional
+  result: { entity, before, after } with the fields of material.detail
   errors: F0003
 
 method: material.set_graph_fallback
@@ -6788,7 +7131,7 @@ method: material.shading
   mutating: false
   cost: light
   param: entity integer optional
-  result: { entity, model, skin? | eye?, sheen, thin_film, response: { specular: { authored, active, unsupported, factor, color, dielectric_f0, dielectric_f90, map_unsampled }, sheen: { authored, active, color, roughness, map_unsampled } }, fog, fog_mode, sky_layer, material_key, shares_material_with } | { entities, table: { materials, shaded_draws, conflicts }, renderer: { materials, sky_layer: { drawn, ignored } } }
+  result: { entity, model, skin? | eye?, sheen, thin_film, response: { specular: { authored, active, unsupported, factor, color, dielectric_f0, dielectric_f90, map_unsampled }, sheen: { authored, active, color, roughness, map_unsampled } }, fog, fog_mode, sky_layer, sky_mesh, material_key, shares_material_with } | { entities, table: { materials, shaded_draws, conflicts }, renderer: { materials, sky_layer: { drawn, ignored } } }
   errors: F0003
 
 method: material.subsurface
@@ -6964,7 +7307,7 @@ method: memory.report
   mutating: false
   cost: light
   param: top number optional
-  result: { heap: { tracked, allocator_present, live_bytes, peak_bytes, hint }, gpu: { available, backend, allocated_bytes, reserved_bytes, device_allocated_bytes } | null, process: { rss_bytes, rss_peak_bytes, footprint_bytes, available_bytes }, ecs: { entities, archetypes, components }, subsystems: [{ name, heap_bytes, heap_peak_bytes, heap_allocations, gpu_bytes }], owners: [{ name, subsystem, heap_bytes, heap_peak_bytes, heap_allocations }], top_gpu: [{ label, subsystem, category, bytes, count }], since_mark: { heap_bytes, largest, subsystems: { <name>: { heap_bytes, heap_allocations } }, owners: { <name>: { heap_bytes, heap_allocations } }, gpu_bytes, entities } | null, assets_by_type: [{ type, loaded, bytes }] | null }
+  result: { heap: { tracked, allocator_present, live_bytes, peak_bytes, hint }, gpu: { available, backend, allocated_bytes, reserved_bytes, device_allocated_bytes } | null, process: { rss_bytes, rss_peak_bytes, footprint_bytes, available_bytes }, ecs: { entities, archetypes, components }, subsystems: [{ name, heap_bytes, heap_peak_bytes, heap_allocations, gpu_bytes }], owners: [{ name, subsystem, heap_bytes, heap_peak_bytes, heap_allocations }], top_gpu: [{ label, subsystem, category, bytes, count }], since_mark: { heap_bytes, largest, subsystems: { <name>: { heap_bytes, heap_allocations } }, owners: { <name>: { heap_bytes, heap_allocations } }, gpu_bytes, entities } | null, assets_by_type: [{ type, loaded, bytes }] | null, low_memory_events: { count, last_unix_ms } }
   errors: none
 
 method: mods.hash
@@ -7293,6 +7636,44 @@ method: nav.det_agents
   cost: light
   result: { tick, agents, queue, disabled, grid: { width, height, cell_m } | null, grid_error, stats: { requests, solved, partial, failed, stuck_events, gave_up, escape_attempts, escape_commits, orca_calls, repath_obstacle, repath_stuck, repath_off_path, stuck_log_len, crowd_flows, crowd_lane_ticks, crowd_dropped, ... }, routes: [{ id, waypoints, next }...], crowd: { groups, chokes, lane_groups, flows: [{ group, members, lane_mode }...] } }
   errors: F0003
+
+method: nav.det_cell_search
+  permission: read
+  tool: nav_det_cell_search
+  mutating: false
+  cost: light
+  param: blocked array optional
+  param: budget integer optional
+  param: from array required
+  param: goal array required
+  param: height integer required
+  param: links array optional
+  param: profile integer optional
+  param: resume object optional
+  param: width integer required
+  result: { status: finished | paused | none | invalid, cells, expansions, resume }
+  errors: det_search_bad_budget det_search_bad_cell det_search_bad_link det_search_bad_resume det_search_bad_size
+
+method: nav.det_tunnel_layer
+  permission: read
+  tool: nav_det_tunnel_layer
+  mutating: false
+  cost: light
+  param: cell_m number optional
+  param: closed_nodes array optional
+  param: config object optional
+  param: from array optional
+  param: from_tunnel integer optional
+  param: goal array optional
+  param: goal_tunnel integer optional
+  param: height integer required
+  param: heights_cm array optional
+  param: profile integer optional
+  param: triangles array required
+  param: tunnel_pct integer optional
+  param: width integer required
+  result: { nodes, edges, portals, junctions, cut_cells, bits_hash, plan }
+  errors: det_tunnel_bad_config det_tunnel_bad_query det_tunnel_bad_size det_tunnel_bad_triangle
 
 method: nav.find_nearest
   permission: read
@@ -7795,7 +8176,7 @@ method: net.bandwidth
   cost: light
   param: by string optional
   param: peer integer optional
-  result: { pipeline, peers: [{ peer, bytes_per_second, rate, declared_rate, budget, budget_used, relevant, spawns_pending, deferred, starved, resyncs, tier_held, tier_sent: { near, mid, far }, by, keys }], interest: { evaluations, grid_marked, held_kept, band_radii_m } }
+  result: { pipeline, peers: [{ peer, bytes_per_second, rate, declared_rate, budget, budget_used, relevant, spawns_pending, deferred, starved, resyncs, tier_held, tier_sent: { near, mid, far }, carry, send_age: { near, mid, far }, by, keys }], interest: { evaluations, grid_marked, held_kept, band_radii_m } }
   errors: none
 
 method: net.bandwidth_components
@@ -7829,7 +8210,7 @@ method: net.bodies
   cost: light
   limit: {"kind":"range","max":10000.0,"min":0.0,"param":"limit"}
   param: limit integer optional
-  result: { side, bodies, asleep, awake, proxies, bytes_per_second, fell_asleep, woke, moved_steps, proxies_followed, teleports, rows: [{ entity, net_id, role, kind, asleep, position, velocity, bytes_per_second }] }
+  result: { side, bodies, asleep, awake, proxies, predicted, refused, bytes_per_second, fell_asleep, woke, moved_steps, proxies_followed, teleports, prediction_policy: { cap, depth, quiet_ticks }, prediction_stats: { entries, exits, rollbacks, replayed_ticks, refusals_total, max_set_size, last_refused }, rows: [{ entity, net_id, role, kind, asleep, position, velocity, bytes_per_second, ticks_in_set, last_correction_m, refused_reason }] }
   errors: none
 
 method: net.bots
@@ -7946,6 +8327,15 @@ method: net.desync_inject
   result: { queued_for: [label], inject: { subsystem, tick, mask } }
   errors: desync_inject_disabled desync_inject_invalid desync_no_endpoint desync_unknown_endpoint
 
+method: net.encode_jobs
+  permission: read
+  tool: net_encode_jobs
+  mutating: false
+  cost: light
+  param: replication string optional
+  result: { host: { workers, jobs, budget_ns, work_ns, wait_ns, wall_ns, over_budget, samples: [{ index, work_ns, wait_ns, over_budget }] }, replications: [{ label, tick, publishes, workers, jobs, budget_ns, work_ns, wait_ns, wall_ns, over_budget, samples: [{ index, work_ns, wait_ns, over_budget }] }] }
+  errors: encode_jobs_bad_params encode_jobs_unknown
+
 method: net.entity
   permission: read
   tool: net_entity
@@ -7973,13 +8363,35 @@ method: net.entropy_stats
   result: { protocol, min_protocol, configured, server_toml_override, peers: [{ peer, wire, entropy, frames, coded, raw_fallback, bytes_in, bytes_out, saved }] }
   errors: none
 
+method: net.external_bandwidth
+  permission: read
+  tool: net_external_bandwidth
+  mutating: false
+  cost: light
+  param: by string required
+  param: label string optional
+  param: peer integer optional
+  param: window_ticks any optional {}
+  result: { replications: [{ label, by, window_ticks, peer, rows: [{ key, bits, est_bytes, records, share }], packet_bytes, header_bytes, pre_entropy_bits, record_header_bits, lifetime_packet_bytes, lifetime_header_bytes, lifetime_field_est_bytes, totals: { clients, packets, bytes, full_packets, records, omitted, tier_held, tier_sent, defer_sent, budget_skips, acks, stale_acks, relevant, hidden, charged_bytes, charge_clamped_bytes, multi_sends, merged_baselines, joining, join_busiest_second_bytes, join_packets, join_deflated_packets, join_raw_bytes, join_wire_bytes, join_deflate_ratio } }] }
+  errors: external_bad_params label_unknown net_not_server peer_unknown profile_off window_out_of_range
+
+method: net.external_byte_profile
+  permission: play
+  tool: net_external_byte_profile
+  mutating: true
+  cost: light
+  param: label string required
+  param: window_ticks any optional {}
+  result: { label, window_ticks, pending }
+  errors: dev_only external_bad_params label_unknown net_not_server window_out_of_range
+
 method: net.external_stats
   permission: read
   tool: net_external_stats
   mutating: false
   cost: light
   param: replication string optional
-  result: { replications: [{ label, tick, publishes, entities, band_radii_m, clients: [{ peer, rate, ack, counters: { packets, bytes, full_packets, records, omitted, tier_held, tier_sent, budget_skips, acks, stale_acks, relevant, last_budget, last_bytes } }], totals: { clients, packets, bytes, full_packets, records, omitted, tier_held, tier_sent, budget_skips, acks, stale_acks, relevant } }] }
+  result: { replications: [{ label, tick, publishes, entities, band_radii_m, join_wave: { joiners_pending, full_snapshots_encoded, pacing_delay_ticks }, clients: [{ peer, rate, ack, counters: { packets, bytes, full_packets, records, omitted, tier_held, tier_sent, defer_sent, budget_skips, acks, stale_acks, relevant, hidden, last_budget, last_bytes, charged_bytes, charge_clamped_bytes, multi_sends, merged_baselines }, join: { joining, busiest_second_bytes, first_state_ticks, packets, deflated_packets, raw_bytes, wire_bytes, deflate_ratio }, seat_health: { estimated_client_fps?, ack_interval_ms, ack_interval_max_ms, credit_limited_ms, state_ack_lag_ticks, max_state_ack_lag_ticks, coalesced_states, degradation_tier, send_interval_scale, detail_scale } }], totals: { clients, packets, bytes, full_packets, records, omitted, tier_held, tier_sent, defer_sent, budget_skips, acks, stale_acks, relevant, hidden, charged_bytes, charge_clamped_bytes, multi_sends, merged_baselines, joining, join_busiest_second_bytes, join_packets, join_deflated_packets, join_raw_bytes, join_wire_bytes, join_deflate_ratio } }] }
   errors: external_bad_params external_unknown
 
 method: net.force_correction
@@ -8088,7 +8500,7 @@ method: net.migration
   mutating: false
   cost: light
   param: endpoint string optional
-  result: { endpoints: [{ label, role, state, tick, journal_lag_ticks, journal_lag_ticks_p99, successors: [{ peer, rank, state, acked_tick, lag_ticks, lag_ticks_p99, lag_ticks_max, queued_ticks, full_seq, bytes_sent, bytes_per_s, budget_bytes_per_s, budget_bytes, seconds_over_budget, digest_mismatches, replay_divergences, fell_behind }], rank, base_tick, full_states, full_state_bytes, log_ticks, depth_ticks, digest_checks, digest_mismatches, replay_divergences, reloads, successor_changes, refused, last_refusal, promotable, handoff: { role, state, epoch, roster_version, successors: [{ peer, rank, addr, key }], host_lost_ms, takeover_ms, rank, granted, host_losses, last_handoff_ms, last_handoff_rank, expected_peers, resumed_peers, quorum, rosters_sent, grants_sent, refused, last_refusal } }] }
+  result: { endpoints: [{ label, role, state, tick, journal_lag_ticks, journal_lag_ticks_p99, successors: [{ peer, rank, state, acked_tick, lag_ticks, lag_ticks_p99, lag_ticks_max, queued_ticks, full_seq, bytes_sent, bytes_per_s, budget_bytes_per_s, budget_bytes, seconds_over_budget, digest_mismatches, replay_divergences, fell_behind }], rank, base_tick, full_states, full_state_bytes, log_ticks, depth_ticks, digest_checks, digest_mismatches, replay_divergences, reloads, successor_changes, refused, last_refusal, promotable, handoff: { role, state, epoch, roster_version, successors: [{ peer, rank, addr, key }], host_lost_ms, takeover_ms, rank, granted, host_losses, last_handoff_ms, last_handoff_rank, expected_peers, resumed_peers, quorum, rosters_sent, grants_sent, refused, last_refusal }, reliable: { sent, delivered, duplicates, redelivered, lost, rewound, resumes, unretained, refused } }] }
   errors: migration_unknown_endpoint
 
 method: net.password_set
@@ -8116,7 +8528,7 @@ method: net.peers
   mutating: false
   cost: light
   param: endpoint string optional
-  result: { endpoints: [{ label, role, peers: [{ id, name, role, addr, rtt_ms, jitter_ms, loss_fraction, silent_ms, flagged, missed_input_ticks, grade, interrupted, quality, link, sealed, rebinds, rebinds_refused, path_probes, path_mirrored, path_candidate, inbound }] }] }
+  result: { endpoints: [{ label, role, peers: [{ id, name, role, addr, rtt_ms, jitter_ms, loss_fraction, silent_ms, flagged, missed_input_ticks, grade, interrupted, quality, link, sealed, rebinds, rebinds_refused, path_probes, path_mirrored, path_candidate, inbound, compression?: { compressed, raw_fallback, bytes_in, bytes_out } }] }] }
   errors: net_unknown_endpoint
 
 method: net.pending_refs
@@ -8126,6 +8538,14 @@ method: net.pending_refs
   cost: light
   result: { pending: [{ entity, component, field, waiting_for_net_id, since_tick }] }
   errors: none
+
+method: net.play_feel
+  permission: read
+  tool: net_play_feel
+  mutating: false
+  cost: light
+  result: { prediction: { state, reason, rules_mismatch, rules_mismatch_safe, local_rules_hash, remote_rules_hash, predict_on_rules_mismatch, predicted_ticks_total }, rules_transfer: { role, state, reason, local_rules_hash, remote_rules_hash, transfer_id, bytes_received, total_bytes, apply_tick, max_bytes, wire_version, transfers_completed, transfers_rejected }, input_to_own_motion_latency_ticks, own_correction_snaps_over_25cm, own_correction_max_m, own_corrections, spawn_placements, remote_jitter_max_m, remote_jitter_p95_m, interp_underruns, interp_extrapolation_ms, interp_delay_ms, host_seat_lag_ticks, dropped_inputs, duplicated_inputs, stall_recovery_ms, soak_report: null | { profile, seconds, visible_snaps, own_snaps, snaps_per_s, max_step_m, corrections_per_s, correction_p95_m, correction_max_m, resim_ticks, resim_depth_max, resim_tick_p99_ms, resim_tick_max_ms, rollback_max_ms, resets, latency_samples, latency_p95_ms, latency_max_ms, underruns, extrapolation_ms_per_client, delay_ms, up_kbps, down_kbps } }
+  errors: play_feel_bad_params
 
 method: net.player_stats
   permission: read
@@ -8140,7 +8560,7 @@ method: net.prediction
   tool: net_prediction
   mutating: false
   cost: light
-  result: { client_tick, lead, rtt_ms, jitter_ms, margin, corrections_per_s, max_error_m, resim_ticks_last, resets, rejected_spawns, corrections, resyncs, teleports, bound_spawns, deferred, dilated, dilation_lag, resim_depth, snaps, last_correction_m, max_correction_step_m, visual_offset_m }
+  result: { state, reason, rules_mismatch, rules_mismatch_safe, local_rules_hash, remote_rules_hash, predict_on_rules_mismatch, predicted_ticks_total, client_tick, lead, rtt_ms, jitter_ms, margin, corrections_per_s, max_error_m, own_correction_snaps_over_25cm, own_correction_max_m, spawn_placements, resim_ticks_last, resets, rejected_spawns, corrections, resyncs, teleports, bound_spawns, deferred, dilated, dilation_lag, resim_depth, snaps, last_correction_m, max_correction_step_m, visual_offset_m, resim_ticks_max, resim_capped, input_delay_ticks, predicted_ticks, resim_ticks_saved, input_delay_policy }
   errors: none
 
 method: net.prediction_history
@@ -8382,6 +8802,25 @@ method: net.rollback
   result: { published, replays, depth, too_old }
   errors: none
 
+method: net.rules_transfer
+  permission: read
+  tool: net_rules_transfer
+  mutating: false
+  cost: light
+  result: { role, state, reason, local_rules_hash, remote_rules_hash, transfer_id, bytes_received, total_bytes, apply_tick, max_bytes, wire_version, transfers_completed, transfers_rejected }
+  errors: rules_transfer_bad_params
+
+method: net.seat_health
+  permission: read
+  tool: net_seat_health
+  mutating: false
+  cost: light
+  limit: {"kind":"range","max":4294967295.0,"min":0.0,"param":"peer"}
+  param: endpoint string optional
+  param: peer integer optional
+  result: { endpoints: [{ label, role, seats: [{ peer, name, rtt_ms, estimated_client_fps, ack_interval_ms, ack_interval_max_ms, credit_limited_ms, state_ack_lag_ticks, max_state_ack_lag_ticks, coalesced_states, degradation_tier, send_interval_scale, detail_scale }] }], replications: [{ label, tick, seats: [{ peer, rate, estimated_client_fps, ack_interval_ms, ack_interval_max_ms, credit_limited_ms, state_ack_lag_ticks, max_state_ack_lag_ticks, coalesced_states, degradation_tier, send_interval_scale, detail_scale }] }] }
+  errors: seat_health_bad_params seat_health_unknown_endpoint seat_health_unknown_peer
+
 method: net.set_asleep
   permission: play
   tool: net_set_asleep
@@ -8390,6 +8829,20 @@ method: net.set_asleep
   param: entity integer required
   result: { asleep, pending_acks }
   errors: none
+
+method: net.set_body_prediction
+  permission: play
+  tool: net_set_body_prediction
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":256.0,"min":0.0,"param":"cap"}
+  limit: {"kind":"range","max":600.0,"min":1.0,"param":"quiet_ticks"}
+  limit: {"kind":"range","max":8.0,"min":0.0,"param":"depth"}
+  param: cap integer optional
+  param: depth integer optional
+  param: quiet_ticks integer optional
+  result: { before: { cap, depth, quiet_ticks }, after: { cap, depth, quiet_ticks } }
+  errors: net_body_prediction_out_of_range
 
 method: net.set_client_rate
   permission: play
@@ -8400,6 +8853,17 @@ method: net.set_client_rate
   param: peer integer required
   result: { rate }
   errors: net_dev_only
+
+method: net.set_input_delay
+  permission: play
+  tool: net_set_input_delay
+  mutating: true
+  cost: light
+  param: max_predicted_ticks integer optional
+  param: max_ticks integer required
+  param: min_ticks integer required
+  result: { min_ticks, max_ticks, max_predicted_ticks }
+  errors: input_delay_out_of_range net_dev_only
 
 method: net.set_interp_delay
   permission: play
@@ -8419,6 +8883,15 @@ method: net.set_owner
   param: peer integer optional
   result: { owner }
   errors: none
+
+method: net.shared_base_stats
+  permission: read
+  tool: net_shared_base_stats
+  mutating: false
+  cost: light
+  param: label string optional
+  result: { bases: [{ label, tick, publishes, sends, base_tick, steps_last, world_steps, steps_per_tick, frames, public_ranges, private_ranges, unsettled, delta_bytes, send_us, seats: [{ peer, view_mask, on_base, acked_tick, overlay_ranges, overlay_bytes, deferred, carried, delta_bytes, kept, changed, inserted, dropped, sends, full_sends }] }] }
+  errors: shared_base_bad_params shared_base_unknown
 
 method: net.sim_clients
   permission: play
@@ -8452,7 +8925,7 @@ method: net.state_channel
   mutating: false
   cost: light
   param: peer integer optional
-  result: { protocol, min_protocol, state_channel, send_every_ticks, client_rate_bytes, server_rate_bytes, mtu_bytes, transform_record: { revision, position_cell_bits, default_step_m, velocity_step_mps, prediction_tick_hz, gate_rotation_deg }, role, peers?, last_send_ms?, on_state_channel?, packets?, records_applied?, records_stored_only?, baselines_missing?, record_errors?, entities_stored?, versions_stored?, version_ring?, longest_ring?, version_bytes_stored?, records_retired_baseline?, entity_cap?, tombstones?, ownership_held?, spawns_over_cap?, cap_evicted? }
+  result: { protocol, min_protocol, state_channel, send_every_ticks, client_rate_bytes, server_rate_bytes, mtu_bytes, transform_record: { revision, position_cell_bits, default_step_m, velocity_step_mps, prediction_tick_hz, gate_rotation_deg }, role, peers?, last_send_ms?, on_state_channel?, packets?, records_applied?, records_stored_only?, baselines_missing?, record_errors?, entities_stored?, versions_stored?, version_ring?, longest_ring?, version_bytes_stored?, records_retired_baseline?, entity_cap?, tombstones?, ownership_held?, spawns_over_cap?, cap_evicted?, template_spawns? }
   errors: none
 
 method: net.stats
@@ -8460,7 +8933,7 @@ method: net.stats
   tool: net_stats
   mutating: false
   cost: light
-  result: { role, now_ms, connections: [{ label, peer, state, simulated, rtt_ms, jitter_ms, loss_out, loss_in, bytes_out_per_s, bytes_in_per_s, packets_per_s, bytes_out, bytes_in, corrections_per_s, interp_delay_ms }], lines, clock_steps_back }
+  result: { role, now_ms, connections: [{ label, peer, state, simulated, rtt_ms, jitter_ms, loss_out, loss_in, bytes_out_per_s, bytes_in_per_s, packets_per_s, bytes_out, bytes_in, corrections_per_s, interp_delay_ms }], pacing: [{ peer, bytes_per_second, burst_bytes, paced_bytes, pacing_delay_ms }], lines, clock_steps_back, clock_rate, clock_rate_state, uplink_trims_unconfirmed, tables, join_wave: { joiners_pending, full_snapshots_encoded, pacing_delay_ticks }, prediction: { state, reason, rules_mismatch, rules_mismatch_safe, local_rules_hash, remote_rules_hash, predict_on_rules_mismatch, predicted_ticks_total } }
   errors: none
 
 method: net.stats_overlay
@@ -8477,8 +8950,53 @@ method: net.status
   tool: net_status
   mutating: false
   cost: light
-  result: { bridge, endpoints: [{ label, role, state, local_addr, remote_addr, peer_id, tick, tick_rate_hz, peer_count, max_peers, password_required?, password_backoff?: { policy: { failures_before_delay, initial_delay_ms, max_delay_ms, forget_after_ms }, sources, waiting, failures_total, refused_total }, tick_timeline?, interrupted, conditioner, conditioner_stats, totals, link, crypto, version_mismatch?, input_timing, streams, quality, resume_refusals?, reconnect?: { attempt, since_ms, next_in_ms, window_left_ms }, spectators?: { connected, max_spectators, delay_ticks, refused_full, held_messages, held_bytes, released, shed, refused } }], mode?, local_peer?, tick?, peers?, players?: [{ peer, local }], rejections?: { total, dropped, recent: [{ peer, kind, detail, tick }] } }
+  result: { bridge, endpoints: [{ label, role, state, local_addr, remote_addr, peer_id, tick, tick_rate_hz, peer_count, max_peers, password_required?, password_backoff?: { policy: { failures_before_delay, initial_delay_ms, max_delay_ms, forget_after_ms }, sources, waiting, failures_total, refused_total }, tick_timeline?, tables?: { connections, tokens, session_peers, session_reserved, driver_peers, early_inputs, send_governor, dormant, address_holds, hold_claims, pending_handshakes, pending_resumes, admitted_nonces, rejection_rows, answer_prefixes, deferred_key_inits }, interrupted, conditioner, conditioner_stats, totals, link, crypto, version_mismatch?, refusal?, input_timing, streams, quality, silence_timeouts: [{ peer, timeout, effective }], resume_refusals?, reconnect?: { attempt, since_ms, next_in_ms, window_left_ms }, spectators?: { connected, max_spectators, delay_ticks, refused_full, held_messages, held_bytes, released, shed, refused }, local_seat?: { peer, inbox, inbox_capacity, delivered, refused, inputs, messages_in }, socket?, send_buffer_warning?, flush_budget?: { bytes_per_window, window_ms, window_bytes, peak_window_bytes, waiting_peers, deferrals }, payload_compression?: { min_bytes, peers, stats: { compressed, raw_fallback, bytes_in, bytes_out }, ratio } }], mode?, local_peer?, tick?, peers?, players?: [{ peer, local }], rejections?: { total, dropped, recent: [{ peer, kind, detail, tick }] } }
   errors: none
+
+method: net.telemetry_flush
+  permission: play
+  tool: net_telemetry_flush
+  mutating: true
+  cost: light
+  result: { status }
+  errors: telemetry_bad_params telemetry_no_recorder telemetry_not_running
+
+method: net.telemetry_start
+  permission: play
+  tool: net_telemetry_start
+  mutating: true
+  cost: light
+  param: folder string optional
+  param: label string optional
+  param: max_file_kb integer optional
+  param: max_files integer optional
+  result: { folder, role, max_run_bytes, status: { role, run_id, dir, records, events, bytes, files, error } }
+  errors: path_outside_project telemetry_bad_params telemetry_no_recorder
+
+method: net.telemetry_status
+  permission: read
+  tool: net_telemetry_status
+  mutating: false
+  cost: light
+  result: { running, role, status?, last_stopped? }
+  errors: telemetry_bad_params telemetry_no_recorder
+
+method: net.telemetry_stop
+  permission: play
+  tool: net_telemetry_stop
+  mutating: true
+  cost: light
+  result: { stopped, status? }
+  errors: telemetry_bad_params telemetry_no_recorder
+
+method: net.telemetry_summary
+  permission: read
+  tool: net_telemetry_summary
+  mutating: false
+  cost: light
+  param: folder string optional
+  result: { folder, summary: { runs, skipped, minutes, worst, reasons }, table }
+  errors: path_outside_project telemetry_bad_params telemetry_folder_unreadable
 
 method: net.traffic
   permission: read
@@ -9393,6 +9911,31 @@ method: physics.overlap
   result: { entities: [id...], count, used_complex: [id...] }
   errors: F0003
 
+method: physics.overlap_contacts
+  permission: read
+  tool: physics_overlap_contacts
+  mutating: false
+  cost: light
+  limit: {"kind":"range","max":0.02,"min":0.0,"param":"margin"}
+  param: exclude_sensors boolean optional
+  param: margin number optional
+  param: position array required
+  param: rotation array optional
+  param: shape object required
+  result: { contacts: [{ entity, collider, query_part, other_part, normal, points: [{ point, on_query, on_other, separation, feature_id, triangle_index }] }], count }
+  errors: F0003 contact_invalid_input contact_invalid_shape contact_unsupported
+
+method: physics.overlap_contacts_batch
+  permission: read
+  tool: physics_overlap_contacts_batch
+  mutating: false
+  cost: heavy
+  limit: {"kind":"range","max":0.02,"min":0.0,"param":"margin"}
+  param: margin number optional
+  param: queries array required
+  result: { results: [{ contacts, count } | { error }], count }
+  errors: F0003 contact_invalid_input contact_invalid_shape contact_unsupported
+
 method: physics.parented_bodies
   permission: read
   tool: physics_parented_bodies
@@ -9409,7 +9952,7 @@ method: physics.prediction_inject
   param: entity integer required
   param: position_offset array required
   param: ticks_ago integer optional
-  result: { report: { kind, from_tick?, ticks?, tick?, oldest?, needed_ticks?, max_error?, bodies_corrected? }, stats }
+  result: { report: { kind, from_tick?, ticks?, tick?, oldest?, needed_ticks?, near_ticks?, near_corrected?, mid_snapped?, far_extrapolated?, max_error?, bodies_corrected? }, stats }
   errors: prediction_bad_input prediction_dev_only prediction_off prediction_refused
 
 method: physics.prediction_stats
@@ -9419,6 +9962,23 @@ method: physics.prediction_stats
   cost: light
   result: { present, backend?, tick?, bound_entities?, window_ticks?, reconciles?, within?, resims?, resim_ticks_total?, max_error_last?, too_old?, budget_exceeded?, history_mismatches?, smoother_snaps?, smoother_active?, over_budget?, last_report? }
   errors: none
+
+method: physics.prediction_tiered
+  permission: play
+  tool: physics_prediction_tiered
+  mutating: true
+  cost: light
+  param: enabled boolean optional
+  param: extrapolate_with_gravity boolean optional
+  param: focus_entities array optional
+  param: focus_position array optional
+  param: hysteresis_m number optional
+  param: max_extrapolate_ticks integer optional
+  param: mid_blend_scale number optional
+  param: mid_radius_m number optional
+  param: near_radius_m number optional
+  result: { tiered: { enabled, near_radius_m, mid_radius_m, hysteresis_m, max_extrapolate_ticks, extrapolate_with_gravity, mid_blend_scale }, entities: [{ entity, tier }], stats }
+  errors: prediction_bad_input prediction_off prediction_refused
 
 method: physics.presentation_preview
   permission: read
@@ -9484,15 +10044,52 @@ method: physics.recorder_status
   result: { state, stop_reason, capture_id, channels, frames, segments, bytes, cap_bytes, first_step, last_step, captured_steps, dropped_records, segment_list?: [{ index, frames, first_step, last_step }] }
   errors: F0003
 
+method: physics.report_only
+  permission: read
+  tool: physics_report_only
+  mutating: false
+  cost: light
+  result: { groups, pairs: [[entity, entity]], contacts: [{ entity_a, entity, collider, query_part, other_part, normal, points }], count }
+  errors: F0003
+
+method: physics.report_only_set
+  permission: play
+  tool: physics_report_only_set
+  mutating: true
+  cost: light
+  param: groups integer optional
+  param: pairs array optional
+  result: { groups, pairs: [[entity, entity]], contacts: [...], count }
+  errors: F0003 contact_unknown_entity
+
 method: physics.settings
   permission: play
   tool: physics_settings
   mutating: true
   cost: light
   param: max_substeps integer optional
+  param: min_parallel_collisions integer optional
+  param: min_parallel_contacts integer optional
+  param: mode string optional
   param: step_policy any optional {}
-  result: { step_policy, max_substeps, fixed_hz, lockstep }
+  param: workers integer optional
+  result: { step_policy, max_substeps, fixed_hz, lockstep, mode, workers, resolved_workers, min_parallel_collisions, min_parallel_contacts }
   errors: F0003 F0011
+
+method: physics.signed_distance
+  permission: read
+  tool: physics_signed_distance
+  mutating: false
+  cost: light
+  limit: {"kind":"range","max":1000000.0,"min":0.0,"param":"max_distance"}
+  param: all boolean optional
+  param: exclude_sensors boolean optional
+  param: max_distance number optional
+  param: position array required
+  param: rotation array optional
+  param: shape object required
+  result: { results: [{ entity, collider, distance, normal, on_query, on_other }], count }
+  errors: F0003 contact_invalid_input contact_invalid_shape contact_unsupported
 
 method: physics.sleep_events
   permission: read
@@ -9508,8 +10105,26 @@ method: physics.stats
   tool: physics_stats
   mutating: false
   cost: light
-  result: { bodies, dynamic, kinematic, fixed, awake, sleeping, bodies_awake, bodies_asleep, ccd_bodies, colliders, sensors, query_only_shapes, complex_query_shapes, joints, contact_pairs, steps, last_step_ms, non_finite_inputs, events_last_frame, solver_iterations, ccd_substeps, digest, steps_last_frame, step_lengths_ms_last_frame, dropped_time_ms_total, capture_attached, capture_channels }
+  result: { bodies, dynamic, kinematic, fixed, awake, sleeping, bodies_awake, bodies_asleep, ccd_bodies, colliders, sensors, query_only_shapes, complex_query_shapes, joints, contact_pairs, steps, last_step_ms, step_times_ms: { sync, broadphase, narrowphase, solver, finalize, events, write_back }, non_finite_inputs, events_last_frame, queries_last_frame, query_batches_last_frame, query_ms_last_frame, solver_iterations, ccd_substeps, digest, steps_last_frame, step_lengths_ms_last_frame, dropped_time_ms_total, capture_attached, capture_channels }
   errors: F0003
+
+method: physics.sweep_contacts
+  permission: read
+  tool: physics_sweep_contacts
+  mutating: false
+  cost: light
+  limit: {"kind":"range","max":0.02,"min":0.0,"param":"margin"}
+  limit: {"kind":"range","max":1000000.0,"min":0.0,"param":"max_distance"}
+  param: all boolean optional
+  param: direction array required
+  param: exclude_sensors boolean optional
+  param: margin number optional
+  param: max_distance number optional
+  param: position array required
+  param: rotation array optional
+  param: shape object required
+  result: { hits: [{ entity, collider, toi, normal, on_query, on_other, manifolds: [...] }], count }
+  errors: F0003 contact_invalid_input contact_invalid_shape contact_unsupported
 
 method: physics.teleport
   permission: play
@@ -9538,6 +10153,15 @@ method: physics.time_of_impact
   param: tolerance number optional
   result: { status: hit|separated|overlapped_at_start|failed, t?, time?, normal?, point?, pose_a?, pose_b?, reason? }
   errors: F0003
+
+method: physics.tincal_import
+  permission: read
+  tool: physics_tincal_import
+  mutating: false
+  cost: light
+  param: document object optional
+  result: { count, warnings: [{ body, code, message }], bodies: [{ name, mass, authored_density, shape_density, collider_volume, mesh_volume, center_of_mass, motion, asleep_at_spawn, mass_source, material, hulls, warnings }] }
+  errors: tincal_physics_body tincal_physics_density tincal_physics_format tincal_physics_volume
 
 method: physics.track_state
   permission: read
@@ -9812,7 +10436,7 @@ method: play.get_diagnostics
   tool: get_diagnostics
   mutating: false
   cost: light
-  result: { fps, frame_time_avg_ms, fps_1pct_low, entity_count, draw_calls, allocated_bytes?, frames, paused, game_frames, injected_events, injected_keys, propagation?: { mode: snapshot|change_ticks, tracked, changed, roots, visited, recomputed, settled, snapshot_gets, affines } }
+  result: { fps, frame_time_avg_ms, fps_1pct_low, entity_count, draw_calls, allocated_bytes?, frames, paused, game_frames, injected_events, injected_keys, propagation?: { mode: snapshot|change_ticks, tracked, changed, roots, visited, recomputed, settled, snapshot_gets, affines, parallel, workers, dirty_roots, path: serial|batched, propagation_ms } }
   errors: none
 
 method: play.hitch_report
@@ -9825,7 +10449,7 @@ method: play.hitch_report
   param: seconds number optional
   param: timeout_ms number optional
   param: warmup_s number optional
-  result: { frames, p50_ms, p99_ms, p999_ms, p99_over_p50, p999_over_p50, longest_ms, over_2x_p50, over_50ms, cpu?, gpu?, fresh_samples: { frames, cpu, gpu }, gpu_passes: { .., forward_split: { shared_ms, refraction_copy_ms, glass_front_layer_ms, translucent_ms, rest_ms }, nodes: [{ node, pass, ms }], stamps_outside_nodes } | null, device_calls, creates, creates_dropped, spikes, targets, pass, failures, summary, residency?, blocking_poll_sites, blocking_poll_sites_unnamed, work?, streaming_waits: { frames, texture_held_frames, texture_backing_off_frames, render_residency: { on, waits, timeouts, waiting_cells } | null, render_residency_unavailable?: no_render_plugin | started_after_warmup }, frame_gen_pacing: { source, rows: [{ seq, kind, ready_ms, target_ms, presented_ms }], rows_total, rows_dropped, generated, real, plain, real_frame_intervals, midpoint_error, ready_to_present, late_presents, input_to_present_estimate_ms } | null }
+  result: { frames, p50_ms, p99_ms, p999_ms, p99_over_p50, p999_over_p50, longest_ms, over_2x_p50, over_50ms, cpu?, gpu?, fresh_samples: { frames, cpu, gpu }, gpu_passes: { .., forward_split: { shared_ms, refraction_copy_ms, glass_front_layer_ms, translucent_ms, rest_ms }, nodes: [{ node, pass, ms }], stamps_outside_nodes } | null, device_calls, creates, creates_dropped, late_pipelines: [{ label, frame }], spikes: [{ frame, frame_ms, cpu_ms, gpu_ms, acquire_ms, present_ms, bound, pipelines, bind_groups, buffers, textures, inline_sky_bakes }], targets, pass, failures, summary, residency?, blocking_poll_sites, blocking_poll_sites_unnamed, work?, streaming_waits: { frames, texture_held_frames, texture_backing_off_frames, render_residency: { on, waits, timeouts, waiting_cells } | null, render_residency_unavailable?: no_render_plugin | started_after_warmup }, frame_gen_pacing: { source, rows: [{ seq, kind, ready_ms, target_ms, presented_ms }], rows_total, rows_dropped, generated, real, plain, real_frame_intervals, midpoint_error, ready_to_present, late_presents, input_to_present_estimate_ms } | null, shared_build_waits: { count, ms, slot_count, slot_ms } }
   errors: F0017
 
 method: play.inject_input
@@ -9940,6 +10564,56 @@ method: players.list
   cost: light
   result: { players: [{ index, entity, kind, controller, possessed, viewport, cameras: [{ entity, viewport }] }], count, max_local }
   errors: F0003
+
+method: playtest.detect
+  permission: edit_scene
+  tool: playtest_detect
+  mutating: true
+  cost: light
+  limit: {"kind":"items","max":16,"param":"enable"}
+  param: enable array required
+  param: params object optional
+  result: { enabled, armed }
+  errors: detect_unknown_kind
+
+method: playtest.drive
+  permission: edit_scene
+  tool: playtest_drive
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":1000000.0,"min":1.0,"param":"timeout_frames"}
+  param: actions object optional
+  param: goal object required
+  param: record string optional
+  param: then string optional
+  param: timeout_frames integer optional
+  result: { arrived, cancelled, frames, distance_m, replans, jumps, track }
+  errors: F0003 F0013 drive_busy drive_no_navmesh drive_stuck drive_timeout
+
+method: playtest.drive_cancel
+  permission: edit_scene
+  tool: playtest_drive_cancel
+  mutating: true
+  cost: light
+  result: { cancelled, frames, distance_m }
+  errors: none
+
+method: playtest.drive_status
+  permission: read
+  tool: playtest_drive_status
+  mutating: false
+  cost: light
+  result: { active, frames, distance_m, replans, jumps, position, goal, remaining_m, waypoints_left, recording }
+  errors: none
+
+method: playtest.findings
+  permission: read
+  tool: playtest_findings
+  mutating: false
+  cost: light
+  param: since_seq integer optional
+  result: { findings: [{ seq, kind, frame, tick, subject: { action, entity, emitter }, text, evidence: { track_offset_ms, screenshot } }], next_seq }
+  errors: none
 
 method: plugin.check
   permission: read
@@ -10304,6 +10978,19 @@ method: procgen.wfc_solve
   result: { model, size: [w, h, d], tile_count, seed, tiles: [id], values: [symbol], variants? }
   errors: none
 
+method: profiler.advise
+  permission: read
+  tool: profiler_advise
+  mutating: false
+  cost: light
+  param: frames integer optional
+  param: target_ms number optional
+  param: top integer optional
+  param: verify boolean optional
+  param: verify_frames integer optional
+  result: { frames, frame_ms: { p50, p95 }, target_ms, bound, causes: [{ rank, id, area, evidence, text, change, saving_ms?: { low, high }, estimate, confidence, spike_ms?, measured_ms?, frame_ms_before?: { p50 }, frame_ms_after?: { p50 }, verify_skipped? }], unexplained_ms, notes }
+  errors: profiler_advise_bad_params profiler_no_frames profiler_verify_busy
+
 method: profiler.call_trees
   permission: read
   tool: profiler_call_trees
@@ -10485,6 +11172,14 @@ method: profiler.timeline
   result: { frame, first_frame, newest_frame, frame_ns, frame_ms, dropped, spans, truncated, frames: [{ number, frame_ns, start_ns, span_ns, dropped }], threads: [{ index, name, spans: [{ name, start_ns, end_ns, depth }] }] }
   errors: F0003
 
+method: project.brief
+  permission: read
+  tool: project_brief
+  mutating: false
+  cost: light
+  result: { exists, path, bytes, revision, sections: [{ heading, level, text }], text, truncated, hint }
+  errors: brief_unreadable
+
 method: project.describe
   permission: edit_scene
   tool: project_describe
@@ -10501,7 +11196,7 @@ method: project.info
   tool: project_info
   mutating: false
   cost: light
-  result: { engine, protocol, app, pid, os, project: { name, id, version }, agent, audit_log, subsystems, frame, elapsed_secs }
+  result: { engine, protocol, app, pid, os, project: { name, id, version }, agent, audit_log, subsystems, frame, elapsed_secs, brief: { exists, revision } }
   errors: none
 
 method: quality.detect
@@ -10519,7 +11214,7 @@ method: quality.get_detected
   tool: quality_get_detected
   mutating: false
   cost: light
-  result: { configuration: { source, packaged_profile, location, error }, setting: { preset, source }, detected: { tier, detected_tier, reason, rule, evidence, gpu, pci_id, vram_mb, driver, probe: { p50_ms, p95_ms, budget_ms, frames, clock, size, stepped_down, verdict, monitor_size, window_mode, size_mismatch } }, this_launch: { detections, probing, redetect_pending, reprobe_pending, reason, verdict, enabled, confirm, target_fps, probe_seconds }, render_tier, probe_active, adapter, host }
+  result: { configuration: { source, packaged_profile, location, error }, setting: { preset, source }, detected: { tier, detected_tier, reason, rule, evidence, gpu, pci_id, vram_mb, driver, probe: { p50_ms, p95_ms, budget_ms, frames, clock, size, stepped_down, verdict, monitor_size, window_mode, size_mismatch } }, this_launch: { detections, probing, redetect_pending, reprobe_pending, reason, verdict, enabled, confirm, target_fps, probe_seconds }, render_tier, probe_active, adapter, host, ram_mib, ceiling }
   errors: none
 
 method: quality.get_terrain_vt_policy
@@ -10546,7 +11241,7 @@ method: quick.draw2d_stats
   tool: quick_draw2d_stats
   mutating: false
   cost: light
-  result: { frame, instances, by_kind, atlas_pages, glyphs_cached, glyphs_rasterized, glyphs_refused, pages_staged, bytes_uploaded, instance_capacity, layer_frames, pipelines, buffers, textures, tiles }
+  result: { frame, instances, by_kind, atlas_pages, glyphs_cached, glyphs_rasterized, glyphs_refused, pages_staged, bytes_uploaded, instance_capacity, layer_frames, draws, pipelines, buffers, textures, blend_space, display_fallback, tiles }
   errors: F0003
 
 method: quick.draw_list
@@ -10793,6 +11488,14 @@ method: render.canopy_glass
   result: { shading, nearest_layer_only, stored: { shading, nearest_layer_only }, env_full, env, eye_margin_m, last_frame: { cheap, full, eye_outside } | null }
   errors: none
 
+method: render.canopy_medium
+  permission: read
+  tool: render_canopy_medium
+  mutating: false
+  cost: light
+  result: { enabled, levels, bytes, slabs_filled_this_frame, last_rebuild, last_rebuild_frame, rebuild_remaining_frames, proxies, fill_ms, derive_ms }
+  errors: canopy_medium_renderer_missing
+
 method: render.capsule_occlusion
   permission: read
   tool: render_capsule_occlusion
@@ -10874,7 +11577,7 @@ method: render.draw_list
   cost: light
   limit: {"kind":"range","max":4096.0,"min":0.0,"param":"limit"}
   param: limit integer optional
-  result: { present, items, hidden, skinned, chained, local_casters, shadow_off, extracted, extractions, lod: { selected, color_lods: [n], shadow_lods: [n], crossfading, selections }, layers: [{ layer, items }], listed, truncated, limit, draws: [{ key, object_key, layer, visible, shadow: "all" | "off" | "local", joints, lod_levels, translation: [x, y, z] }] }
+  result: { present, items, hidden, skinned, chained, local_casters, shadow_off, extracted, extractions, lod: { selected, color_lods: [n], shadow_lods: [n], crossfading, selections }, layers: [{ layer, items }], listed, truncated, limit, draws: [{ key, object_key, layer, visible, shadow: "all" | "off" | "local", joints, lod_levels, translation: [x, y, z] }], overrides }
   errors: none
 
 method: render.dynres
@@ -11070,6 +11773,25 @@ method: render.get_csm_splits
   result: { splits, far_planes, max_m }
   errors: F0003
 
+method: render.get_curve
+  permission: read
+  tool: render_get_curve
+  mutating: false
+  cost: light
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"x"}
+  param: curve string required
+  param: darks number optional
+  param: highlights number optional
+  param: lights number optional
+  param: points array optional
+  param: shadows number optional
+  param: split_darks number optional
+  param: split_lights number optional
+  param: split_shadows number optional
+  param: x number required
+  result: { y }
+  errors: none
+
 method: render.get_debug_view
   permission: read
   tool: render_get_debug_view
@@ -11083,7 +11805,7 @@ method: render.get_dynamic_gi
   tool: render_get_dynamic_gi
   mutating: false
   cost: light
-  result: { tier, setting, preset_tier, lighting, probes, available, tiers: [{ name, probes, rays_per_frame, probe_bytes, sdf_pool_bytes, reach_m, finest_above_m, finest_below_m, room_rule, screen_bytes, seed_updates, visibility_blend, screen_max, recent_weight, front_weights, edge_visibility, irradiance_gradients }], renderer: { tier, custom, active, enabled_override, budget, settled_frames, pending_bakes, emitters, gpu_ms, gpu_stages_ms: { trace, relocate, irradiance, distance, lookup }, pyramid: { full_texels, full_rebuilds, regional_rebuilds, texels_reduced, last_texels } } | null, persisted: string | null }
+  result: { tier, setting, preset_tier, lighting, probes, available, tiers: [{ name, probes, rays_per_frame, probe_bytes, sdf_pool_bytes, reach_m, finest_above_m, finest_below_m, room_rule, screen_bytes, seed_updates, visibility_blend, screen_max, recent_weight, front_weights, edge_visibility, irradiance_gradients, moving_caster_frames, moving_caster_hysteresis }], renderer: { tier, custom, active, enabled_override, budget, settled_frames, pending_bakes, emitters, gpu_ms, gpu_stages_ms: { trace, relocate, irradiance, distance, lookup }, pyramid: { full_texels, full_rebuilds, regional_rebuilds, texels_reduced, last_texels } } | null, persisted: string | null }
   errors: F0003
 
 method: render.get_exposure
@@ -11110,7 +11832,7 @@ method: render.get_fog
   limit: {"kind":"items","max":64,"param":"distances"}
   param: distances array optional
   param: height number optional
-  result: { enabled, mode, start, end, density, height_falloff, base_height, color, sky_inscatter, amounts }
+  result: { enabled, mode, start, end, density, height_falloff, base_height, color, sky_inscatter, airless, underwater, amounts }
   errors: F0003
 
 method: render.get_forward_lite
@@ -11196,7 +11918,7 @@ method: render.get_profile
   tool: render_get_profile
   mutating: false
   cost: light
-  result: { configuration: { source, packaged_profile, location, error }, preset, tier, profile: { render_scale, anti_aliasing, spatial_upscaler, depth_prepass, bloom, auto_exposure, terrain_anisotropy, cloud_reprojection, cloud_step_percent, cloud_cone_light, cloud_march: { samples, max_steps, max_divisor }, csm_resolution, near_sun_tile, max_visible_lights, mesh_lod_bias, mesh_lod_distance_scale, mesh_lod_shadow_scale, lod_at_render_height }, post_enabled, platform_default, runtime_default, presets, profile_names, offline_presets }
+  result: { configuration: { source, packaged_profile, location, error }, preset, tier, profile: { render_scale, anti_aliasing, spatial_upscaler, depth_prepass, bloom, auto_exposure, terrain_anisotropy, cloud_reprojection, cloud_step_percent, cloud_cone_light, cloud_march: { samples, max_steps, max_divisor }, csm_resolution, near_sun_tile, max_visible_lights, mesh_lod_bias, mesh_lod_distance_scale, mesh_lod_shadow_scale, lod_at_render_height }, post_enabled, platform_default, runtime_default, presets, profile_names, offline_presets, resolution: { output_width, output_height, internal_width, internal_height, scale, permille, backing_scale, reason, reconstruct_taau } | null, probe_updates_per_frame }
   errors: F0003
 
 method: render.get_radiance_cache
@@ -11271,6 +11993,14 @@ method: render.get_texture_streaming_policy
   result: { enabled, eager, budget_mib, max_px, effective: { enabled, eager, budget_mib, max_px } | null }
   errors: none
 
+method: render.get_underwater
+  permission: read
+  tool: render_get_underwater
+  mutating: false
+  cost: light
+  result: { camera, preset, clarity, optics, particulates, surface_height, tier, effective_tier, layer }
+  errors: F0003
+
 method: render.get_upscalers
   permission: read
   tool: render_get_upscalers
@@ -11308,7 +12038,7 @@ method: render.get_weather
   tool: render_get_weather
   mutating: false
   cost: light
-  result: { active, current: { coverage, cloud_type, density, wind_m_per_s, precipitation, genus, temperature_c, precipitation_kind, gustiness }, target?, transitioning?, progress?, remaining_s?, clock_s?, drift_m?, paused?, cloud_layer: { coverage, cloud_type, density, wind_m_per_s, drift_m }, presets, rates: { snow_fraction, rain_mm_per_h, snow_we_mm_per_h, snow_depth_mm_per_h, drop_lambda_per_mm, visibility_m }, config: { path, format_version, error }, aerial_tables: { enabled, frame_mode, fetches_per_pixel: { aerial, aerial_past_range, veil }, seam: { off, on, far_m, extinction_per_m, sun_elevation_deg } } }
+  result: { active, current: { coverage, cloud_type, density, wind_m_per_s, precipitation, genus, temperature_c, precipitation_kind, gustiness }, target?, transitioning?, progress?, remaining_s?, clock_s?, drift_m?, paused?, cloud_layer: { coverage, cloud_type, density, wind_m_per_s, drift_m }, presets, rates: { snow_fraction, rain_mm_per_h, snow_we_mm_per_h, snow_depth_mm_per_h, drop_lambda_per_mm, visibility_m, particulate }, config: { path, format_version, error }, aerial_tables: { enabled, frame_mode, fetches_per_pixel: { aerial, aerial_past_range, veil }, seam: { off, on, far_m, extinction_per_m, sun_elevation_deg } }, lightning: { strikes, sky_flash } }
   errors: none
 
 method: render.glass_damage
@@ -11361,7 +12091,7 @@ method: render.hair_get
   mutating: false
   cost: light
   param: entity integer required
-  result: { entity, enabled, alpha, primary_shift, secondary_shift, primary_exponent, secondary_exponent, primary_strength, secondary_strength, transmission, shift_noise, streak_density, root_color, tip_color, root_alpha, tip_alpha, ramp, alpha_mode }
+  result: { entity, enabled, alpha, primary_shift, secondary_shift, primary_exponent, secondary_exponent, primary_strength, secondary_strength, transmission, shift_noise, streak_density, root_color, tip_color, root_alpha, tip_alpha, ramp, alpha_mode, card_maps }
   errors: F0003
 
 method: render.hair_set
@@ -11381,6 +12111,7 @@ method: render.hair_set
   limit: {"kind":"range","max":8.0,"min":0.0,"param":"primary_strength"}
   limit: {"kind":"range","max":8.0,"min":0.0,"param":"secondary_strength"}
   param: alpha string optional
+  param: card_maps object optional
   param: enabled boolean optional
   param: entity integer required
   param: primary_exponent number optional
@@ -11398,7 +12129,7 @@ method: render.hair_set
   param: tip_color array optional
   param: transmission number optional
   result: { before, after }
-  errors: F0003
+  errors: F0003 card_map_dimensions card_map_image card_map_params
 
 method: render.headless_draw
   permission: edit_scene
@@ -11431,6 +12162,15 @@ method: render.lens_effects
   result: { entity, has_component, component, requested, effective: { flare_intensity, flare_threshold, coating, dirt_intensity, chromatic_aberration, starburst, after_dof, active, flare, dirt, aberration }, preset_allows, pass: { registered, runs, failures, last_frame, last_error, last_cpu_ms }, counters: { views_recorded, views_idle, aberration_skipped, last_ghosts, targets_built, tables_traced }, lens: { name, coating, ranked, ghosts }, light, predicted: [{ first_bounce, second_bounce, at, in_frame, radius }] }
   errors: F0003
 
+method: render.lens_weather
+  permission: read
+  tool: render_lens_weather
+  mutating: false
+  cost: light
+  param: entity number optional
+  result: { entity, has_component, component, project, effective: { rain, grit, wipe_dir, active, running, wipe_axis, wipe_speed } | null, draws, pass: { registered, runs, failures, last_frame, last_error, last_cpu_ms } | null, counters: { views_recorded, views_idle, copy_skipped, target_skipped } }
+  errors: F0003
+
 method: render.lightmap_encode_report
   permission: read
   tool: render_lightmap_encode_report
@@ -11446,7 +12186,7 @@ method: render.lights
   tool: render_lights
   mutating: false
   cost: light
-  result: { sun, extra_directional, refused_directional, max_directional, ambient_volumes: [{ center, half_extents, irradiance, blend_distance, rotation }], refused_ambient_volumes, max_ambient_volumes, debug_view_code, extra_directional_paths, sun_only_paths }
+  result: { sun, extra_directional, refused_directional, max_directional, ambient_volumes: [{ center, half_extents, irradiance, blend_distance, rotation }], refused_ambient_volumes, max_ambient_volumes, debug_view_code, extra_directional_paths, sun_only_paths, night_light: { body, fill_lux, night_air_cd_m2, physical_atmosphere } }
   errors: F0003
 
 method: render.list_local_captures
@@ -11520,7 +12260,7 @@ method: render.material_quality
   tool: render_material_quality
   mutating: false
   cost: light
-  result: { level, follow_shadows, drawn_level, schemed_entities, meshes_swapped, empty_schemes, resolutions, level_changes, pipelines_since_level_change, prewarm }
+  result: { level, follow_shadows, drawn_level, schemed_entities, meshes_swapped, empty_schemes, resolutions, level_changes, pipelines_since_level_change, view_material_swaps, prewarm }
   errors: F0003
 
 method: render.memory_budget
@@ -11657,6 +12397,14 @@ method: render.out_start
   result: { job, status, request, render_size, hud, ffmpeg, audio }
   errors: F0009 F0011 F0013 F0018 F0019 aov_format_unsupported unknown_aov
 
+method: render.parallel_encode
+  permission: read
+  tool: render_parallel_encode
+  mutating: false
+  cost: light
+  result: { profile: bool | null, parallel_kinds, min_casters, encode_threads, last_frame_ms: { encode, submit, shadow_kinds: [5] } }
+  errors: F0003
+
 method: render.permutations
   permission: read
   tool: render_permutations
@@ -11730,12 +12478,50 @@ method: render.place_local_capture
   result: { id, baked, captures }
   errors: F0003
 
+method: render.planar_reflection_debug
+  permission: edit_scene
+  tool: render_planar_reflection_debug
+  mutating: true
+  cost: light
+  param: mode string required
+  result: { mode: off|texture|corner }
+  errors: planar_reflection_debug_bad_mode
+
 method: render.planar_reflections
   permission: read
   tool: render_planar_reflections
   mutating: false
   cost: light
   result: { budget: { max_views, max_texels, source: resource|preset|platform_default }, reflectors, screen_space, drawn, texels, cpu_ms, gpu_ms, seq, rows: [{ entity, drawn, skip: off|out_of_view|too_far|behind_plane|budget|null, distance, size, view_id, clip_from_world, cpu_ms, gpu_ms, error }] }
+  errors: none
+
+method: render.planar_reflector_add
+  permission: edit_scene
+  tool: render_planar_reflector_add
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":1.0,"min":0.0625,"param":"resolution_scale"}
+  limit: {"kind":"range","max":100.0,"min":0.0,"param":"clip_plane_bias"}
+  limit: {"kind":"range","max":10000000.0,"min":0.0,"param":"max_distance"}
+  limit: {"kind":"range","max":64.0,"min":0.0,"param":"roughness_blur"}
+  param: clip_plane_bias number optional
+  param: half_extents array optional
+  param: max_distance number optional
+  param: name string optional
+  param: normal array optional
+  param: origin array optional
+  param: reduced_quality boolean optional
+  param: resolution_scale number optional
+  param: roughness_blur number optional
+  result: { entity, name, origin, normal, half_extents, resolution_scale, max_distance, clip_plane_bias, reduced_quality, roughness_blur }
+  errors: planar_reflector_bad_params
+
+method: render.planar_reflectors
+  permission: read
+  tool: render_planar_reflectors
+  mutating: false
+  cost: light
+  result: { reflectors: [{ entity, name, origin, normal, half_extents, kind: planar|screen_space, resolution_scale, max_distance, clip_plane_bias, reduced_quality, roughness_blur }] }
   errors: none
 
 method: render.post_volume_gizmos
@@ -11762,7 +12548,7 @@ method: render.precipitation
   tool: render_precipitation
   mutating: false
   cost: light
-  result: { enabled, quality_tier, kind: { rain, snow }, rates, drawn: { rain, snow, splashes }, wanted: { rain, snow, splashes }, budget: { rain, snow, splashes, half_extent_m, height_m, resolution }, resolution, resolution_override, density_scale, max_drops, splashes, streak_exposure_s, occlusion: null | { size_texels, extent_m, origin, tilt_deg, redraws, last_redraw_frame }, fog_extinction_per_m }
+  result: { enabled, quality_tier, kind: { rain, snow }, rates, drawn: { rain, snow, splashes, particulates }, wanted: { rain, snow, splashes, particulates }, budget: { rain, snow, splashes, half_extent_m, height_m, resolution }, resolution, resolution_override, density_scale, max_drops, splashes, streak_exposure_s, occlusion: null | { size_texels, extent_m, origin, tilt_deg, redraws, last_redraw_frame }, fog_extinction_per_m }
   errors: none
 
 method: render.present_times
@@ -11793,6 +12579,21 @@ method: render.probe_specular_lobe
   param: n_dot_v number optional
   param: roughness number required
   result: { roughness, alpha, n_dot_v, lerp, length, fit, reference: { mean, length, albedo }, error, frame, light: null | { mode, radiance } }
+  errors: none
+
+method: render.probe_valley_mist
+  permission: read
+  tool: render_probe_valley_mist
+  mutating: false
+  cost: light
+  limit: {"kind":"items","max":64,"param":"points"}
+  param: eye array optional
+  param: far number optional
+  param: max_distance_m number optional
+  param: near number optional
+  param: points array required
+  param: volumetric_fog boolean optional
+  result: { enabled, grid_bound, points: [{ ground_height, concavity, hollow, density, grid_bound, slice_index, slice_thickness_m }] }
   errors: none
 
 method: render.problems
@@ -12080,6 +12881,16 @@ method: render.set_canopy_glass
   result: { before, after }
   errors: none
 
+method: render.set_canopy_medium
+  permission: edit_scene
+  tool: render_set_canopy_medium
+  mutating: true
+  cost: light
+  param: enabled boolean optional
+  param: levels integer optional
+  result: { before: { enabled, levels, active_levels, bytes }, after: { enabled, levels, active_levels, bytes } }
+  errors: canopy_medium_bad_params canopy_medium_renderer_missing
+
 method: render.set_capsule_occlusion
   permission: edit_scene
   tool: render_set_capsule_occlusion
@@ -12247,6 +13058,7 @@ method: render.set_fog
   tool: render_set_fog
   mutating: true
   cost: light
+  param: airless boolean optional
   param: base_height number optional
   param: color array optional
   param: density number optional
@@ -12256,6 +13068,7 @@ method: render.set_fog
   param: mode string optional
   param: sky_inscatter boolean optional
   param: start number optional
+  param: underwater object optional
   result: { before, after }
   errors: F0003
 
@@ -12405,6 +13218,21 @@ method: render.set_lens_effects
   result: { entity, created, removed, before, after }
   errors: F0003
 
+method: render.set_lens_weather
+  permission: edit_scene
+  tool: render_set_lens_weather
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"grit"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"rain"}
+  param: entity number optional
+  param: grit number optional
+  param: rain number optional
+  param: remove boolean optional
+  param: wipe_dir array optional
+  result: { entity, created, removed, before, after }
+  errors: F0003
+
 method: render.set_light_profile
   permission: edit_scene
   tool: render_set_light_profile
@@ -12509,6 +13337,15 @@ method: render.set_material_quality
   result: { before, after }
   errors: F0003
 
+method: render.set_mesh_blend
+  permission: edit_scene
+  tool: render_set_mesh_blend
+  mutating: true
+  cost: light
+  param: enabled boolean required
+  result: { before: { enabled, active }, after: { enabled, active } }
+  errors: F0003
+
 method: render.set_near_sun_shadow
   permission: edit_scene
   tool: render_set_near_sun_shadow
@@ -12546,6 +13383,15 @@ method: render.set_output_dither
   cost: light
   param: enabled boolean required
   result: { before, after }
+  errors: F0003
+
+method: render.set_parallel_encode
+  permission: edit_scene
+  tool: render_set_parallel_encode
+  mutating: true
+  cost: light
+  param: on boolean required
+  result: { before, after, note }
   errors: F0003
 
 method: render.set_permutation_policy
@@ -12651,7 +13497,9 @@ method: render.set_profile
   param: mesh_lod_shadow_scale number optional
   param: post boolean optional
   param: preset string optional
-  result: { before, after, gate?: { requested, applied, honoured, reason, tier }, requested? }
+  param: probe_updates_per_frame integer optional
+  param: render_scale number optional
+  result: { before, after, gate?: { requested, applied, honoured, reason, tier }, requested?, resolution_overrides?: { render_scale, probe_updates_per_frame } }
   errors: F0003
 
 method: render.set_radiance_cache
@@ -12897,7 +13745,8 @@ method: render.set_subsurface
   cost: light
   param: enabled boolean optional
   param: kernel string optional
-  result: { before, after, kernel: { before, after }, note }
+  param: path string optional
+  result: { before, after, kernel: { before, after }, path: { before, after }, note }
   errors: F0003
 
 method: render.set_sun_shadow_range
@@ -12970,6 +13819,19 @@ method: render.set_translucent_shadows
   param: cascades number optional
   param: local boolean optional
   result: { before: { cascades, local, active_cascades }, after: { … } }
+  errors: F0003
+
+method: render.set_underwater
+  permission: edit_scene
+  tool: render_set_underwater
+  mutating: true
+  cost: light
+  param: clarity number optional
+  param: particulates object optional
+  param: preset string optional
+  param: surface_height number optional
+  param: tier string optional
+  result: { before, after }
   errors: F0003
 
 method: render.set_upscaler
@@ -13097,10 +13959,11 @@ method: render.set_weather
   param: precipitation number optional
   param: precipitation_kind string optional
   param: preset string optional
+  param: strike object optional
   param: temperature_c number optional
   param: transition_s number optional
   param: wind_m_per_s array optional
-  result: { before, after, aerial_from_tables? }
+  result: { before, after, aerial_from_tables?, strike? }
   errors: none
 
 method: render.shadow_diagnose
@@ -13212,7 +14075,7 @@ method: render.stats
   tool: render_stats
   mutating: false
   cost: light
-  result: { draws: { drawn, culled, instanced, per_object, double_sided_per_object, graph_instanced, graph_per_object, rigid_skin_folded, zero_key_moving_meshes }, skinned: { instancing, bounds, draws, instanced, per_object, batches, batches_possible }, mesh_cache: { meshes, mesh_bytes, mesh_budget_bytes, evicted, adopted_meshes, adopted_mesh_bytes, adopted_skinned_meshes }, shadows: { sun_casters_per_cascade: [n; 4], sun_sealed_cells, sun_sealed_draws, caster_overlay: { enabled, engaged, casters, demoted, released, static_pages, overlay_pages, overlay_jobs: [n; 4], static_caster_draws: [n; 4], overlay_caster_draws: [n; 4], static_bytes } }, counted: { texture_rebinds, lod_index_uploads, vis: { meshes, clusters, repacks, forward_fallbacks, kept_meshlet_bytes }, textures: { resident, resident_bytes, sibling_views, uploads, frees } | null }, interior: { restricted, frusta, mouths, views: [{ view, restricted, frusta }], terrain: { restricted, nodes_drawn, nodes_culled, grass_patches_drawn, grass_patches_culled, impostors_kept, impostors_culled } | null, scatter: { emitted, portal_culled } | null, water: { restricted, bodies_drawn, bodies_culled, ring_chunks_culled } | null }, screen: { frame, skin_content_key, held_frames, gather_reuse, resolve_frozen, screen_cache_hit, ssao, ssgi_gather, ssgi_composite, ssr, sssr } }
+  result: { draws: { drawn, culled, instanced, per_object, double_sided_per_object, graph_instanced, graph_per_object, rigid_skin_folded, zero_key_moving_meshes }, skinned: { instancing, bounds, draws, instanced, per_object, batches, batches_possible }, mesh_cache: { meshes, mesh_bytes, mesh_budget_bytes, evicted, uploads, key_conflicts, adopted_meshes, adopted_mesh_bytes, adopted_skinned_meshes }, shadows: { sun_casters_per_cascade: [n; 4], sun_sealed_cells, sun_sealed_draws, caster_overlay: { enabled, engaged, casters, demoted, released, static_pages, overlay_pages, overlay_jobs: [n; 4], static_caster_draws: [n; 4], overlay_caster_draws: [n; 4], static_bytes } }, counted: { texture_rebinds, lod_index_uploads, vis: { meshes, clusters, repacks, forward_fallbacks, kept_meshlet_bytes }, textures: { resident, resident_bytes, sibling_views, uploads, frees } | null }, interior: { restricted, frusta, mouths, views: [{ view, restricted, frusta }], terrain: { restricted, nodes_drawn, nodes_culled, grass_patches_drawn, grass_patches_culled, impostors_kept, impostors_culled } | null, scatter: { emitted, portal_culled } | null, water: { restricted, bodies_drawn, bodies_culled, ring_chunks_culled } | null }, screen: { frame, skin_content_key, held_frames, gather_reuse, resolve_frozen, screen_cache_hit, ssao, ssgi_gather, ssgi_composite, ssr, sssr }, uploads: { instance: { bytes, ms }, mesh: { bytes, ms }, uniform: { bytes, ms } }, persist: { kept, reprepared, lists_reused } }
   errors: F0003
 
 method: render.subsurface
@@ -13220,7 +14083,7 @@ method: render.subsurface
   tool: render_subsurface
   mutating: false
   cost: light
-  result: { enabled, kernel, materials: { asking, scatterable, unsupported_by: { code: count } }, frame: { requested, drawn, fallback, unsupported, unsupported_by: { code: count }, passes, covered_permille, reason } | null }
+  result: { enabled, kernel, path, materials: { asking, scatterable, unsupported_by: { code: count } }, frame: { requested, drawn, fallback, unsupported, unsupported_by: { code: count }, passes, covered_permille, reason } | null }
   errors: none
 
 method: render.sun_specular_disc
@@ -13286,6 +14149,14 @@ method: render.texture_sets
   result: { census, resident: { standard_materials, graph_materials, texture_sets, shared_materials, largest_set }, pass: { frames, opaque_draws, material_runs, texture_set_runs, materials, texture_sets, bind_ratio } }
   errors: F0003
 
+method: render.upload_stats
+  permission: read
+  tool: render_upload_stats
+  mutating: false
+  cost: light
+  result: { mesh_uploads, mesh_bytes, mesh_upload_cpu_ms, material_uploads, material_bytes, material_upload_cpu_ms, texture_bytes, texture_upload_cpu_ms }
+  errors: F0003
+
 method: render.upscaler_jitter
   permission: read
   tool: render_upscaler_jitter
@@ -13297,6 +14168,26 @@ method: render.upscaler_jitter
   param: render array optional
   result: { quality, display, render, ratio, sequence, phase_count, offsets: [{ frame, halton_index, render_pixels, ndc }], note }
   errors: none
+
+method: render.view_mode
+  permission: edit_scene
+  tool: render_view_mode
+  mutating: true
+  cost: light
+  param: mode string optional
+  result: { mode, modes } when mode is omitted; { mode } when mode is set
+  errors: F0003
+
+method: render.view_model
+  permission: edit_scene
+  tool: render_view_model
+  mutating: true
+  cost: light
+  param: enabled_layers integer optional
+  param: fov number optional
+  param: near number optional
+  result: get: {fov, near, enabled_layers}; set: {before, after} with the same object
+  errors: view_model_fov view_model_layers view_model_near
 
 method: render.vis_lod_hysteresis
   permission: edit_scene
@@ -13340,6 +14231,28 @@ method: render.voxel_far_stats
   mutating: false
   cost: light
   result: { bridge, entities, meshes, meshes_without_levels, levels, clusters, triangles, vertices, gpu_bytes, fallbacks: [{ asset, code, message }], last_frame: { frames, instances, candidate_clusters, resident_meshes, geometry_bytes } | null, arena: { meshes, pending, clusters, used_bytes } | null }
+  errors: none
+
+method: render.weather_strike
+  permission: edit_scene
+  tool: render_weather_strike
+  mutating: true
+  cost: light
+  param: bolt_radiance number optional
+  param: bolt_radius_m number optional
+  param: branches integer optional
+  param: cloud_base_m number optional
+  param: color array optional
+  param: detail integer optional
+  param: duration_s number optional
+  param: intensity number optional
+  param: jaggedness number optional
+  param: light_lumens number optional
+  param: light_radius_m number optional
+  param: position array required
+  param: seed integer optional
+  param: strokes integer optional
+  result: { id, strike: { position, intensity, seed, duration_s, color, cloud_base_m, bolt_radius_m, bolt_radiance, detail, jaggedness, branches, strokes, light_lumens, light_radius_m }, channel_top, light_position, peak_sky_radiance, vertices, triangles, geometry_hash }
   errors: none
 
 method: render.weather_volumes
@@ -13803,6 +14716,18 @@ method: save.status
   result: { store, quick_slot, slots, slots_with_previous, last_load: { slot, copy } | null, info: { display_name, level, play_time_secs, save_count } | null, blob_keys }
   errors: F0003
 
+method: scatter.impostor_check
+  permission: read
+  tool: scatter_impostor_check
+  mutating: false
+  cost: heavy
+  param: cell integer optional
+  param: grid integer optional
+  param: image integer optional
+  param: tree string optional
+  result: { metric, bound, within_bound, gated, measured, trees: [{ tree, flip_fade_start, flip_fade_end, atlas_bytes, bake_secs, crossfade_luma_step, crossfade_coverage_step }], recommendation: { default_grid, engine_default_grid, hero_grid, rule } }
+  errors: impostor_cell impostor_grid impostor_image impostor_tree
+
 method: scene.add_component
   permission: edit_scene
   tool: add_component
@@ -13811,7 +14736,7 @@ method: scene.add_component
   param: component string required
   param: entity number required
   param: value any optional {}
-  result: { entity, component }
+  result: { entity, component, check? }
   errors: F0003
 
 method: scene.apply_edits
@@ -13822,8 +14747,19 @@ method: scene.apply_edits
   limit: {"kind":"items","max":4096,"param":"edits"}
   param: dry_run boolean optional
   param: edits array required
-  result: { applied, results: [{ op, ok, result|error }] }
+  result: { applied, results: [{ op, ok, result|error }], check? }
   errors: F0003 F0014
+
+method: scene.check
+  permission: read
+  tool: check
+  mutating: false
+  cost: light
+  param: entities array optional
+  param: paths array optional
+  param: scope string optional
+  result: { ran, findings: [{ code, severity, entity, path, text, hint? }], errors, warnings, duration_us, truncated, pending? }
+  errors: none
 
 method: scene.despawn
   permission: edit_scene
@@ -13964,7 +14900,7 @@ method: scene.set_property
   param: entity number required
   param: path string optional
   param: value any required {}
-  result: { before, after, applied }
+  result: { before, after, applied, check? }
   errors: F0003
 
 method: scene.spawn
@@ -13975,7 +14911,7 @@ method: scene.spawn
   param: components object optional
   param: name string optional
   param: parent number optional
-  result: { entity }
+  result: { entity, check? }
   errors: F0003
 
 method: scene.spawn_prefab
@@ -14051,6 +14987,15 @@ method: scripts.list
   cost: light
   result: { scripts: [{ type, order }], count }
   errors: F0003
+
+method: season.state
+  permission: read
+  tool: season_state
+  mutating: false
+  cost: light
+  param: kind string optional
+  result: { year_fraction, season, looks: { kind: { mode, tint, density, leaf_fall, held_at_summer, reference, target, brightness } } }
+  errors: F0016
 
 method: seeing.capture_plate
   permission: edit_scene
@@ -14179,11 +15124,12 @@ method: seeing.gi_denoise_check
   param: scenario any optional {}
   param: seed integer optional
   param: settings object optional
+  param: shadow_speed integer optional
   param: spp integer optional
   param: step_frame integer optional
   param: warmup integer optional
   param: width integer optional
-  result: { backend, settings, scenarios: [{ scenario, width, height, frames, scored_frames, raw_rel_rmse, rel_rmse, max_rel_rmse, noise_reduction, raw_flicker, flicker, flicker_reduction, bias, raw_shadow_edge_error, shadow_edge_error, edge_leak, disoccluded_rel_rmse, lag_frames, mean_history }], note }
+  result: { backend, settings, scenarios: [{ scenario, width, height, frames, scored_frames, raw_rel_rmse, rel_rmse, max_rel_rmse, noise_reduction, raw_flicker, flicker, flicker_reduction, bias, raw_shadow_edge_error, shadow_edge_error, edge_leak, disoccluded_rel_rmse, lag_frames, moving_shadow_trail, moving_shadow_lead, moving_shadow_still, moving_shadow_flicker, mean_history }], note }
   errors: none
 
 method: seeing.hdr_check
@@ -14267,11 +15213,14 @@ method: seeing.screenshot
   tool: screenshot
   mutating: false
   cost: heavy
+  limit: {"kind":"range","max":4096.0,"min":64.0,"param":"max_width"}
   param: calibration string optional
   param: entity number optional
+  param: format string optional
   param: height number optional
   param: hud boolean optional
   param: layout string optional
+  param: max_width number optional
   param: name string optional
   param: overlay_depth_test boolean optional
   param: overlays array optional
@@ -14284,7 +15233,7 @@ method: seeing.screenshot
   param: view_mode string optional
   param: width number optional
   param: window_layers boolean optional
-  result: { width, height, mime, png_base64, overlay_pixels? (pixels the overlays drew), marks? (selection or labels overlay: { outlines, labels }), camera? (target camera: its entity) }
+  result: { width, height, mime, png_base64 (format png) | jpeg_base64 (format jpeg), scaled_from? (max_width downscaled: the captured [width, height]), overlay_pixels? (pixels the overlays drew), marks? (selection or labels overlay: { outlines, labels }), camera? (target camera: its entity) }
   errors: F0003 F0011 F0013 F0016 overlay_needs_editor screenshot_camera_not_rendered screenshot_no_ui_layer screenshot_no_view screenshot_not_a_camera
 
 method: seeing.temporal_chart
@@ -14621,7 +15570,7 @@ method: session.state
   tool: session_state
   mutating: false
   cost: light
-  result: client { role, state, reason?, detail?, server, peer_id, level, travel_id, encryption, sealed, server_key, join_snapshot { snapshots, removed, removed_applied, records, captures }, travel { despawned, persistent, tombstoned }, mods [{ id, version }] } | server { role, session_id, level, travel_id, dedicated, peers, encryption, server_key, join_snapshot { snapshots, removed, removed_applied, records, captures }, travel { despawned, persistent, persistent_ids }, mods [{ id, version }] } | idle { role, state, mods [{ id, version }] }
+  result: client { role, state, reason?, detail?, interrupted, server, peer_id, level, travel_id, encryption, sealed, server_key, join_snapshot { snapshots, removed, removed_applied, records, captures }, travel { despawned, persistent, tombstoned }, rules_transfer { role, state, reason, local_rules_hash, remote_rules_hash, transfer_id, bytes_received, total_bytes, apply_tick, max_bytes, wire_version, transfers_completed, transfers_rejected }, mods [{ id, version }] } | server { role, session_id, level, travel_id, dedicated, peers, encryption, server_key, join_snapshot { snapshots, removed, removed_applied, records, captures }, travel { despawned, persistent, persistent_ids }, rules_transfer { role, state, reason, local_rules_hash, remote_rules_hash, transfer_id, bytes_received, total_bytes, apply_tick, max_bytes, wire_version, transfers_completed, transfers_rejected }, mods [{ id, version }] } | idle { role, state, rules_transfer { role, state, reason, local_rules_hash, remote_rules_hash, transfer_id, bytes_received, total_bytes, apply_tick, max_bytes, wire_version, transfers_completed, transfers_rejected }, mods [{ id, version }] }
   errors: none
 
 method: session.travel
@@ -14633,6 +15582,18 @@ method: session.travel
   result: { travel_id }
   errors: none
 
+method: settings.apply_preset
+  permission: edit_scene
+  tool: settings_apply_preset
+  mutating: true
+  cost: light
+  limit: {"kind":"bytes","max":16,"param":"kind"}
+  limit: {"kind":"bytes","max":64,"param":"id"}
+  param: id string required
+  param: kind string required
+  result: { kind, id, applied, panel: { kind, id, quality_tier, active_mood, light } }
+  errors: settings_bad_params settings_no_panel settings_unknown_preset
+
 method: settings.get
   permission: read
   tool: settings_get
@@ -14642,6 +15603,14 @@ method: settings.get
   param: path string optional
   result: { settings, runtime: { pause_on_focus_loss, keep_screen_on }, applied: { display } } or { path, value } (display paths add applied: { display }: window size, mode, present mode, swapchain, refusal, vsync_note; ADR-7880)
   errors: F0003
+
+method: settings.list_tabs
+  permission: read
+  tool: settings_list_tabs
+  mutating: false
+  cost: light
+  result: { game_id, active_tab, sandbox_offered, sandbox, tabs: [{id, title, builtin}], moods: [{id, name}] }
+  errors: none
 
 method: settings.set
   permission: edit_scene
@@ -15535,7 +16504,7 @@ method: telemetry.live
   tool: telemetry_live
   mutating: false
   cost: light
-  result: { live: { frame, frame_ms, cpu_ms, gpu_ms, gpu_timing_reason?, bound, bound_reason, render_scale_permille, wait_acquire_ms, wait_present_ms, wait_readback_ms, held, timing?: { cpu_frame_id, gpu_frame_id, cpu_fresh, gpu_fresh, cpu_absent, gpu_absent }, cpu_sample_ms?, gpu_sample_ms?, phases_frame?, event_wait_ms?, runner?: { focused, occluded, stalled, surface_refused, throttle_ms } }, thresholds: { gpu_bound_share, cpu_bound_share, hitch_floor_ms, pacing_period_ms, present_wait_share, event_wait_share? } }
+  result: { live: { frame, frame_ms, cpu_ms, gpu_ms, gpu_timing_reason?, bound, bound_reason, render_scale_permille, internal_width?, internal_height?, resolution_reason?, last_acquire_ms?, wait_acquire_ms, wait_present_ms, wait_readback_ms, held, timing?: { cpu_frame_id, gpu_frame_id, cpu_fresh, gpu_fresh, cpu_absent, gpu_absent }, cpu_sample_ms?, gpu_sample_ms?, phases_frame?, event_wait_ms?, runner?: { focused, surface_access: normal|poll|skip, occluded, stalled, surface_refused, throttle_ms } }, thresholds: { gpu_bound_share, cpu_bound_share, hitch_floor_ms, pacing_period_ms, present_wait_share, event_wait_share? } }
   errors: F0003
 
 method: telemetry.mark
@@ -15693,6 +16662,225 @@ method: terrain.build_report
   result: { seed, resolution, platform, budget_bytes, steps: [{ id, ms, peak_bytes, warnings: [{ reason, message }] }], totals: { steps, ms, peak_bytes, warnings } }
   errors: limit_exceeded unknown_step
 
+method: terrain.carve_crater
+  permission: edit_scene
+  tool: terrain_carve_crater
+  mutating: true
+  cost: heavy
+  limit: {"kind":"items","max":2,"param":"center"}
+  param: buried_body object optional
+  param: center array required
+  param: central_peak_m number optional
+  param: central_peak_radius_frac number optional
+  param: crater_material_layer integer optional
+  param: crater_material_radius_m number optional
+  param: crater_material_strength number optional
+  param: depth_m number optional
+  param: diameter_m number optional
+  param: dry_run boolean optional
+  param: ejecta_extent number optional
+  param: ejecta_falloff number optional
+  param: ejecta_material_layer integer optional
+  param: ejecta_material_radius_m number optional
+  param: ejecta_material_strength number optional
+  param: foliage_blowdown_full_frac number optional
+  param: foliage_blowdown_radius_m number optional
+  param: foliage_blowdown_sink number optional
+  param: foliage_blowdown_tilt_rad number optional
+  param: foliage_clear_radius_m number optional
+  param: grass_clear_radius_m number optional
+  param: grass_feather_m number optional
+  param: immediate boolean optional
+  param: radius_m number optional
+  param: rim_height_m number optional
+  param: rim_noise_amplitude number optional
+  param: samples_per_frame integer optional
+  param: scorch_radius_m number optional
+  param: scorch_strength number optional
+  param: seed integer optional
+  result: { applied, dry_run, immediate, id?, center, radius_m, diameter_m, height_reach_m, depth_m, rim_height_m, pre_impact_y, floor_y, rim_y, rect, estimated_samples, samples_per_frame, estimated_frames, pending_craters?, pending_samples?, buried_body_pose }
+  errors: F0003 crater_bad_center crater_bad_depth crater_bad_ejecta crater_bad_foliage crater_bad_grass crater_bad_material crater_bad_radius crater_bad_scorch crater_too_many
+
+method: terrain.corridor_apply
+  permission: edit_scene
+  tool: terrain_corridor_apply
+  mutating: true
+  cost: light
+  param: bank_material_layer integer optional
+  param: closed boolean optional
+  param: entity integer optional
+  param: include_connected_roads boolean optional
+  param: layer_name string optional
+  param: mask_dir string optional
+  param: points array optional
+  param: profile object optional
+  param: profile_path string optional
+  param: road_asset string optional
+  param: road_entities array optional
+  param: road_entity integer optional
+  param: road_name string optional
+  param: spline_entity integer optional
+  param: station_range_m array optional
+  result: { entity, branch_count, road_revision_hash, layer_id, layer_name, recomputed_samples, modified_cells, dirty_rect, clamped_stations, junctions, mask_counts, mask_files, volumes, determinism_hash }
+  errors: F0003 corridor_file_too_large corridor_invalid_profile corridor_invalid_spline corridor_mask_io corridor_parse_error corridor_profile_read corridor_road_entity_not_found corridor_road_invalid_path corridor_road_no_project corridor_road_not_found corridor_road_parse_error corridor_road_spline_not_found corridor_spline_not_found corridor_too_many_stations corridor_unsupported_version edit_layer_no_terrain
+
+method: terrain.corridor_preview
+  permission: read
+  tool: terrain_corridor_preview
+  mutating: false
+  cost: light
+  param: closed boolean optional
+  param: entity integer optional
+  param: include_connected_roads boolean optional
+  param: points array optional
+  param: profile object optional
+  param: profile_path string optional
+  param: road_asset string optional
+  param: road_entities array optional
+  param: road_entity integer optional
+  param: road_name string optional
+  param: spline_entity integer optional
+  param: station_range_m array optional
+  result: { entity, branch_count, road_revision_hash, length_m, station_count, modified_cells, dirty_rect, footprint_bounds_xz, left_catch_line, right_catch_line, stations, clamped_stations, junctions, mask_counts, volumes, determinism_hash }
+  errors: F0003 corridor_file_too_large corridor_invalid_profile corridor_invalid_spline corridor_parse_error corridor_profile_read corridor_road_entity_not_found corridor_road_invalid_path corridor_road_no_project corridor_road_not_found corridor_road_parse_error corridor_road_spline_not_found corridor_spline_not_found corridor_too_many_stations corridor_unsupported_version
+
+method: terrain.corridor_volumes
+  permission: read
+  tool: terrain_corridor_volumes
+  mutating: false
+  cost: light
+  param: closed boolean optional
+  param: entity integer optional
+  param: include_connected_roads boolean optional
+  param: points array optional
+  param: profile object optional
+  param: profile_path string optional
+  param: road_asset string optional
+  param: road_entities array optional
+  param: road_entity integer optional
+  param: road_name string optional
+  param: spline_entity integer optional
+  param: station_range_m array optional
+  result: { entity, branch_count, road_revision_hash, length_m, cell_cut_m3, cell_fill_m3, cell_net_m3, aea_cut_m3, aea_fill_m3, aea_net_m3, discretization_bound_m3, within_bound, clamped_stations, junctions, stations, determinism_hash }
+  errors: F0003 corridor_file_too_large corridor_invalid_profile corridor_invalid_spline corridor_parse_error corridor_profile_read corridor_road_entity_not_found corridor_road_invalid_path corridor_road_no_project corridor_road_not_found corridor_road_parse_error corridor_road_spline_not_found corridor_spline_not_found corridor_too_many_stations corridor_unsupported_version
+
+method: terrain.crater_state
+  permission: read
+  tool: terrain_crater_state
+  mutating: false
+  cost: light
+  result: { has_terrain, has_craters_resource, idle, pending_craters, pending_samples, samples_per_frame, last_frame_samples, craters, scorch_count, foliage_zone_count, grass_clear_count, digest, collider }
+  errors: none
+
+method: terrain.deform_begin
+  permission: edit_scene
+  tool: terrain_deform_begin
+  mutating: true
+  cost: light
+  param: region object optional
+  result: { tx_id, journal_len, journal_seq, region }
+  errors: F0003 deform_bad_region deform_tx_open
+
+method: terrain.deform_commit
+  permission: edit_scene
+  tool: terrain_deform_commit
+  mutating: true
+  cost: heavy
+  param: flush_collider boolean optional
+  param: flush_shore boolean optional
+  param: tx_id integer optional
+  result: { tx_id, seq, journal_len, samples_changed, cave_clamped_samples, dirty_rect, volume, chunks_rebuilt, digest }
+  errors: F0003 deform_journal_full deform_map_mismatch deform_no_tx deform_tx_mismatch
+
+method: terrain.deform_load
+  permission: edit_scene
+  tool: terrain_deform_load
+  mutating: true
+  cost: heavy
+  param: flush_collider boolean optional
+  param: flush_shore boolean optional
+  param: path string required
+  result: { path, mode, bytes, seq, journal_len, entries_replayed, samples_written, dirty_rect, total_volume, chunks_rebuilt, digest }
+  errors: F0003 deform_blob_decode deform_blob_version deform_io_read deform_journal_full deform_map_mismatch deform_tx_open path_outside_project
+
+method: terrain.deform_restore
+  permission: edit_scene
+  tool: terrain_deform_restore
+  mutating: true
+  cost: heavy
+  param: flush_collider boolean optional
+  param: flush_shore boolean optional
+  param: point integer required
+  result: { point, journal_len, entries_rolled_back, samples_changed, dirty_rect, remaining_volume, chunks_rebuilt, digest }
+  errors: F0003 deform_bad_restore_point deform_map_mismatch deform_restore_before_baseline deform_tx_open
+
+method: terrain.deform_save
+  permission: assets
+  tool: terrain_deform_save
+  mutating: true
+  cost: heavy
+  param: mode string optional
+  param: path string required
+  result: { path, mode, bytes, journal_len, journal_seq, override_count, digest }
+  errors: F0003 deform_blob_decode deform_io_write path_outside_project
+
+method: terrain.deform_state
+  permission: read
+  tool: terrain_deform_state
+  mutating: false
+  cost: light
+  result: { has_terrain, open_tx, queued_ops, journal_len, journal_seq, baseline_seq, override_count, last_commit_volume, total_volume, cave_boundaries, digest }
+  errors: none
+
+method: terrain.deform_submit
+  permission: edit_scene
+  tool: terrain_deform_submit
+  mutating: true
+  cost: light
+  limit: {"kind":"items","max":2,"param":"center"}
+  limit: {"kind":"range","max":16.0,"min":1.0,"param":"iterations"}
+  param: center array required
+  param: depth_m number optional
+  param: falloff string optional
+  param: height_m number optional
+  param: iterations integer optional
+  param: op string required
+  param: radius_m number required
+  param: rim_height_m number optional
+  param: strength number optional
+  param: target_height_m number optional
+  param: tx_id integer optional
+  result: { tx_id, queued_ops }
+  errors: deform_bad_center deform_bad_depth deform_bad_iterations deform_bad_radius deform_bad_strength deform_no_tx deform_too_many_ops deform_tx_mismatch
+
+method: terrain.detail
+  permission: read
+  tool: terrain_detail
+  mutating: false
+  cost: light
+  result: { generation, fade_start, fade_end, triplanar_slope }
+  errors: F0003
+
+method: terrain.display_displacement
+  permission: read
+  tool: terrain_display_displacement
+  mutating: false
+  cost: light
+  result: { active, waves: [{ amplitude_m, wavelength_m, direction_deg, speed_m_s, phase_turns }], time_s, total_amplitude_m, total_slope, max_amplitude_m, max_slope, max_waves }
+  errors: F0003
+
+method: terrain.displayed_height
+  permission: read
+  tool: terrain_displayed_height
+  mutating: false
+  cost: light
+  limit: {"kind":"items","max":64,"param":"at"}
+  limit: {"kind":"range","max":1000000000.0,"min":-1000000000.0,"param":"time_s"}
+  param: at array required
+  param: time_s number optional
+  result: { entity, active, time_s, probes: [{ at, exact_height, offset, displayed_height, displayed_normal }] }
+  errors: F0003
+
 method: terrain.edit_layer_create
   permission: edit_scene
   tool: terrain_edit_layer_create
@@ -15795,6 +16983,55 @@ method: terrain.edit_layers
   param: entity integer optional
   result: { entity, layers: [{ id, name, index, blend, enabled, locked, opacity, procgen: { graph, output } | null, tiles, bounds }], active, recomputed_samples, unsaved }
   errors: F0003 edit_layer_no_terrain
+
+method: terrain.erode_grid
+  permission: assets
+  tool: terrain_erode_grid
+  mutating: true
+  cost: heavy
+  limit: {"kind":"range","max":10000.0,"min":1.0,"param":"iterations"}
+  limit: {"kind":"range","max":65535.0,"min":3.0,"param":"resolution"}
+  param: capacity number optional
+  param: deposit_rate number optional
+  param: dt number optional
+  param: erode_rate number optional
+  param: evaporate number optional
+  param: height_scale number optional
+  param: iterations integer optional
+  param: min_tilt number optional
+  param: name string optional
+  param: out_dir string optional
+  param: platform string optional
+  param: rain number optional
+  param: rain_jitter number optional
+  param: resolution integer required
+  param: seed integer optional
+  param: world_width number optional
+  result: { job: erosion:<n> }; agent.job_status.result: { maps: [{ map, asset, width, height, scale, curve, content_hash }], report }
+  errors: erosion_busy erosion_failed erosion_spawn_failed erosion_write_failed golden_path_denied limit_exceeded path_outside_project
+
+method: terrain.erode_thermal_aniso
+  permission: assets
+  tool: terrain_erode_thermal_aniso
+  mutating: true
+  cost: heavy
+  limit: {"kind":"items","max":2,"param":"dip"}
+  limit: {"kind":"range","max":10000.0,"min":1.0,"param":"iterations"}
+  limit: {"kind":"range","max":65535.0,"min":3.0,"param":"resolution"}
+  param: amount number optional
+  param: dip array optional
+  param: height_scale number optional
+  param: iterations integer optional
+  param: name string optional
+  param: out_dir string optional
+  param: platform string optional
+  param: resolution integer required
+  param: seed integer optional
+  param: talus_dip number optional
+  param: talus_scarp number optional
+  param: world_width number optional
+  result: { job: erosion:<n> }; agent.job_status.result: { maps: [{ map, asset, width, height, scale, curve, content_hash }], report }
+  errors: erosion_busy erosion_failed erosion_spawn_failed erosion_write_failed golden_path_denied limit_exceeded path_outside_project
 
 method: terrain.estimate
   permission: read
@@ -16049,6 +17286,16 @@ method: terrain.level_terrain
   result: { terrain, files: { layers, map, holes, weights, scatter_paint, grass_density }, loaded: [{ entity, level, digest, map_id }], status }
   errors: level_terrain_invalid
 
+method: terrain.load_crater_state
+  permission: edit_scene
+  tool: terrain_load_crater_state
+  mutating: true
+  cost: heavy
+  param: immediate boolean optional
+  param: path string required
+  result: { path, bytes, immediate, version, craters, height_patches, paint_patches, scorches, foliage_zones, grass_clears, digest }
+  errors: F0003 crater_state_decode crater_state_mismatch crater_state_read crater_state_version
+
 method: terrain.load_grass_density
   permission: edit_scene
   tool: terrain_load_grass_density
@@ -16184,6 +17431,174 @@ method: terrain.redo_grass_density
   cost: light
   result: { entity, stepped, side, painted, digest, undo_depth, redo_depth }
   errors: none
+
+method: terrain.sand_config
+  permission: edit_scene
+  tool: terrain_sand_config
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"moisture"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"rate"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"soaked_at"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"wet_at"}
+  limit: {"kind":"range","max":63.0,"min":0.0,"param":"dry_repose_tan"}
+  limit: {"kind":"range","max":63.0,"min":0.0,"param":"soaked_repose_tan"}
+  limit: {"kind":"range","max":63.0,"min":0.0,"param":"wet_repose_tan"}
+  limit: {"kind":"range","max":64.0,"min":1.0,"param":"iterations"}
+  param: dry_repose_tan number optional
+  param: enabled boolean optional
+  param: iterations integer optional
+  param: moisture number optional
+  param: rate number optional
+  param: soaked_at number optional
+  param: soaked_repose_tan number optional
+  param: wet_at number optional
+  param: wet_repose_tan number optional
+  result: { enabled, dry_repose_tan, wet_repose_tan, soaked_repose_tan, moisture, wet_at, soaked_at, iterations, rate }
+  errors: sand_bad_angle sand_bad_iterations sand_bad_moisture sand_bad_rate
+
+method: terrain.sand_footprint
+  permission: edit_scene
+  tool: terrain_sand_footprint
+  mutating: true
+  cost: light
+  param: x number optional
+  param: y number optional
+  param: yaw number optional
+  param: z number optional
+  result: { center, half_size, yaw, albedo, wetness, cell_x, cell_z, decal_slot, decal_generation }
+  errors: sand_footprint_no_pool sand_wet_bad_params
+
+method: terrain.sand_relax
+  permission: edit_scene
+  tool: terrain_sand_relax
+  mutating: true
+  cost: heavy
+  limit: {"kind":"items","max":2,"param":"center"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"moisture"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"rate"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"soaked_at"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"wet_at"}
+  limit: {"kind":"range","max":63.0,"min":0.0,"param":"dry_repose_tan"}
+  limit: {"kind":"range","max":63.0,"min":0.0,"param":"soaked_repose_tan"}
+  limit: {"kind":"range","max":63.0,"min":0.0,"param":"wet_repose_tan"}
+  limit: {"kind":"range","max":64.0,"min":1.0,"param":"iterations"}
+  param: center array required
+  param: dry_repose_tan number optional
+  param: flush_collider boolean optional
+  param: flush_shore boolean optional
+  param: iterations integer optional
+  param: moisture number optional
+  param: radius_m number required
+  param: rate number optional
+  param: soaked_at number optional
+  param: soaked_repose_tan number optional
+  param: wet_at number optional
+  param: wet_repose_tan number optional
+  result: { tx_id, seq, samples_changed, samples_moved, mass_error_mm, max_axis_drop_mm, iterations_run, chunks_rebuilt, digest }
+  errors: F0003 deform_journal_full deform_map_mismatch deform_tx_open sand_bad_angle sand_bad_iterations sand_bad_moisture sand_bad_rate sand_bad_region
+
+method: terrain.sand_shade
+  permission: read
+  tool: terrain_sand_shade
+  mutating: false
+  cost: light
+  param: kind string optional
+  param: water_y number optional
+  param: x number optional
+  param: y number optional
+  param: z number optional
+  result: { kind, albedo, normal, wetness }
+  errors: sand_wet_bad_params
+
+method: terrain.sand_state
+  permission: read
+  tool: terrain_sand_state
+  mutating: false
+  cost: light
+  result: { enabled, dry_repose_tan, wet_repose_tan, soaked_repose_tan, moisture, wet_at, soaked_at, iterations, rate, has_terrain, last_commit_volume, mass_error_mm, samples_moved, max_axis_drop_mm, mask_installed, width, height }
+  errors: none
+
+method: terrain.sand_wet
+  permission: read
+  tool: terrain_sand_wet
+  mutating: false
+  cost: light
+  result: { origin_x, origin_z, cell_m, width, depth, writer, generation, tau_s, mean_wetness, runup_m }
+  errors: none
+
+method: terrain.sand_wet_step
+  permission: edit_scene
+  tool: terrain_sand_wet_step
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":100.0,"min":0.01,"param":"cell_m"}
+  limit: {"kind":"range","max":1000000.0,"min":0.001,"param":"tau_s"}
+  limit: {"kind":"range","max":1000000000.0,"min":-1000000.0,"param":"time_s"}
+  limit: {"kind":"range","max":1024.0,"min":1.0,"param":"depth"}
+  limit: {"kind":"range","max":1024.0,"min":1.0,"param":"width"}
+  limit: {"kind":"range","max":2.0,"min":0.0,"param":"beach_slope"}
+  limit: {"kind":"range","max":2.0,"min":0.0,"param":"slope"}
+  limit: {"kind":"range","max":20.0,"min":0.0,"param":"wave_height_m"}
+  limit: {"kind":"range","max":60.0,"min":0.0,"param":"period_s"}
+  param: beach_slope number optional
+  param: cell_m number optional
+  param: depth integer optional
+  param: ground_y number optional
+  param: origin_x number optional
+  param: origin_z number optional
+  param: period_s number optional
+  param: slope number optional
+  param: tau_s number optional
+  param: time_s number optional
+  param: water_y number optional
+  param: wave_height_m number optional
+  param: width integer optional
+  result: { time_s, runup_m, writer, generation, mean_wetness, wet_cells }
+  errors: sand_wet_bad_params sand_wet_size
+
+method: terrain.sand_wet_write
+  permission: edit_scene
+  tool: terrain_sand_wet_write
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":1000000000.0,"min":-1000000.0,"param":"time_s"}
+  param: generation integer optional
+  param: last_wet_s array optional
+  param: time_s number optional
+  param: wetness array optional
+  result: { applied, generation, writer, mean_wetness }
+  errors: sand_wet_bad_params sand_wet_size
+
+method: terrain.sand_wetness
+  permission: edit_scene
+  tool: terrain_sand_wetness
+  mutating: true
+  cost: heavy
+  limit: {"kind":"items","max":1048576,"param":"moisture_milli"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"moisture"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"rect_moisture"}
+  param: clear boolean optional
+  param: height integer optional
+  param: moisture number optional
+  param: moisture_milli array optional
+  param: origin_col integer optional
+  param: origin_row integer optional
+  param: rect_height integer optional
+  param: rect_moisture number optional
+  param: rect_width integer optional
+  param: width integer optional
+  result: { mask_installed, cleared, width, height, moisture, moisture_milli }
+  errors: F0003 sand_bad_moisture sand_bad_wetness
+
+method: terrain.save_crater_state
+  permission: assets
+  tool: terrain_save_crater_state
+  mutating: true
+  cost: heavy
+  param: path string required
+  result: { path, bytes, version, craters, height_patches, paint_patches, scorches, foliage_zones, grass_clears, digest }
+  errors: F0003 crater_carve_in_progress crater_state_decode crater_state_write
 
 method: terrain.save_grass_density
   permission: assets
@@ -16333,6 +17748,29 @@ method: terrain.set_debug_view
   cost: light
   param: view any required {}
   result: { before: { id, name, channels }, after: { id, name, channels } }
+  errors: F0003
+
+method: terrain.set_detail
+  permission: edit_scene
+  tool: terrain_set_detail
+  mutating: true
+  cost: light
+  param: fade_end number optional
+  param: fade_start number optional
+  param: triplanar_slope number optional
+  result: { before: { generation, fade_start, fade_end, triplanar_slope }, after: { ... } }
+  errors: F0003
+
+method: terrain.set_display_displacement
+  permission: edit_scene
+  tool: terrain_set_display_displacement
+  mutating: true
+  cost: light
+  limit: {"kind":"items","max":4,"param":"waves"}
+  limit: {"kind":"range","max":1000000000.0,"min":-1000000000.0,"param":"time_s"}
+  param: time_s number optional
+  param: waves array optional
+  result: { before, after }
   errors: F0003
 
 method: terrain.set_forest_flight
@@ -16649,6 +18087,69 @@ method: terrain.water
   result: { entity, terrains, water, time, probes: [{ at, surface_height, ground_height, depth, wet, slope, shore_distance, foam, opacity_from_above }] }
   errors: F0003
 
+method: terrain.wave_wet
+  permission: read
+  tool: terrain_wave_wet
+  mutating: false
+  cost: light
+  limit: {"kind":"items","max":64,"param":"points"}
+  param: points array optional
+  result: { width, rows, cell_m, origin_x, origin_z, mean_wetness, render_only, writer, samples }
+  errors: wave_wet_bad_params
+
+method: terrain.wave_wet_set
+  permission: edit_scene
+  tool: terrain_wave_wet_set
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":100.0,"min":0.01,"param":"cell_m"}
+  limit: {"kind":"range","max":1000000.0,"min":-1000000.0,"param":"origin_x"}
+  limit: {"kind":"range","max":1000000.0,"min":-1000000.0,"param":"origin_z"}
+  limit: {"kind":"range","max":1024.0,"min":1.0,"param":"rows"}
+  limit: {"kind":"range","max":1024.0,"min":1.0,"param":"width"}
+  param: cell_m number optional
+  param: dry boolean optional
+  param: origin_x number optional
+  param: origin_z number optional
+  param: rows integer optional
+  param: width integer optional
+  result: { width, rows, cell_m, origin_x, origin_z, mean_wetness, render_only, writer, samples }
+  errors: wave_wet_bad_params wave_wet_size
+
+method: terrain.wave_wet_step
+  permission: edit_scene
+  tool: terrain_wave_wet_step
+  mutating: true
+  cost: light
+  limit: {"kind":"items","max":65536,"param":"depths"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"normal_y"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"occlusion"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"rain"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"weather"}
+  limit: {"kind":"range","max":100.0,"min":0.001,"param":"soften_m"}
+  limit: {"kind":"range","max":1000.0,"min":0.0,"param":"runup"}
+  limit: {"kind":"range","max":1000.0,"min":0.0,"param":"water_depth"}
+  limit: {"kind":"range","max":10000.0,"min":-10000.0,"param":"ground_y"}
+  limit: {"kind":"range","max":10000.0,"min":-10000.0,"param":"open_water_y"}
+  limit: {"kind":"range","max":4096.0,"min":1.0,"param":"frames"}
+  limit: {"kind":"range","max":60.0,"min":0.0,"param":"dt"}
+  limit: {"kind":"range","max":90.0,"min":0.0,"param":"slope_deg"}
+  param: depths array optional
+  param: dt number optional
+  param: frames integer optional
+  param: ground_y number optional
+  param: normal_y number optional
+  param: occlusion number optional
+  param: open_water_y number optional
+  param: rain number optional
+  param: runup number optional
+  param: slope_deg number optional
+  param: soften_m number optional
+  param: water_depth number optional
+  param: weather number optional
+  result: { frames, dt, mean_wetness, wet_cells, render_only, writer }
+  errors: wave_wet_bad_params wave_wet_size
+
 method: terrain.wind
   permission: read
   tool: terrain_wind
@@ -16799,6 +18300,136 @@ method: timers.list
   cost: light
   result: { timers: [{ remaining_secs, interval_secs, owner, action: { kind: "callback" } | { kind: "message", target, message_type } }], count }
   errors: none
+
+method: tune.ab_record
+  permission: play
+  tool: tune_ab_record
+  mutating: true
+  cost: light
+  param: scenario string required
+  param: seconds number required
+  result: { scenario, seconds, scenario_seconds, channels: [{ name, max_abs_err, pass }], shipped, live, report }
+  errors: tune_ab_feel tune_ab_scenario tune_bad_params tune_io
+
+method: tune.diff
+  permission: read
+  tool: tune_diff
+  mutating: false
+  cost: light
+  result: { changed: [{ id, shipped, value, delta_text }] }
+  errors: none
+
+method: tune.get
+  permission: read
+  tool: tune_get
+  mutating: false
+  cost: light
+  param: id string required
+  result: { id, value, shipped, live, queued, norm, delta_text, unit, kind }
+  errors: tune_bad_params tune_unknown_id
+
+method: tune.journal
+  permission: read
+  tool: tune_journal
+  mutating: false
+  cost: light
+  param: limit integer optional
+  result: { entries: [{ tick, wall_unix_ms, id, old, new, source }] }
+  errors: tune_bad_params
+
+method: tune.list
+  permission: read
+  tool: tune_list
+  mutating: false
+  cost: light
+  result: { context, changed, groups: [{ name, changed }], dials: [{ id, label, group, kind, unit, min, max, step, scale, hint_low, hint_high, note, quick, value, shipped, live, queued, norm, delta_text, labels }], live_edit, allow_save_as_shipped, tuned, fingerprint, generation }
+  errors: none
+
+method: tune.panel_close
+  permission: play
+  tool: tune_panel_close
+  mutating: true
+  cost: light
+  result: { open, tab, selected, compare_held, tuned, pass_through, changed }
+  errors: tune_bad_params
+
+method: tune.panel_open
+  permission: play
+  tool: tune_panel_open
+  mutating: true
+  cost: light
+  param: pass_through boolean optional
+  param: tab string optional
+  result: { open, tab, selected, compare_held, tuned, pass_through, changed }
+  errors: tune_bad_params
+
+method: tune.panel_state
+  permission: read
+  tool: tune_panel_state
+  mutating: false
+  cost: light
+  result: { open, tab, selected, compare_held, tuned, pass_through, changed }
+  errors: tune_bad_params
+
+method: tune.preset_apply
+  permission: play
+  tool: tune_preset_apply
+  mutating: true
+  cost: light
+  param: name string optional
+  result: { name, queued }
+  errors: tune_bad_params tune_editing_locked tune_kind_mismatch tune_out_of_range tune_preset_exists tune_preset_unknown tune_unknown_id
+
+method: tune.preset_save
+  permission: play
+  tool: tune_preset_save
+  mutating: true
+  cost: light
+  param: name string optional
+  param: note string optional
+  param: only_changed boolean optional
+  result: { name, kind }
+  errors: tune_bad_params tune_editing_locked tune_format tune_preset_exists tune_preset_reserved
+
+method: tune.presets
+  permission: read
+  tool: tune_presets
+  mutating: false
+  cost: light
+  result: { presets: [{ name, kind, note }] }
+  errors: none
+
+method: tune.reset
+  permission: play
+  tool: tune_reset
+  mutating: true
+  cost: light
+  param: all boolean optional
+  param: group string optional
+  param: id string optional
+  result: { reset, generation }
+  errors: tune_bad_params tune_editing_locked tune_unknown_id
+
+method: tune.save
+  permission: play
+  tool: tune_save
+  mutating: true
+  cost: light
+  param: path string optional
+  result: { path, backup }
+  errors: tune_bad_params tune_editing_locked tune_format tune_io tune_shipped_pinned
+
+method: tune.set
+  permission: play
+  tool: tune_set
+  mutating: true
+  cost: light
+  param: changes array optional
+  param: id string optional
+  param: source string optional
+  param: value any optional {}
+  result: { queued, generation, pending }
+  errors: tune_bad_params tune_editing_locked tune_kind_mismatch tune_out_of_range tune_unknown_id
 
 method: tweens.list
   permission: read
@@ -18173,6 +19804,16 @@ method: vfs.read
   result: { path, size, truncated, text? | base64? }
   errors: vfs_io vfs_none vfs_not_found vfs_not_mounted vfs_path_invalid
 
+method: vfx.add_graph
+  permission: edit_scene
+  tool: vfx_add_graph
+  mutating: true
+  cost: light
+  param: asset string required
+  param: name string optional
+  result: { name, asset, graph, key, uses_time, params }
+  errors: F0003 F0016
+
 method: vfx.blast_gust
   permission: read
   tool: vfx_blast_gust
@@ -18327,7 +19968,7 @@ method: vfx.describe
   mutating: false
   cost: light
   param: system string required
-  result: { name, version, budget, has_events, max_lifetime, emitters: [{ name, spawn_mode, lifetime, wind_response, wind_drag, drag, events, event_tail_s, shape: { kind, mesh?, mesh_status?: ok | missing_mesh | bad_mesh, triangles?, area?, skinned?, max_per_frame?, error? }, kill: { below, volume: null | { shape, half_extents | radius, center, kill }, depth_collision }, render: { mode, link?, max_points?, texture?, mesh?, mesh_status?: cube | ok | missing_mesh | bad_mesh, triangles?, indices?, lit?, normals?: null | source | smooth | faceted, sides?: two_sided_lit | two_sided_flat, error? } }], mesh_draws: null | [{ mesh, slot, normals, indices, instances }], cube_draw: null | { bucketed, vertices, instances }, definition }
+  result: { name, version, budget, has_events, max_lifetime, emitters: [{ name, spawn_mode, lifetime, wind_response, wind_drag, drag, events, event_tail_s, shape: { kind, mesh?, mesh_status?: ok | missing_mesh | bad_mesh, triangles?, area?, skinned?, max_per_frame?, error? }, kill: { below, volume: null | { shape, half_extents | radius, center, kill }, depth_collision, ground_follow: null | { reach, height } }, render: { mode, link?, max_points?, texture?, mesh?, mesh_status?: cube | ok | missing_mesh | bad_mesh, triangles?, indices?, lit?, normals?: null | source | smooth | faceted, sides?: two_sided_lit | two_sided_flat, error?, art?: { texture, texture_status: none | ok | missing_texture | bad_texture | art_full, blend, flipbook, uv_rects, material: none | unlit | lit, normal_map, error? }, graph?, graph_status?: ok | missing_graph | graph_full, graph_error? } }], mesh_draws: null | [{ mesh, slot, normals, indices, instances }], cube_draw: null | { bucketed, vertices, instances }, definition }
   errors: F0003 F0016
 
 method: vfx.entry_state
@@ -18424,6 +20065,18 @@ method: vfx.medium
   result: { atmosphere, gravity, wind, variant_suffix, variants: [{ effect, plays }] }
   errors: F0016
 
+method: vfx.parity
+  permission: read
+  tool: vfx_parity
+  mutating: false
+  cost: light
+  limit: {"kind":"range","max":120.0,"min":1.0,"param":"steps"}
+  param: check boolean optional
+  param: steps integer optional
+  param: system string optional
+  result: { effects: [{ effect, path, reference, tolerance_m, ground_height_tolerance_m, tolerance_why, checked, pass, max_error_m, max_height_error_m, cpu_live, gpu_live }], system, emitters: [{ name, render, path, compared }], note }
+  errors: F0003 F0016
+
 method: vfx.place_rut
   permission: edit_scene
   tool: place_rut
@@ -18515,7 +20168,7 @@ method: vfx.significance
   cost: light
   limit: {"kind":"range","max":1000.0,"min":1.0,"param":"limit"}
   param: limit integer optional
-  result: { enabled, caps, counts: { full, reduced, paused, culled, finishing }, rejected_spawns, rejected_total, stolen_total, transitions, transitions_total, spawned, warmup_particles, spawn_cap_reached, system_priority, instance_priority, instances, ranked: [{ rank, id, system, state, finishing, score, distance, visible, priority, age, live, frames_in_state }] }
+  result: { enabled, caps, crowd: { enabled, engaged, caps }, counts: { full, reduced, paused, culled, finishing }, rejected_spawns, rejected_total, stolen_total, transitions, transitions_total, spawned, warmup_particles, spawn_cap_reached, system_priority, instance_priority, instances, ranked: [{ rank, id, system, state, finishing, score, distance, visible, priority, age, live, frames_in_state }] }
   errors: F0016
 
 method: vfx.significance_set
@@ -18524,10 +20177,11 @@ method: vfx.significance_set
   mutating: true
   cost: light
   param: caps object optional
+  param: crowd boolean optional
   param: priority object optional
   param: system_cap object optional
   param: tier string optional
-  result: { before, caps }
+  result: { before, caps, crowd: { enabled, engaged, caps } }
   errors: F0003 F0016
 
 method: vfx.spawn
@@ -18597,7 +20251,7 @@ method: vfx.stats
   tool: vfx_stats
   mutating: false
   cost: light
-  result: { capacity, smoke_budget, sorted, live, live_alpha, live_mesh, headroom, smoke_headroom, last_scheduled, pending_jobs, instances: [{ id, effect, live, budget, active, age }] }
+  result: { capacity, smoke_budget, sorted, live, live_alpha, live_mesh, headroom, smoke_headroom, last_scheduled, pending_jobs, live_effects, cpu: { spawn_ms, update_ms, lights_ms, upload_ms, record_ms, total_ms, average_ms, spawned }, instances: [{ id, effect, live, budget, active, age }] }
   errors: F0016
 
 method: vfx.systems
@@ -19086,6 +20740,40 @@ method: water.floaters
   result: { count, floaters: [{ entity, points, volume_m3, fluid_density, linear_drag, angular_drag, state: { tick, force, torque, submerged_volume_m3, submerged_fraction, wet_points } | null }] }
   errors: F0003
 
+method: water.hull_floaters
+  permission: read
+  tool: water_hull_floaters
+  mutating: false
+  cost: light
+  param: entity integer optional
+  result: { count, floaters: [{ entity, hulls, volume_m3, fluid_density, state: { tick, force, torque, submerged_volume_m3, submerged_fraction } | null }] }
+  errors: F0003
+
+method: water.hull_step
+  permission: read
+  tool: water_hull_step
+  mutating: false
+  cost: light
+  param: angular_velocity array optional
+  param: center_of_mass array optional
+  param: density number optional
+  param: dt number optional
+  param: flow array optional
+  param: fluid_density number optional
+  param: gravity number optional
+  param: half array optional
+  param: hulls array optional
+  param: inv_inertia array optional
+  param: linear_velocity array optional
+  param: mass number optional
+  param: position array optional
+  param: rotation array optional
+  param: steps integer optional
+  param: water_height number optional
+  param: water_slope array optional
+  result: { position, rotation, linear_velocity, angular_velocity, submerged_volume_m3, mass_kg, steps, state_hash }
+  errors: hull_water_bad_mesh hull_water_bad_params hull_water_steps
+
 method: water.ocean
   permission: read
   tool: water_ocean
@@ -19127,6 +20815,17 @@ method: water.probe
   result: { bodies, probes: [{ at, body, surface_height, flow, speed, lateral, half_width, depth, distance_along, froude, standing_wavelength_m }] }
   errors: none
 
+method: water.put_ripple
+  permission: play
+  tool: water_put_ripple
+  mutating: true
+  cost: light
+  param: pos array required
+  param: size number required
+  param: strength number required
+  result: { serial, live, dropped, capacity }
+  errors: water_ripple_bad_params
+
 method: water.raycast
   permission: read
   tool: water_raycast
@@ -19139,6 +20838,14 @@ method: water.raycast
   param: max_distance number optional
   param: origin array required
   result: { hit, bodies, tick, body?, distance?, point?, normal?, from_below?, step_m?, velocity?, crest_foam?, depth_m?, breaking?, shore_foam? }
+  errors: none
+
+method: water.ripples
+  permission: read
+  tool: water_ripples
+  mutating: false
+  cost: light
+  result: { count, live, dropped, capacity }
   errors: none
 
 method: water.set
@@ -19227,6 +20934,112 @@ method: water.surface
   result: { shore, bodies, tick, seconds, points: [{ at, body, height, normal, velocity, crest_foam, rest, miss_m, depth_m, shore_m, breaking, shore_foam }] }
   errors: none
 
+method: water.swash_enable
+  permission: edit_scene
+  tool: water_swash_enable
+  mutating: true
+  cost: light
+  param: enabled boolean required
+  param: paused boolean optional
+  param: reset boolean optional
+  result: { before, enabled, paused, generation, reset_requested, config }
+  errors: F0003
+
+method: water.swash_set_strip
+  permission: edit_scene
+  tool: water_swash_set_strip
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":0.5,"min":0.0,"param":"manning"}
+  limit: {"kind":"range","max":2.0,"min":0.2,"param":"breaking_index"}
+  limit: {"kind":"range","max":4.0,"min":0.05,"param":"cell_size"}
+  limit: {"kind":"range","max":8.0,"min":0.0,"param":"foam_gain"}
+  param: align_to_shore boolean optional
+  param: breaking_index number optional
+  param: calm number optional
+  param: cell_size number optional
+  param: edge_margin array optional
+  param: enabled boolean optional
+  param: foam_gain number optional
+  param: foam_life number optional
+  param: manning number optional
+  param: origin array optional
+  param: reset boolean optional
+  param: rim_edges integer optional
+  param: rim_width number optional
+  param: sea_level number optional
+  param: strip_size array optional
+  param: wave_amplitude number optional
+  param: wave_dir array optional
+  param: wave_period number optional
+  param: wave_seed integer optional
+  param: wave_variation number optional
+  param: wet_dry_seconds number optional
+  param: yaw number optional
+  result: { before, enabled, generation, grid_size, config }
+  errors: F0003
+
+method: water.swash_stats
+  permission: read
+  tool: water_swash_stats
+  mutating: false
+  cost: light
+  param: readback boolean optional
+  result: { plugin, renderer, enabled, paused, generation, deterministic_sim_path, config, wetness_mask, stats }
+  errors: none
+
+method: water.underwater_set_lens
+  permission: edit_scene
+  tool: water_underwater_set_lens
+  mutating: true
+  cost: light
+  param: clear boolean optional
+  param: clear_on_cut boolean optional
+  param: drain number optional
+  param: enabled boolean optional
+  param: film_life_secs number optional
+  param: glare_strength number optional
+  param: opening number optional
+  param: rain_rate number optional
+  param: spray number optional
+  result: { before, after }
+  errors: F0003
+
+method: water.underwater_set_medium
+  permission: edit_scene
+  tool: water_underwater_set_medium
+  mutating: true
+  cost: light
+  param: bed_reflectance array optional
+  param: custom_optics object optional
+  param: enabled boolean optional
+  param: line_width_px number optional
+  param: surface_height number optional
+  param: wave_amplitude number optional
+  param: wave_frequency number optional
+  result: { before, after }
+  errors: F0003
+
+method: water.underwater_set_preset
+  permission: edit_scene
+  tool: water_underwater_set_preset
+  mutating: true
+  cost: light
+  param: apply_bodies boolean optional
+  param: apply_fog boolean optional
+  param: clarity number optional
+  param: preset string optional
+  result: { before, after }
+  errors: F0003
+
+method: water.underwater_state
+  permission: read
+  tool: water_underwater_state
+  mutating: false
+  cost: light
+  result: { preset, clarity, optics, visibility_m, surface_height, tier, effective_tier, camera, medium, lens, particulates }
+  errors: F0003
+
 method: wind.add_source
   permission: edit_scene
   tool: wind_add_source
@@ -19251,6 +21064,15 @@ method: wind.add_source
   param: velocity_m_per_s array optional
   result: { id, position, gameplay, source: { kind, … }, source_entities }
   errors: F0003 wind_source_limit
+
+method: wind.apply_preset
+  permission: edit_scene
+  tool: wind_apply_preset
+  mutating: true
+  cost: light
+  param: name string required
+  result: { name, mean_m_per_s, gustiness, inserted }
+  errors: unknown_preset
 
 method: wind.field
   permission: read
@@ -19313,7 +21135,7 @@ method: window.get
   tool: window_get
   mutating: false
   cost: light
-  result: { title, width, height, mode: windowed|borderless_fullscreen|exclusive_fullscreen, monitor: { kind: current|primary|name|index, name?, index? }|null, fullscreen_monitor: integer|null, fullscreen_monitor_name: string|null, present_mode: vsync|vsync_relaxed|immediate, resizable, decorations, cursor_visible, cursor_grab: none|confined|locked, cursor_grab_effective: none|confined|locked|null, cursor_grab_backend: windows|x11|wayland|macos|android|other|null, cursor_grab_fallback: string|null, cursor_grab_error: { code, requested, attempted, backend, message }|null, cursor_grab_held: boolean, ime_enabled, app_id, physical_width, physical_height, scale_factor, extra_windows: [{ entity, title, os_window: boolean, refused: window_extra_fixed_platform|window_extra_create_failed|null }] }
+  result: { title, width, height, mode: windowed|borderless_fullscreen|exclusive_fullscreen, monitor: { kind: current|primary|name|index, name?, index? }|null, fullscreen_monitor: integer|null, fullscreen_monitor_name: string|null, present_mode: vsync|vsync_relaxed|immediate, resizable, decorations, cursor_visible, cursor_grab: none|confined|locked, cursor_grab_effective: none|confined|locked|null, cursor_grab_backend: windows|x11|wayland|macos|android|other|null, cursor_grab_fallback: string|null, cursor_grab_error: { code, requested, attempted, backend, message }|null, cursor_grab_held: boolean, cursor_image: { width, height, hotspot_x, hotspot_y }|null, ime_enabled, app_id, physical_width, physical_height, scale_factor, occluded: boolean, render_frames_skipped: integer, extra_windows: [{ entity, title, os_window: boolean, refused: window_extra_fixed_platform|window_extra_create_failed|null }] }
   errors: window_none
 
 method: window.set
@@ -19348,6 +21170,24 @@ method: world.hlod_proxy
   result: { level, format_version, hlod_atlas_px, hlod_atlas_max_px, atlases, voxel_proxies, shadow_cascades, shadows: { enabled, tier, cascades }, nodes: [{ node, level, cell, mesh, color, proxy_bytes, atlas: null | { material, textures, size, texels_per_m, asked_texels_per_m, capped, bake_error_m, miss_ratio, alpha_masked }, kinds: [mesh | atlas | voxel], voxel: null | { proxy, instances, voxels, voxel_size_m, bytes }, casts_shadow }] }
   errors: hlod_index_unreadable hlod_no_proxies hlod_node_unknown hlod_voxels_unreadable
 
+method: world.horizon_rebake
+  permission: play
+  tool: world_horizon_rebake
+  mutating: true
+  cost: light
+  limit: {"kind":"items","max":3,"param":"camera"}
+  param: camera array optional
+  result: { generation, state }
+  errors: F0003
+
+method: world.horizon_status
+  permission: read
+  tool: world_horizon_status
+  mutating: false
+  cost: light
+  result: { enabled, mode, tier, state, cell, center, generation, columns, rows, baked_texels, rays_per_step, radius_m, seam_band_m, measured_cheap }
+  errors: none
+
 method: world.pick
   permission: read
   tool: world_pick
@@ -19369,6 +21209,39 @@ method: world.pick
   param: terrain boolean optional
   result: { hit: { entity, name, layer, surface: "terrain"|"mesh", point, normal, distance, triangle } | null, count } or, with all_layers, { hits: [...], count }
   errors: none
+
+method: world_displacement.set_tick
+  permission: edit_scene
+  tool: world_displacement_set_tick
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"fraction"}
+  param: fraction number optional
+  param: tick integer required
+  result: { status, waves, max_waves, max_waves_low_tier, max_height_m }
+  errors: F0003
+
+method: world_displacement.set_waves
+  permission: edit_scene
+  tool: world_displacement_set_waves
+  mutating: true
+  cost: light
+  limit: {"kind":"items","max":256,"param":"waves"}
+  limit: {"kind":"range","max":32.0,"min":1.0,"param":"cap"}
+  param: cap integer optional
+  param: waves array required
+  result: { before, after }
+  errors: F0003
+
+method: world_displacement.status
+  permission: read
+  tool: world_displacement_status
+  mutating: false
+  cost: light
+  limit: {"kind":"items","max":64,"param":"at"}
+  param: at array optional
+  result: { status: { waves, running, drawn, cap, dropped, tick, fraction, height_bound_m }, waves, max_waves, max_waves_low_tier, max_height_m, probes?: [{ at, height, gradient, normal }] }
+  errors: F0003
 
 method: xr.capture_eye
   permission: read

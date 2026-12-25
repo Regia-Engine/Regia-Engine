@@ -43,6 +43,7 @@ pub mod cpu;
 mod debug_pass;
 pub(crate) mod depth_gbuffer;
 pub(crate) mod gpu;
+pub mod light_tree;
 pub mod scene;
 
 pub use debug_pass::{

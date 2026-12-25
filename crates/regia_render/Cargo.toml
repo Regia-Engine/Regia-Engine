@@ -12,6 +12,9 @@ workspace = true
 
 [dependencies]
 regia_core = { workspace = true }
+# The camera's vertical field of view is a dial (ADR-16406). The trait is ECS-free; the
+# framework binds the component.
+regia_tune = { workspace = true }
 # DLSS Super Resolution through NGX (ADR-2002), only with the `dlss` feature.
 regia_dlss = { workspace = true, optional = true }
 regia_xess = { workspace = true, optional = true }

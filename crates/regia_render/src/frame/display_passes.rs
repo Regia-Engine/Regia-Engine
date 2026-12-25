@@ -56,6 +56,12 @@ pub(super) struct SimulateInputs<'a> {
     pub(super) depth_view: &'a wgpu::TextureView,
     /// Attachment size of the scene depth.
     pub(super) attach: (u32, u32),
+    /// The forward-pass fog active this frame (ADR-15783).
+    pub(super) forward_fog: crate::FogSettings,
+    /// Extra directional lights packed with their shadow tile codes (ADR-15783).
+    pub(super) extra_directional: [[f32; 4]; 2 * crate::MAX_EXTRA_DIRECTIONAL],
+    /// The frame's shadow atlas view for [`crate::LayerLightShadows`] (ADR-15783).
+    pub(super) atlas_view: &'a wgpu::TextureView,
 }
 
 /// What the HDR translucent layers read.
@@ -308,6 +314,9 @@ impl FrameRenderer {
             msaa_depth,
             depth_view,
             attach: (attach_w, attach_h),
+            forward_fog,
+            extra_directional,
+            atlas_view,
         } = *inputs;
         let _span = tracing::info_span!("translucent_simulate").entered();
         // HDR effects draw into this player's image, not the whole split-screen output.
@@ -385,6 +394,69 @@ impl FrameRenderer {
         if let Some((size, atlas)) = self.atlas.clone() {
             self.bind_precip_occlusion(&atlas, size);
         }
+        // ADR-15783: forward height/linear/aerial fog and outdoor LUTs to translucent layers.
+        let fog_binding = crate::translucent::LayerFog {
+            params: forward_fog.params_vec4(),
+            color: forward_fog.color_vec4(),
+            fog_exposure: crate::post::exposure_from_ev100(scene.exposure_ev),
+            sky_scale: crate::SKY_IBL_SCALE,
+            aerial_lut: self
+                .outdoor_ran_atmo
+                .then(|| self.outdoor.aerial_lut_view())
+                .flatten(),
+            froxel_fog: self
+                .outdoor_ran_fog
+                .then(|| self.outdoor.froxel_fog_view())
+                .flatten(),
+            froxel_grid: self.outdoor.froxel_grid(),
+            froxel_range: [scene.near.max(0.05), scene.far.max(scene.near.max(0.05) + 0.1)],
+        };
+        let fog_active = fog_binding.params[3] > 0.5
+            || fog_binding.aerial_lut.is_some()
+            || fog_binding.froxel_fog.is_some();
+        let fog_opt = fog_active.then_some(&fog_binding);
+        for layer in &self.translucent {
+            layer.bind_fog(fog_opt);
+        }
+        // ADR-10495 / ADR-15783: forward frame extra directional lights and their shadow tiles to
+        // translucent layers. When the frame has no extra directional lights, clear only if the
+        // frame itself previously bound them so standalone tests' manual bindings survive.
+        let has_extra = extra_directional
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[0][3] > 0.5);
+        if has_extra {
+            if let (Some(frame), Some(lights), Some(counts), Some(indices), Some(tiles)) = (
+                self.frame_buf.as_ref(),
+                self.lights_buf.as_ref(),
+                self.counts_buf.as_ref(),
+                self.indices_buf.as_ref(),
+                self.tiles_buf.as_ref(),
+            ) {
+                let engine_lights = crate::EngineLights {
+                    frame: frame.clone(),
+                    lights: lights.clone(),
+                    counts: counts.clone(),
+                    indices: indices.clone(),
+                    tiles: tiles.clone(),
+                    atlas: atlas_view.clone(),
+                };
+                let shadows = crate::translucent::LayerLightShadows {
+                    lights: &engine_lights,
+                    extra_directional,
+                };
+                for layer in &self.translucent {
+                    layer.bind_light_shadows(Some(&shadows));
+                }
+                self.frame_bound_extra_lights = true;
+            }
+        } else if self.frame_bound_extra_lights {
+            for layer in &self.translucent {
+                layer.bind_light_shadows(None);
+            }
+            self.frame_bound_extra_lights = false;
+        }
         let layer_camera = crate::translucent::LayerCamera {
             eye: scene.eye,
             target: scene.target,
@@ -423,8 +495,35 @@ impl FrameRenderer {
             (attach_w, attach_h),
             (rw, rh),
         )?;
+        // ADR-15783: when any active translucent layer consumes the water surface seam, ask
+        // publishers to record it first, then hand the published views to the remaining layers.
+        let want_water_surface = self
+            .translucent
+            .iter()
+            .any(|layer| layer.is_active() && layer.wants_water_surface());
         for layer in &self.translucent {
-            layer.simulate(&layer_depth, &layer_camera, encoder);
+            layer.set_publish_water_surface(want_water_surface);
+        }
+        for layer in &self.translucent {
+            if layer.publishes_water_surface() {
+                layer.simulate(&layer_depth, &layer_camera, encoder);
+            }
+        }
+        let published_water = if want_water_surface {
+            self.translucent.iter().find_map(|layer| {
+                layer
+                    .publishes_water_surface()
+                    .then(|| layer.water_surface())
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        for layer in &self.translucent {
+            if !layer.publishes_water_surface() {
+                layer.bind_water_surface(published_water.as_ref());
+                layer.simulate(&layer_depth, &layer_camera, encoder);
+            }
         }
         // The receiver shares pipelines across every view on the device (ADR-13683), and its
         // scene-depth group exists from the first frame on, not from the first decal spawned after

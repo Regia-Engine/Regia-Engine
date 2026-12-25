@@ -1,4 +1,6 @@
 (format: "launch-profiles", entries: [
     (version: 1, file: "v1.ron", origin: "hand-written from the new v1 contract, ADR-7843",
      exercises: "desktop and Android, full and incremental cook, optional level/device, arguments with spaces"),
+    (version: 2, file: "v2.ron", origin: "hand-written from the v2 contract, ADR-16404",
+     exercises: "standalone and external targets, program path, working directory, and environment pairs"),
 ])

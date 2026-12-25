@@ -20,6 +20,13 @@ use regia_asset::baked_gi::DetailBrick;
 #[cfg(test)]
 thread_local! {
     /// AABB overlap tests the latest [`cluster_boxes`] call performed on this thread (tests).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static OVERLAP_TESTS: Cell<u64> = const { Cell::new(0) };
 }
 

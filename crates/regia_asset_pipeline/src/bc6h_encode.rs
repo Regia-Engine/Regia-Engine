@@ -1356,6 +1356,13 @@ mod tests {
 
     thread_local! {
         /// Candidate encodings evaluated on this thread (the speed guard's work counter).
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         pub(super) static CANDIDATES: Cell<u64> = const { Cell::new(0) };
     }
 

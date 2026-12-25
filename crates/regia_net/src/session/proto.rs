@@ -8,6 +8,9 @@
 
 use crate::model::{MAX_LOCAL_PLAYERS, NetId, NetPlayerId, PeerId};
 use crate::session::manifest::ContentManifest;
+use crate::session::rules_transfer::{
+    HELLO_RULES_EXT_TAG, MAX_RULES_ACK_REASON_BYTES, MAX_RULES_CHUNK_BYTES, RULES_TRANSFER_WIRE_VERSION,
+};
 use crate::wire::{WireError, WireReader, WireWriter};
 
 /// Lines of one `AdminOutput`; encoding cuts longer output, decoding refuses it.
@@ -261,6 +264,13 @@ pub struct Hello {
 impl Hello {
     /// Encodes the message (prefix first).
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        self.encode_with_rules_transfer(0)
+    }
+
+    /// Encodes the message with an optional rules-transfer capability version trailer (ADR-17231).
+    /// Passing `0` produces the exact legacy byte layout with no trailer so older peers decode it
+    /// unchanged; passing a non-zero version appends `[HELLO_RULES_EXT_TAG, version]`.
+    pub fn encode_with_rules_transfer(&self, rules_transfer_version: u8) -> Result<Vec<u8>, WireError> {
         let mut w = WireWriter::new();
         w.raw(&HELLO_MAGIC);
         w.u32(self.protocol_version);
@@ -292,6 +302,10 @@ impl Hello {
             }
             None => w.u8(0),
         }
+        if rules_transfer_version > 0 {
+            w.u8(HELLO_RULES_EXT_TAG);
+            w.u8(rules_transfer_version);
+        }
         Ok(w.finish())
     }
 
@@ -307,6 +321,12 @@ impl Hello {
 
     /// Decodes the whole message (only when the prefix matched this build).
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        Self::decode_with_rules_transfer(bytes).map(|(hello, _)| hello)
+    }
+
+    /// Decodes a `Hello` together with its advertised rules-transfer wire version (`0` when the
+    /// optional trailer is absent, meaning a legacy client; ADR-17231).
+    pub fn decode_with_rules_transfer(bytes: &[u8]) -> Result<(Self, u8), WireError> {
         let (protocol_version, protocol_hash) =
             Self::decode_prefix(bytes).ok_or(WireError::Invalid("hello prefix"))?;
         let mut r = WireReader::new(&bytes[HELLO_PREFIX_BYTES..]);
@@ -328,17 +348,29 @@ impl Hello {
             1 => Some(r.array::<RECONNECT_TOKEN_BYTES>()?),
             _ => return Err(WireError::Invalid("token flag")),
         };
+        let rules_transfer_version = if r.remaining() == 2 {
+            let tag = r.u8()?;
+            if tag != HELLO_RULES_EXT_TAG {
+                return Err(WireError::Trailing(2));
+            }
+            r.u8()?
+        } else {
+            0
+        };
         r.finish()?;
-        Ok(Self {
-            protocol_version,
-            protocol_hash,
-            manifest,
-            player_names,
-            password,
-            auth,
-            client_rate_bytes,
-            reconnect_token,
-        })
+        Ok((
+            Self {
+                protocol_version,
+                protocol_hash,
+                manifest,
+                player_names,
+                password,
+                auth,
+                client_rate_bytes,
+                reconnect_token,
+            },
+            rules_transfer_version,
+        ))
     }
 
     /// The names after trimming, or `None` when one is empty or longer than 32 characters.
@@ -496,6 +528,47 @@ pub enum SessionMsg {
         /// The payload.
         bytes: Vec<u8>,
     },
+    /// Server → client: starts a reliable chunked transfer of the host's resolved gameplay rules
+    /// (ADR-17231).
+    RulesBegin {
+        /// Wire format version byte (`RULES_TRANSFER_WIRE_VERSION`).
+        version: u8,
+        /// Monotonic transfer identifier for this session (starts at 1).
+        transfer_id: u32,
+        /// 64-bit hash of the resolved gameplay rules.
+        rules_hash: u64,
+        /// Full 256-bit BLAKE3 digest of the canonical payload bytes.
+        payload_digest: [u8; 32],
+        /// Total byte length of the payload (enforced against `rules_transfer_max_bytes`).
+        total_bytes: u32,
+        /// Simulation tick at which the rules take effect (`0` on initial join; `> 0` mid-match).
+        apply_tick: u64,
+    },
+    /// Server → client: one ordered chunk of an in-flight rules transfer (ADR-17231).
+    RulesChunk {
+        /// Wire format version byte (`RULES_TRANSFER_WIRE_VERSION`).
+        version: u8,
+        /// Transfer identifier from `RulesBegin`.
+        transfer_id: u32,
+        /// Byte offset of this chunk within the payload.
+        offset: u32,
+        /// Chunk payload bytes (at most `MAX_RULES_CHUNK_BYTES`).
+        bytes: Vec<u8>,
+    },
+    /// Client → server: outcome after verifying and attempting to apply a rules transfer
+    /// (ADR-17231).
+    RulesAck {
+        /// Wire format version byte (`RULES_TRANSFER_WIRE_VERSION`).
+        version: u8,
+        /// Transfer identifier being acknowledged.
+        transfer_id: u32,
+        /// Recomputed local rules hash (or unchanged local hash on refusal/rejection).
+        applied_hash: u64,
+        /// True when the rules applied and the recomputed hash matched the host's hash.
+        accepted: bool,
+        /// Empty when accepted; stable lowercase reason code on refusal or rejection.
+        reason: String,
+    },
 }
 
 mod tag {
@@ -515,6 +588,9 @@ mod tag {
     pub const ADMIN_COMMAND: u8 = 14;
     pub const ADMIN_OUTPUT: u8 = 15;
     pub const GAME: u8 = 16;
+    pub const RULES_BEGIN: u8 = 17;
+    pub const RULES_CHUNK: u8 = 18;
+    pub const RULES_ACK: u8 = 19;
 }
 
 /// The connection channel an encoded session message rides (spec 120 § 5.1, ADR-8302): session
@@ -535,7 +611,8 @@ pub fn wire_channel(channel: crate::connection::Channel, bytes: &[u8]) -> crate:
 /// The kind name of an encoded session message (the first byte decides): `hello`, `welcome`,
 /// `refused`, `level_ready`, `join_removed`, `join_records`, `in_game`, `travel_begin`, `goodbye`,
 /// `keepalive`, `player_removed`, `stream_begin`, `stream_chunk`, `admin_login`, `admin_command`,
-/// `admin_output`, `game`, or `unknown`. The bandwidth view (spec 77 § 10.2) groups bytes by it.
+/// `admin_output`, `game`, `rules_begin`, `rules_chunk`, `rules_ack`, or `unknown`. The bandwidth
+/// view (spec 77 § 10.2) groups bytes by it.
 #[must_use]
 pub fn kind_name(bytes: &[u8]) -> &'static str {
     match bytes.first() {
@@ -556,6 +633,9 @@ pub fn kind_name(bytes: &[u8]) -> &'static str {
         Some(&tag::ADMIN_COMMAND) => "admin_command",
         Some(&tag::ADMIN_OUTPUT) => "admin_output",
         Some(&tag::GAME) => "game",
+        Some(&tag::RULES_BEGIN) => "rules_begin",
+        Some(&tag::RULES_CHUNK) => "rules_chunk",
+        Some(&tag::RULES_ACK) => "rules_ack",
         _ => "unknown",
     }
 }
@@ -681,6 +761,49 @@ impl SessionMsg {
             Self::Game { bytes } => {
                 w.u8(tag::GAME);
                 w.bytes_u16(bytes, MAX_SESSION_PAYLOAD_BYTES)?;
+            }
+            Self::RulesBegin {
+                version,
+                transfer_id,
+                rules_hash,
+                payload_digest,
+                total_bytes,
+                apply_tick,
+            } => {
+                w.u8(tag::RULES_BEGIN);
+                w.u8(*version);
+                w.u32(*transfer_id);
+                w.u64(*rules_hash);
+                w.raw(payload_digest);
+                w.u32(*total_bytes);
+                w.u64(*apply_tick);
+            }
+            Self::RulesChunk {
+                version,
+                transfer_id,
+                offset,
+                bytes,
+            } => {
+                w.u8(tag::RULES_CHUNK);
+                w.u8(*version);
+                w.u32(*transfer_id);
+                w.u32(*offset);
+                w.bytes_u16(bytes, MAX_RULES_CHUNK_BYTES)?;
+            }
+            Self::RulesAck {
+                version,
+                transfer_id,
+                applied_hash,
+                accepted,
+                reason,
+            } => {
+                w.u8(tag::RULES_ACK);
+                w.u8(*version);
+                w.u32(*transfer_id);
+                w.u64(*applied_hash);
+                w.u8(u8::from(*accepted));
+                let cut = truncate_utf8(reason, MAX_RULES_ACK_REASON_BYTES);
+                w.bytes_u16(cut.as_bytes(), MAX_RULES_ACK_REASON_BYTES)?;
             }
         }
         Ok(w.finish())
@@ -818,6 +941,82 @@ impl SessionMsg {
             tag::GAME => Self::Game {
                 bytes: r.bytes_u16(MAX_SESSION_PAYLOAD_BYTES)?.to_vec(),
             },
+            tag::RULES_BEGIN => {
+                let version = r.u8()?;
+                if version != RULES_TRANSFER_WIRE_VERSION {
+                    let rem = r.remaining();
+                    let _ = r.take(rem)?;
+                    Self::RulesBegin {
+                        version,
+                        transfer_id: 0,
+                        rules_hash: 0,
+                        payload_digest: [0; 32],
+                        total_bytes: 0,
+                        apply_tick: 0,
+                    }
+                } else {
+                    Self::RulesBegin {
+                        version,
+                        transfer_id: r.u32()?,
+                        rules_hash: r.u64()?,
+                        payload_digest: r.array::<32>()?,
+                        total_bytes: r.u32()?,
+                        apply_tick: r.u64()?,
+                    }
+                }
+            }
+            tag::RULES_CHUNK => {
+                let version = r.u8()?;
+                if version != RULES_TRANSFER_WIRE_VERSION {
+                    let rem = r.remaining();
+                    let _ = r.take(rem)?;
+                    Self::RulesChunk {
+                        version,
+                        transfer_id: 0,
+                        offset: 0,
+                        bytes: Vec::new(),
+                    }
+                } else {
+                    Self::RulesChunk {
+                        version,
+                        transfer_id: r.u32()?,
+                        offset: r.u32()?,
+                        bytes: r.bytes_u16(MAX_RULES_CHUNK_BYTES)?.to_vec(),
+                    }
+                }
+            }
+            tag::RULES_ACK => {
+                let version = r.u8()?;
+                if version != RULES_TRANSFER_WIRE_VERSION {
+                    let rem = r.remaining();
+                    let _ = r.take(rem)?;
+                    Self::RulesAck {
+                        version,
+                        transfer_id: 0,
+                        applied_hash: 0,
+                        accepted: false,
+                        reason: String::new(),
+                    }
+                } else {
+                    let transfer_id = r.u32()?;
+                    let applied_hash = r.u64()?;
+                    let accepted = match r.u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(WireError::Invalid("rules ack accepted flag")),
+                    };
+                    let reason = std::str::from_utf8(r.bytes_u16(MAX_RULES_ACK_REASON_BYTES)?)
+                        .map_err(|_| WireError::Utf8)?
+                        .to_owned();
+                    Self::RulesAck {
+                        version,
+                        transfer_id,
+                        applied_hash,
+                        accepted,
+                        reason,
+                    }
+                }
+            }
             _ => return Err(WireError::Invalid("session message tag")),
         };
         r.finish()?;
@@ -958,5 +1157,86 @@ mod tests {
         w.u32(1);
         w.u8(2);
         assert!(SessionMsg::decode(&w.finish()).is_err(), "unknown keep flag");
+    }
+
+    #[test]
+    fn rules_transfer_messages_and_hello_trailer_round_trip() {
+        use crate::connection::{Channel, StreamId};
+        let hello = Hello {
+            protocol_version: 1,
+            protocol_hash: 0xabcd,
+            manifest: manifest(),
+            player_names: vec!["Ann".into()],
+            password: None,
+            auth: None,
+            client_rate_bytes: 0,
+            reconnect_token: None,
+        };
+        let legacy = hello.encode().expect("legacy");
+        let v0 = hello.encode_with_rules_transfer(0).expect("v0");
+        assert_eq!(legacy, v0);
+        assert_eq!(
+            Hello::decode_with_rules_transfer(&legacy).expect("dec v0"),
+            (hello.clone(), 0)
+        );
+        let v1 = hello
+            .encode_with_rules_transfer(RULES_TRANSFER_WIRE_VERSION)
+            .expect("v1");
+        assert_eq!(v1.len(), legacy.len() + 2);
+        assert_eq!(
+            Hello::decode_with_rules_transfer(&v1).expect("dec v1"),
+            (hello, RULES_TRANSFER_WIRE_VERSION)
+        );
+
+        let msgs = [
+            SessionMsg::RulesBegin {
+                version: RULES_TRANSFER_WIRE_VERSION,
+                transfer_id: 7,
+                rules_hash: 0x1122_3344_5566_7788,
+                payload_digest: [0xAB; 32],
+                total_bytes: 4096,
+                apply_tick: 120,
+            },
+            SessionMsg::RulesChunk {
+                version: RULES_TRANSFER_WIRE_VERSION,
+                transfer_id: 7,
+                offset: 1024,
+                bytes: vec![1, 2, 3, 4],
+            },
+            SessionMsg::RulesAck {
+                version: RULES_TRANSFER_WIRE_VERSION,
+                transfer_id: 7,
+                applied_hash: 0x1122_3344_5566_7788,
+                accepted: false,
+                reason: "missing_content".into(),
+            },
+        ];
+        let expected_names = ["rules_begin", "rules_chunk", "rules_ack"];
+        for (msg, expected_name) in msgs.iter().zip(expected_names) {
+            let enc = msg.encode().expect("encode");
+            assert_eq!(kind_name(&enc), expected_name);
+            assert_eq!(
+                wire_channel(Channel::GAME_RPC, &enc),
+                Channel::Stream(StreamId::CONTROL)
+            );
+            assert_eq!(&SessionMsg::decode(&enc).expect("decode"), msg);
+        }
+
+        // Unknown future version bytes consume cleanly without returning Err.
+        let future_begin = vec![tag::RULES_BEGIN, 2, 0xde, 0xad, 0xbe, 0xef];
+        assert!(matches!(
+            SessionMsg::decode(&future_begin).expect("future begin"),
+            SessionMsg::RulesBegin { version: 2, .. }
+        ));
+        let future_chunk = vec![tag::RULES_CHUNK, 2, 0x01, 0x02];
+        assert!(matches!(
+            SessionMsg::decode(&future_chunk).expect("future chunk"),
+            SessionMsg::RulesChunk { version: 2, .. }
+        ));
+        let future_ack = vec![tag::RULES_ACK, 2, 0x99];
+        assert!(matches!(
+            SessionMsg::decode(&future_ack).expect("future ack"),
+            SessionMsg::RulesAck { version: 2, .. }
+        ));
     }
 }

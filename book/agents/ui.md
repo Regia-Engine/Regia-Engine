@@ -39,8 +39,9 @@ Methods that act on a node (`ui.click`, `ui.focus`, `ui.set_value`) need the fil
   have an area), `text`, `states`, `value`, `interactable`, `focusable`, `focus_visible` (the node draws its focus ring),
   `layout_dir` (`ltr` or `rtl`, see [UI layout edge cases](ui-layout.md)) and `parent`. `value` is a bool for a
   Toggle, a number for a Slider or ProgressBar, the displayed text for a TextInput (masked when it is a
-  password field), the selected index for a Dropdown, the active index for a TabBar, and whether a Modal is
-  open.
+  password field), the selected index for a Dropdown, the active index for a TabBar, whether a Modal is
+  open, and the live `[x, y]` deflection (x right, y up, each -1 to 1) for a VirtualStick (type `VirtualStick`;
+  it follows its touch, so `ui.set_value` refuses it with `ui_node_not_settable`).
 - `ui.state` reports `focus` (node id or null), `input_mode` (`pointer` or `navigation`), `focus_ring`
   (whether it shows, the policy, and its node, outer rect, width and colour; see
   [UI focus ring](ui-focus-ring.md)), `scale`

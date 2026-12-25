@@ -237,11 +237,18 @@ pub struct NavPlugin;
 impl Plugin for NavPlugin {
     fn build(&self, app: &mut App) {
         crate::origin::ensure(app);
+        crate::dials::install(app.world_mut());
         app.register_type::<NavAgent>()
             .register_type::<NavAgentState>()
             .register_type::<NavStuckProgress>()
             .add_message::<NavAgentStuck>()
-            .add_systems(FixedUpdate, step_nav_agents.in_set(NavStep));
+            .add_systems(
+                FixedUpdate,
+                (
+                    crate::dials::apply_nav_dials.before(step_nav_agents),
+                    step_nav_agents.in_set(NavStep),
+                ),
+            );
     }
 }
 

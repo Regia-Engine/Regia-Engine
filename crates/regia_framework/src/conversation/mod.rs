@@ -268,6 +268,13 @@ pub(crate) fn assets_host_root(vfs: Option<&Vfs>) -> Option<PathBuf> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static VOICE_DEBUG_POLLS: Cell<u64> = const { Cell::new(0) };
 }
 

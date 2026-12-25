@@ -38,13 +38,13 @@ pub const BOUNDS_REDUCE: &str = r#"
 // slot without a mesh hold the cube's corner (`bounds::CUBE_CORNER`).
 @group(0) @binding(7) var<storage, read> mesh_radius: array<f32>;
 
-override emitter_vec4s: u32 = 17u;
+override emitter_vec4s: u32 = 18u;
 override curve_ids_vec4: u32 = 5u;
 override render_vec4: u32 = 6u;
 override stretch_vec4: u32 = 8u;
 // `EmitterGpu::events`: `y` is the render-mesh slot of a mesh particle.
 override events_vec4: u32 = 12u;
-override records: u32 = 256u;
+override records: u32 = 4096u;
 
 // Order-preserving key: a < b as floats iff key(a) < key(b) as u32.
 fn ordered_key(f: f32) -> u32 {

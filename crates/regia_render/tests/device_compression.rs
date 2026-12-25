@@ -312,3 +312,274 @@ fn a_frame_draws_a_map_natively_or_decoded_by_the_adapter_features() {
         }
     }
 }
+
+/// A 2D KTX2 file of `format` holding `levels` (level 0 first, stored in that order), no
+/// supercompression.
+fn ktx2_file(format: ktx2::Format, width: u32, height: u32, levels: &[Vec<u8>]) -> Vec<u8> {
+    use ktx2::dfd::{Basic, Block};
+    use ktx2::{Header, Index, LevelIndex};
+    let (basic, type_size) = Basic::from_format(format).expect("dfd");
+    let dfd_body = Block::Basic(basic).to_vec();
+    let dfd_total_len = 4u32 + dfd_body.len() as u32;
+    let dfd_offset = Header::LENGTH + levels.len() * LevelIndex::LENGTH;
+    let data_offset = dfd_offset + dfd_total_len as usize;
+    let mut at = data_offset as u64;
+    let index: Vec<LevelIndex> = levels
+        .iter()
+        .map(|level| {
+            let entry = LevelIndex {
+                byte_offset: at,
+                byte_length: level.len() as u64,
+                uncompressed_byte_length: level.len() as u64,
+            };
+            at += level.len() as u64;
+            entry
+        })
+        .collect();
+    let header = Header {
+        format: Some(format),
+        type_size,
+        pixel_width: width,
+        pixel_height: height,
+        pixel_depth: 0,
+        layer_count: 0,
+        face_count: 1,
+        level_count: levels.len() as u32,
+        supercompression_scheme: None,
+        index: Index {
+            dfd_byte_offset: dfd_offset as u32,
+            dfd_byte_length: dfd_total_len,
+            kvd_byte_offset: data_offset as u32,
+            kvd_byte_length: 0,
+            sgd_byte_offset: 0,
+            sgd_byte_length: 0,
+        },
+    };
+    let mut out = Vec::new();
+    out.extend_from_slice(&header.as_bytes());
+    for level in &index {
+        out.extend_from_slice(&level.as_bytes());
+    }
+    out.extend_from_slice(&dfd_total_len.to_le_bytes());
+    out.extend_from_slice(&dfd_body);
+    for level in levels {
+        out.extend_from_slice(level);
+    }
+    out
+}
+
+/// A material whose only map is `map`, in the base color slot.
+fn map_material(map: CompressedTexture, alpha_mask: bool) -> LabMaterial {
+    LabMaterial {
+        albedo: None,
+        roughness: 0.8,
+        metallic: 0.0,
+        alpha_mode: if alpha_mask {
+            regia_render::ALPHA_MASK
+        } else {
+            regia_render::ALPHA_OPAQUE
+        },
+        alpha_cutoff: 0.5,
+        compressed: Some(Arc::new(CompressedMaps {
+            albedo: Some(map),
+            ..CompressedMaps::default()
+        })),
+        ..LabMaterial::default()
+    }
+}
+
+/// [`render`] looking straight down from `height` above the quad.
+fn render_from(device: &RenderDevice, material: &LabMaterial, height: f32) -> Vec<u8> {
+    let vertices = quad();
+    let indices = [0u32, 2, 1, 0, 3, 2];
+    let scene = FrameScene {
+        width: SIZE,
+        height: SIZE,
+        eye: [0.0, height, 0.001],
+        target: [0.0, 0.0, 0.0],
+        fov_y: 1.1,
+        near: 0.05,
+        far: 50.0,
+        depth_prepass: false,
+        directional_shadows: false,
+        ibl: false,
+        exposure_ev: 0.0,
+        ambient_lux: 0.0,
+        double_sided: true,
+        post: None,
+        fog: FogSettings::default(),
+        directional: DirectionalLightUniform::new([0.0, -1.0, 0.0], [1.0, 1.0, 1.0], 1.0),
+        local_lights: &[],
+        quality: FrameQuality::LAB,
+        meshes: vec![FrameMesh {
+            is_static: false,
+            mesh_key: 1,
+            material_key: 1,
+            object_key: 1,
+            vertices: &vertices,
+            indices: &indices,
+            material,
+            model: regia_core::glam::Mat4::IDENTITY.to_cols_array_2d(),
+            joints: &[],
+            receiver_layer: 0,
+            shadow: regia_render::ShadowCast::All,
+            uv1: &[],
+            lod_dither: 0.0,
+        }],
+    };
+    FrameRenderer::new()
+        .render_offscreen(device, &scene)
+        .unwrap_or_else(|err| panic!("frame: {err}"))
+        .pixels
+}
+
+/// Mean (r, g, b) of the frame's central 4×4 pixels.
+fn center_rgb(pixels: &[u8]) -> [f64; 3] {
+    let mut sum = [0.0f64; 3];
+    let half = SIZE / 2;
+    for y in half - 2..half + 2 {
+        for x in half - 2..half + 2 {
+            let at = ((y * SIZE + x) * 4) as usize;
+            for c in 0..3 {
+                sum[c] += f64::from(pixels[at + c]);
+            }
+        }
+    }
+    sum.map(|s| s / 16.0)
+}
+
+/// A 4-level RGBA8 KTX2 chain whose levels are red, green, blue and white keeps its own levels:
+/// close up the frame samples level 0 (red), and from the height where one pixel covers four
+/// level-0 texels (LOD 2) it samples level 2 (blue). The texture is 64 texels across the 4 m quad
+/// (16 a meter); looking straight down with a vertical field of view of 1.1 rad over 32 pixels, a
+/// pixel spans `2 h tan(0.55) / 32` m, so LOD 2 (4 texels a pixel) is at `h = 4 / (16 · 2 ·
+/// tan(0.55) / 32) ≈ 6.53 m`.
+#[test]
+fn an_rgba8_ktx2_mip_chain_samples_the_level_its_distance_selects() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let colors: [[u8; 4]; 4] = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 255, 255],
+    ];
+    let levels: Vec<Vec<u8>> = colors
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let edge = 64usize >> i;
+            c.repeat(edge * edge)
+        })
+        .collect();
+    let file = ktx2_file(ktx2::Format::R8G8B8A8_SRGB, 64, 64, &levels);
+    let map = CompressedTexture::from_ktx2(&file).unwrap_or_else(|err| panic!("rgba8 ktx2: {err}"));
+    assert_eq!(map.levels.len(), 4);
+    let material = map_material(map, false);
+    let device = device();
+    let lod2_height = 4.0 / (16.0 * 2.0 * 0.55f32.tan() / SIZE as f32);
+    let [r, g, b] = center_rgb(&render_from(&device, &material, 1.0));
+    assert!(
+        r > 2.0 * g.max(b) + 10.0,
+        "close up the frame samples level 0 (red): center rgb {r:.0} {g:.0} {b:.0}"
+    );
+    let [r, g, b] = center_rgb(&render_from(&device, &material, lod2_height));
+    assert!(
+        b > 2.0 * r.max(g) + 10.0,
+        "at {lod2_height:.2} m the frame samples level 2 (blue): center rgb {r:.0} {g:.0} {b:.0}"
+    );
+}
+
+/// An 8×8 BC2 level (four blocks): colors blue (c0 = 0x001F) and red (c1 = 0xF800), so `c0 <=
+/// c1` (BC2 still uses the four-color palette), every index and every alpha nibble in turn.
+fn bc2_level() -> Vec<u8> {
+    let mut level = Vec::new();
+    for block in 0..4u8 {
+        let mut alpha = 0u64;
+        for t in 0..16u64 {
+            // 0, 15, 8, 1 and back, shifted per block: below, above and near the 0.5 cutoff.
+            let nibble = [0u64, 15, 8, 1][((t + u64::from(block)) % 4) as usize];
+            alpha |= nibble << (4 * t);
+        }
+        level.extend_from_slice(&alpha.to_le_bytes());
+        level.extend_from_slice(&[0x1F, 0x00, 0x00, 0xF8]);
+        let indices: u32 = (0..16)
+            .map(|t: u32| ((t / 2 + u32::from(block)) % 4) << (2 * t))
+            .sum();
+        level.extend_from_slice(&indices.to_le_bytes());
+    }
+    level
+}
+
+/// [`bc2_level`] decoded by hand from the S3TC definition: four colors (`c0`, `c1`, `(2 c0 +
+/// c1) / 3`, `(c0 + 2 c1) / 3`) and alpha = nibble × 17.
+fn bc2_reference() -> Vec<u8> {
+    let palette = [[0u8, 0, 255], [255, 0, 0], [85, 0, 170], [170, 0, 85]];
+    let mut rgba = vec![0u8; 8 * 8 * 4];
+    for block in 0..4u32 {
+        let (bx, by) = (block % 2, block / 2);
+        for t in 0..16u32 {
+            let nibble = [0u8, 15, 8, 1][((t + block) % 4) as usize];
+            let index = ((t / 2 + block) % 4) as usize;
+            let (x, y) = (bx * 4 + t % 4, by * 4 + t / 4);
+            let at = ((y * 8 + x) * 4) as usize;
+            rgba[at..at + 3].copy_from_slice(&palette[index]);
+            rgba[at + 3] = nibble * 17;
+        }
+    }
+    rgba
+}
+
+/// A BC2 KTX2 map draws on a device with BC (the blocks as they are) and on one without (the CPU
+/// decode), and both frames match, within 1/255 in every channel of every pixel, the frame drawn
+/// from the hand-decoded RGBA8 reference. The map is alpha-masked so the explicit alpha shows.
+#[test]
+fn a_bc2_ktx2_map_draws_natively_and_decoded_like_the_reference() {
+    use regia_render::compressed_texture::{TexturePath, texture_path};
+    use regia_render::minspec::MinspecProfile;
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let file = ktx2_file(ktx2::Format::BC2_SRGB_BLOCK, 8, 8, &[bc2_level()]);
+    let bc2 = CompressedTexture::from_ktx2(&file).unwrap_or_else(|err| panic!("bc2 ktx2: {err}"));
+    assert_eq!(bc2.format, wgpu::TextureFormat::Bc2RgbaUnormSrgb);
+    let reference = CompressedTexture {
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        width: 8,
+        height: 8,
+        levels: vec![bc2_reference().into()],
+        normal_layout: regia_render::NormalLayout::Xyz,
+        mip_stream: None,
+    };
+    let mut paths = Vec::new();
+    for profile in [MinspecProfile::Pascal, MinspecProfile::Mobile] {
+        let device = RenderDevice::headless_with_profile(profile)
+            .unwrap_or_else(|err| panic!("{profile:?} device: {err}"));
+        let path = texture_path(bc2.format, device.device.features());
+        assert_ne!(path, TexturePath::Unbound, "{profile:?}: BC2 has a CPU decoder");
+        let want = render(&device, &map_material(reference.clone(), true));
+        let got = render(&device, &map_material(bc2.clone(), true));
+        let worst = want
+            .iter()
+            .zip(&got)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            worst <= 1,
+            "{profile:?} ({path:?}): the BC2 frame differs from the reference by {worst}/255"
+        );
+        // The mask keeps some texels and drops others: the frame is not one flat color.
+        let distinct: std::collections::HashSet<&[u8]> = got.chunks(4).collect();
+        assert!(
+            distinct.len() > 4,
+            "{profile:?}: the frame is nearly flat ({} colors)",
+            distinct.len()
+        );
+        paths.push(path);
+    }
+    // Mobile lacks BC whatever the adapter has; Pascal draws the blocks where the adapter has BC.
+    assert_eq!(paths[1], TexturePath::CpuDecode);
+    eprintln!("bc2 paths: Pascal {:?}, Mobile {:?}", paths[0], paths[1]);
+}

@@ -1361,6 +1361,13 @@ pub fn is_font_extension(ext: &str) -> bool {
 
 thread_local! {
     /// The summaries of the fonts cooked on this thread since [`take_summaries`], latest per path.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PENDING: RefCell<BTreeMap<String, FontSubsetSummary>> = const { RefCell::new(BTreeMap::new()) };
 }
 

@@ -752,10 +752,8 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World) {
         let mut open = true;
         let mut create = false;
         let mut cancel = false;
-        egui::Window::new(tr!("ed-level-templates-new-level", "New level"))
+        crate::dialog_chrome::dialog(tr!("ed-level-templates-new-level", "New level"))
             .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
             .show(ctx, |ui| {
                 ui.label(tr!(
                     "ed-level-templates-start-from-a-template-the",
@@ -795,20 +793,26 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World) {
                 if !dialog.status.is_empty() {
                     ui.colored_label(ui.visuals().error_fg_color, &dialog.status);
                 }
-                ui.horizontal(|ui| {
+                crate::dialog_chrome::footer(ui, |ui| {
                     for accepting in if crate::window_session::accept_first(world) {
                         [true, false]
                     } else {
                         [false, true]
                     } {
                         if accepting {
-                            create = ui
-                                .button(tr!("ed-level-templates-create-level", "Create level"))
-                                .clicked()
+                            create = crate::dialog_chrome::primary(
+                                ui,
+                                &tr!("ed-level-templates-create-level", "Create level"),
+                            )
+                            .clicked()
                                 || enter;
                         } else {
-                            cancel =
-                                ui.button(tr!("ed-level-templates-cancel", "Cancel")).clicked() || escape;
+                            cancel = crate::dialog_chrome::secondary(
+                                ui,
+                                &tr!("ed-level-templates-cancel", "Cancel"),
+                            )
+                            .clicked()
+                                || escape;
                         }
                     }
                 });

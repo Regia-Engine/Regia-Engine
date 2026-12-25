@@ -155,9 +155,12 @@ pub struct FoliageCounts {
     pub fading: u32,
 }
 
-/// GPU time per foliage pass, ms (0 until the passes report timestamps).
+/// GPU time per foliage pass, ms. Only meaningful with `measured` set: a device or frame without timestamp queries
+/// leaves the times unmeasured, which is not a zero cost.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect)]
 pub struct FoliageGpuMs {
+    /// The pass times below come from GPU timestamps of this run (false: unmeasured).
+    pub measured: bool,
     /// Wind volume.
     pub wind: f32,
     /// Pusher binning.

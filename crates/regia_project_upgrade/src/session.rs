@@ -108,9 +108,9 @@ pub struct Role {
     #[serde(default)]
     pub driver: Option<String>,
     /// Whether the role is meant to render. The harness passes it to the build as
-    /// `REGIA_SESSION_RENDER` (`1` or `0`); it does not choose the renderer itself. A desktop
-    /// build still opens its window with `false` unless the game reads the variable or the build is
-    /// a `server`-feature (headless) build.
+    /// `REGIA_SESSION_RENDER` (`1` or `0`). A game that starts through `regia::run_with` opens no
+    /// window, surface or GPU device when the value is `0`. Any other value keeps the window. A
+    /// `server`-feature build has no window either way.
     #[serde(default)]
     pub render: bool,
     /// Extra environment variables.

@@ -367,7 +367,8 @@ comma-separated.
 | `wrong_platform_textures` | More textures took the wrong-platform fallback since the last summary. | `decoded`, `decoded_bytes`, `unbound`, `formats`, `labels` |
 | `slow_asset_load` | A mesh, texture, image, material or model load took over 100 ms. | `label` (`kind id`), `ms` |
 | `pak_corrupt` | A pak entry failed its integrity check (`PakError::Corrupt`, hash mismatch). | `label` (`pak entry id`), `offset` (-1 when unknown) |
-| `pipeline_after_warmup` | A frame after warm-up created pipelines, i.e. a shader compile mid-game. | `pipelines`, `labels` |
+| `pipeline_after_warmup` | A frame after warm-up created pipelines on a frame thread, i.e. a shader compile the frame waited for (warning). Creations the recent-creation ring no longer names count here too. | `pipelines` (frame thread), `warm_worker`, `labels`, `creates` |
+| `pipeline_async_completed` | Pipelines finished building after warm-up on warm workers or background builders only: a warm-copy renderer's first forward set (`new_axes: ["first_set"]`), a deferred blend or transmission variant, a material-graph set. The frame never waited for them (info, not a warning; ADR-16325). | `pipelines`, `creates` |
 
 Every `regia::stream` event also has `frame` and `repeated`.
 

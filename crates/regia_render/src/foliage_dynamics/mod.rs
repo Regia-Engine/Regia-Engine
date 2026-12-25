@@ -28,6 +28,7 @@ mod bounds;
 mod bounds_gpu;
 mod contact_gpu;
 mod cooked;
+pub mod field_sway;
 mod pose;
 mod presets;
 pub(crate) mod shadow_drift;
@@ -37,6 +38,7 @@ mod wind_volume;
 pub mod config;
 pub mod contact;
 pub mod gpu;
+pub mod probe;
 pub mod runtime;
 pub mod system;
 pub mod t0;
@@ -66,11 +68,13 @@ pub use cooked::{
     PLANTDYN_MAGIC, PlantBone, PlantCylinder, PlantDynamics, PlantMode, PlantRuntimeParams, VertexBinding,
     plantdyn_bin_file_version, plantdyn_bin_migration_sources, plantdyn_bin_schema_fingerprint,
 };
+pub use field_sway::FoliageFieldSway;
 pub(crate) use gpu::contract_rows as modal_contract_rows;
 pub use pose::{BonePose, perpendicular_axes};
 pub use presets::{
     BAND_HIGH_FACTOR, BAND_LOW_FACTOR, FOLIAGE_PRESETS, FoliagePreset, FrequencyBand, foliage_preset,
 };
+pub use probe::{FoliagePassProbe, FoliagePassRecord};
 pub use shadow_drift::{
     ExtractedFoliageShadows, FoliageShadowCounts, FoliageShadowDrift, FoliageShadowInput, FoliageShadowTrack,
     foliage_half_texel_m,

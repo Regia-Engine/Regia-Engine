@@ -18,6 +18,8 @@
 #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 pub(crate) mod phys_v2;
 #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+pub(crate) mod phys_v2_contacts;
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 pub(crate) mod phys_v2_query;
 pub(crate) mod rapier;
 pub(crate) mod rapier_joints;
@@ -55,6 +57,8 @@ pub(crate) struct StepOutcome {
     pub elapsed_secs: f64,
     /// Contact prediction distance of the step, meters (the swept-CCD clamp uses it).
     pub prediction_distance: f32,
+    /// Where the step spent its time; the write-back is the caller's to fill.
+    pub times: crate::execution::PhysicsStepTimes,
 }
 
 /// World stepping.
@@ -259,6 +263,24 @@ pub(crate) trait QueryOps {
     fn overlap_box(&self, scope: &QueryScope<'_>, min: Vec3, max: Vec3) -> Vec<(ColliderId, Entity)>;
     /// The closest collider point within `max` of `point`.
     fn closest_point(&self, scope: &QueryScope<'_>, point: Vec3, max: f32) -> Option<PointHitRecord>;
+}
+
+/// Runs `f` with queries that many threads may call at the same time.
+///
+/// `f` holds no lock a query takes, so it may wait for a task pool.
+pub(crate) fn with_shared_queries<R>(
+    world: &crate::world::PhysicsWorld,
+    f: impl FnOnce(&(dyn QueryOps + Sync)) -> R,
+) -> R {
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        f(&phys_v2_query::SharedIndex::new(world))
+    }
+    // The legacy pipeline reads the world's own broad phase, which only a step changes.
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        f(world)
+    }
 }
 
 /// Step events, read after a step.

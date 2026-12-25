@@ -1212,6 +1212,7 @@ pub fn build_overlays_with_depth(
             push_line_depth(target, view, size, (a, b), color, depth_of("captures"));
         }
     }
+    crate::agent_presence::append_viewport_shapes(world, view, size, &mut out);
     if behind.is_empty() {
         return out;
     }
@@ -1438,6 +1439,13 @@ pub const CAPTURE_TEXT_PX: f32 = 12.0;
 pub fn paint_text(image: &mut egui::ColorImage, at: Vec2, text: &str, color: egui::Color32) {
     use egui::epaint::text::{Fonts, TextOptions};
     thread_local! {
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static FONTS: std::cell::RefCell<Option<Fonts>> = const { std::cell::RefCell::new(None) };
     }
     if text.is_empty() || !(at.x.is_finite() && at.y.is_finite()) {

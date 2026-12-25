@@ -28,7 +28,14 @@ pub const TARGETS: &[&str] = &["desktop", "android", "windows_cross", "deck"];
 /// The values of `mode`.
 pub const MODES: &[&str] = &["local", "copilot", "orchestrate"];
 /// The values of `client`.
-pub const CLIENTS: &[&str] = &["claude-code", "generic-stdio", "generic-http"];
+pub const CLIENTS: &[&str] = &[
+    "claude-code",
+    "generic-stdio",
+    "generic-http",
+    "codex",
+    "gemini-cli",
+    "vscode",
+];
 
 /// The answers in force for one plan or run.
 #[derive(Debug, Clone, PartialEq, Eq)]

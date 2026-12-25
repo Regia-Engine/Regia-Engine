@@ -40,6 +40,7 @@ pub fn install(world: &mut World) {
     crate::blockout::register(world);
     crate::l10n::runtime::register(world);
     crate::activity_panel::install(world);
+    crate::write_check::install(world);
     // `procgen.detach` writes generated meshes as glTF assets (spec 62 § 7.3).
     world.insert_resource(regia_procgen::world::ProcMeshWriter(std::sync::Arc::new(
         |mesh, name, path| {
@@ -581,6 +582,15 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
                             adds a mirrored second finger for pinch); `gamepad` puts a virtual pad over the picture \
                             whose buttons the mouse or keyboard presses. `safe_area_outline` shows the safe-area boundary. `null` turns it off. Unknown preset: \
                             `play_device_preset_unknown`; without `window: true`: `play_device_needs_window`.",
+                    },
+                    ParamSchema {
+                        name: "ignore_check",
+                        kind: "boolean",
+                        required: false,
+                        description: "Bypass the `config/validation.ron` `write_check.mode: Block` Play hold for \
+                            this request (spec 32 § 14, ADR-16449). Requires `edit_scene` permission and is \
+                            recorded in the audit log. Without it, open findings at or above `block_play_on` \
+                            refuse with `play_check_failed` carrying the first 10 findings.",
                     },
                 ],
                 result: "{ queued: true, mode, players, window: \"play_window\"|\"viewport\", \
@@ -1659,6 +1669,8 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::level_variant::methods());
     methods.extend(crate::collab::methods());
     methods.extend(crate::agent_sessions::methods());
+    methods.extend(crate::agent_turns::methods());
+    methods.extend(crate::history_markers::methods());
     // File locks (`editor.vcs_lock*`, ADR-7864).
     methods.extend(crate::vcs::locks::methods());
     // Import presets and the import dialog (`editor.import_presets`, `editor.import_dialog_state`,
@@ -1738,6 +1750,8 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::content_encryption::methods());
     // The editor icon set as drawn under a theme (`editor.icon_set`, ADR-13114).
     methods.extend(crate::icon_set::methods());
+    // The editor line icons with their origin and SVG path (`editor.icons`, ADR-16115).
+    methods.extend(crate::icons::methods());
     // Content Browser columns, sorting, CSV export, flat recursive view and folder lock
     // (`editor.content_columns`, `editor.content_export_csv`, `editor.content_lock`; ADR-13687).
     methods.extend(crate::content_columns::methods());
@@ -1750,6 +1764,18 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     // Recently placed, favorites and quick-create kinds of the open project (`editor.create_picks`,
     // ADR-13268).
     methods.extend(crate::create_picks::methods());
+    methods.extend(crate::brush_stroke::methods());
+    methods.extend(crate::project_brief::methods());
+    // Playtest checklists (`editor.playtest`, ADR-16410).
+    methods.extend(crate::playtest_checklist::methods());
+    methods.extend(crate::activity_diff::methods());
+    // Live Tuning dock on a running game (`editor.tune_*`, ADR-16404).
+    methods.extend(crate::live_tuning::methods());
+    // Pins of a field, script property, or setting in that dock (`editor.tune_pin*`).
+    methods.extend(crate::tune_pins::methods());
+    // Agent focus, changes outline and camera follow (`editor.agent_focus`,
+    // `editor.agent_changes_highlight`, `editor.collab_follow`; ADR-16516).
+    methods.extend(crate::agent_presence::methods());
     methods
 }
 
@@ -2920,6 +2946,9 @@ fn editor_play(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     if let Some(device) = crate::play_device::device_param(params, options.window)? {
         world.insert_resource(device);
     }
+    // Write-check Play hold (spec 32 § 14, ADR-16449): refuses with `play_check_failed` under
+    // `write_check.mode: Block` unless fixed or bypassed with `ignore_check: true` (edit_scene).
+    crate::write_check::check_before_agent_play(world, params)?;
     // Default options queue the plain request, as the toolbar's Play does.
     let request = if options == crate::pie::PlayOptions::default() {
         crate::pie::PieRequest::Play

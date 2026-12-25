@@ -3,8 +3,9 @@
 //!
 //! The editor starts no service: commands are explicit argument vectors, launched in the
 //! project with inherited user privileges. Each gets a private scoped token in its environment.
-//! Stdout is bounded JSON lines (`message` or `plan`); stdin carries user messages, mode changes
-//! and plan decisions. Requests use the ordinary agent protocol and dispatcher.
+//! Stdout is bounded JSON lines (`message`, `plan`, `question`, or `usage`); stdin carries user
+//! messages, mode changes and plan decisions. Requests use the ordinary agent protocol and
+//! dispatcher. A `usage` line is display only (ADR-16400): it never bills and never stops the editor.
 //!
 //! Propose mode stages live `editor.*` edits in a queue (P-369, ADR-8375): each is held with its
 //! parameters and a preview until the owner approves (all or per item) or rejects; approved calls
@@ -67,6 +68,8 @@ const UNSTAGEABLE: &[&str] = &[
     "editor.close_prefab",
     "editor.placed_edit",
     "editor.recovery_restore",
+    "editor.history_markers",
+    "editor.agent_turn",
     "editor.command",
     "editor.menu_invoke",
 ];
@@ -105,7 +108,7 @@ pub struct AgentCommand {
     pub command: Vec<String>,
 }
 
-fn error(code: &str, message: &str) -> RpcError {
+pub(crate) fn error(code: &str, message: &str) -> RpcError {
     RpcError::new(
         regia_agent::protocol::INVALID_PARAMS,
         code,
@@ -176,6 +179,8 @@ pub(crate) struct Message {
     pub mode: Mode,
     pub role: &'static str,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -186,7 +191,8 @@ pub(crate) struct Plan {
 }
 
 /// One live editor call a Propose session staged: run only when the owner approves it.
-struct Staged {
+#[derive(Clone)]
+pub(crate) struct Staged {
     id: u64,
     method: String,
     params: Value,
@@ -205,6 +211,11 @@ struct Staged {
 }
 
 impl Staged {
+    /// The id the panel and `items` use.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     fn snapshot(&self) -> Value {
         json!({"id": self.id, "method": self.method, "params": self.params_text, "preview": self.preview,
             "restored": self.restored})
@@ -263,10 +274,18 @@ enum Output {
     Message { text: String },
     Question { text: String },
     Plan { steps: Vec<String> },
+    Accepts { kinds: Vec<String> },
+    TurnEnd,
 }
 
 enum ChildEvent {
     Output(Output),
+    /// A valid `accepts` line. The tick records the kind names for diagnostics, project brief,
+    /// and playtest checklist.
+    Accepts(Vec<String>),
+    Usage(crate::agent_usage::UsageReport),
+    /// `kind` was `usage` but the line did not parse. Stops the session, as a bad plan does.
+    BadUsage,
     End,
     Fault,
 }
@@ -332,14 +351,19 @@ struct Session {
     notification: bool,
     /// Restored from a saved queue after a restart (never had a process in this run).
     restored: bool,
+    /// Reported tokens and decimal costs for this session (ADR-16400).
+    usage: crate::agent_usage::SessionUsage,
 }
 
 impl Session {
-    fn snapshot(&self) -> Value {
+    fn snapshot(&self, budget_text: &str) -> Value {
+        let usage = self.usage.snapshot_fields(budget_text);
         json!({"id": self.id, "name": self.name, "mode": self.mode,
             "running": self.process.is_some(), "restored": self.restored,
             "attention": self.attention || !self.staged.is_empty(), "messages": self.messages,
             "plan": self.plan, "history": self.history.to_string_lossy(), "history_error": self.history_error,
+            "usage": usage.usage, "budget_closed": usage.budget_closed,
+            "usage_reported": usage.reported, "usage_summary": usage.summary, "usage_days": usage.days,
             "staged": self.staged.iter().map(Staged::snapshot).collect::<Vec<_>>()})
     }
     fn redact(&self, text: &str) -> String {
@@ -362,10 +386,14 @@ impl Session {
         text.replace(&self.token, "[redacted]")
     }
     fn record(&mut self, role: &'static str, text: &str) {
+        self.record_with_turn(role, text, None);
+    }
+    fn record_with_turn(&mut self, role: &'static str, text: &str, turn: Option<u64>) {
         self.messages.push_back(Message {
             mode: self.mode,
             role,
             text: self.redact(text),
+            turn,
         });
         while self.messages.len() > MAX_MESSAGES {
             self.messages.pop_front();
@@ -405,6 +433,12 @@ impl Session {
             )
             .is_err()
             {
+                return None;
+            }
+            bytes.push(b'\n');
+        }
+        for row in self.usage.history_rows(self.id, &self.name) {
+            if serde_json::to_writer(&mut bytes, &row).is_err() {
                 return None;
             }
             bytes.push(b'\n');
@@ -465,6 +499,7 @@ impl Session {
             self.record("system", &format!("Kept {count} staged calls for review"));
         }
         self.history_error = false;
+        crate::agent_diag_push::clear_accepts(self.id);
         self.save_staged();
         self.history_dirty = false;
         // Workers have joined: flush the newest bounded snapshot even if their queue filled.
@@ -505,6 +540,21 @@ pub struct AgentSessions {
     /// The project root whose saved staged queues were last restored; restoring runs once per
     /// opened project.
     restored: Option<PathBuf>,
+}
+
+impl AgentSessions {
+    /// Constructs an empty session store with a test wake callback.
+    #[cfg(test)]
+    pub(crate) fn with_wake_for_test(wake: regia_agent::server::WakeHook) -> Self {
+        Self {
+            sessions: BTreeMap::new(),
+            tokens: ToolTokens::default(),
+            server: None,
+            wake: Some(wake),
+            held: None,
+            restored: None,
+        }
+    }
 }
 
 impl Drop for AgentSessions {
@@ -629,6 +679,9 @@ fn spawn(
         .env(regia_agent::scope::TOKEN_ENV, token)
         .env(regia_agent::scope::ID_ENV, format!("agent-session-{id}"))
         .env("REGIA_AGENT_LINE_PROTOCOL", "1");
+    if let Some(brief) = regia_agent::project_brief::brief_env_path(root) {
+        cmd.env("REGIA_PROJECT_BRIEF", brief);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -707,24 +760,55 @@ fn spawn(
                             notify(&event_tx, ChildEvent::End, &wake, &reader_failed);
                             break;
                         }
-                        Ok(_) if line.len() <= MAX_LINE => match serde_json::from_slice::<Output>(&line) {
-                            Ok(output) => {
-                                notify(&event_tx, ChildEvent::Output(output), &wake, &reader_failed);
-                            }
-                            Err(_) => {
-                                let known_kind =
-                                    serde_json::from_slice::<Value>(&line).ok().is_some_and(|value| {
-                                        matches!(
-                                            value["kind"].as_str(),
-                                            Some("message" | "plan" | "question")
-                                        )
-                                    });
-                                if known_kind {
-                                    notify(&event_tx, ChildEvent::Fault, &wake, &reader_failed);
-                                    break;
+                        Ok(_) if line.len() <= MAX_LINE => {
+                            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) {
+                                match crate::agent_diag_push::classify_line(&value) {
+                                    crate::agent_diag_push::AcceptsLine::Valid(kinds) => {
+                                        notify(&event_tx, ChildEvent::Accepts(kinds), &wake, &reader_failed);
+                                        continue;
+                                    }
+                                    crate::agent_diag_push::AcceptsLine::Invalid => {
+                                        notify(&event_tx, ChildEvent::Fault, &wake, &reader_failed);
+                                        break;
+                                    }
+                                    crate::agent_diag_push::AcceptsLine::NotAccepts => {}
                                 }
                             }
-                        },
+                            match crate::agent_usage::classify_line(&line) {
+                                crate::agent_usage::LineClass::Usage(report) => {
+                                    notify(&event_tx, ChildEvent::Usage(report), &wake, &reader_failed);
+                                    continue;
+                                }
+                                crate::agent_usage::LineClass::Malformed => {
+                                    notify(&event_tx, ChildEvent::BadUsage, &wake, &reader_failed);
+                                    break;
+                                }
+                                crate::agent_usage::LineClass::NotUsage => {}
+                            }
+                            match serde_json::from_slice::<Output>(&line) {
+                                Ok(output) => {
+                                    notify(&event_tx, ChildEvent::Output(output), &wake, &reader_failed);
+                                }
+                                Err(_) => match crate::project_brief::classify_child_line(&line) {
+                                    crate::project_brief::ChildLine::Accepts(kinds) => {
+                                        notify(&event_tx, ChildEvent::Accepts(kinds), &wake, &reader_failed);
+                                    }
+                                    crate::project_brief::ChildLine::Fault => {
+                                        notify(&event_tx, ChildEvent::Fault, &wake, &reader_failed);
+                                        break;
+                                    }
+                                    crate::project_brief::ChildLine::Ignore => {
+                                        let bad_turn_end = serde_json::from_slice::<Value>(&line)
+                                            .ok()
+                                            .is_some_and(|v| v["kind"].as_str() == Some("turn_end"));
+                                        if bad_turn_end {
+                                            notify(&event_tx, ChildEvent::Fault, &wake, &reader_failed);
+                                            break;
+                                        }
+                                    }
+                                },
+                            }
+                        }
                         _ => {
                             notify(&event_tx, ChildEvent::Fault, &wake, &reader_failed);
                             break;
@@ -737,7 +821,27 @@ fn spawn(
     Ok(process)
 }
 
+fn session_budget_text(world: &World) -> String {
+    world
+        .get_resource::<crate::editor_prefs::EditorPreferences>()
+        .map(|prefs| prefs.text("agents.session_budget"))
+        .unwrap_or_default()
+}
+
+/// Closes non-read calls once the session budget is reached. Read stays open, and the
+/// editor's own UI does not go through this gate.
+fn budget_refusal(method: &MethodSchema, budget_closed: bool) -> Result<(), RpcError> {
+    if budget_closed && method.permission != Permission::Read {
+        return Err(denied(
+            "session_budget_reached",
+            "This session's reported cost reached the session budget. The editor still works. Continue in the Agent panel to allow more edits, or Stop the agent. This does not stop spending outside the protocol.",
+        ));
+    }
+    Ok(())
+}
+
 fn start(world: &mut World, name: &str, mode: Mode) -> Result<Value, RpcError> {
+    let budget_text = session_budget_text(world);
     let command = commands(world)?
         .into_iter()
         .find(|c| c.name == name)
@@ -768,6 +872,8 @@ fn start(world: &mut World, name: &str, mode: Mode) -> Result<Value, RpcError> {
             .map(|(id, _)| *id);
         if let Some(id) = old {
             sessions.sessions.remove(&id);
+            crate::agent_turns::remove_session(world, id);
+            sessions = world.get_resource_or_insert_with::<AgentSessions>(Default::default);
         } else {
             return Err(error("session_limit", "Stop an agent before starting another"));
         }
@@ -850,6 +956,7 @@ fn start(world: &mut World, name: &str, mode: Mode) -> Result<Value, RpcError> {
         attention: false,
         notification: false,
         restored: false,
+        usage: crate::agent_usage::SessionUsage::default(),
     };
     if let Err(error) = session.send(json!({"kind":"mode", "mode":mode})) {
         sessions.tokens.revoke(id);
@@ -857,8 +964,9 @@ fn start(world: &mut World, name: &str, mode: Mode) -> Result<Value, RpcError> {
     }
     session.record("system", "Agent started");
     session.flush_history();
-    let answer = session.snapshot();
+    let mut answer = session.snapshot(&budget_text);
     sessions.sessions.insert(id, session);
+    crate::agent_turns::enrich_session_snapshot(world, id, &mut answer);
     Ok(answer)
 }
 
@@ -869,6 +977,7 @@ fn parse_mode(value: &Value) -> Result<Mode, RpcError> {
 
 /// Runs an Agent panel operation; also the registered protocol handler.
 pub fn agent_sessions(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let budget_text = session_budget_text(world);
     let action = params.get("action").and_then(Value::as_str).unwrap_or("list");
     // A hosted child or scoped tool cannot raise its own permissions or approve its own plan.
     if action != "list" && regia_agent::scope::current_caller(world).is_some() {
@@ -879,10 +988,19 @@ pub fn agent_sessions(world: &mut World, params: &Value) -> Result<Value, RpcErr
     }
     if action == "list" {
         let configured: Vec<String> = commands(world)?.into_iter().map(|c| c.name).collect();
-        let rows: Vec<Value> = world
+        let mut rows: Vec<(u64, Value)> = world
             .get_resource::<AgentSessions>()
-            .map(|s| s.sessions.values().map(Session::snapshot).collect())
+            .map(|s| {
+                s.sessions
+                    .iter()
+                    .map(|(sid, sess)| (*sid, sess.snapshot(&budget_text)))
+                    .collect()
+            })
             .unwrap_or_default();
+        for (sid, row) in &mut rows {
+            crate::agent_turns::enrich_session_snapshot(world, *sid, row);
+        }
+        let rows: Vec<Value> = rows.into_iter().map(|(_, r)| r).collect();
         return Ok(json!({"commands":configured, "sessions":rows}));
     }
     if action == "start" {
@@ -909,11 +1027,55 @@ pub fn agent_sessions(world: &mut World, params: &Value) -> Result<Value, RpcErr
             .ok_or_else(|| error("session_not_found", "No such agent session"))?;
         session.attention = false;
         session.notification = false;
-        return Ok(session.snapshot());
+        let mut snap = session.snapshot(&budget_text);
+        crate::agent_turns::enrich_session_snapshot(world, id, &mut snap);
+        return Ok(snap);
+    }
+    if action == "continue_budget" {
+        let mut sessions = world.resource_mut::<AgentSessions>();
+        let session = sessions
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| error("session_not_found", "No such agent session"))?;
+        session.usage.acknowledge();
+        session.attention = false;
+        session.record(
+            "system",
+            "Session budget continued. A later reported cost at or over the budget closes edits again. Spending outside the protocol is not stopped.",
+        );
+        session.flush_history();
+        let mut snap = session.snapshot(&budget_text);
+        crate::agent_turns::enrich_session_snapshot(world, id, &mut snap);
+        return Ok(snap);
     }
     if action == "staged" {
-        return decide_staged(world, id, params);
+        let mut snap = decide_staged(world, id, params)?;
+        crate::agent_turns::enrich_session_snapshot(world, id, &mut snap);
+        return Ok(snap);
     }
+    // Preview runs the chosen calls and aborts; the queue stays (ADR-16409).
+    if action == "staged_preview" {
+        return crate::agent_staged_preview::staged_preview(world, id, params);
+    }
+    if action == "undo_turn" {
+        return crate::agent_turns::undo_turn(world, id, params);
+    }
+    if action == "retry_turn" {
+        return crate::agent_turns::retry_turn(world, id, params);
+    }
+    // Check if an approved plan should create an automatic marker before opening the turn.
+    let plan_mark_step =
+        if action == "send" && params.get("approve_plan").and_then(Value::as_bool) == Some(true) {
+            world
+                .get_resource::<AgentSessions>()
+                .and_then(|s| s.sessions.get(&id))
+                .and_then(|s| s.plan.as_ref())
+                .filter(|p| !p.approved)
+                .and_then(|p| p.steps.first().cloned())
+        } else {
+            None
+        };
+    let mut turn_event: Option<Result<String, bool>> = None;
     let mut sessions = world.get_resource_or_insert_with::<AgentSessions>(Default::default);
     let tokens = sessions.tokens.clone();
     let session = sessions
@@ -925,6 +1087,7 @@ pub fn agent_sessions(world: &mut World, params: &Value) -> Result<Value, RpcErr
             session.record("system", "Agent stopped");
             tokens.revoke(id);
             session.stop();
+            turn_event = Some(Err(true));
         }
         "send" => {
             if let Some(approve) = params.get("approve_plan") {
@@ -938,12 +1101,21 @@ pub fn agent_sessions(world: &mut World, params: &Value) -> Result<Value, RpcErr
                 if plan.approved {
                     return Err(error("session_bad_plan", "This plan was already approved"));
                 }
+                let prompt = plan
+                    .steps
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Plan approved".to_string());
                 session.send(json!({"kind":"plan_decision", "approved":approve, "mode":session.mode}))?;
                 if approve && let Some(plan) = &mut session.plan {
                     plan.approved = true;
                 }
                 // Rejection stays locked until a replacement plan is approved.
-                session.record("user", if approve { "Plan approved" } else { "Plan rejected" });
+                if approve {
+                    turn_event = Some(Ok(prompt));
+                } else {
+                    session.record("user", "Plan rejected");
+                }
             } else {
                 let text = params
                     .get("text")
@@ -951,7 +1123,7 @@ pub fn agent_sessions(world: &mut World, params: &Value) -> Result<Value, RpcErr
                     .filter(|t| !t.trim().is_empty() && t.len() <= MAX_TEXT)
                     .ok_or_else(|| error("session_bad_message", "text must hold 1..8192 bytes"))?;
                 session.send(json!({"kind":"message", "text":text, "mode":session.mode}))?;
-                session.record("user", text);
+                turn_event = Some(Ok(text.to_string()));
             }
         }
         "mode" => {
@@ -967,12 +1139,42 @@ pub fn agent_sessions(world: &mut World, params: &Value) -> Result<Value, RpcErr
         _ => {
             return Err(error(
                 "session_bad_action",
-                "action is list, start, stop, send, mode, staged, or acknowledge",
+                "action is list, start, stop, send, mode, staged, staged_preview, acknowledge, continue_budget, undo_turn, or retry_turn",
             ));
         }
     }
+    let is_plan_approval = params.get("approve_plan").and_then(Value::as_bool) == Some(true);
     session.flush_history();
-    Ok(session.snapshot())
+    if let Some(first_step) = plan_mark_step {
+        crate::history_markers::maybe_mark_before_plan(world, &first_step);
+    }
+    match turn_event {
+        Some(Ok(prompt)) => {
+            let turn = crate::agent_turns::begin_hosted_turn(world, id, &prompt);
+            let mut sessions = world.resource_mut::<AgentSessions>();
+            if let Some(session) = sessions.sessions.get_mut(&id) {
+                let shown = if is_plan_approval {
+                    "Plan approved"
+                } else {
+                    prompt.as_str()
+                };
+                session.record_with_turn("user", shown, Some(turn));
+                session.flush_history();
+            }
+        }
+        Some(Err(interrupted)) => {
+            crate::agent_turns::close_hosted_turn(world, id, interrupted);
+        }
+        None => {}
+    }
+    let mut snap = world
+        .resource::<AgentSessions>()
+        .sessions
+        .get(&id)
+        .map(|s| s.snapshot(&budget_text))
+        .ok_or_else(|| error("session_not_found", "No such agent session"))?;
+    crate::agent_turns::enrich_session_snapshot(world, id, &mut snap);
+    Ok(snap)
 }
 
 /// Whether a Propose session's call to `name` is staged instead of refused: a synchronous
@@ -1271,23 +1473,12 @@ fn substitute_refs(value: &Value, made: &[(u64, u64)]) -> Result<Value, u64> {
 /// the `items` named by id. Approved calls run in staging order as one undo entry; if one
 /// fails, the calls before it are reverted and nothing stays applied.
 fn decide_staged(world: &mut World, id: u64, params: &Value) -> Result<Value, RpcError> {
+    let budget_text = session_budget_text(world);
     let approve = params
         .get("approve")
         .and_then(Value::as_bool)
         .ok_or_else(|| error("session_bad_staged", "approve is a boolean"))?;
-    let items: Option<Vec<u64>> = match params.get("items") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(items)) => Some(
-            items
-                .iter()
-                .map(|item| {
-                    item.as_u64()
-                        .ok_or_else(|| error("session_bad_staged", "items holds staged call ids"))
-                })
-                .collect::<Result<_, _>>()?,
-        ),
-        Some(_) => return Err(error("session_bad_staged", "items holds staged call ids")),
-    };
+    let items = staged_item_ids(params)?;
     let project = world
         .get_resource::<crate::agent_ext::EditorProject>()
         .and_then(|p| p.root.clone());
@@ -1326,10 +1517,14 @@ fn decide_staged(world: &mut World, id: u64, params: &Value) -> Result<Value, Rp
     };
     let ids: Vec<u64> = chosen.iter().map(|s| s.id).collect();
     let outcome = if approve {
-        run_staged(world, &chosen)
+        run_staged(world, &chosen, StagedFinish::Commit)
     } else {
         Ok(())
     };
+    // A staged edit that landed changes the scene. The offer is a question, not a play start.
+    if approve && outcome.is_ok() {
+        crate::playtest_checklist::note_scene_change(world, id);
+    }
     let mut sessions = world.resource_mut::<AgentSessions>();
     let Some(session) = sessions.sessions.get_mut(&id) else {
         return Err(error("session_not_found", "No such agent session"));
@@ -1376,29 +1571,115 @@ fn decide_staged(world: &mut World, id: u64, params: &Value) -> Result<Value, Rp
     session.flush_history();
     match failure {
         Some(failure) => Err(failure),
-        None => Ok(session.snapshot()),
+        None => Ok(session.snapshot(&budget_text)),
     }
 }
 
 /// Why approved staged calls did not all run.
-enum StagedRun {
+pub(crate) enum StagedRun {
     /// Another undo transaction is open; nothing ran.
     Busy,
     /// The call at this index failed with this error; the calls before it were reverted.
     Failed(usize, RpcError),
 }
 
+/// Whether `run_staged` commits the approval transaction or leaves it open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StagedFinish {
+    /// Commit, as an approval does.
+    Commit,
+    /// Leave the transaction open so the caller can read the world, then abort.
+    Hold,
+}
+
+/// The `items` array shared by approval and preview. `None` means every staged call.
+pub(crate) fn staged_item_ids(params: &Value) -> Result<Option<Vec<u64>>, RpcError> {
+    match params.get("items") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_u64()
+                    .ok_or_else(|| error("session_bad_staged", "items holds staged call ids"))
+            })
+            .collect::<Result<_, _>>()
+            .map(Some),
+        Some(_) => Err(error("session_bad_staged", "items holds staged call ids")),
+    }
+}
+
+/// Clones the staged calls a preview will run, in staging order. The queue is left in place.
+pub(crate) fn copy_staged_for_preview(
+    world: &World,
+    id: u64,
+    params: &Value,
+) -> Result<Vec<Staged>, RpcError> {
+    let items = staged_item_ids(params)?;
+    let project = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|project| project.root.clone());
+    let sessions = world
+        .get_resource::<AgentSessions>()
+        .ok_or_else(|| error("session_not_found", "No such agent session"))?;
+    let session = sessions
+        .sessions
+        .get(&id)
+        .ok_or_else(|| error("session_not_found", "No such agent session"))?;
+    if session.staged.is_empty() {
+        return Err(error("session_bad_staged", "No calls are staged"));
+    }
+    if project.as_ref() != Some(&session.root) {
+        return Err(error(
+            "session_staged_other_project",
+            "These calls were staged in another project; open it to preview them, or reject them",
+        ));
+    }
+    if let Some(items) = &items
+        && (items.is_empty()
+            || items
+                .iter()
+                .any(|item| !session.staged.iter().any(|staged| staged.id == *item)))
+    {
+        return Err(error(
+            "session_bad_staged",
+            "items names a call that is not staged",
+        ));
+    }
+    Ok(session
+        .staged
+        .iter()
+        .filter(|staged| items.as_ref().is_none_or(|items| items.contains(&staged.id)))
+        .cloned()
+        .collect())
+}
+
 /// Runs approved staged calls in order inside one undo transaction (the owner's, not an agent
 /// transaction, so every command they push joins it). On a failure it aborts the transaction,
 /// reverting the calls before it, and returns the failing index and its error.
-fn run_staged(world: &mut World, calls: &[Staged]) -> Result<(), StagedRun> {
+/// `Hold` leaves the transaction open so a preview can read the world and then abort.
+pub(crate) fn run_staged(world: &mut World, calls: &[Staged], finish: StagedFinish) -> Result<(), StagedRun> {
     let _span = tracing::trace_span!("agent_sessions_run_staged", calls = calls.len()).entered();
     crate::procgen::undo::drain(world);
     let label = format!("Agent proposal ({} calls)", calls.len());
-    world
-        .get_resource_or_insert_with::<crate::command::UndoStack>(crate::command::UndoStack::new)
-        .transaction_begin(label)
-        .map_err(|_| StagedRun::Busy)?;
+    let proposal_author = calls.first().map(|call| {
+        let name = call
+            .scope
+            .tool
+            .strip_prefix("hosted-agent:")
+            .unwrap_or(&call.scope.tool)
+            .to_string();
+        let turn = crate::agent_turns::current_hosted_turn(world, call.scope.id);
+        crate::history_author::HistoryAuthor::agent(Some(name), Some(call.scope.id), turn)
+    });
+    {
+        let mut stack =
+            world.get_resource_or_insert_with::<crate::command::UndoStack>(crate::command::UndoStack::new);
+        stack.set_active_author(proposal_author);
+        if stack.transaction_begin(label).is_err() {
+            stack.set_active_author(None);
+            return Err(StagedRun::Busy);
+        }
+    }
     // (staged id, entity id) of each create-style call that ran, for later `staged_ref`s.
     let mut made: Vec<(u64, u64)> = Vec::new();
     // Guid -> entity, built once when a restored call needs it (its ids are from an earlier run).
@@ -1441,6 +1722,7 @@ fn run_staged(world: &mut World, calls: &[Staged]) -> Result<(), StagedRun> {
             }
         };
         let (reply, answer) = crossbeam_channel::bounded(1);
+        world.insert_resource(crate::agent_turns::ActiveHostedCaller(Arc::clone(&call.scope)));
         regia_agent::process_hosted_request(
             world,
             regia_agent::scope::ScopedInbound {
@@ -1472,6 +1754,7 @@ fn run_staged(world: &mut World, calls: &[Staged]) -> Result<(), StagedRun> {
                 }
             },
         );
+        world.remove_resource::<crate::agent_turns::ActiveHostedCaller>();
         let failure = match answer.try_recv() {
             Ok(regia_agent::protocol::Response {
                 error: None, result, ..
@@ -1492,20 +1775,24 @@ fn run_staged(world: &mut World, calls: &[Staged]) -> Result<(), StagedRun> {
         }
     }
     crate::procgen::undo::drain(world);
-    if let Some(mut stack) = world.get_resource_mut::<crate::command::UndoStack>() {
+    if finish == StagedFinish::Commit
+        && let Some(mut stack) = world.get_resource_mut::<crate::command::UndoStack>()
+    {
         let _ = stack.transaction_commit();
     }
+    crate::undo_agent::request_idle(world);
     Ok(())
 }
 
 /// Aborts the approval's undo transaction, reverting the calls that ran, and drops the
 /// reverted entities from the selection (as `editor.transaction_abort` does).
-fn abort_staged(world: &mut World) {
+pub(crate) fn abort_staged(world: &mut World) {
     crate::procgen::undo::drain(world);
     let mut stack = world
         .remove_resource::<crate::command::UndoStack>()
         .unwrap_or_default();
     let _ = stack.transaction_abort(world);
+    stack.set_active_author(None);
     world.insert_resource(stack);
     if let Some(mut selection) = world.remove_resource::<crate::selection::Selection>() {
         selection.retain_alive(world);
@@ -1555,7 +1842,12 @@ fn guard(mode: Mode, plan_pending: bool, stage: bool, method: &MethodSchema) -> 
 /// Dispatches a Propose session's stageable call through the ordinary permission path; when
 /// the guard signals staging, queues it with a preview and answers `{staged, staged_id, ...}`.
 /// Any other answer (a permission or plan refusal) goes to the caller unchanged.
-fn dispatch_or_stage(world: &mut World, inbound: regia_agent::scope::ScopedInbound, plan_pending: bool) {
+fn dispatch_or_stage(
+    world: &mut World,
+    inbound: regia_agent::scope::ScopedInbound,
+    plan_pending: bool,
+    budget_closed: bool,
+) {
     let regia_agent::scope::ScopedInbound {
         request,
         reply,
@@ -1570,7 +1862,10 @@ fn dispatch_or_stage(world: &mut World, inbound: regia_agent::scope::ScopedInbou
             scope: Arc::clone(&scope),
         },
         Some(&[Permission::Read, Permission::EditScene, Permission::Assets]),
-        |method| guard(Mode::Propose, plan_pending, true, method),
+        |method| {
+            budget_refusal(method, budget_closed)?;
+            guard(Mode::Propose, plan_pending, true, method)
+        },
     );
     // The guard refuses before any handler runs, so the answer is already here.
     let Ok(response) = answer.try_recv() else {
@@ -1674,7 +1969,8 @@ fn dispatch_or_stage(world: &mut World, inbound: regia_agent::scope::ScopedInbou
 }
 
 /// Drains bounded child output and private protocol requests, including when the panel is closed.
-/// No file IO or repaint occurs on an idle tick.
+/// An idle tick does not repaint. A child that has accepted `brief` re-reads `brief.md` at most
+/// once every two seconds.
 pub fn tick(world: &mut World) {
     let root = world
         .get_resource::<crate::agent_ext::EditorProject>()
@@ -1693,8 +1989,16 @@ pub fn tick(world: &mut World) {
     }
     let _span = tracing::trace_span!("agent_sessions_tick").entered();
     let mut wake_next_frame = false;
+    let budget_text = session_budget_text(world);
+    let usage_day = crate::agent_usage::today_ordinal();
+    let mut brief_notes = Vec::new();
+    let mut running_roots = Vec::new();
+    let mut live_ids = Vec::new();
+    let mut accepted: Vec<(u64, Vec<String>)> = Vec::new();
     // Read stdout before calls, so an emitted Plan closes the mutation gate before dispatch. A
     // drain that stops at its bound marks the session, and its calls wait for the rest (below).
+    let mut accepted_updates: Vec<(u64, Vec<String>)> = Vec::new();
+    let mut turn_closes: Vec<(u64, bool)> = Vec::new();
     {
         let mut sessions = world.resource_mut::<AgentSessions>();
         let tokens = sessions.tokens.clone();
@@ -1703,6 +2007,7 @@ pub fn tick(world: &mut World) {
                 tokens.revoke(session.id);
                 session.record("system", "Agent stopped: project changed");
                 session.stop();
+                turn_closes.push((session.id, true));
                 wake_next_frame = true;
                 continue;
             }
@@ -1715,6 +2020,7 @@ pub fn tick(world: &mut World) {
                 session.history_error = true;
                 session.record("system", "Agent stopped: output queue overflow");
                 session.stop();
+                turn_closes.push((session.id, true));
                 wake_next_frame = true;
                 continue;
             }
@@ -1726,16 +2032,28 @@ pub fn tick(world: &mut World) {
                     .and_then(|p| p.events.lock().ok()?.try_recv().ok());
                 drained += usize::from(event.is_some());
                 match event {
+                    Some(ChildEvent::Output(Output::Accepts { kinds }))
+                        if crate::agent_turns::validate_accepted_kinds(&kinds) =>
+                    {
+                        accepted_updates.push((session.id, kinds));
+                    }
+                    Some(ChildEvent::Output(Output::TurnEnd)) => {
+                        turn_closes.push((session.id, false));
+                        wake_next_frame = true;
+                    }
                     Some(ChildEvent::Output(Output::Question { text })) if text.len() <= MAX_TEXT => {
+                        brief_notes.push(crate::project_brief::Note::Spoke { id: session.id });
                         if text.trim().is_empty() {
                             continue;
                         }
                         session.record("agent", &text);
+                        turn_closes.push((session.id, false));
                         wake_next_frame = true;
                         session.attention = true;
                         session.notification = true;
                     }
                     Some(ChildEvent::Output(Output::Message { text })) if text.len() <= MAX_TEXT => {
+                        brief_notes.push(crate::project_brief::Note::Spoke { id: session.id });
                         session.record("agent", &text)
                     }
                     Some(ChildEvent::Output(Output::Plan { steps }))
@@ -1743,8 +2061,10 @@ pub fn tick(world: &mut World) {
                             && steps.len() <= MAX_STEPS
                             && steps.iter().all(|s| !s.trim().is_empty() && s.len() <= 512) =>
                     {
+                        brief_notes.push(crate::project_brief::Note::Spoke { id: session.id });
                         let steps: Vec<String> = steps.iter().map(|s| session.redact(s)).collect();
                         session.record("plan", &steps.join("\n"));
+                        turn_closes.push((session.id, false));
                         let revision = session
                             .plan
                             .as_ref()
@@ -1760,13 +2080,54 @@ pub fn tick(world: &mut World) {
                         {
                             tokens.revoke(session.id);
                             session.stop();
+                            turn_closes.push((session.id, true));
                             wake_next_frame = true;
                         }
+                    }
+                    Some(ChildEvent::Accepts(kinds)) => {
+                        crate::agent_diag_push::set_accepts(session.id, kinds.clone());
+                        accepted.push((session.id, kinds.clone()));
+                        if crate::agent_turns::validate_accepted_kinds(&kinds) {
+                            accepted_updates.push((session.id, kinds.clone()));
+                        }
+                        brief_notes.push(crate::project_brief::Note::Accepts {
+                            id: session.id,
+                            kinds,
+                        });
+                    }
+                    Some(ChildEvent::Usage(report)) => {
+                        let line = crate::agent_usage::SessionUsage::report_line(&report);
+                        let was_closed = session.usage.mutation_blocked(&budget_text);
+                        if session.usage.record_on(report, usage_day).is_err() {
+                            tokens.revoke(session.id);
+                            session.record("system", "Agent stopped: session_bad_usage");
+                            session.stop();
+                            wake_next_frame = true;
+                            break;
+                        }
+                        session.record("system", &line);
+                        if !was_closed && session.usage.mutation_blocked(&budget_text) {
+                            session.attention = true;
+                            session.notification = true;
+                            session.record(
+                                "system",
+                                "session_budget_reached: reported cost reached the session budget. Continue or Stop in the Agent panel. Spending outside the protocol is not stopped.",
+                            );
+                        }
+                        wake_next_frame = true;
+                    }
+                    Some(ChildEvent::BadUsage) => {
+                        tokens.revoke(session.id);
+                        session.record("system", "Agent stopped: session_bad_usage");
+                        session.stop();
+                        wake_next_frame = true;
+                        break;
                     }
                     Some(ChildEvent::End | ChildEvent::Fault) => {
                         tokens.revoke(session.id);
                         session.record("system", "Agent ended");
                         session.stop();
+                        turn_closes.push((session.id, true));
                         wake_next_frame = true;
                         break;
                     }
@@ -1774,6 +2135,7 @@ pub fn tick(world: &mut World) {
                         tokens.revoke(session.id);
                         session.record("system", "Agent stopped: invalid message or plan limits");
                         session.stop();
+                        turn_closes.push((session.id, true));
                         wake_next_frame = true;
                         break;
                     }
@@ -1785,6 +2147,62 @@ pub fn tick(world: &mut World) {
             wake_next_frame |= session.output_backlog;
             session.flush_history();
         }
+        for (id, session) in &sessions.sessions {
+            live_ids.push(*id);
+            if session.process.is_some() {
+                running_roots.push((*id, session.root.clone()));
+            }
+        }
+    }
+    let outbound = crate::project_brief::take_outbound(world, &brief_notes, &running_roots, &live_ids);
+    if !outbound.is_empty() {
+        let mut sessions = world.resource_mut::<AgentSessions>();
+        let mut failed = Vec::new();
+        for item in outbound {
+            let id = item.session_id();
+            let Some(session) = sessions.sessions.get_mut(&id) else {
+                continue;
+            };
+            let ok = match item {
+                crate::project_brief::Outbound::Line { value, .. } => session.send(value).is_ok(),
+                crate::project_brief::Outbound::Title { text, .. } => {
+                    let mode = session.mode;
+                    let sent = session
+                        .send(json!({"kind":"message","text":&text,"mode":mode}))
+                        .is_ok();
+                    if sent {
+                        session.record("user", &text);
+                    }
+                    sent
+                }
+            };
+            if !ok {
+                failed.push(id);
+            }
+        }
+        for id in failed {
+            sessions.tokens.revoke(id);
+            if let Some(session) = sessions.sessions.get_mut(&id) {
+                session.stop();
+            }
+        }
+    }
+    if let Some(line) = crate::agent_diag_push::due_line(world) {
+        let sessions = world.resource_mut::<AgentSessions>();
+        for session in sessions.sessions.values() {
+            if crate::agent_diag_push::accepts_diagnostics(session.id) {
+                let _ = session.send(line.clone());
+            }
+        }
+    }
+    for (id, kinds) in accepted {
+        crate::playtest_checklist::note_accepts(world, id, &kinds);
+    }
+    for (sid, kinds) in accepted_updates {
+        crate::agent_turns::set_accepted_kinds(world, sid, kinds);
+    }
+    for (sid, interrupted) in turn_closes {
+        crate::agent_turns::close_hosted_turn(world, sid, interrupted);
     }
     let mut dispatched = 0;
     let mut holding = false;
@@ -1810,38 +2228,77 @@ pub fn tick(world: &mut World) {
                         s.mode,
                         s.plan.as_ref().is_some_and(|p| !p.approved),
                         s.output_backlog,
+                        s.usage.mutation_blocked(&budget_text),
                     )
                 })
         };
         // Unread stdout may hold a plan emitted before this call: wait for the next drain. Later
         // requests stay in the inbox behind it, so the order is kept.
-        if state.is_some_and(|(_, _, backlog)| backlog) {
+        if state.is_some_and(|(_, _, backlog, _)| backlog) {
             world.resource_mut::<AgentSessions>().held = Some(inbound);
             holding = true;
             break;
         }
         dispatched += 1;
-        if let Some((Mode::Propose, plan_pending, _)) = state
+        if let Some((Mode::Propose, plan_pending, _, budget_closed)) = state
             && stageable(world, &inbound.request.method)
         {
-            dispatch_or_stage(world, inbound, plan_pending);
+            dispatch_or_stage(world, inbound, plan_pending, budget_closed);
             // Staging happens after UI drawing; request one more frame for attention.
             wake_next_frame = true;
-        } else if let Some((mode, plan_pending, _)) = state {
+        } else if let Some((mode, plan_pending, _, budget_closed)) = state {
+            let session_id = inbound.scope.id;
+            let depth_before = world
+                .get_resource::<crate::command::UndoStack>()
+                .map(|stack| stack.undo_depth())
+                .unwrap_or(0);
             let permissions: Option<&[Permission]> = match mode {
                 Mode::Ask => Some(&[Permission::Read]),
                 Mode::Propose => Some(&[Permission::Read, Permission::EditScene, Permission::Assets]),
                 Mode::Act => None,
             };
+            let hosted_scope = Arc::clone(&inbound.scope);
+            world.insert_resource(crate::agent_turns::ActiveHostedCaller(hosted_scope));
             regia_agent::process_hosted_request(world, inbound, permissions, |method| {
+                budget_refusal(method, budget_closed)?;
                 guard(mode, plan_pending, false, method)
             });
+            // Undo depth moves when a live call edits the scene. The offer is a question, not a play start.
+            let depth_after = world
+                .get_resource::<crate::command::UndoStack>()
+                .map(|stack| stack.undo_depth())
+                .unwrap_or(0);
+            if depth_after != depth_before {
+                crate::playtest_checklist::note_scene_change(world, session_id);
+            }
+            world.remove_resource::<crate::agent_turns::ActiveHostedCaller>();
+            crate::undo_agent::request_idle(world);
         } else {
             let id = inbound.request.id.unwrap_or(Value::Null);
             let _ = inbound.reply.send(regia_agent::protocol::Response::err(
                 id,
                 regia_agent::scope::revoked_error(&inbound.scope.tool),
             ));
+        }
+    }
+    crate::playtest_checklist::observe_code(world);
+    let outbound = crate::playtest_checklist::take_outbound(world);
+    if !outbound.is_empty() {
+        let mut sessions = world.resource_mut::<AgentSessions>();
+        let tokens = sessions.tokens.clone();
+        for (id, line) in outbound {
+            let Some(session) = sessions.sessions.get_mut(&id) else {
+                continue;
+            };
+            if session.process.is_none() {
+                continue;
+            }
+            if session.send(line).is_err() {
+                tokens.revoke(id);
+                session.record("system", "Agent stopped: playtest line could not be sent");
+                session.stop();
+                wake_next_frame = true;
+            }
         }
     }
     // Event-loop wakes can coalesce. Exhausting either bounded drain must arrange
@@ -1897,6 +2354,7 @@ fn load_history(path: &Path) -> VecDeque<Message> {
             mode: serde_json::from_value(message["mode"].clone()).unwrap_or_default(),
             role,
             text: text.to_string(),
+            turn: message["turn"].as_u64(),
         });
         if messages.len() > MAX_MESSAGES {
             messages.pop_front();
@@ -1970,6 +2428,9 @@ fn restore_session(
         vec!["*".into()],
     ));
     tokens.revoke(scope.id);
+    let loaded_usage = read_bounded(&history)
+        .map(|bytes| crate::agent_usage::SessionUsage::from_history(&bytes))
+        .unwrap_or_else(|| (crate::agent_usage::SessionUsage::default(), false));
     let mut session = Session {
         id: scope.id,
         name: queue.agent,
@@ -1980,7 +2441,7 @@ fn restore_session(
         plan: None,
         history,
         root: root.to_path_buf(),
-        history_error: false,
+        history_error: loaded_usage.1,
         history_dirty: false,
         secrets: env_secrets(),
         output_backlog: false,
@@ -1989,6 +2450,7 @@ fn restore_session(
         attention: true,
         notification: true,
         restored: true,
+        usage: loaded_usage.0,
     };
     for call in queue.calls {
         match restored_call(world, &session.staged, &call, queue.next_staged) {
@@ -2093,13 +2555,13 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
         MethodSchema {
             name: "editor.agent_sessions",
             tool: "editor_agent_sessions",
-            description: "List, start, stop, message or change a configured hosted agent session; approve plans through send; approve or reject a Propose session's staged editor calls through staged.",
+            description: "List, start, stop, message or change a configured hosted agent session; approve plans through send; approve or reject a Propose session's staged editor calls through staged. Preview staged calls through staged_preview without saving the result. continue_budget reopens edits after agents.session_budget is reached. Usage totals are display only.",
             params: &[
                 ParamSchema {
                     name: "action",
                     kind: "string",
                     required: false,
-                    description: "list (default), start, stop, send, mode, staged, or acknowledge.",
+                    description: "list (default), start, stop, send, mode, staged, staged_preview, acknowledge, continue_budget, undo_turn, or retry_turn.",
                 },
                 ParamSchema {
                     name: "command",
@@ -2111,7 +2573,7 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
                     name: "session",
                     kind: "integer",
                     required: false,
-                    description: "Session id for stop, send, mode or staged.",
+                    description: "Session id for stop, send, mode, staged, staged_preview, acknowledge, continue_budget, undo_turn, or retry_turn.",
                 },
                 ParamSchema {
                     name: "mode",
@@ -2123,7 +2585,7 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
                     name: "text",
                     kind: "string",
                     required: false,
-                    description: "Message for send, at most 8192 bytes.",
+                    description: "Message for send (or override prompt for retry_turn), at most 8192 bytes.",
                 },
                 ParamSchema {
                     name: "approve_plan",
@@ -2141,10 +2603,28 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
                     name: "items",
                     kind: "array",
                     required: false,
-                    description: "For staged: staged call ids to decide (default: all of them).",
+                    description: "For staged and staged_preview: staged call ids (default: all of them).",
+                },
+                ParamSchema {
+                    name: "screenshots",
+                    kind: "boolean",
+                    required: false,
+                    description: "For staged_preview: true requires before and after viewport shots. Omit it and a shot is taken only when a viewport is already open.",
+                },
+                ParamSchema {
+                    name: "turn",
+                    kind: "integer",
+                    required: false,
+                    description: "For undo_turn or retry_turn: turn id (default: the session's latest turn).",
+                },
+                ParamSchema {
+                    name: "force",
+                    kind: "boolean",
+                    required: false,
+                    description: "For undo_turn or retry_turn: also undo later edits by you or another session.",
                 },
             ],
-            result: "{commands,sessions} for list; session snapshot otherwise, with attention: bool, restored: bool and staged: [{id, method, params, preview, restored}]. Staged calls are kept when the session stops and restored when the project reopens. Tokens and command arguments are never returned.",
+            result: "{commands,sessions} for list; session snapshot otherwise, with attention: bool, restored: bool, current_turn, turns, accepted_kinds and staged: [{id, method, params, preview, restored}]. staged_preview returns ok, failed_at, error, diff {added, removed, changed, truncated}, screenshots {before, after} and elapsed_ms, and does not apply the calls. usage is {input_tokens, output_tokens, cost:[{amount, currency}]}. budget_closed is bool. usage_reported, usage_summary and usage_days describe the same totals. Staged calls are kept when the session stops and restored when the project reopens. Tokens and command arguments are never returned.",
             mutating: true,
             permission: Permission::Tools,
         },
@@ -2164,13 +2644,14 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
 /// Number of hosted sessions with a question, finished run, or staged calls.
 #[must_use]
 pub fn attention_count(world: &World) -> usize {
-    world.get_resource::<AgentSessions>().map_or(0, |sessions| {
+    let sessions = world.get_resource::<AgentSessions>().map_or(0, |sessions| {
         sessions
             .sessions
             .values()
             .filter(|s| s.attention || !s.staged.is_empty())
             .count()
-    })
+    });
+    sessions + crate::playtest_checklist::attention(world)
 }
 
 /// Consume one bounded, redacted editor notification; idle frames do no work beyond 16 flags.
@@ -2185,6 +2666,68 @@ pub fn take_notification(world: &mut World) -> Option<String> {
         id = session.id
     );
     Some(session.redact(&text))
+}
+
+/// Whether a hosted session with `id` currently exists.
+pub(crate) fn session_exists(world: &World, id: u64) -> bool {
+    world
+        .get_resource::<AgentSessions>()
+        .is_some_and(|s| s.sessions.contains_key(&id))
+}
+
+/// Whether hosted session `id` has a running child process.
+pub(crate) fn session_running(world: &World, id: u64) -> bool {
+    world
+        .get_resource::<AgentSessions>()
+        .and_then(|s| s.sessions.get(&id))
+        .is_some_and(|s| s.process.is_some())
+}
+
+/// Enriched snapshot for hosted session `id`.
+pub(crate) fn session_snapshot(world: &World, id: u64) -> Option<Value> {
+    let budget_text = session_budget_text(world);
+    let mut snap = world
+        .get_resource::<AgentSessions>()?
+        .sessions
+        .get(&id)?
+        .snapshot(&budget_text);
+    crate::agent_turns::enrich_session_snapshot(world, id, &mut snap);
+    Some(snap)
+}
+
+/// Appends a system note to hosted session `id` and flushes its transcript.
+pub(crate) fn record_system_note(world: &mut World, id: u64, text: &str) {
+    if let Some(mut sessions) = world.get_resource_mut::<AgentSessions>()
+        && let Some(session) = sessions.sessions.get_mut(&id)
+    {
+        session.record("system", text);
+        session.flush_history();
+    }
+}
+
+/// Sends a retried user message to hosted session `id`, attaching `retry_of` only when given.
+pub(crate) fn send_retry_message(
+    world: &mut World,
+    id: u64,
+    text: &str,
+    new_turn: u64,
+    retry_of: Option<u64>,
+) -> Result<(), RpcError> {
+    let mut sessions = world.get_resource_or_insert_with::<AgentSessions>(Default::default);
+    let session = sessions
+        .sessions
+        .get_mut(&id)
+        .ok_or_else(|| error("session_not_found", "No such agent session"))?;
+    let mut payload = json!({"kind": "message", "text": text, "mode": session.mode});
+    if let Some(retry_of) = retry_of
+        && let Some(map) = payload.as_object_mut()
+    {
+        map.insert("retry_of".into(), json!(retry_of));
+    }
+    session.send(payload)?;
+    session.record_with_turn("user", text, Some(new_turn));
+    session.flush_history();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2276,18 +2819,22 @@ pub(crate) mod tests {
                 tick(self.app.world_mut());
                 let sessions = self.app.world().resource::<AgentSessions>();
                 let session = sessions.sessions.get(&id).expect("session");
-                if session.messages.iter().any(|message| message.text.contains(text)) {
+                if session
+                    .messages
+                    .iter()
+                    .any(|message| message.role != "user" && message.text.contains(text))
+                {
                     return;
                 }
                 assert!(
                     session.process.is_some(),
                     "agent stopped while waiting for {text}: {}",
-                    session.snapshot()
+                    session.snapshot("")
                 );
                 assert!(
                     self.events.recv_timeout(HANG_GUARD).is_ok(),
                     "child or socket wake (hang guard) while waiting for {text}: {}",
-                    session.snapshot()
+                    session.snapshot("")
                 );
             }
         }
@@ -2310,7 +2857,11 @@ pub(crate) mod tests {
                 }) {
                     return answer.text.clone();
                 }
-                assert!(session.process.is_some(), "agent stopped: {}", session.snapshot());
+                assert!(
+                    session.process.is_some(),
+                    "agent stopped: {}",
+                    session.snapshot("")
+                );
                 self.events
                     .recv_timeout(HANG_GUARD)
                     .expect("child or socket wake (hang guard)");
@@ -2440,6 +2991,21 @@ pub(crate) mod tests {
                     .collect();
                 names.sort();
                 emit(json!({"kind":"message", "text":format!("env:{}", json!(names))}));
+                continue;
+            }
+            if request["fixture"] == "usage_lines" {
+                if let Some(lines) = request["lines"].as_array() {
+                    for line in lines {
+                        emit(line.clone());
+                    }
+                }
+                let marker = request["marker"].as_str().unwrap_or("usage-ready");
+                emit(json!({"kind":"message", "text":marker}));
+                continue;
+            }
+            if request["fixture"] == "bad_usage" {
+                emit(json!({"kind":"usage", "input_tokens":"nope"}));
+                emit(json!({"kind":"message", "text":"should-not-arrive"}));
                 continue;
             }
             if request["fixture"] == "credential" {
@@ -3133,7 +3699,7 @@ pub(crate) mod tests {
             assert!(
                 session.process.is_some(),
                 "blank question must not stop the session: {}",
-                session.snapshot()
+                session.snapshot("")
             );
             assert!(
                 sessions.tokens.is_live(id),
@@ -3145,7 +3711,7 @@ pub(crate) mod tests {
                     .iter()
                     .any(|m| m.role == "agent" && m.text.trim().is_empty()),
                 "blank question must not be recorded: {}",
-                session.snapshot()
+                session.snapshot("")
             );
         }
         assert_eq!(attention_count(h.app.world()), 0);
@@ -3919,6 +4485,7 @@ pub(crate) mod tests {
                 scope,
             },
             false,
+            false,
         );
         let response = answer.try_recv().expect("answered");
         let code = response
@@ -3938,5 +4505,127 @@ pub(crate) mod tests {
             h.app.world().resource::<AgentSessions>().sessions[&id].next_staged,
             1
         );
+    }
+
+    /// A child that never prints a usage line still edits, and the snapshot stays at zero.
+    #[test]
+    fn agent_sessions_child_without_usage_lines_still_spawns() {
+        let mut h = Harness::new();
+        let id = h.start(Mode::Act);
+        let answer = h.child_call(id, "editor.spawn", json!({"name":"Plain"}));
+        assert!(answer.starts_with("reply:"), "{answer}");
+        let list = h.call(json!({"action":"list"}));
+        let session = &list["sessions"][0];
+        assert_eq!(session["usage"]["input_tokens"], 0);
+        assert_eq!(session["usage"]["output_tokens"], 0);
+        assert_eq!(session["usage"]["cost"], json!([]));
+        assert_eq!(session["budget_closed"], false);
+        assert_eq!(session["usage_reported"], false);
+        assert_eq!(session["id"], id);
+    }
+
+    /// Three usage lines sum as decimals, not as binary floats.
+    #[test]
+    fn agent_sessions_usage_lines_sum_exactly() {
+        let mut h = Harness::new();
+        let id = h.start(Mode::Act);
+        h.send(
+            id,
+            json!({
+                "fixture": "usage_lines",
+                "marker": "usage-sum-ready",
+                "lines": [
+                    {"kind":"usage","input_tokens":5,"output_tokens":1,"cost":{"amount":"0.010","currency":"USD"}},
+                    {"kind":"usage","input_tokens":5,"output_tokens":1,"cost":{"amount":"0.020","currency":"usd"}},
+                    {"kind":"usage","input_tokens":5,"output_tokens":1,"cost":{"amount":"0.030","currency":"USD"}}
+                ]
+            }),
+        );
+        h.wait_for(id, "usage-sum-ready");
+        let list = h.call(json!({"action":"list"}));
+        let session = &list["sessions"][0];
+        assert_eq!(session["usage"]["input_tokens"], 15);
+        assert_eq!(session["usage"]["output_tokens"], 3);
+        assert_eq!(session["usage"]["cost"][0]["amount"], "0.06");
+        assert_eq!(session["usage"]["cost"][0]["currency"], "USD");
+        assert_eq!(session["usage_reported"], true);
+    }
+
+    /// The gate stays open below the ceiling, closes when the reported cost reaches it,
+    /// and Continue lets the next edit through. A read call still answers while it is closed.
+    #[test]
+    fn agent_sessions_budget_closes_spawn_at_the_limit_and_continue_reopens() {
+        let mut h = Harness::new();
+        h.app
+            .world_mut()
+            .resource_mut::<EditorPreferences>()
+            .set(
+                "agents.session_budget",
+                &PrefValue::Text(r#"{"USD":"0.050"}"#.to_string()),
+            )
+            .expect("budget pref");
+        let id = h.start(Mode::Act);
+        h.send(
+            id,
+            json!({
+                "fixture": "usage_lines",
+                "marker": "under-budget",
+                "lines": [
+                    {"kind":"usage","cost":{"amount":"0.010","currency":"USD"}},
+                    {"kind":"usage","cost":{"amount":"0.020","currency":"USD"}}
+                ]
+            }),
+        );
+        h.wait_for(id, "under-budget");
+        let under = h.child_call(id, "editor.spawn", json!({"name":"Under"}));
+        assert!(under.starts_with("reply:"), "{under}");
+        h.send(
+            id,
+            json!({
+                "fixture": "usage_lines",
+                "marker": "at-budget",
+                "lines": [
+                    {"kind":"usage","cost":{"amount":"0.020","currency":"USD"}}
+                ]
+            }),
+        );
+        h.wait_for(id, "at-budget");
+        let closed = h.child_call(id, "editor.spawn", json!({"name":"Closed"}));
+        assert!(closed.contains("session_budget_reached"), "{closed}");
+        let list = h.call(json!({"action":"list"}));
+        assert_eq!(list["sessions"][0]["budget_closed"], true);
+        let read = h.child_call(id, "editor.history", json!({}));
+        assert!(read.starts_with("reply:"), "{read}");
+        h.call(json!({"action":"continue_budget", "session": id}));
+        let reopened = h.child_call(id, "editor.spawn", json!({"name":"Reopened"}));
+        assert!(reopened.starts_with("reply:"), "{reopened}");
+    }
+
+    /// A recognized usage line with a bad field stops the session and drops later lines.
+    #[test]
+    fn agent_sessions_malformed_usage_stops_the_session() {
+        let mut h = Harness::new();
+        let id = h.start(Mode::Act);
+        h.send(id, json!({"fixture":"bad_usage"}));
+        loop {
+            tick(h.app.world_mut());
+            let sessions = h.app.world().resource::<AgentSessions>();
+            let session = &sessions.sessions[&id];
+            if session.process.is_none() {
+                let text = session
+                    .messages
+                    .iter()
+                    .map(|message| message.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(text.contains("session_bad_usage"), "{text}");
+                assert!(!text.contains("should-not-arrive"), "{text}");
+                break;
+            }
+            assert!(
+                h.events.recv_timeout(HANG_GUARD).is_ok(),
+                "child or socket wake (hang guard) while waiting for the usage fault"
+            );
+        }
     }
 }

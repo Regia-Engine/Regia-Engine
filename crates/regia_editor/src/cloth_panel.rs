@@ -1127,14 +1127,24 @@ fn prepare_paint(
     stroke: &Stroke,
     brush: &ClothBrush,
     shape: Brush,
+    settings: crate::brush_stroke::StrokeSettings,
+    keep_going: impl FnMut(usize, usize) -> bool,
+) -> Result<Option<PreparedPaint>, PanelError> {
+    let _span = tracing::debug_span!("cloth_paint_stroke", points = stroke.len()).entered();
+    let dabs = stroke.dabs_with(shape, settings).map_err(stroke_error)?;
+    paint_dab_list(before, &dabs, brush, keep_going)
+}
+
+fn paint_dab_list(
+    before: Snapshot,
+    dabs: &[Dab],
+    brush: &ClothBrush,
     mut keep_going: impl FnMut(usize, usize) -> bool,
 ) -> Result<Option<PreparedPaint>, PanelError> {
     let base = before
         .asset
         .as_deref()
         .ok_or_else(|| err("no_sim_mesh", "no sim mesh"))?;
-    let _span = tracing::debug_span!("cloth_paint_stroke", points = stroke.len()).entered();
-    let dabs = stroke.dabs(shape).map_err(stroke_error)?;
     let centers = dabs.iter().map(|dab| dab.position.to_array()).collect();
     if dabs.iter().all(|dab| dab.strength == 0.0) {
         return Ok(Some(PreparedPaint {
@@ -1224,10 +1234,24 @@ fn publish_paint(world: &mut World, map: &str, paint: PreparedPaint) -> StrokeRe
     }
 }
 
+/// Paints dabs that are already spaced. Does not run the stroke sampler again.
+///
+/// # Errors
+/// The same codes as [`paint_stroke`].
+pub fn paint_dabs(world: &mut World, dabs: &[Dab], brush: &ClothBrush) -> Result<StrokeResult, PanelError> {
+    let _ = brush.checked_brush()?;
+    let before = paint_base(world)?;
+    match paint_dab_list(before, dabs, brush, |_, _| true)? {
+        Some(paint) => Ok(publish_paint(world, &brush.map, paint)),
+        None => Err(err("paint_cancelled", "stroke computation was cancelled")),
+    }
+}
+
 fn paint_samples(world: &mut World, stroke: &Stroke, brush: &ClothBrush) -> Result<StrokeResult, PanelError> {
     let shape = brush.checked_brush()?;
     let before = paint_base(world)?;
-    match prepare_paint(before, stroke, brush, shape, |_, _| true)? {
+    let settings = crate::brush_stroke::settings_for(world, crate::brush_stroke::BRUSH_CLOTH);
+    match prepare_paint(before, stroke, brush, shape, settings, |_, _| true)? {
         Some(paint) => Ok(publish_paint(world, &brush.map, paint)),
         None => Err(err("paint_cancelled", "stroke computation was cancelled")),
     }
@@ -1251,6 +1275,7 @@ fn start_paint_job(world: &mut World, stroke: Stroke, brush: ClothBrush) -> Resu
     let label = tr!("ed-cloth-panel-computing-stroke", "Painting cloth stroke");
     let progress = label.clone();
     let map = brush.map.clone();
+    let settings = crate::brush_stroke::settings_for(world, crate::brush_stroke::BRUSH_CLOTH);
     let worker = WorkerJob::spawn(
         world,
         "cloth_paint",
@@ -1258,7 +1283,7 @@ fn start_paint_job(world: &mut World, stroke: Stroke, brush: ClothBrush) -> Resu
         label.clone(),
         "regia-cloth-paint",
         move |ctx| {
-            prepare_paint(before, &stroke, &brush, shape, |i, count| {
+            prepare_paint(before, &stroke, &brush, shape, settings, |i, count| {
                 if i.is_multiple_of(32) {
                     ctx.progress(Some(i as f64 / count as f64), &progress);
                 }
@@ -2126,6 +2151,7 @@ pub fn cloth_panel(ui: &mut egui::Ui, world: &mut World) {
         panel.last_instance_gesture = None;
     }
     *panel_mut(world) = panel;
+    crate::brush_stroke::stroke_section(ui, world, crate::brush_stroke::BRUSH_CLOTH);
 
     let mut result: Result<(), PanelError> = Ok(());
     if let Some(path) = open {

@@ -1,7 +1,297 @@
-# Versions
+# Versions and release order
 
-The plan is organized by **version**, not by tiers (project decision 2026-10-21, ADR-1327). Older ADRs
-and progress entries still say "Tier 1 / 1.5 / 2 / 3"; they are history and are not edited. Mapping:
+Regia is a **rolling release without version numbers** before the alpha (project decision 2026-12-21, ADR-16714). All
+work merges into one rolling integration branch, the full gate runs every night, and a public weekly goes out every
+Thursday. This page is the **order list**: the order groups below set the order to build and merge in. They are not
+release promises. The tagged releases up to v0.9.1 are history and keep their rows in the
+[Version table](#version-table).
+
+## How releases work
+
+- **Weeklies.** The Thursday weekly is the most recent nightly that passed the full gate. It gets a snapshot tag
+  `YYYY.MM.DD`; the first is `2026.12.24`. Apps pin these date tags and nothing else. Release notes go by date.
+  [Upgrading from v0.9.1 to the weeklies](guide/upgrade-weekly.md) covers the move for a project.
+- **The alpha** keeps the tag `v1.0.0-alpha.1`. It is **planned for Sun 2027-02-07** (fallback Sun 2027-02-14) and
+  **aimed at Thu 2027-01-15**. 02-07 is the date the apps and the public plan on.
+- **Order groups.** Groups 1 to 8 below took the place of the planned v0.9.2 to v0.9.8. A group may start before the
+  one ahead of it finishes; only a real dependency (named under each group) makes work wait. To make the 01-15 aim,
+  groups 1 to 7 have to be merged by the 2027-01-14 nightly; the plan weeklies below are the 02-07 plan.
+- **Build and merge without stopping.** A lane writes the code, runs the cheap checks it can and commits. No lane
+  waits more than 30 minutes for a build slot: it reports the checks it owes instead. Finished lanes merge into the
+  rolling branch in daily batches. Batch checks and the nightly gate find the breaks, and fix changes repair them on
+  the rolling branch. Every free slot goes to whatever gains ground: the next order group, the known-issue
+  burn-down, finish lanes for partial work.
+- **The gate holds.** A shipped weekly passes the full gate. "Fix later" means later in the rolling branch, never in
+  a shipped weekly. The alpha has zero known issues.
+- **Slip rule** (replaces every old cut rule). An item that is not READY at a weekly rides the next one, and the
+  weekly notes list it with its new date. Nothing moves after the alpha without a project decision.
+- **Order inside a gate.** When the gate is full, rows enter in this order: rows an app needs, rows on the demo path,
+  format rows, the other rows of the order groups. Burn-down rows fill the rest; they yield in a tight week and
+  catch up in the next.
+- **Formats.** Batch 3 froze Sat 2026-12-19; its steps reach the 2026-12-24 weekly. Batch 4 is additive only: rows
+  are due Fri 2027-01-08 and it freezes **Sun 2027-01-10, a hard date** (ADR-10625). Every format an app writes is in
+  batch 4. Batch 5 is the one exception the owner allowed (ADR-16714): additive only, rows due Fri 2027-01-22, freeze
+  Sun 2027-01-24, for the format rows of items that land after 01-10. The format window after the alpha stays
+  owner-gated.
+- **Stability.** From the 2026-12-31 weekly through the alpha candidate (Thu 2027-02-04), the calls and files of live
+  capture, the take record, offline re-render, the path-shot host, the smoke project and the release assets do not
+  change. If one must change, the weekly notes list it.
+
+## Dates and checkpoints
+
+| Date | What |
+|---|---|
+| Thu 2026-12-24 | First weekly, tag `2026.12.24` (order group 1) |
+| Mon 2026-12-28 | Last day for the maintainers' look sign-off on the cloud and IBL goldens (CLOUDPHASE) |
+| Fri 2027-01-08 | Batch 4 rows due; last day for a go on a reserved slot |
+| **Thu 2027-01-08** | **Checkpoint:** 2027-01-15 is live if the known-issue burn-down and order groups 1 to 5 are mostly merged |
+| **Sun 2027-01-10** | **Format batch 4 freezes** (hard date); snapshot tag of that nightly for the apps |
+| **Thu 2027-01-15** | **Aim date** for `v1.0.0-alpha.1`. If it is not green, work continues to 2027-02-07 without a replan |
+| Thu 2027-01-21 | The demo weekly; the demo pins it |
+| Fri 2027-01-22 / Sun 2027-01-24 | Batch 5 rows due / batch 5 freezes |
+| **Sun 2027-01-24** | **Demo milestone** (see below) |
+| **Thu 2027-01-28** | **Feature-freeze check** for 02-07: any open placed item, or more than 100 burn-down gate rows left, moves the alpha to 02-14 |
+| Thu 2027-02-04 | Alpha candidate: no new features |
+| **Sun 2027-02-07** | **Planned alpha** `v1.0.0-alpha.1` (fallback Sun 2027-02-14) |
+
+**Capacity.** About 846 gate rows are left: 468 for the order groups and 378 for the known-issue burn-down (291 lanes
+after the 2026-12-22 merge, at 1.3 rows each). A merge row costs about 1.3 gate rows and a build change about 1.5. The
+02-07 plan needs 150 rows a week; the best week so far is about 200; the 01-15 aim needs about 240 a week. Merging in
+batches without a full check per lane is what makes the aim possible, and the nightly gate carries the risk. The
+burn-down is the largest single risk: 291 lanes, plus 49 lanes waiting on a decision document and 35 device runs
+that need the owner.
+
+## Order groups
+
+Item ids are those of the replan and the lane queue. "Plan weekly" is the weekly that carries the group under the
+02-07 plan; gate rows are the group's share of the 846.
+
+| Group | Theme | Plan weekly | Gate rows |
+|---|---|---|---|
+| 1 | 2026-12-22 integration merge, look, demo sets, live dials | Thu 2026-12-24 | 4 |
+| 2 | Add-on host, film engine, content tools, own physics tail | Thu 2026-12-31 | 98 |
+| 3 | Getting started, 2D, `regia_presenter`, `regia_style`, the app-critical batch | Thu 2027-01-07 | 84 |
+| 4 | Alpha readiness, typed physics API, format batch 4, the old-name purge | Sun 2027-01-10 | 65 |
+| 5 | GPU physics tier 1, crowds, cloth, vehicles, grass, ray-traced shadows | Thu 2027-01-14 | 87 |
+| 6 | Web demos, agent protocol, POM flat and curved, grow-region select | Thu 2027-01-21 | 62 |
+| 7 | Editor tools, late physics, items pulled in from after the alpha | Thu 2027-01-28 | 68 |
+| 8 | Known-issue tail, truth pass, alpha candidate | Thu 2027-02-04 | 60 (burn-down tail) |
+
+Standing work runs beside every group and is not reordered: the known-issue burn-down, follow-ups that verify
+finished lanes, Mac check batches and the lanes already running.
+
+### Order group 1 (was v0.9.2): integration merge, look, demo sets, live dials
+
+- **Contents:** the 2026-12-22 integration merge. Window layer and UI library backports (G1, G2), design tokens
+  (G9-0559), the studio look (LOOK), brush, planar reflections and grade tools (0550, 0549, 0551), water optics
+  (WATER-OPT), terrain blend (TERR-BLEND), card maps (R-CARD1, R-CARD3), the rest of the editor-look line
+  (V092-REST), spring bones (RA-5), terrain tools R1, R2, R3 and R6 (TERR-R1236), the crater film item
+  (FILM-CRATER), live dials (TUNE), client-server netcode (NET-CS), many-unit performance (PERF-UNITS), the agent
+  flow (AGENTFLOW), the beach demo set with its W1 to W3 jobs (BEACH, jobs 10317 to 10319), the forest demo set
+  (FOREST), the companion handoff (HANDOFF; ADR-16512, ADR-16558, ADR-16560), demo sets (DEMOSET) and the format
+  batch 3 steps (FMT-B3). Build changes: icons in app builds (10439), the release contract (REL-CONTRACT: the date
+  snapshot tag, a Linux tarball with `SHA256SUMS`, three fixed sections in the weekly notes). Merge row: the docs
+  fixes (DOCS-SHOTS, READY).
+- **Depends on:** v0.9.1 (tagged). Nothing else.
+- **Gate extras:** the 12-22 merge passes the full nightly gate; the tag `2026.12.24` exists with a Linux tarball and
+  `SHA256SUMS`; the token and icon hashes match the icon README; the weekly notes have the three fixed sections.
+
+### Order group 2 (was v0.9.3): add-on host, film engine, content tools, own physics tail
+
+- **Contents:**
+  - *Add-on host:* the chain in merge order 0563 (ADR-15345), 0565, 0567, ADDON-DOCK, 0566, then the tool wire
+    statement (TOOLWIRE); the release trust chain (0562); no-wait audio (0561).
+  - *Own physics, tail:* own queries (PHYS-OWNQ), 2D core (PHYS-2D), own store (PHYS-STORE), dropping the legacy
+    path (PHYS-DROPLEG), buoyancy v2 (PHYS-BUOY).
+  - *Content tools:* the mesh-map baker (BAKER) and its gaps (G-13), weathering (WEATHER), texture live link
+    (LIVELINK, a build change: it was never built), runtime wear (WEAR, a build change: it was never built), subgraph
+    bake (SUBGRAPH), spring-bone seek (G3), CJK fonts (FONTS-CJK), the G rows G-1, G-3 (job 10483), G-5, G-6, G-7,
+    G-8, G-10 and G-11, fur shells (R-CARD2), mesh booleans (MT-R3), pen tilt (MT-R1), `_DEFORM` (DEFORM), terrain
+    mesh export (TERR-R5) and cover maps (TERR-COVER), matcap view (RA-3, the G-4 row), material real size (RA-2),
+    motion database features (RA-6), the groom format (HAIR-FMT).
+  - *Film engine:* camera (FILM-CAM), rules (FILM-RULE), drone (FILM-DRONE), events (FILM-EVENTS, ADR-15931),
+    blowdown (FILM-BLOWDOWN), hover (FILM-HOVER), live capture (FILM-CAPTURE, ADR-15934; Mac checks owed), rotor
+    (FILM-ROTOR, ADR-15930), boom (FILM-BOOM, ADR-15929), effects (FILM-VFX), water reflections (FILM-WATERREF),
+    per-asset impact sounds (AUDIO-IMPACT), and the contract items FILM-NOTES, TAKE-RECORD, PATHSHOT-HOST,
+    SMOKE-PROJ and KIT-CHECK.
+  - *Other:* the impostor note (IMPOSTOR-NOTE), aurora (AURORA), canopy skinning (CANOPY: CANOPYSKIN 1 and 2,
+    blocked), and the cloud and IBL goldens (CLOUDPHASE) once the maintainers sign off the look.
+- **Depends on:** group 1 (G1, G2, G9, R-CARD1, FMT-B3, TERR-R1236). Inside the group: the add-on chain order; BAKER
+  before G-13 and WEATHER; FILM-CAPTURE before TAKE-RECORD.
+- **Gate extras:** both add-ons install by package and open a dock tab (smoke level; the full run is ADDON-ACCEPT in
+  group 4); the smoke project records a live take, writes the take record and re-renders it offline through the
+  path-shot host, headless; every FILM-NOTES contract has a passing test; the physics audit shows no legacy path in
+  use; the Mac check batch for live capture has passed.
+
+### Order group 3 (was v0.9.4): getting started, 2D, presenter, style, app-critical batch
+
+- **Contents:**
+  - *Getting started and 2D:* the built sets (2D-CORE, 8 merges; GS-CORE, 15 merges) and the staged waves 2D-W2 and
+    GS-W3 to GS-W6 (`docs/specs/86-2d-toolkit.md` §§ 14–22; spec 143).
+  - *App-critical crates:* `regia_presenter` (SYW, ADR-15799), `regia_style` (STYLE), moments for demo recordings
+    (F1-MOMENTS).
+  - *App-critical batch:* splat glTF extension and SPZ (RA-9), live-link region upload (MT-R2, job 10484, blocked
+    until LIVELINK lands), convex decomposition redo (G-9), add-on host rest (R6 to R11), grass preview calls
+    (jobs 10470 and 10471: GRASS-LOAD-SET and GRASS-FAR-TINT), viewer rendering fixes (HALL-FIX), the web budget
+    note (WEB-BUDGET), strand rendering (HAIR-RENDER).
+  - *Other:* Luau scripting (G-2), tile solver (G-12b, RA-14), vertex dent (VDENT), RACINGLINE, the drone gap check
+    (10436).
+- **Depends on:** group 2 (PHYS-2D, ADDON-DOCK, FILM-CAPTURE, FILM-DRONE, G-3, LIVELINK, HAIR-FMT). SYW and STYLE
+  depend only on group 1 and start at once.
+- **Gate extras:** the first-hour run and the 2D acceptance pass; `regia_presenter` has a test that fails if the
+  editor crate enters its dependency tree; `regia_style` builds with no UI library and no editor dependency;
+  `moments.list` returns moments after `demo.play` on the smoke project.
+
+### Order group 4 (was v0.9.5): alpha readiness, typed physics API, format batch 4, old-name purge
+
+- **Contents:**
+  - *Alpha readiness:* the FreeBSD port (FREEBSD; it also fixes a red main, so it merges as soon as it is READY,
+    ahead of the group) and its follow-up (POSTBSD), the free asset library phase 1 (LIB-P1,
+    `docs/specs/145-asset-library-and-marketplace.md`), the ST set ST-01 to ST-11 and ST-21 to ST-23 (guarded save,
+    crash recovery, GPU-loss recovery, start-up ladder, file confinement, path hardening, add-on scan isolation,
+    audio follow-ups, release evidence, process rules, progress fragments), export round-trip CI (G-12a), the shared
+    agent tool surface (G-14), the add-on permission model (RA-10), the add-on acceptance run (ADDON-ACCEPT).
+  - *Physics:* the typed physics API (PHYS-TYPED, ADR-15689, ADR-15690) and the removal of the remaining legacy
+    physics crate dependencies (PHYS-DROPDEPS). Group 5 builds on both.
+  - *Old-name purge* (PURGE): the pre-rename name leaves the tree, after the group 2 and group 3 branch merges so it
+    does not collide with them.
+  - *Format batch 4 rows:* crowd (CROWD-FMT), garment (CLOTH-FMT), grasp (GRASP-FMT), scatter fields (SCATTER-FMT),
+    ambience and clip events (FMT-SOUND), grass v1 (FMT-GRASS), the three ST rows that carry a format (asset relink,
+    keymap, fonts), the batch itself (FMT-B4) and the statement of the post-alpha format window (FMT-WINDOW).
+- **Depends on:** group 2 (the add-on chain, 0562, 0561, the physics tail), group 3 (R6 to R11, the grass preview
+  calls).
+- **Gate extras:** format batch 4 is frozen on Sun 2027-01-10 with every FMT-B4 row filed; ADDON-ACCEPT passes with
+  both add-ons; the dependency audit finds no legacy physics crate; the old-name scan finds zero hits outside the
+  listed compatibility readers; the start-up ladder and GPU-loss tests pass on Linux and Mac. The nightly of
+  2027-01-10 gets a snapshot tag so apps can pin one snapshot with the frozen formats and the readiness work.
+
+### Order group 5 (was v0.9.6): GPU physics tier 1, crowds, cloth, vehicles, grass, ray-traced shadows
+
+- **Contents:**
+  - *Physics:* GPU physics tier 1 (GPU-T1-BUILT, 6 built branches; GPU-T1-REST, behind the off-by-default
+    `experimental_gpu_physics` switch), own-store fallbacks (PHYS-FALLBACK), physics survey jobs 10428 to 10431 and
+    10433 to 10435.
+  - *Crowds and cloth:* crowd runtime (CROWD-RT; ADR-15606, ADR-15611), learned cloth (CLOTH-RT, ADR-15602),
+    garment presets (CLOTH-PRESETS).
+  - *Vehicles:* wave 1 (VEH-W1, ADR-16491), vehicle crush (VCRUSH).
+  - *Grass:* jobs 10406 to 10408 and 10410; clump-shared blade height and facing (G11, reserved slot, go).
+  - *Rendering:* RT hit fetch (RT-HIT, job 10481) and soft sun shadows (RT-SUN, ADR-16043), the GI denoise step
+    (R-RT1), 8K hero maps (R-T18a), lens flare (LENSFLARE), runtime BCn encode (W4-BCN, done: a merge row).
+  - *Other:* the streaming check (S-1), skeleton presets (R-T19), scatter rules (SCATTER-RULES), strand dynamics
+    (HAIR-DYN), feather cards (FEATHER), geo import (GEOIMPORT), voxel navigation for flying agents (W6-NAV), live
+    dials over the network (10219), rig constraints (RA-4), talus relaxation and per-texel wetness (R-S1, R-S2),
+    VRM import (VRM, reserved slot, go).
+- **Depends on:** group 4 (PHYS-TYPED for GPU tier 1, vehicles, joints, shapes and bonds; the frozen crowd, garment,
+  scatter and rig formats), group 3 (the grass preview calls, HAIR-RENDER), group 2 (FILM-DRONE for W6-NAV), group 1
+  (RA-5 for VRM).
+- **Gate extras:** GPU physics tier 1 matches the CPU path within the stated tolerance on the reference box, with the
+  switch off by default; the crowd and cloth platform proofs pass on Linux and Mac; the wave 1 vehicle proving runs
+  pass; an add-on A garment, a groom and a crowd set load from the frozen formats.
+
+### Order group 6 (was v0.9.7): web demos, agent protocol, POM flat and curved, grow-region select
+
+- **Contents:**
+  - *Web:* web virtual geometry (WEBVG, ADR-15788, 4 lanes), the matched web clip (WEB-CLIP).
+  - *Agent protocol and editor:* ST-12 to ST-19 (agent tool listing, error codes, liveness, transport hardening,
+    resource reads, theme contrast, accessibility follow-up, window occlusion).
+  - *Physics:* survey jobs 10432 and 10438, cloth tearing (CLOTH-TEAR), vehicle wave 2 (VEH-W2), predicted pushed
+    props (PA-PHYS-R11), characters inside moving ships (PA-PHYS-R12).
+  - *Rendering and content:* silhouette parallax with pixel depth offset, flat and curved (POM, ADR-16485; curved
+    silhouettes read an optional per-vertex `CURVATURE` attribute), grow-region select (GROWSEL, ADR-16712), the
+    UV-atlas backend port (UVATLAS), grass on any surface (G8), GI history (R-RT2), body-into-granular contact
+    (R-S5), later scatter parts (SCATTER-PA), grasp runtime (GRASP-RT), tutorial runner parts a and b (R-T21ab),
+    capsule shadows (W5-CAPS), terrain tiled builds (TERR-R4), the island mask (ISLANDMASK) and the last botanic look
+    item (BOTANIC6).
+  - *Reserved slots, go:* vertex animation texture playback (RA-7), Alembic import (RA-8, with R-c merged in),
+    add-on signing (R9-SIGN).
+- **Depends on:** group 5 (10429, CLOTH-RT, VEH-W1, RT-HIT, R-S1, SCATTER-RULES, 10406, 10407), group 4 (G-14,
+  GRASP-FMT; batch 5 for any format row that lands after 01-10), group 3 (SYW for R-T21ab), group 2 (0565 and 0562 for
+  R9-SIGN). ISLANDMASK follows the terrain deform follow-up; BOTANIC6 waits for the horizon bake and the impostor
+  switch.
+- **Gate extras:** the beach, forest and drone web demos load inside the web budget in two browsers; the web virtual
+  geometry quality gate passes; the demo checklist below is green on the 2027-01-21 weekly.
+
+### Order group 7 (was v0.9.8): editor tools, late physics, pulled-in items
+
+- **Contents:**
+  - *ST set:* ST-20 and ST-24 to ST-37 (editor, file, media and CI lanes).
+  - *Physics:* rods (10437), soft-soil terramechanics (PA-PHYS-R10), articulated chains (PA-PHYS-R13), chassis flex (PA-PHYS-R17).
+  - *Pulled in from after the alpha:* video motion capture (R-a), starter templates (R-T20), tutorial runner parts c
+    and d (R-T21cd), the aero set (R-T22 to R-T25), the radiance cache (R-RT3), shallow water and sediment (R-S3,
+    R-S4), procedural layers (PROCLAYERS, an MPL-2.0 file-level port that keeps the original file headers).
+  - *Reserved slots, go:* format batch 5 (FMT-B5), OSM-derived sample data for GEOIMPORT (OSM-DATA, after the owner's
+    read of the data licence).
+- **Depends on:** group 6 (R-T21ab, R-RT2, ST-19), group 5 (VEH-W1, 10428, R-S1, GEOIMPORT), group 4 (PHYS-TYPED,
+  ST-01, ST-11), group 1 (TERR-R1236 for PROCLAYERS).
+- **Gate extras:** the feature-freeze check on Thu 2027-01-28: every placed item is merged or listed in the weekly
+  notes with a date inside the alpha candidate week; format batch 5 is frozen; no more than 100 burn-down gate rows
+  are left, every open burn-down lane is running, and every decision document is answered.
+
+### Order group 8: known-issue tail, truth pass, alpha candidate
+
+- **Contents:** no new features. The truth pass on docs and claims; the burn-down tail; the owner and device proof
+  runs, including the Windows hand-run checklist on loaned hardware; release notes; the demo re-render.
+- **Depends on:** the feature-freeze check.
+- **Gate:** zero known issues. The full gate on every platform. No carry-over. The demo re-renders on the candidate
+  (Thu 2027-02-04). Then the tag `v1.0.0-alpha.1`, planned Sun 2027-02-07.
+
+## Reserved slots (decided 2026-12-21, ADR-16714)
+
+Eighteen items waited for an owner go. The owner took the recommended answer on each.
+
+| Item | Decision | Slot |
+|---|---|---|
+| CLOUDPHASE: the 7 cloud and 8 IBL goldens | Needs the maintainers' look sign-off by Mon 2026-12-28, or a named fix | Group 2 |
+| VRM import (the import half of RA-5) | Go | Group 5 |
+| G11: clump-shared blade height and facing | Go | Group 5 |
+| RA-7: vertex animation texture playback | Go | Group 6 |
+| RA-8: Alembic crate and import (R-c merged in) | Go | Group 6 |
+| R9-SIGN: add-on signing | Go | Group 6 |
+| FMT-B5: format batch 5 | Go (additive only; rows Fri 01-22, freeze Sun 01-24) | Group 7 |
+| OSM-DATA: OSM-derived sample data | Go after the owner's legal read of the data licence | Group 7 |
+| PA-RAGDOLL3: learned ragdoll controller and export (ADR-10991) | Not before the alpha; the patent check runs now | After the alpha |
+| PA-PHYS-R15: GPU VBD cloth and soft-body tier | Not before the alpha; the patent check runs now | After the alpha |
+| R-b: active ragdoll | Not before the alpha; the patent checks run now | After the alpha |
+| S-2: engine-native streaming | Not before the alpha | After the alpha |
+| R-T18b: material virtual texturing | Not before the alpha | After the alpha |
+| R-d: MaterialX graph | Not before the alpha; ported when built | After the alpha |
+| RAD-HINTS: radiance-hints sun GI tier | Not before the alpha | After the alpha |
+| COOP-EDIT: live multi-user editing | Not before the alpha | After the alpha |
+| W-LOG: the W-series log-only rows | Not before the alpha | After the alpha |
+| TAKES-LOG: the takes log-only rows | Not before the alpha | After the alpha |
+
+## Demo milestone, Sun 2027-01-24
+
+The engine and both add-on apps work for the demo film and the demo game (a drone racer) by Sun 2027-01-24. The demo
+game is built on Regia standalone from the 2026-12-31 snapshot and does not wait for a partner-game port. The demo
+pins the 2027-01-21 weekly; a demo-path row that slips past it is fixed on the rolling branch and the demo pins a
+nightly no later than Sat 2027-01-23. All five must hold on the pinned snapshot:
+
+1. The demo game builds from a clean checkout and runs a full race on the Linux reference box and on a Mac.
+2. A shot captured live in the engine is taken in by add-on B with its take record and re-rendered offline from its
+   input recording with the same frames.
+3. The add-on A kit imports with zero kit-check errors, and its sound hooks fire in the demo scene.
+4. The beach, forest and drone web demos load in a browser inside the web budget.
+5. No open known issue touches the demo path.
+
+After the check, film capture and edit run to the alpha candidate; the final film is re-rendered once on the
+candidate, and the demo game is re-pinned to the alpha tag only if its full race passes there.
+
+## After the alpha
+
+| When | Contents |
+|---|---|
+| First weekly after the alpha (Thu 2027-02-11) | Fixes from alpha feedback; any reserved row that got a late go |
+| First post-alpha group | The "not before the alpha" rows above; map-driven world generation and dirty regeneration (MAPGEN A1 and A2, ADR-16711); the tile-solver take, once logged |
+| Roadmap (owner-set homes, not held work) | WASM mods (v1.1); GPU physics tier 2 (v1.1); destruction level 3 (v1.2); consoles (v1.5 or later); the paid store, free asset library phase 2 (v1.0.x); hosted multiplayer, an add-on for an external modelling tool, a full layered texture painter, physics phase 4 (after v1.0); parked device targets (parked); presenter tutorials (with the video series at v1.0) |
+
+Pulling a roadmap row before the alpha moves the alpha.
+
+## Released versions and the version ladder (history)
+
+The plan was organized by **version**, not by tiers, from 2026-10-21 (ADR-1327) until the rolling release of
+2026-12-21 (ADR-16714). Older ADRs and progress entries still say "Tier 1 / 1.5 / 2 / 3"; they are history and are not
+edited. Mapping:
 
 | Old wording | Now |
 |---|---|
@@ -44,44 +334,41 @@ slow the critical path.
 | v0.7.0 (shipped 2026-11-23; v0.7.2 2026-11-25) | **Game release** (`docs/releases/v0.7.0.md`, `docs/releases/v0.7.2.md`). Shipping netcode (wire 6, session resume, lobby hub and relay, net-soak gate row), gameplay rules (`.rules.ron`, `.playlist.ron`, `match-result`), tunnels and low-tier runtime readiness, and format batch 2 (`docs/formats/format-hashes-v0.7.0.ron`, `format-hashes-v0.7.2.ron`). |
 | v0.8.0 (tagged 2026-11-30 at `a32a92fc44`, ahead of the 2026-11-19 version plan's Wed 2026-12-30 target) | **Format batch 3 and editor wave 2** (`docs/releases/v0.8.0.md`, ADR-11358). Format batch 3 (`docs/formats/format-hashes-v0.8.0.ron`; the last batch that may change an existing frozen format, ADR-10625), net wire 7, lockstep match saves, partner window/pacing/render requests, macOS shipping on Apple Silicon (ADR-8821), iOS as a supported game platform (ADR-10926), and the second editor wave (Rig Graph, polygon modeling, DSP graph, GOAP and Utility AI). Shipped with accepted known issues (a)–(f) (ADR-11358) and platform notes (g)–(j) (ADR-11530). |
 | v0.8.1 | Patch release fixing the v0.8.0 accepted known issues (a)–(f) (ADR-11358: thin 64 kbit/s links, editor idle allocations, `thin_links` and `ios-sim-harness` acceptance bars, `third_person` `play.step` foot-IK paused frames, `thin_film_500` render cost pin, and the test-harness reds). |
-| v0.9.0 (feature freeze and format batch 4 Sun 2027-01-10; tag Sun 2027-01-17; ADR-10625) | **Hardening, truth pass, and freeze.** Format batch 3 is the last batch that may change an existing frozen format (rows due Wed 2026-12-16, v0.8 freeze Sat 2026-12-19; no shape change to formats frozen in batches 1–3 after Sat 2026-12-19). Format batch 4 freezes Sun 2027-01-10 (additive new format families only for kept features whose specs finish after Wed 2026-12-16; no format additions or changes after Sun 2027-01-10 before v1.0-alpha, ADR-10625). Truth pass on "complete", known-issues burn-down, API freeze, clean-machine developer path across Linux, Windows, and macOS, 7-night net-soak streak and 20/20 crash-free soaks, platform passes (Linux, Windows, Android, Steam Deck, and macOS per ADR-8821; iOS game platform per ADR-10926), accessibility, docs, and security closure. |
-| v0.9.1 (owner order 2026-12-13; ADR-15614) | **Editor/renderer follow-ups and 3D Regia Physics completion.** Every post-v0.9.0 3D physics work item moves into v0.9.1: resting/contact solver and speed closure, partner-game physics parity modules, the G1–G12 vehicle physics set (hover hull seam, SAT, hover integrator/contacts, trimesh, tow/carry, projectile hulls, walkers, seats, wrecks, debris, disc parity), and the default physics backend switch (integrated on the `v091-phys-integ` track, ADR-15614), alongside the v0.9.1 editor UI wave, renderer/terrain/agent/web-bridge lanes, and v0.9.0 forward-merge. |
-| v0.9.2 (owner order 2026-12-13) | **2D planar Regia Physics and post-v0.9.1 follow-ups.** 2D planar Regia Physics (`v094-2d-planar-core-cx`, `v094-2d-planar-physics`) moves here ahead of the v0.9.4 2D authoring toolkit. |
-| v0.9.4 "Getting started + 2D" (after v0.9.3, before v0.9.5 and v1.0 alpha; owner gap plan 2026-12-12; owner swapped v0.9.4 and v0.9.5 2026-12-12; ADR-15277, ADR-15278, ADR-15280) | **Complete 2D and a first hour for every kind of maker.** 2D project mode (`[game2d]` in `Regia.toml`), 2D lights (point, spot, ambient, normal-mapped sprites and tiles, hard shadows from occluder polygons), the editor's 2D scene view (draw, pick, gizmos, snapping, sort layers, Play), tile colliders (planar Regia Physics moved to v0.9.2), pixel-art rules (sprite snapping, filtering, sort layers and y-sort, atlas page caps), 2D audio listener, and the `platformer_2d` and `top_down_2d` templates (`docs/specs/86-2d-toolkit.md` §§ 14–22, 12 lane-days, lanes `v094-2d-*`; acceptance spec 86 § 21). The new-project wizard (template, Visual or Rust gameplay, starter content, target platforms, agent seat) in the editor, `regia new` and agent methods; the gameplay kit (`regia_kit`) and logic-graph node docs so the gallery templates' gameplay is authored in the logic graph, with `regia add node` and `regia logic eject` as the way to Rust; the agent seat (`drive`, `assist`, `off`) and the two-way parity check `cargo xtask seat-parity`; the first-hour book pages with a headless check per step; CC0 2D starter content (spec 143, about 28 lane-days, lanes `v094-gs-*`). New format shapes join format batch 4 (Sun 2027-01-10) or wait for the first post-alpha batch. |
-| v0.9.5 "Alpha readiness" (after v0.9.4, before v1.0 alpha; owner order 2026-12-12, ADR-15280) | **What the alpha needs before it can be tagged.** The FreeBSD port, the release trust chain (signed `SHA256SUMS`, pinned key, verify before swap), tool crash containment, no-wait audio, the known-issue burn-down, the add-on host (`regia plugin install/uninstall/update` with the hash and publisher record, the add-on manager), and the free asset library, phase 1 of `docs/specs/145-asset-library-and-marketplace.md` (signed index snapshot from a public git repository, permissive-license allow-list, `regia library` CLI, `library.*` agent methods, editor Library panel; lanes `v095-library-*`). Phase 2 of spec 145 (the paid marketplace) stays v1.0.x. |
-| v0.9.6 "Overflow" (after v0.9.5, before v1.0 alpha; owner correction 2026-12-13, ADR-15456) | **The last feature release before the alpha.** Every planned item that does not fit the frozen budgets of v0.9.0 to v0.9.5, plus new feature requests made after the 2026-12-13 freeze. New format families still meet format batch 4 (Sun 2027-01-10) or wait for the first post-alpha batch. Empty at creation; it does not move the alpha date by itself. If its contents cannot finish before the alpha cut, the maintainers decide between moving the date and moving the items after the alpha. |
-| v1.0 alpha (tag `v1.0.0-alpha.1` Sun 2027-01-24, after v0.9.0; the date of the 2026-11-19 version plan, ADR-10517, and ADR-8588's estimate) | **No new features.** Runs after v0.9.0 with the truth pass on "complete" (ADR-1525, without the sample game since ADR-8588), the batch-4 frozen format table and API snapshots, the clean-machine developer path (`master-plan.md` § 3.7a: from install to a packaged build on a machine that never built the engine), soaks, platform passes (Linux, Windows, Android, Steam Deck, and macOS per ADR-8821; iOS game platform per ADR-10926), and outside alpha testers (the forest-demo team first). The v1.0 alpha is the complete engine in outside hands, not the sellable v1.0: a partner game live on Steam, the second game or outside-built demo row, the trademark and a support path stay v1.0 checklist rows. Acceptance: `05-milestones.md` "v1.0 alpha". |
+| v0.9.0 (tagged 2026-12-13, ahead of the planned tag Sun 2027-01-17; format batch 4 freezes Sun 2027-01-10; ADR-10625) | **Hardening, truth pass, and freeze** (`docs/releases/v0.9.0.md`). Format batch 3 is the last batch that may change an existing frozen format (rows due Wed 2026-12-16, v0.8 freeze Sat 2026-12-19; no shape change to formats frozen in batches 1–3 after Sat 2026-12-19). Format batch 4 freezes Sun 2027-01-10 (additive new format families only for kept features whose specs finish after Wed 2026-12-16; no format additions or changes after Sun 2027-01-10 before v1.0-alpha except the one batch-5 exception of ADR-16714, ADR-10625). The truth pass on "complete", known-issues burn-down, API freeze, clean-machine developer path, soaks, platform passes, accessibility, docs and security closure continue on the rolling branch toward the alpha (order groups 4 and 8). |
+| v0.9.1 (tagged 2026-12-16; owner order 2026-12-13; ADR-15614) | **Editor/renderer follow-ups and 3D Regia Physics completion.** Every post-v0.9.0 3D physics work item moves into v0.9.1: resting/contact solver and speed closure, partner-game physics parity modules, the G1–G12 vehicle physics set (hover hull seam, SAT, hover integrator/contacts, trimesh, tow/carry, projectile hulls, walkers, seats, wrecks, debris, disc parity), and the default physics backend switch (integrated on the `v091-phys-integ` track, ADR-15614), alongside the v0.9.1 editor UI wave, renderer/terrain/agent/web-bridge lanes, and v0.9.0 forward-merge. |
+| Order groups 1–8 (rolling, from 2026-12-21; ADR-16714) | **No version numbers.** The planned v0.9.2 to v0.9.8 became order groups 1 to 8 of a rolling release: dated weeklies (`YYYY.MM.DD`, first `2026.12.24`), each the latest nightly that passed the full gate. Contents, dependencies and gate extras: [Order groups](#order-groups). |
+| v1.0 alpha (tag `v1.0.0-alpha.1`; planned Sun 2027-02-07, fallback Sun 2027-02-14, aimed at Thu 2027-01-15; ADR-16714. The earlier date, Sun 2027-01-24 (ADR-10517, ADR-8588), stays the demo milestone) | **No new features.** The alpha candidate (order group 8) carries the truth pass on "complete" (ADR-1525, without the sample game since ADR-8588), the batch-4 frozen format table and API snapshots, the clean-machine developer path (`master-plan.md` § 3.7a: from install to a packaged build on a machine that never built the engine), soaks, platform passes (Linux, Windows, Android, Steam Deck, and macOS per ADR-8821; iOS game platform per ADR-10926), and outside alpha testers (the forest-demo team first). The v1.0 alpha is the complete engine in outside hands, not the sellable v1.0: a partner game live on Steam, the second game or outside-built demo row, the trademark and a support path stay v1.0 checklist rows. Acceptance: `05-milestones.md` "v1.0 alpha". |
 | v1.0 | A viable product that can be sold. See the proposed checklist below. |
 | v1.2 | After the sellable v1.0. Candidate, same caveat: destruction and fracture level 3 (runtime fracture, carving and deformation, with collider, navmesh and network sync). |
 | macOS / iOS | **macOS** is a shipping platform on Apple Silicon (`aarch64-apple-darwin`, macOS 13+, runtime, editor, and CLI; no Intel or universal binary; ad-hoc signed and unnotarized until the Apple Developer account exists; ADR-8821). **iOS** is a supported game platform for iPhone and iPad (`aarch64-apple-ios` and `aarch64-apple-ios-sim`, minimum iOS 16, signed with the user's own Apple team; App Store and TestFlight stay owner-gated; ADR-10926). |
 | Parked | (not part of "complete") Consoles, a general web game, Google Play services, digital humans, visual-graph codegen (except logic-graph eject to Rust, placed in v0.9.4 by ADR-15278, proposed), the WASM mod SDK, destruction level 3 (v1.2), VR hardware tests, and App Store/TestFlight submission (owner-gated): parked, owner to place. iOS is a supported game platform for iPhone and iPad (ADR-10926). Embedded Lua left this list on 2026-10-22 (v0.3.x candidate). |
 
-## Scope freeze, v0.9.0 to v0.9.5 (owner order 2026-12-13, ADR-15456)
+## Open-source gap items (owner order 2026-12-13, ADR-15456; amended by ADR-16714)
 
-The scope of v0.9.0 to v0.9.5 is frozen as this table, the lane plans and the G items below record it. Every new feature
-request goes to v0.9.6 (owner correction 2026-12-13). A request enters a frozen release only by a new explicit owner order recorded in an ADR.
-Fixes, gate failures, known-issue burn-down and the v0.9.5 alpha-readiness work are not new scope. A frozen-release
-lane that is not ready by its version's integration cut moves to v0.9.6 and does not delay the release.
+The 2026-12-13 scope freeze of v0.9.0 to v0.9.5 (ADR-15456) is amended by the rolling release (ADR-16714): its scope
+list holds as the contents of the order groups, and its version names, integration cuts and move-to-v0.9.6 rule are
+replaced by the slip rule above. A new feature request enters an order group only by an explicit owner order recorded
+in an ADR. Fixes, gate failures, known-issue burn-down and alpha-readiness work are not new scope.
 
 Open-source gap items (survey 2026-12-13, owner order the same day):
 
-| Item | Scope | Version | Lane | READY line |
+| Item | Scope | Order group | Lane | READY line |
 |---|---|---|---|---|
-| G-1 | openusd 0.8 → 0.9.0: USDC write, skeleton import, time samples, MaterialX reader | v0.9.3 | `v093-usd-090` | `USD090 READY <head40>` |
-| G-2 | Luau dialect in `regia_script_lua` (supersedes ADR-1751's deferral) | v0.9.4 | `v094-luau` | `LUAU READY <head40>` |
-| G-3 | Gaussian-splat render path (render side of Brush, Apache-2.0) | v0.9.3 | `v093-splat-render` | `SPLAT READY <head40>` |
-| G-4 | Matcap view mode in the editor viewport | v0.9.3 | `v093-matcap-view` | `MATCAP READY <head40>` |
-| G-5 | Geometry node graph on `graph_kit` + `regia_gen` | v0.9.3 | `v093-geometry-nodes` | `GEONODES READY <head40>` |
-| G-6 | Catmull-Clark subdivision with creases and limit surface | v0.9.3 | `v093-subdiv-creases` | `SUBDIV READY <head40>` |
-| G-7 | Sculpt core (brushes, dyntopo, multires, voxel remesh) in Regia | v0.9.3 | `v093-sculpt-core` | `SCULPT READY <head40>` |
-| G-8 | Curve editor (tangent modes, channels, Euler filter) | v0.9.3 | `v093-curve-editor` | `CURVED READY <head40>` |
-| G-9 | Convex decomposition port (CoACD's own MIT code) | v0.9.3 | `v093-coacd-port` | `COACD READY <head40>` |
-| G-10 | Geometry processing (remesh, fairing, hole fill, curvature, geodesics) | v0.9.3 | `v093-geom-processing` | `GEOMPROC READY <head40>` |
-| G-11 | Skinning decomposition (Dem Bones header library port) | v0.9.3 | `v093-dem-bones` | `DEMBONES READY <head40>` |
-| G-12a | Export round-trip CI check (ideas only) | v0.9.5 | `v095-export-roundtrip-ci` | `RTCI READY <head40>` |
-| G-12b | WFC tile synthesis in `regia_procgen` (ideas only) | v0.9.4 | `v094-wfc-tiles` | `WFC READY <head40>` |
-| G-13 | Mesh-map baker gaps (height, name match, skew, GPU maps, 4K/8K, batch) | v0.9.3 | `v093-baker-gaps` (staged until `v093-mesh-map-baker-fin` exits) | `BAKEGAPS READY <head40>` |
-| G-14 | Compact agent surface: 4-tool facade, GBNF export, 4-view, batch rollback, clearance/section (ideas only) | v0.9.5 | `v095-agent-compact-surface` | `AGENTSURF READY <head40>` |
+| G-1 | openusd 0.8 → 0.9.0: USDC write, skeleton import, time samples, MaterialX reader | 2 | `v093-usd-090` | `USD090 READY <head40>` |
+| G-2 | Luau dialect in `regia_script_lua` (supersedes ADR-1751's deferral) | 3 | `v094-luau` | `LUAU READY <head40>` |
+| G-3 | Gaussian-splat render path (render side of Brush, Apache-2.0) | 2 | `v093-splat-render` | `SPLAT READY <head40>` |
+| G-4 | Matcap view mode in the editor viewport | 2 | `v093-matcap-view` | `MATCAP READY <head40>` |
+| G-5 | Geometry node graph on `graph_kit` + `regia_gen` | 2 | `v093-geometry-nodes` | `GEONODES READY <head40>` |
+| G-6 | Catmull-Clark subdivision with creases and limit surface | 2 | `v093-subdiv-creases` | `SUBDIV READY <head40>` |
+| G-7 | Sculpt core (brushes, dyntopo, multires, voxel remesh) in Regia | 2 | `v093-sculpt-core` | `SCULPT READY <head40>` |
+| G-8 | Curve editor (tangent modes, channels, Euler filter) | 2 | `v093-curve-editor` | `CURVED READY <head40>` |
+| G-9 | Convex decomposition port (CoACD's own MIT code) | 3 (redo; the first port lane ended not done) | `v093-coacd-port` | `COACD READY <head40>` |
+| G-10 | Geometry processing (remesh, fairing, hole fill, curvature, geodesics) | 2 | `v093-geom-processing` | `GEOMPROC READY <head40>` |
+| G-11 | Skinning decomposition (Dem Bones header library port) | 2 | `v093-dem-bones` | `DEMBONES READY <head40>` |
+| G-12a | Export round-trip CI check (ideas only) | 4 | `v095-export-roundtrip-ci` | `RTCI READY <head40>` |
+| G-12b | WFC tile synthesis in `regia_procgen` (ideas only) | 3 | `v094-wfc-tiles` | `WFC READY <head40>` |
+| G-13 | Mesh-map baker gaps (height, name match, skew, GPU maps, 4K/8K, batch) | 2 | `v093-baker-gaps` (staged until `v093-mesh-map-baker-fin` exits) | `BAKEGAPS READY <head40>` |
+| G-14 | Compact agent surface: 4-tool facade, GBNF export, 4-view, batch rollback, clearance/section (ideas only) | 4 | `v095-agent-compact-surface` | `AGENTSURF READY <head40>` |
 
 ## Not yet placed
 
@@ -156,7 +443,7 @@ for the ray-traced sun (`regia_terrain::trace_proxy`, ADR-2310), off in every pr
 > **Historical snapshot (retained for the record, superseded by later tags and ADRs).** The 2026-11-22 v0.5.0
 > burn-down targets and the macOS sentence below are no longer live: v0.5.0, v0.6.0, v0.7.0,
 > v0.7.2, and v0.8.0 have shipped; macOS is a shipping platform on Apple Silicon (ADR-8821); and iOS is a supported
-> game platform (ADR-10926). Live version targets (v0.8.1, v0.9.0, and v1.0 alpha) are in the Version table above.
+> game platform (ADR-10926). The live plan is the order list at the top of this page (ADR-16714).
 
 The owner's v0.5.0 deadline is **Sunday 2026-11-22**. The ladder above remains the scope/candidate record;
 its historical implementation notes are superseded, where contradicted, by the pinned code/test evidence in
@@ -224,8 +511,8 @@ That unparks the S-24 "Marketplace" row below.
 
 | Version | Scope |
 |---|---|
-| v0.9.5 "Alpha readiness" | Foundations the library builds on, already planned there: the release trust chain (signed `SHA256SUMS`, pinned key, verify before swap), `regia plugin install/uninstall/update` with the hash and publisher record, the add-on manager. |
-| v0.9.5 "Alpha readiness" (phase 1, before v1.0-alpha) | **Phase 1, the free library**: the signed index snapshot from a public git repository (no server, no running cost), the permissive-license allow-list checked by CI, PR curation and yanking, `regia library` CLI, `library.*` agent methods, the editor Library panel (desktop only), lockfile, offline use, clean uninstall, no code run at install, seed entries (starter pack, templates, sample projects, sample plugins). Lanes `v095-library-*`, 10.5 lane-days (spec 145 § 12.1). Its four new formats join format batch 4 (Sun 2027-01-10) or ship marked unstable. |
+| Order group 4 (alpha readiness) | Foundations the library builds on, already planned there: the release trust chain (signed `SHA256SUMS`, pinned key, verify before swap), `regia plugin install/uninstall/update` with the hash and publisher record, the add-on manager. |
+| Order group 4 (phase 1, before v1.0-alpha) | **Phase 1, the free library**: the signed index snapshot from a public git repository (no server, no running cost), the permissive-license allow-list checked by CI, PR curation and yanking, `regia library` CLI, `library.*` agent methods, the editor Library panel (desktop only), lockfile, offline use, clean uninstall, no code run at install, seed entries (starter pack, templates, sample projects, sample plugins). Lanes `v095-library-*`, 10.5 lane-days (spec 145 § 12.1). Its four new formats join format batch 4 (Sun 2027-01-10) or ship marked unstable. |
 | v1.0.x (after the company is registered, early January) | **Phase 2, the paid marketplace**: entry format 2 with `[commerce]` (free entries stay format 1, older engines read `snapshot/v1`), license keys and DRM-free downloads, checkout through a merchant of record or a payment processor, payouts, refunds, takedown with a DMCA agent, revenue split (proposed 88/12, project decision). Every server and spending item needs owner approval, item by item (spec 145 § 8.8). Lanes `v10x-market-*`, 9 lane-days without a backend, 13 with one. |
 
 ## Parked appendix: the spec-out rows O-SPECOUT parked (ADR-12195, 2026-12-01)
@@ -295,5 +582,9 @@ The parked item is the addition named in the second column. What a spec already 
 | S-25 | Fault injection (network fault injection) | spec 41 § 11 |
 | S-25 | Vendor post-mortem SDKs | spec 54 § 11 |
 | S-25 | VP9/AV1 alpha and HDR video | spec 50 § 11 |
-| S-24 | Marketplace (the registry or marketplace; signing is kept, S-24 above). Unparked 2026-12-12 by ADR-15279: free library in v0.9.5, paid marketplace in v1.0.x | spec 145 (was spec 57 § 11) |
+| S-24 | Marketplace (the registry or marketplace; signing is kept, S-24 above). Unparked 2026-12-12 by ADR-15279: free library in order group 4 (was v0.9.5), paid marketplace in v1.0.x | spec 145 (was spec 57 § 11) |
 | S-24 | Luau (a second scripting backend) | spec 84 § 10 |
+
+## v0.9.6 (lead to confirm)
+
+Live dials (`regia_tune`, ADR-16389, spec 146): a shipped baseline and a tick-queued overlay, `.tune.ron` v1, and the `tune.*` agent methods. A set seeded from code matches those values with no file loaded. `save_as_shipped` can be turned off (`tune_shipped_pinned`). `is_tuned` and `tune_fingerprint` mark a session that left the shipped numbers. No panel in this row.

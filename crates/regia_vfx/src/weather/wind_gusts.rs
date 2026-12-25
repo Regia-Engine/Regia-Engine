@@ -278,4 +278,16 @@ mod tests {
         let v = gust_peak_vector(&g);
         assert!(v.z > 0.0 && v.y == 0.0, "{v:?}");
     }
+
+    /// A 6 m/s trade (gustiness 0.08) draws fronts, and fewer of them than the same speed at
+    /// the open-land gustiness 0.15. A zero mean draws none.
+    #[test]
+    fn a_trade_draws_fewer_fronts_than_the_same_speed_with_an_open_gust() {
+        let mean = [6.0, 0.0];
+        let trade = draws(7, 216_000, mean, 0.08).len();
+        let open = draws(7, 216_000, mean, 0.15).len();
+        assert!(trade > 0, "{trade}");
+        assert!(trade < open, "trade {trade} open {open}");
+        assert!(draws(7, 216_000, [0.0, 0.0], 0.08).is_empty());
+    }
 }

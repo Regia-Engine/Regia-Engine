@@ -43,3 +43,40 @@ fn a_device_rate_change_without_a_suspend_reaches_the_output_rate_on_the_next_ti
     audio.tick(1.0 / 60.0);
     assert_eq!(audio.output_sample_rate(), 48_000);
 }
+
+fn open_requested(device_rate: u32, requested: Option<u32>) -> Audio {
+    TEST_DEVICE_RATE.with(|rate| rate.set(Some(device_rate)));
+    let audio = Audio::new(&AudioSettings {
+        headless: false,
+        sample_rate: 48_000,
+        output_sample_rate: requested,
+        ..AudioSettings::default()
+    });
+    TEST_DEVICE_RATE.with(|rate| rate.set(None));
+    audio
+}
+
+#[test]
+fn a_supported_request_replaces_the_stand_in_rate() {
+    let audio = open_requested(48_000, Some(44_100));
+    assert_eq!(audio.output_sample_rate(), 44_100);
+}
+
+#[test]
+fn an_unsupported_request_keeps_the_stand_in_rate() {
+    for request in [4_000u32, 0] {
+        let audio = open_requested(48_000, Some(request));
+        assert_eq!(audio.output_sample_rate(), 48_000, "{request}");
+    }
+}
+
+#[test]
+fn headless_ignores_a_requested_device_rate() {
+    let audio = Audio::new(&AudioSettings {
+        headless: true,
+        sample_rate: 32_000,
+        output_sample_rate: Some(44_100),
+        ..AudioSettings::default()
+    });
+    assert_eq!(audio.output_sample_rate(), 32_000);
+}

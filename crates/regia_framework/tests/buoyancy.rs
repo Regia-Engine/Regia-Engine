@@ -9,10 +9,17 @@ use regia_app::{App, FixedTime, TimeUpdateStrategy};
 use regia_core::math::Vec3;
 use regia_ecs::prelude::Entity;
 use regia_framework::buoyancy::BuoyancyPlugin;
-use regia_physics::{Collider, ColliderShape, ExternalForce, Mass, PhysicsPlugin, PhysicsPose, RigidBody};
+use regia_physics::{
+    Collider, ColliderShape, ExternalForce, Mass, PhysicsPlugin, PhysicsPose, RigidBody, Velocity,
+};
 use regia_scene::Transform;
-use regia_terrain::water_body::float::{FRESH_WATER_DENSITY, Floater, FloaterState, sphere_volume};
-use regia_terrain::water_body::{RibbonPoint, WaterBody, WaterLook};
+use regia_terrain::water_body::float::{
+    FRESH_WATER_DENSITY, Floater, FloaterState, SEA_WATER_DENSITY, sphere_volume,
+};
+use regia_terrain::water_body::{
+    ContactRippleField, HullFloater, HullFloaterState, HullMesh, RibbonPoint, WakeField, WakeTrail,
+    WaterBody, WaterLook,
+};
 
 const RADIUS: f32 = 0.5;
 
@@ -247,4 +254,151 @@ fn outline_lake_buoyancy_and_raycast_match_concave_outline_and_hole() {
         island_pos.y < -20.0,
         "island ball must fall freely without buoyancy: {island_pos}"
     );
+}
+
+/// ADR-15176: a wet floater moving through the water injects wake patches into the `WakeField`, and
+/// the bridge records the floater's `WakeTrail` so a later resting step stops injecting.
+#[test]
+fn a_moving_floater_leaves_a_wake() {
+    let mut app = app();
+    app.world_mut()
+        .spawn(WaterBody::plane([0.0, 2.0, 0.0], [50.0, 50.0], WaterLook::lake()));
+    let ball = spawn_ball(&mut app, Vec3::new(0.0, 2.0, 0.0), 5.0);
+    app.world_mut().entity_mut(ball).insert(Velocity {
+        linear: Vec3::new(2.0, 0.0, 0.0),
+        ..Velocity::default()
+    });
+    for _ in 0..30 {
+        app.update();
+    }
+    let injected = app
+        .world()
+        .get_resource::<WakeField>()
+        .map(|w| w.injected())
+        .unwrap_or(0);
+    assert!(
+        injected > 0,
+        "a moving floater leaves a wake: injected {injected}"
+    );
+    assert!(
+        app.world().get::<WakeTrail>(ball).is_some(),
+        "the bridge records the floater's trail"
+    );
+}
+
+/// A wood box on a level lake gets an upward hull force. A body that also has a sphere
+/// floater keeps the sphere path and gets no hull state (ADR-16500).
+#[test]
+fn a_hull_box_is_pushed_up_and_a_sphere_floater_keeps_the_sphere_path() {
+    {
+        let mut app = app();
+        app.world_mut()
+            .spawn(WaterBody::plane([0.0, 0.0, 0.0], [50.0, 50.0], WaterLook::lake()));
+        let half = [0.2_f32, 0.1, 0.1];
+        let hull = HullMesh::box_centered(half).expect("box");
+        let mass = 500.0 * hull.volume();
+        let mut floater = HullFloater::new(vec![hull]);
+        floater.fluid_density = SEA_WATER_DENSITY;
+        let wood = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(Vec3::ZERO),
+                RigidBody::dynamic(),
+                Collider {
+                    shape: ColliderShape::Box {
+                        half_extents: Vec3::new(half[0], half[1], half[2]),
+                    },
+                    ..Collider::default()
+                },
+                Mass::Explicit {
+                    mass,
+                    center_of_mass: Vec3::ZERO,
+                    principal_inertia: Vec3::splat(0.05),
+                },
+                floater,
+            ))
+            .id();
+        for _ in 0..8 {
+            app.update();
+        }
+        let state = app
+            .world()
+            .get::<HullFloaterState>(wood)
+            .copied()
+            .expect("hull state");
+        assert!(state.submerged_volume > 0.0, "{state:?}");
+        assert!(state.force[1] > 0.0, "{state:?}");
+        let ext = app.world().get::<ExternalForce>(wood).expect("water force");
+        assert!(ext.force.y > 0.0, "{ext:?}");
+    }
+
+    {
+        let mut app = app();
+        app.world_mut()
+            .spawn(WaterBody::plane([0.0, 2.0, 0.0], [50.0, 50.0], WaterLook::lake()));
+        let ball = spawn_ball(&mut app, Vec3::new(0.0, 2.0, 0.0), 1500.0);
+        let hull = HullMesh::box_centered([0.2, 0.1, 0.1]).expect("box");
+        app.world_mut()
+            .entity_mut(ball)
+            .insert(HullFloater::new(vec![hull]));
+        for _ in 0..8 {
+            app.update();
+        }
+        assert!(
+            app.world().get::<FloaterState>(ball).is_some(),
+            "the sphere path still writes its state"
+        );
+        assert!(
+            app.world().get::<HullFloaterState>(ball).is_none(),
+            "a sphere floater does not take the hull path"
+        );
+    }
+}
+
+/// A hull moving along the waterline records a contact ripple and is still pushed up (ADR-16548).
+/// The ripple is not part of the force.
+#[test]
+fn a_moving_hull_leaves_a_contact_ripple_and_is_still_pushed_up() {
+    let mut app = app();
+    app.world_mut()
+        .spawn(WaterBody::plane([0.0, 0.0, 0.0], [50.0, 50.0], WaterLook::lake()));
+    let half = [0.2_f32, 0.1, 0.1];
+    let hull = HullMesh::box_centered(half).expect("box");
+    let mass = 500.0 * hull.volume();
+    let mut floater = HullFloater::new(vec![hull]);
+    floater.fluid_density = SEA_WATER_DENSITY;
+    let wood = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(Vec3::ZERO),
+            RigidBody::dynamic(),
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extents: Vec3::new(half[0], half[1], half[2]),
+                },
+                ..Collider::default()
+            },
+            Mass::Explicit {
+                mass,
+                center_of_mass: Vec3::ZERO,
+                principal_inertia: Vec3::splat(0.05),
+            },
+            floater,
+            Velocity {
+                linear: Vec3::new(2.0, 0.0, 0.0),
+                ..Velocity::default()
+            },
+        ))
+        .id();
+    for _ in 0..8 {
+        app.update();
+    }
+    let state = app
+        .world()
+        .get::<HullFloaterState>(wood)
+        .copied()
+        .expect("hull state");
+    assert!(state.force[1] > 0.0, "{state:?}");
+    let live = app.world().resource::<ContactRippleField>().len();
+    assert!(live > 0, "a crossing hull leaves a contact ripple, live {live}");
 }

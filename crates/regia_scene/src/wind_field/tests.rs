@@ -1082,3 +1082,15 @@ fn octave_offset_splits_into_lattice_shift_and_fraction() {
         }
     }
 }
+
+#[test]
+fn trade_is_a_steady_mean_with_a_slower_gust_than_the_default() {
+    let bare = WindField::default();
+    assert_eq!(bare.mean_m_per_s, [0.0, 0.0]);
+    assert!((bare.gustiness - 0.15).abs() < 1.0e-6);
+    let trade = WindField::trade();
+    assert_eq!(trade.mean_m_per_s, [6.0, 0.0]);
+    assert!((trade.gustiness - 0.08).abs() < 1.0e-6);
+    assert!(trade.gustiness < bare.gustiness);
+    assert_eq!(trade.seed, bare.seed);
+}

@@ -163,10 +163,11 @@ pub fn analyze(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let mut out = json!({ "kind": kind, "rect": rect });
     match kind {
         "pads" => {
-            let settings: regia_terrain::ops::tools::PadSearch =
+            let req: crate::terrain_offline::PadSearchRequest =
                 settings(params.get("params").unwrap_or(&Value::Null))?;
+            let (search, safety) = req.into_parts();
             out["pads"] = json!(
-                regia_terrain::ops::tools::rank_pads(&frame, &heights, &settings)
+                regia_terrain::ops::tools::rank_pads_safe(&frame, &heights, &search, &safety)
                     .map_err(|e| crate::terrain_ops::op_error(&e))?
             );
         }

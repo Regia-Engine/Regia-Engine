@@ -33,13 +33,15 @@ use crate::link::LinkSocket;
 pub type LinkSocket = Box<dyn crate::socket::DatagramSocket + Send>;
 use crate::nat::{
     Candidate, CandidateKind, CandidateSource, CheckAgent, CheckPacer, HostCandidates, NAT_MAX_SESSIONS,
-    NAT_SESSION_LIFETIME_MS, NatReport, Role, decode_check, gather, is_check,
+    NAT_SESSION_LIFETIME_MS, NAT_SESSION_MAX_LIFETIME_MS, NatReport, Role, decode_check, gather, is_check,
 };
 use crate::port_map::PortMapping;
 use crate::relay::{
-    RELAY_DEFAULT_PORT, RELAY_MAX_LIFETIME_S, RelayConfig, RelayError, RelayReply, RelayServer, RelayStatus,
-    encode_lookup, encode_register, encode_register_hidden, encode_register_with_candidates,
+    RELAY_DEFAULT_PORT, RELAY_FLOW_IDLE_MS, RELAY_MAX_LIFETIME_S, RelayConfig, RelayError, RelayReply,
+    RelayServer, RelayStatus, encode_lookup, encode_register, encode_register_hidden,
+    encode_register_with_candidates, is_probe_hello,
 };
+use crate::server_host::relay_path::RelayPortActivity;
 use crate::socket::{DatagramSocket, MAX_DATAGRAM_BYTES, UdpTransport};
 use crate::wire::{WireError, WireReader, WireWriter};
 
@@ -62,8 +64,11 @@ pub const JOIN_KEEPALIVE_MS: u64 = 15_000;
 pub const JOIN_MAX_PENDING_ALLOCATIONS: usize = 256;
 /// `Refresh` attempts a registrar makes for one new allocation before it gives up on it.
 pub const JOIN_ALLOCATION_ATTEMPTS: u32 = 16;
+/// Milliseconds of outbound game traffic to a relayed client with no inbound traffic before the
+/// host sends a one-shot `Refresh` to recover from a host-side NAT rebind.
+pub const HOST_REBIND_PROBE_MS: u64 = 3_000;
 
-/// One relayed client the host is confirming (relay protocol 2, spec 120 § 10.6).
+/// One relayed client the host is confirming or re-binding (relay protocol 2, spec 120 § 10.6).
 #[derive(Debug, Clone)]
 struct HostAllocation {
     port: u16,
@@ -71,6 +76,20 @@ struct HostAllocation {
     cookie: Option<[u8; crate::relay::RELAY_COOKIE_BYTES]>,
     attempts: u32,
     next_send_ms: u64,
+    is_rebind: bool,
+}
+
+/// A confirmed relay allocation retained so the host can send `Refresh` with its `host_key`
+/// after a host-side NAT rebind without forcing relayed clients to rejoin.
+#[derive(Debug, Clone)]
+struct ActiveHostAllocation {
+    port: u16,
+    host_key: [u8; crate::relay::RELAY_ALLOCATION_KEY_BYTES],
+    last_tx: u64,
+    last_rx: u64,
+    silent_tx_since_ms: Option<u64>,
+    rebind_probed: bool,
+    last_seen_ms: u64,
 }
 
 /// What a join code resolves to: where the game port is and the key the server proves.
@@ -328,8 +347,12 @@ pub struct RelayRegistrar {
     last_refusal: Option<RelayError>,
     sent: u64,
     pending: Vec<HostAllocation>,
+    confirmed_allocs: Vec<ActiveHostAllocation>,
+    port_activity: Option<RelayPortActivity>,
+    last_observed: Option<SocketAddr>,
     relayed_clients: u64,
     confirmed: u64,
+    rebind_recoveries: u64,
     /// NAT traversal runs (the registrar is on the game socket).
     traversal: bool,
     /// Relay-only (spec 89 § 16.4): `Register` carries no candidates, and this socket sends no
@@ -339,6 +362,8 @@ pub struct RelayRegistrar {
     candidates: Vec<Candidate>,
     gathered: bool,
     sessions: Vec<HostSession>,
+    session_idle_ms: u64,
+    session_max_ms: u64,
     pacer: CheckPacer,
     next_session: usize,
     nat: NatReport,
@@ -347,6 +372,7 @@ pub struct RelayRegistrar {
     mapping: Option<MappingView>,
     mapping_error: Option<String>,
     host_check: Option<HostCheckRun>,
+    require_distinct_probe_ip: bool,
     /// [`Self::revoke_code`] ran: no renewal; a `Register` with lifetime 0 until the relay
     /// confirms (N-19).
     revoke: Option<Revoke>,
@@ -400,8 +426,12 @@ impl RelayRegistrar {
             last_refusal: None,
             sent: 0,
             pending: Vec::new(),
+            confirmed_allocs: Vec::new(),
+            port_activity: None,
+            last_observed: None,
             relayed_clients: 0,
             confirmed: 0,
+            rebind_recoveries: 0,
             traversal,
             hide_reach: false,
             sources: vec![
@@ -411,6 +441,8 @@ impl RelayRegistrar {
             candidates: Vec::new(),
             gathered: false,
             sessions: Vec::new(),
+            session_idle_ms: NAT_SESSION_LIFETIME_MS,
+            session_max_ms: NAT_SESSION_MAX_LIFETIME_MS,
             pacer: CheckPacer::default(),
             next_session: 0,
             nat: NatReport::default(),
@@ -418,8 +450,53 @@ impl RelayRegistrar {
             mapping: None,
             mapping_error: None,
             host_check: None,
+            require_distinct_probe_ip: false,
             revoke: None,
         })
+    }
+
+    /// Attaches the split socket's per-relay-port game traffic counters so the registrar can
+    /// detect one-way silence after a host-side NAT rebind and refresh its relay allocations
+    /// before the session times out.
+    pub fn with_port_activity(mut self, activity: RelayPortActivity) -> Self {
+        self.port_activity = Some(activity);
+        self
+    }
+
+    /// Overrides the host connectivity-check session idle timeout (`idle_ms`) and hard maximum
+    /// lifetime (`max_ms`). Defaults are [`NAT_SESSION_LIFETIME_MS`] and
+    /// [`NAT_SESSION_MAX_LIFETIME_MS`].
+    pub fn set_nat_session_lifetime_ms(&mut self, idle_ms: u64, max_ms: u64) {
+        self.session_idle_ms = idle_ms.max(1);
+        self.session_max_ms = max_ms.max(self.session_idle_ms);
+    }
+
+    /// When `require` is `true`, a port-forward probe arriving from the relay's own control IP
+    /// settles as [`Reachability::ReachableSameIp`] instead of [`Reachability::Reachable`]
+    /// (RFC 5780 § 4.4).
+    pub fn set_require_distinct_probe_ip(&mut self, require: bool) {
+        self.require_distinct_probe_ip = require;
+    }
+
+    /// Triggers an immediate refresh of all confirmed relay allocations and a fresh registration
+    /// after a host-side NAT rebind or interface change.
+    pub fn on_host_rebind(&mut self, now_ms: u64) {
+        self.queue_rebind_refreshes(now_ms);
+        self.gathered = false;
+        if self.revoke.is_none() {
+            self.cookie = None;
+            self.next_send_ms = now_ms;
+        }
+    }
+
+    /// Confirmed relay allocation refreshes completed after host-side NAT rebind detection.
+    pub fn rebind_recoveries(&self) -> u64 {
+        self.rebind_recoveries
+    }
+
+    /// Confirmed relay allocations currently retained for host-side NAT rebind recovery.
+    pub fn active_allocations(&self) -> usize {
+        self.confirmed_allocs.len()
     }
 
     /// Withdraws the join code on the relay now (N-19, ADR-10069): the registrar stops renewing
@@ -444,9 +521,14 @@ impl RelayRegistrar {
     /// self-check of the mapping once [`Self::set_port_mapping`] gave one. Both run once the relay
     /// registered the host (they need a lobby). Starting again restarts both.
     pub fn start_host_check(&mut self, config: HostCheckConfig, now_ms: u64) {
+        let relay_ip = self.relay.ip();
+        let require_distinct = self.require_distinct_probe_ip;
         self.host_check = Some(HostCheckRun {
             config,
-            forward: self.mapped.get().map(|a| PortForwardCheck::new(a, now_ms)),
+            forward: self
+                .mapped
+                .get()
+                .map(|a| PortForwardCheck::new_for_relay(a, relay_ip, require_distinct, now_ms)),
             uplink: None,
         });
     }
@@ -462,8 +544,15 @@ impl RelayRegistrar {
             self.mapped.set(Some(mapping.external));
             self.gathered = false;
             self.next_send_ms = now_ms;
+            let relay_ip = self.relay.ip();
+            let require_distinct = self.require_distinct_probe_ip;
             if let Some(run) = &mut self.host_check {
-                run.forward = Some(PortForwardCheck::new(mapping.external, now_ms));
+                run.forward = Some(PortForwardCheck::new_for_relay(
+                    mapping.external,
+                    relay_ip,
+                    require_distinct,
+                    now_ms,
+                ));
             }
         }
     }
@@ -659,8 +748,10 @@ impl RelayRegistrar {
     /// session together at most one per `nat::NAT_CHECK_FLOOR_MS`, sessions in turn.
     fn run_checks(&mut self, now_ms: u64) {
         let mut ended = 0u64;
+        let idle_ms = self.session_idle_ms;
+        let max_ms = self.session_max_ms;
         self.sessions.retain(|s| {
-            let live = now_ms.saturating_sub(s.agent.started_ms()) < NAT_SESSION_LIFETIME_MS;
+            let live = !s.agent.is_expired(now_ms, idle_ms, max_ms);
             if !live && !s.nominated {
                 ended += 1;
             }
@@ -723,12 +814,14 @@ impl RelayRegistrar {
         now_ms: u64,
     ) {
         self.relayed_clients += 1;
+        self.confirmed_allocs.retain(|a| a.port != port);
         if let Some(p) = self.pending.iter_mut().find(|p| p.port == port) {
             // A port handed out again (the old client left): a new key, start over.
             p.host_key = host_key;
             p.cookie = None;
             p.attempts = 0;
             p.next_send_ms = now_ms;
+            p.is_rebind = false;
             return;
         }
         if self.pending.len() >= JOIN_MAX_PENDING_ALLOCATIONS {
@@ -740,7 +833,77 @@ impl RelayRegistrar {
             cookie: None,
             attempts: 0,
             next_send_ms: now_ms,
+            is_rebind: false,
         });
+    }
+
+    /// Moves every confirmed allocation back to the pending refresh list so the relay updates the
+    /// host's permission after a host-side NAT rebind.
+    fn queue_rebind_refreshes(&mut self, now_ms: u64) {
+        let active = std::mem::take(&mut self.confirmed_allocs);
+        for alloc in active {
+            self.queue_single_rebind(alloc.port, alloc.host_key, now_ms);
+        }
+    }
+
+    fn queue_single_rebind(
+        &mut self,
+        port: u16,
+        host_key: [u8; crate::relay::RELAY_ALLOCATION_KEY_BYTES],
+        now_ms: u64,
+    ) {
+        if self.pending.iter().any(|p| p.port == port) {
+            return;
+        }
+        if self.pending.len() >= JOIN_MAX_PENDING_ALLOCATIONS {
+            self.pending.remove(0);
+        }
+        self.pending.push(HostAllocation {
+            port,
+            host_key,
+            cookie: None,
+            attempts: 0,
+            next_send_ms: now_ms,
+            is_rebind: true,
+        });
+    }
+
+    /// Checks per-relay-port game traffic for one-way silence (outbound packets without inbound
+    /// replies for [`HOST_REBIND_PROBE_MS`]), queuing at most one rebind `Refresh` per silence
+    /// spell so genuinely departed clients' allocations still expire.
+    fn check_rebind_activity(&mut self, now_ms: u64) {
+        let Some(activity) = self.port_activity.clone() else {
+            return;
+        };
+        let mut to_rebind = Vec::new();
+        self.confirmed_allocs.retain_mut(|alloc| {
+            let (tx, rx) = activity.counts(alloc.port);
+            if rx > alloc.last_rx {
+                alloc.last_rx = rx;
+                alloc.last_tx = tx;
+                alloc.silent_tx_since_ms = None;
+                alloc.rebind_probed = false;
+                alloc.last_seen_ms = now_ms;
+                return true;
+            }
+            if tx > alloc.last_tx {
+                alloc.last_tx = tx;
+                alloc.silent_tx_since_ms.get_or_insert(now_ms);
+            }
+            if let Some(since) = alloc.silent_tx_since_ms
+                && !alloc.rebind_probed
+                && now_ms.saturating_sub(since) >= HOST_REBIND_PROBE_MS
+            {
+                to_rebind.push((alloc.port, alloc.host_key));
+                return false;
+            }
+            // Drop stale probed entries once the relay's own allocation idle window has elapsed
+            // without any inbound traffic from the client.
+            !(alloc.rebind_probed && now_ms.saturating_sub(alloc.last_seen_ms) >= RELAY_FLOW_IDLE_MS)
+        });
+        for (port, host_key) in to_rebind {
+            self.queue_single_rebind(port, host_key, now_ms);
+        }
     }
 
     fn send_refreshes(&mut self, now_ms: u64) {
@@ -782,6 +945,13 @@ impl RelayRegistrar {
     /// The join code, once the relay gave one.
     pub fn join_code(&self) -> Option<&str> {
         self.code.as_deref()
+    }
+
+    /// Public key pinned in this registration's ticket, if any.
+    pub fn server_key(&self) -> Option<ServerKey> {
+        JoinTicket::decode(&self.token)
+            .ok()
+            .and_then(|ticket| ticket.server_key)
     }
 
     /// The relay's address.
@@ -827,6 +997,16 @@ impl RelayRegistrar {
                 }
                 continue;
             }
+            // Port-forward probe (`ProbeHello`): may arrive from a secondary relay IP distinct
+            // from `self.relay.ip()` (RFC 5780 § 4.4); authenticated by its 64-bit random nonce.
+            if is_probe_hello(&buf[..n]) {
+                if let Ok(Some(RelayReply::ProbeHello { nonce })) = RelayReply::decode(&buf[..n])
+                    && let Some(forward) = self.host_check.as_mut().and_then(|r| r.forward.as_mut())
+                {
+                    forward.on_probe_from(&nonce, from);
+                }
+                continue;
+            }
             if from.ip() != self.relay.ip() {
                 continue;
             }
@@ -841,14 +1021,33 @@ impl RelayRegistrar {
                     }
                     Ok(Some(RelayReply::Allocated { port, .. })) if port == from.port() => {
                         if let Some(i) = self.pending.iter().position(|p| p.port == port) {
-                            self.pending.remove(i);
-                            self.confirmed += 1;
+                            let alloc = self.pending.remove(i);
+                            if alloc.is_rebind {
+                                self.rebind_recoveries += 1;
+                            } else {
+                                self.confirmed += 1;
+                            }
+                            let (last_tx, last_rx) =
+                                self.port_activity.as_ref().map_or((0, 0), |a| a.counts(port));
+                            self.confirmed_allocs.retain(|a| a.port != port);
+                            if self.confirmed_allocs.len() >= JOIN_MAX_PENDING_ALLOCATIONS {
+                                self.confirmed_allocs.remove(0);
+                            }
+                            self.confirmed_allocs.push(ActiveHostAllocation {
+                                port,
+                                host_key: alloc.host_key,
+                                last_tx,
+                                last_rx,
+                                silent_tx_since_ms: None,
+                                rebind_probed: alloc.is_rebind,
+                                last_seen_ms: now_ms,
+                            });
                         }
                     }
                     // The port-forward probe: from a relay port this socket never sent to.
                     Ok(Some(RelayReply::ProbeHello { nonce })) => {
                         if let Some(forward) = self.host_check.as_mut().and_then(|r| r.forward.as_mut()) {
-                            forward.on_probe(&nonce);
+                            forward.on_probe_from(&nonce, from);
                         }
                     }
                     _ => {}
@@ -860,6 +1059,10 @@ impl RelayRegistrar {
                     self.on_client_joined(port, host_key, now_ms);
                 }
                 Ok(Some(RelayReply::Introduced(intro))) => {
+                    if self.last_observed.is_some_and(|prev| prev != intro.observed) {
+                        self.queue_rebind_refreshes(now_ms);
+                    }
+                    self.last_observed = Some(intro.observed);
                     if !self.hide_reach {
                         self.on_introduced(intro, now_ms);
                     }
@@ -888,11 +1091,17 @@ impl RelayRegistrar {
                     self.next_send_ms = u64::MAX;
                 }
                 Ok(Some(RelayReply::JoinCode(code))) => {
+                    let rebound = self.code.is_some() && self.code.as_deref() != Some(code.as_str());
                     learned |= self.code.as_deref() != Some(code.as_str());
                     self.code = Some(code);
                     self.last_refusal = None;
                     self.next_send_ms =
                         now_ms.saturating_add((u64::from(self.lifetime_s) * 500).min(JOIN_KEEPALIVE_MS));
+                    if rebound {
+                        // A different join code means the relay saw a new host address (NAT rebind):
+                        // refresh every active allocation so relayed clients stay connected.
+                        self.queue_rebind_refreshes(now_ms);
+                    }
                 }
                 Ok(Some(RelayReply::Error(e))) => {
                     self.last_refusal = Some(e);
@@ -904,7 +1113,7 @@ impl RelayRegistrar {
             }
         }
         if now_ms >= self.next_send_ms {
-            if self.traversal && !self.hide_reach && !self.gathered {
+            if self.traversal && !self.hide_reach && (!self.gathered || self.cookie.is_none()) {
                 let base = self.socket.local_addr().unwrap_or(self.relay);
                 self.candidates = gather(&mut self.sources, base, now_ms);
                 self.gathered = true;
@@ -936,6 +1145,7 @@ impl RelayRegistrar {
                 self.cookie = None;
             }
         }
+        self.check_rebind_activity(now_ms);
         self.send_refreshes(now_ms);
         if self.traversal && !self.hide_reach {
             self.run_checks(now_ms);
@@ -1303,5 +1513,930 @@ mod tests {
                 e.code()
             );
         }
+    }
+
+    #[test]
+    fn kib_net_nat_config_host_check_session_survives_past_10s_while_active() {
+        use crate::nat::{Check, encode_check};
+        use crate::relay::{RelayConfig, RelayCore, encode_introduce};
+        let net = LoopbackNet::new();
+        let relay_addr = SocketAddr::from(([192, 0, 2, 1], 7800));
+        let host_addr = SocketAddr::from(([198, 51, 100, 10], 7777));
+        let client_addr = SocketAddr::from(([203, 0, 113, 10], 5000));
+        let mut relay = RelayServer::from_core(
+            net.bind(relay_addr).expect("relay"),
+            vec![
+                net.bind(SocketAddr::from(([192, 0, 2, 1], 50_000)))
+                    .expect("pool"),
+            ],
+            RelayCore::with_config(1, [5; 32], RelayConfig::default()),
+        );
+        let mut registrar = RelayRegistrar::new(
+            Box::new(net.bind(host_addr).expect("host")),
+            relay_addr,
+            &JoinTicket::from_game_socket(None),
+        )
+        .expect("registrar");
+        let mut now = 0u64;
+        for _ in 0..40 {
+            now += 20;
+            registrar.update(now);
+            relay.update(now);
+            if registrar.join_code().is_some() {
+                break;
+            }
+        }
+        let code = registrar.join_code().expect("code").to_owned();
+        let mut client = net.bind(client_addr).expect("client");
+        client
+            .send_to(&encode_introduce(&code, &[]).expect("intro"), relay_addr)
+            .expect("send intro");
+        relay.update(now);
+        registrar.update(now);
+        let mut buf = [0u8; 2048];
+        let session = loop {
+            let Some((n, _)) = client.recv_from(&mut buf).expect("recv") else {
+                panic!("expected introduction");
+            };
+            if let Ok(Some(RelayReply::Introduced(intro))) = RelayReply::decode(&buf[..n]) {
+                break intro.session;
+            }
+        };
+        let start = now;
+        for (i, delta) in [4_000u64, 8_000, 11_000].into_iter().enumerate() {
+            // Advance the host loop through intermediate ticks (including the 10 s boundary)
+            // before the next client check arrives, matching a running server.
+            while now + 500 < start + delta {
+                now += 500;
+                registrar.update(now);
+            }
+            now = start + delta;
+            let req = encode_check(&Check::Request {
+                session,
+                txid: (i as u64) + 1,
+                nominate: delta == 11_000,
+                priority: 100,
+            });
+            client.send_to(&req, host_addr).expect("send check");
+            registrar.update(now);
+            let mut got_response = false;
+            while let Some((n, from)) = client.recv_from(&mut buf).expect("recv") {
+                if from == host_addr
+                    && matches!(
+                        decode_check(&buf[..n]),
+                        Some(Check::Response { txid, .. }) if txid == (i as u64) + 1
+                    )
+                {
+                    got_response = true;
+                }
+            }
+            assert!(
+                got_response,
+                "host must answer active session check at +{delta} ms"
+            );
+        }
+        let report = registrar.nat_report();
+        assert_eq!(
+            report.nominated, 1,
+            "active session nominated past 10 s: {report:?}"
+        );
+        assert_eq!(report.not_nominated, 0, "{report:?}");
+    }
+
+    #[test]
+    fn kib_net_nat_config_stale_mapped_candidate_withdrawn_on_relay() {
+        use crate::port_map::MapProtocol;
+        use crate::relay::{RelayConfig, RelayCore, encode_introduce};
+        let net = LoopbackNet::new();
+        let relay_addr = SocketAddr::from(([192, 0, 2, 1], 7800));
+        let host_addr = SocketAddr::from(([198, 51, 100, 20], 7777));
+        let mut relay = RelayServer::from_core(
+            net.bind(relay_addr).expect("relay"),
+            vec![
+                net.bind(SocketAddr::from(([192, 0, 2, 1], 50_000)))
+                    .expect("pool"),
+            ],
+            RelayCore::with_config(2, [6; 32], RelayConfig::default()),
+        );
+        // Socket whose local_addr has port 0 so HostCandidates yields none and only MappedCandidates is present.
+        struct ZeroLocalSocket(crate::socket::LoopbackSocket);
+        impl DatagramSocket for ZeroLocalSocket {
+            fn send_to(&mut self, bytes: &[u8], dest: SocketAddr) -> std::io::Result<()> {
+                self.0.send_to(bytes, dest)
+            }
+            fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+                self.0.recv_from(buf)
+            }
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok(SocketAddr::from(([0, 0, 0, 0], 0)))
+            }
+        }
+        let mut registrar = RelayRegistrar::new(
+            Box::new(ZeroLocalSocket(net.bind(host_addr).expect("host"))),
+            relay_addr,
+            &JoinTicket::from_game_socket(None),
+        )
+        .expect("registrar");
+        let mapped_addr = SocketAddr::from(([198, 51, 100, 20], 8888));
+        registrar.set_port_mapping(
+            "pcp",
+            &PortMapping {
+                external: mapped_addr,
+                internal_port: 7777,
+                lifetime_secs: 600,
+                protocol: MapProtocol::Pcp,
+            },
+            0,
+            0,
+        );
+        let mut now = 0u64;
+        for _ in 0..40 {
+            now += 20;
+            registrar.update(now);
+            relay.update(now);
+            if registrar.join_code().is_some() {
+                break;
+            }
+        }
+        let code = registrar.join_code().expect("code").to_owned();
+        let intro_candidates = |net: &LoopbackNet,
+                                relay: &mut RelayServer<crate::socket::LoopbackSocket>,
+                                port: u16,
+                                now: u64|
+         -> Vec<Candidate> {
+            let mut client = net
+                .bind(SocketAddr::from(([203, 0, 113, 30], port)))
+                .expect("client");
+            client
+                .send_to(&encode_introduce(&code, &[]).expect("intro"), relay_addr)
+                .expect("send");
+            relay.update(now);
+            let mut buf = [0u8; 2048];
+            while let Some((n, _)) = client.recv_from(&mut buf).expect("recv") {
+                if let Ok(Some(RelayReply::Introduced(i))) = RelayReply::decode(&buf[..n]) {
+                    return i.candidates;
+                }
+            }
+            panic!("expected introduction");
+        };
+        assert!(
+            intro_candidates(&net, &mut relay, 6001, now)
+                .iter()
+                .any(|c| c.addr == mapped_addr),
+            "mapped candidate announced initially"
+        );
+        // Clear the mapping: the host's candidate list becomes empty and the relay must drop the stale candidate.
+        now += 100;
+        registrar.clear_port_mapping("port_map_lapsed", now);
+        for _ in 0..40 {
+            now += 20;
+            registrar.update(now);
+            relay.update(now);
+        }
+        let after = intro_candidates(&net, &mut relay, 6002, now);
+        assert!(
+            after.iter().all(|c| c.addr != mapped_addr),
+            "stale mapped candidate must be withdrawn on the relay, still got {after:?}"
+        );
+    }
+
+    #[test]
+    fn kib_net_nat_config_host_nat_rebind_recovers_relayed_client() {
+        use crate::relay::{
+            NatFiltering, NatMapping, RelayConfig, RelayCore, SimNat, encode_allocate, encode_lookup,
+            encode_refresh,
+        };
+        use crate::server_host::relay_path::relay_split;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        struct RebindableNatSocket {
+            net: LoopbackNet,
+            nat: Arc<Mutex<SimNat>>,
+            private: SocketAddr,
+            public: Arc<Mutex<HashMap<u16, crate::socket::LoopbackSocket>>>,
+        }
+        impl DatagramSocket for RebindableNatSocket {
+            fn send_to(&mut self, bytes: &[u8], dest: SocketAddr) -> std::io::Result<()> {
+                let public_addr = self.nat.lock().expect("nat").outbound(dest);
+                let mut map = self.public.lock().expect("map");
+                if let std::collections::hash_map::Entry::Vacant(e) = map.entry(public_addr.port()) {
+                    e.insert(self.net.bind(public_addr)?);
+                }
+                if let Some(s) = map.get_mut(&public_addr.port()) {
+                    s.send_to(bytes, dest)?;
+                }
+                Ok(())
+            }
+            fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+                let mut map = self.public.lock().expect("map");
+                let mut ports: Vec<u16> = map.keys().copied().collect();
+                ports.sort_unstable();
+                let nat = self.nat.lock().expect("nat");
+                for port in ports {
+                    if let Some(s) = map.get_mut(&port) {
+                        while let Some((n, from)) = s.recv_from(buf)? {
+                            if nat.inbound(from, port) {
+                                return Ok(Some((n, from)));
+                            }
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok(self.private)
+            }
+        }
+
+        let net = LoopbackNet::new();
+        let relay_addr = SocketAddr::from(([192, 0, 2, 1], 7800));
+        let mut relay = RelayServer::from_core(
+            net.bind(relay_addr).expect("relay"),
+            vec![
+                net.bind(SocketAddr::from(([192, 0, 2, 1], 50_000)))
+                    .expect("pool"),
+            ],
+            RelayCore::with_config(3, [7; 32], RelayConfig::default()),
+        );
+        let nat = Arc::new(Mutex::new(SimNat::new(
+            NatMapping::AddressAndPortDependent,
+            NatFiltering::AddressAndPortDependent,
+            Ipv4Addr::new(198, 51, 100, 30),
+        )));
+        let public = Arc::new(Mutex::new(HashMap::new()));
+        let host_sock = RebindableNatSocket {
+            net: net.clone(),
+            nat: nat.clone(),
+            private: SocketAddr::from(([10, 0, 0, 2], 7777)),
+            public: public.clone(),
+        };
+        let (mut game, control) = relay_split(host_sock, relay_addr);
+        let mut registrar =
+            RelayRegistrar::new(Box::new(control), relay_addr, &JoinTicket::from_game_socket(None))
+                .expect("registrar");
+
+        let mut now = 0u64;
+        for _ in 0..40 {
+            now += 20;
+            registrar.update(now);
+            relay.update(now);
+            if registrar.join_code().is_some() {
+                break;
+            }
+        }
+        let code = registrar.join_code().expect("code").to_owned();
+
+        // Client allocates on the relay and confirms.
+        let mut client = net
+            .bind(SocketAddr::from(([203, 0, 113, 40], 5000)))
+            .expect("client");
+        client
+            .send_to(&encode_lookup(&code).expect("lookup"), relay_addr)
+            .expect("send");
+        relay.update(now);
+        let mut buf = [0u8; 2048];
+        let (host_pub, bind_key) = loop {
+            let (n, _) = client.recv_from(&mut buf).expect("recv").expect("HostInfo");
+            if let Ok(Some(RelayReply::HostInfo { addr, bind_key, .. })) = RelayReply::decode(&buf[..n]) {
+                break (addr, bind_key);
+            }
+        };
+        let client_key = [0x42; 16];
+        client
+            .send_to(
+                &encode_allocate(host_pub, &bind_key, &client_key, None),
+                relay_addr,
+            )
+            .expect("alloc");
+        relay.update(now);
+        let (n, _) = client.recv_from(&mut buf).expect("recv").expect("Challenge");
+        let Ok(Some(RelayReply::Challenge(cookie))) = RelayReply::decode(&buf[..n]) else {
+            panic!("expected challenge");
+        };
+        client
+            .send_to(
+                &encode_allocate(host_pub, &bind_key, &client_key, Some(&cookie)),
+                relay_addr,
+            )
+            .expect("alloc cookie");
+        relay.update(now);
+        let (n, _) = client.recv_from(&mut buf).expect("recv").expect("Allocated");
+        let Ok(Some(RelayReply::Allocated { port, .. })) = RelayReply::decode(&buf[..n]) else {
+            panic!("expected allocated");
+        };
+        let via = SocketAddr::new(relay_addr.ip(), port);
+        client
+            .send_to(&encode_refresh(&client_key, None), via)
+            .expect("confirm client");
+        for _ in 0..20 {
+            now += 20;
+            relay.update(now);
+            registrar.update(now);
+            relay.update(now);
+        }
+        assert_eq!(registrar.confirmed_allocations(), 1);
+        // Drain client confirm reply.
+        while client.recv_from(&mut buf).expect("recv").is_some() {}
+
+        // Verify game traffic flows before host NAT rebind.
+        client.send_to(b"RGN1before", via).expect("send");
+        relay.update(now);
+        let (n, from) = game.recv_from(&mut buf).expect("recv").expect("before");
+        assert_eq!((&buf[..n], from), (b"RGN1before".as_slice(), via));
+
+        // Simulate host-side NAT rebind: replace NAT with a brand-new public IP (drops old bindings).
+        *nat.lock().expect("nat") = SimNat::new(
+            NatMapping::AddressAndPortDependent,
+            NatFiltering::AddressAndPortDependent,
+            Ipv4Addr::new(198, 51, 100, 99),
+        );
+        public.lock().expect("map").clear();
+
+        // Advance past renewal (within 20 s session timeout) without the client rejoining.
+        let mut recovered = false;
+        for _ in 0..900 {
+            now += 20;
+            game.send_to(b"RGN1host", via).expect("host send");
+            client.send_to(b"RGN1client", via).expect("client send");
+            relay.update(now);
+            registrar.update(now);
+            relay.update(now);
+            let mut host_got = false;
+            while let Some((n, from)) = game.recv_from(&mut buf).expect("recv") {
+                if from == via && &buf[..n] == b"RGN1client" {
+                    host_got = true;
+                }
+            }
+            let mut client_got = false;
+            while let Some((n, from)) = client.recv_from(&mut buf).expect("recv") {
+                if from == via && &buf[..n] == b"RGN1host" {
+                    client_got = true;
+                }
+            }
+            if host_got && client_got {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(
+            recovered,
+            "relayed client must recover after host-side NAT rebind without rejoining"
+        );
+    }
+
+    #[test]
+    fn kib_net_nat_config_distinct_ip_probe_distinguishes_address_only_filtering() {
+        use crate::port_map::MapProtocol;
+        use crate::relay::{NatFiltering, NatMapping, RelayConfig, RelayCore, SimNat};
+        use crate::server_host::relay_path::relay_split;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct AddrFilteredHost {
+            net: LoopbackNet,
+            nat: SimNat,
+            public: HashMap<u16, crate::socket::LoopbackSocket>,
+            forward: crate::socket::LoopbackSocket,
+            forward_on: Arc<AtomicBool>,
+        }
+        impl DatagramSocket for AddrFilteredHost {
+            fn send_to(&mut self, bytes: &[u8], dest: SocketAddr) -> std::io::Result<()> {
+                let pub_addr = self.nat.outbound(dest);
+                if let std::collections::hash_map::Entry::Vacant(e) = self.public.entry(pub_addr.port()) {
+                    e.insert(self.net.bind(pub_addr)?);
+                }
+                if let Some(s) = self.public.get_mut(&pub_addr.port()) {
+                    s.send_to(bytes, dest)?;
+                }
+                Ok(())
+            }
+            fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+                while let Some((n, from)) = self.forward.recv_from(buf)? {
+                    if self.forward_on.load(Ordering::Relaxed) {
+                        return Ok(Some((n, from)));
+                    }
+                }
+                let mut ports: Vec<u16> = self.public.keys().copied().collect();
+                ports.sort_unstable();
+                for port in ports {
+                    if let Some(s) = self.public.get_mut(&port) {
+                        while let Some((n, from)) = s.recv_from(buf)? {
+                            if self.nat.inbound(from, port) {
+                                return Ok(Some((n, from)));
+                            }
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok(SocketAddr::from(([10, 0, 0, 5], 7777)))
+            }
+        }
+
+        let net = LoopbackNet::new();
+        let relay_addr = SocketAddr::from(([192, 0, 2, 1], 7800));
+        // Secondary relay IP (RFC 5780 § 4.4) distinct from the control IP.
+        let secondary_probe = SocketAddr::from(([192, 0, 2, 2], 51_000));
+        let mut relay = RelayServer::from_core(
+            net.bind(relay_addr).expect("relay"),
+            vec![
+                net.bind(SocketAddr::from(([192, 0, 2, 1], 50_000)))
+                    .expect("pool"),
+            ],
+            RelayCore::with_config(4, [8; 32], RelayConfig::default()),
+        )
+        .with_probe_socket(net.bind(secondary_probe).expect("secondary probe"));
+
+        let host_pub_ip = Ipv4Addr::new(198, 51, 100, 55);
+        let mapped = SocketAddr::from((host_pub_ip, 7777));
+        let forward_on = Arc::new(AtomicBool::new(false));
+        let sock = AddrFilteredHost {
+            net: net.clone(),
+            nat: SimNat::new(
+                NatMapping::EndpointIndependent,
+                NatFiltering::AddressDependent,
+                host_pub_ip,
+            ),
+            public: HashMap::new(),
+            forward: net.bind(mapped).expect("forward"),
+            forward_on: forward_on.clone(),
+        };
+        let (_game, control) = relay_split(sock, relay_addr);
+        let mut registrar =
+            RelayRegistrar::new(Box::new(control), relay_addr, &JoinTicket::from_game_socket(None))
+                .expect("registrar");
+        registrar.start_host_check(
+            HostCheckConfig {
+                per_client_bytes_per_second: 262_144,
+                measure_uplink: false,
+            },
+            0,
+        );
+        registrar.set_port_mapping(
+            "pcp",
+            &PortMapping {
+                external: mapped,
+                internal_port: 7777,
+                lifetime_secs: 600,
+                protocol: MapProtocol::Pcp,
+            },
+            0,
+            0,
+        );
+        let mut now = 0u64;
+        for _ in 0..400 {
+            now += 10;
+            relay.update(now);
+            registrar.update(now);
+            if registrar.host_check().is_some_and(|r| r.done) {
+                break;
+            }
+        }
+        assert_eq!(
+            registrar.host_check().expect("check").reachable,
+            "unreachable",
+            "address-only filter blocks the distinct-IP probe when the forward is off"
+        );
+
+        // Turn the port forward on: the distinct-IP probe must pass through relay_split and register reachable.
+        forward_on.store(true, Ordering::Relaxed);
+        registrar.start_host_check(
+            HostCheckConfig {
+                per_client_bytes_per_second: 262_144,
+                measure_uplink: false,
+            },
+            now,
+        );
+        for _ in 0..400 {
+            now += 10;
+            relay.update(now);
+            registrar.update(now);
+            if registrar.host_check().is_some_and(|r| r.done) {
+                break;
+            }
+        }
+        assert_eq!(
+            registrar.host_check().expect("check").reachable,
+            "reachable",
+            "distinct-IP probe through an open forward must report reachable"
+        );
+    }
+
+    #[test]
+    fn kib_net_nat_config_forged_check_does_not_extend_lifetime_and_max_cap_enforced() {
+        use crate::nat::{Check, decode_check, encode_check};
+        use crate::relay::{RelayConfig, RelayCore, encode_introduce};
+        use crate::server_host::relay_path::relay_split;
+
+        let net = LoopbackNet::new();
+        let relay_addr = SocketAddr::from(([192, 0, 2, 1], 7800));
+        let mut relay = RelayServer::from_core(
+            net.bind(relay_addr).expect("relay"),
+            vec![
+                net.bind(SocketAddr::from(([192, 0, 2, 1], 50_000)))
+                    .expect("pool"),
+            ],
+            RelayCore::with_config(12, [4; 32], RelayConfig::default()),
+        );
+        let host_addr = SocketAddr::from(([198, 51, 100, 12], 7777));
+        let (_game, control) = relay_split(net.bind(host_addr).expect("host"), relay_addr);
+        let mut registrar =
+            RelayRegistrar::new(Box::new(control), relay_addr, &JoinTicket::from_game_socket(None))
+                .expect("registrar");
+
+        let mut now = 0u64;
+        for _ in 0..40 {
+            now += 20;
+            registrar.update(now);
+            relay.update(now);
+            if registrar.join_code().is_some() {
+                break;
+            }
+        }
+        let code = registrar.join_code().expect("code").to_owned();
+        let mut client = net
+            .bind(SocketAddr::from(([203, 0, 113, 12], 5000)))
+            .expect("client");
+        client
+            .send_to(&encode_introduce(&code, &[]).expect("intro"), relay_addr)
+            .expect("send");
+        relay.update(now);
+        registrar.update(now);
+        let mut buf = [0u8; 2048];
+        let session = loop {
+            let (n, _) = client.recv_from(&mut buf).expect("io").expect("intro");
+            if let Ok(Some(RelayReply::Introduced(i))) = RelayReply::decode(&buf[..n]) {
+                break i.session;
+            }
+        };
+
+        // Forged check (wrong session key) at +6s must NOT extend the 10s idle timeout.
+        let mut forged_key = session;
+        forged_key[0] ^= 0xFF;
+        let forged = encode_check(&Check::Request {
+            session: forged_key,
+            txid: 1,
+            nominate: false,
+            priority: 100,
+        });
+        let start = now;
+        for _ in 0..12 {
+            now += 500;
+            registrar.update(now);
+        }
+        client.send_to(&forged, host_addr).expect("send forged");
+        registrar.update(now);
+        for _ in 0..10 {
+            now += 500;
+            registrar.update(now);
+        }
+        assert!(now - start >= NAT_SESSION_LIFETIME_MS);
+        assert_eq!(
+            registrar.nat_report().active_sessions,
+            0,
+            "forged check must not extend idle lifetime"
+        );
+
+        // Start a second session and keep sending valid checks every 5s: must survive past 10s,
+        // but still terminate at NAT_SESSION_MAX_LIFETIME_MS (30s).
+        let mut client2 = net
+            .bind(SocketAddr::from(([203, 0, 113, 13], 5001)))
+            .expect("client2");
+        client2
+            .send_to(&encode_introduce(&code, &[]).expect("intro"), relay_addr)
+            .expect("send");
+        relay.update(now);
+        registrar.update(now);
+        let session2 = loop {
+            let (n, _) = client2.recv_from(&mut buf).expect("io").expect("intro2");
+            if let Ok(Some(RelayReply::Introduced(i))) = RelayReply::decode(&buf[..n]) {
+                break i.session;
+            }
+        };
+        let start2 = now;
+        let mut txid = 10u64;
+        while now - start2 < NAT_SESSION_MAX_LIFETIME_MS {
+            now += 4_000;
+            if now - start2 < NAT_SESSION_MAX_LIFETIME_MS {
+                txid += 1;
+                let req = encode_check(&Check::Request {
+                    session: session2,
+                    txid,
+                    nominate: false,
+                    priority: 100,
+                });
+                client2.send_to(&req, host_addr).expect("send valid");
+                registrar.update(now);
+                let mut got = false;
+                while let Some((n, _)) = client2.recv_from(&mut buf).expect("io") {
+                    if matches!(decode_check(&buf[..n]), Some(Check::Response { txid: t, .. }) if t == txid) {
+                        got = true;
+                    }
+                }
+                assert!(got, "active session answered at +{} ms", now - start2);
+            } else {
+                registrar.update(now);
+            }
+        }
+        assert_eq!(
+            registrar.nat_report().active_sessions,
+            0,
+            "hard max session lifetime cap must terminate un-nominated session at 30 s"
+        );
+    }
+
+    #[test]
+    fn kib_net_nat_config_single_ip_probe_reports_reachable_same_ip_when_distinct_required() {
+        use crate::port_map::MapProtocol;
+        use crate::relay::{RelayConfig, RelayCore};
+        use crate::server_host::relay_path::relay_split;
+
+        let net = LoopbackNet::new();
+        let relay_addr = SocketAddr::from(([192, 0, 2, 1], 7800));
+        let same_ip_probe = SocketAddr::from(([192, 0, 2, 1], 51_000));
+        let mut relay = RelayServer::from_core(
+            net.bind(relay_addr).expect("relay"),
+            vec![
+                net.bind(SocketAddr::from(([192, 0, 2, 1], 50_000)))
+                    .expect("pool"),
+            ],
+            RelayCore::with_config(13, [2; 32], RelayConfig::default()),
+        )
+        .with_probe_socket(net.bind(same_ip_probe).expect("same-ip probe"));
+        assert_eq!(relay.probe_addr(), Some(same_ip_probe));
+
+        let host_addr = SocketAddr::from(([198, 51, 100, 60], 7777));
+        let (_game, control) = relay_split(net.bind(host_addr).expect("host"), relay_addr);
+        let mut registrar =
+            RelayRegistrar::new(Box::new(control), relay_addr, &JoinTicket::from_game_socket(None))
+                .expect("registrar");
+        registrar.set_require_distinct_probe_ip(true);
+        registrar.start_host_check(
+            HostCheckConfig {
+                per_client_bytes_per_second: 262_144,
+                measure_uplink: false,
+            },
+            0,
+        );
+        registrar.set_port_mapping(
+            "upnp",
+            &PortMapping {
+                external: host_addr,
+                internal_port: 7777,
+                lifetime_secs: 600,
+                protocol: MapProtocol::Upnp,
+            },
+            0,
+            0,
+        );
+        let mut now = 0u64;
+        for _ in 0..100 {
+            now += 10;
+            registrar.update(now);
+            relay.update(now);
+            if registrar.host_check().is_some_and(|r| r.done) {
+                break;
+            }
+        }
+        assert_eq!(
+            registrar.host_check().expect("report").reachable,
+            "reachable_same_ip",
+            "same-IP probe must flag address-only ambiguity when distinct probe IP is required"
+        );
+    }
+
+    #[test]
+    fn kib_net_nat_config_host_rebind_activity_recovers_in_3s_and_departed_client_expires() {
+        use crate::relay::{
+            NatFiltering, NatMapping, RelayConfig, RelayCore, SimNat, encode_allocate, encode_lookup,
+            encode_refresh,
+        };
+        use crate::server_host::relay_path::relay_split;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        struct RebindSock {
+            net: LoopbackNet,
+            nat: Arc<Mutex<SimNat>>,
+            public: Arc<Mutex<HashMap<u16, crate::socket::LoopbackSocket>>>,
+        }
+        impl DatagramSocket for RebindSock {
+            fn send_to(&mut self, bytes: &[u8], dest: SocketAddr) -> std::io::Result<()> {
+                let pub_addr = self.nat.lock().expect("nat").outbound(dest);
+                let mut map = self.public.lock().expect("map");
+                if let std::collections::hash_map::Entry::Vacant(e) = map.entry(pub_addr.port()) {
+                    e.insert(self.net.bind(pub_addr)?);
+                }
+                if let Some(s) = map.get_mut(&pub_addr.port()) {
+                    s.send_to(bytes, dest)?;
+                }
+                Ok(())
+            }
+            fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+                let mut map = self.public.lock().expect("map");
+                let mut ports: Vec<u16> = map.keys().copied().collect();
+                ports.sort_unstable();
+                let nat = self.nat.lock().expect("nat");
+                for port in ports {
+                    if let Some(s) = map.get_mut(&port) {
+                        while let Some((n, from)) = s.recv_from(buf)? {
+                            if nat.inbound(from, port) {
+                                return Ok(Some((n, from)));
+                            }
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok(SocketAddr::from(([10, 0, 0, 9], 7777)))
+            }
+        }
+
+        let net = LoopbackNet::new();
+        let relay_addr = SocketAddr::from(([192, 0, 2, 1], 7800));
+        let mut relay = RelayServer::from_core(
+            net.bind(relay_addr).expect("relay"),
+            vec![
+                net.bind(SocketAddr::from(([192, 0, 2, 1], 50_000)))
+                    .expect("pool"),
+            ],
+            RelayCore::with_config(14, [9; 32], RelayConfig::default()),
+        );
+        let nat = Arc::new(Mutex::new(SimNat::new(
+            NatMapping::AddressAndPortDependent,
+            NatFiltering::AddressAndPortDependent,
+            Ipv4Addr::new(198, 51, 100, 70),
+        )));
+        let public = Arc::new(Mutex::new(HashMap::new()));
+        let (mut game, control) = relay_split(
+            RebindSock {
+                net: net.clone(),
+                nat: nat.clone(),
+                public: public.clone(),
+            },
+            relay_addr,
+        );
+        let activity = control.port_activity();
+        let mut registrar =
+            RelayRegistrar::new(Box::new(control), relay_addr, &JoinTicket::from_game_socket(None))
+                .expect("registrar")
+                .with_port_activity(activity);
+
+        let mut now = 0u64;
+        for _ in 0..40 {
+            now += 20;
+            registrar.update(now);
+            relay.update(now);
+            if registrar.join_code().is_some() {
+                break;
+            }
+        }
+        let code = registrar.join_code().expect("code").to_owned();
+        let mut client = net
+            .bind(SocketAddr::from(([203, 0, 113, 70], 5000)))
+            .expect("client");
+        client
+            .send_to(&encode_lookup(&code).expect("lookup"), relay_addr)
+            .expect("send");
+        relay.update(now);
+        let mut buf = [0u8; 2048];
+        let (host_pub, bind_key) = loop {
+            let (n, _) = client.recv_from(&mut buf).expect("io").expect("HostInfo");
+            if let Ok(Some(RelayReply::HostInfo { addr, bind_key, .. })) = RelayReply::decode(&buf[..n]) {
+                break (addr, bind_key);
+            }
+        };
+        let client_key = [0x77; 16];
+        client
+            .send_to(
+                &encode_allocate(host_pub, &bind_key, &client_key, None),
+                relay_addr,
+            )
+            .expect("alloc");
+        relay.update(now);
+        let (n, _) = client.recv_from(&mut buf).expect("io").expect("Challenge");
+        let Ok(Some(RelayReply::Challenge(cookie))) = RelayReply::decode(&buf[..n]) else {
+            panic!("challenge");
+        };
+        client
+            .send_to(
+                &encode_allocate(host_pub, &bind_key, &client_key, Some(&cookie)),
+                relay_addr,
+            )
+            .expect("alloc cookie");
+        relay.update(now);
+        let (n, _) = client.recv_from(&mut buf).expect("io").expect("Allocated");
+        let Ok(Some(RelayReply::Allocated { port, .. })) = RelayReply::decode(&buf[..n]) else {
+            panic!("allocated");
+        };
+        let via = SocketAddr::new(relay_addr.ip(), port);
+        client
+            .send_to(&encode_refresh(&client_key, None), via)
+            .expect("confirm");
+        for _ in 0..20 {
+            now += 20;
+            relay.update(now);
+            registrar.update(now);
+            relay.update(now);
+        }
+        while client.recv_from(&mut buf).expect("io").is_some() {}
+
+        // Rebind host NAT; activity-based recovery must heal within 4s (well under 15s keepalive).
+        *nat.lock().expect("nat") = SimNat::new(
+            NatMapping::AddressAndPortDependent,
+            NatFiltering::AddressAndPortDependent,
+            Ipv4Addr::new(198, 51, 100, 71),
+        );
+        public.lock().expect("map").clear();
+        let rebind_at = now;
+        let mut recovered_at = None;
+        for _ in 0..250 {
+            now += 20;
+            game.send_to(b"RGN1h", via).expect("host");
+            client.send_to(b"RGN1c", via).expect("client");
+            relay.update(now);
+            registrar.update(now);
+            relay.update(now);
+            let mut h_ok = false;
+            while let Some((n, from)) = game.recv_from(&mut buf).expect("io") {
+                if from == via && &buf[..n] == b"RGN1c" {
+                    h_ok = true;
+                }
+            }
+            let mut c_ok = false;
+            while let Some((n, from)) = client.recv_from(&mut buf).expect("io") {
+                if from == via && &buf[..n] == b"RGN1h" {
+                    c_ok = true;
+                }
+            }
+            if h_ok && c_ok {
+                recovered_at = Some(now - rebind_at);
+                break;
+            }
+        }
+        let elapsed = recovered_at.expect("activity-based recovery succeeded");
+        assert!(
+            elapsed < 5_000,
+            "activity-based recovery must heal before the 15s keepalive (took {elapsed} ms)"
+        );
+        assert_eq!(registrar.rebind_recoveries(), 1);
+
+        // Let the 15s control-plane registration renewal settle on the new NAT IP while both sides
+        // keep exchanging game packets, so the departed-client phase tests pure silence without a
+        // pending join-code change from the earlier NAT rebind.
+        for _ in 0..32 {
+            now += 500;
+            game.send_to(b"RGN1h", via).expect("host");
+            client.send_to(b"RGN1c", via).expect("client");
+            relay.update(now);
+            registrar.update(now);
+            relay.update(now);
+            while game.recv_from(&mut buf).expect("io").is_some() {}
+            while client.recv_from(&mut buf).expect("io").is_some() {}
+        }
+        let before_depart = registrar.rebind_recoveries();
+
+        // Now simulate a departed client: client stops sending. While the host session is still
+        // transmitting for 20s before session timeout, the registrar probes at most once.
+        for _ in 0..40 {
+            now += 500;
+            game.send_to(b"RGN1h", via).expect("host");
+            relay.update(now);
+            registrar.update(now);
+            relay.update(now);
+            while game.recv_from(&mut buf).expect("io").is_some() {}
+        }
+        assert_eq!(
+            registrar.rebind_recoveries(),
+            before_depart + 1,
+            "one-shot silence guard must probe at most once while client stays silent"
+        );
+        // After the game session drops the silent client and stops sending game traffic, the
+        // registrar must not keep refreshing the allocation, so it expires on the relay once
+        // RELAY_FLOW_IDLE_MS (60s) elapses and the next 15s keepalive triggers relay expiry.
+        for _ in 0..180 {
+            now += 500;
+            relay.update(now);
+            registrar.update(now);
+        }
+        assert_eq!(
+            registrar.rebind_recoveries(),
+            before_depart + 1,
+            "no further refreshes after session stops sending"
+        );
+        assert_eq!(
+            relay.status().allocations,
+            0,
+            "departed client allocation must expire on relay rather than being refreshed forever"
+        );
+        assert_eq!(
+            registrar.active_allocations(),
+            0,
+            "stale departed-client allocation cleaned up from host registrar"
+        );
     }
 }

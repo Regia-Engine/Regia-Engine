@@ -1011,6 +1011,7 @@ fn an_unloadable_clip_still_has_a_strip() {
             range: (0.0, 2.0),
         }],
         distance_matched: false,
+        custom_features: Vec::new(),
     });
     let (path, mut world) = opened("missing", &source);
     let index = source.entries.len() - 1;

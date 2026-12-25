@@ -240,6 +240,8 @@ The answer: `width`, `height`, `hash`, `limit_m` and `report` (`driveable_sample
 | `terrain.grooves` | `ground` → `out` | `cross` (bool) adds the second set from the `cross_*` settings. |
 | `terrain.open_pit` | `in` (closed splines or polygons), `ground` → `out`, `portals` | One pit per outline. `portals` are points at the foot of each face (`y` the bench height, local +X into the wall). `winding` `seed`, `clockwise` or `counter_clockwise`. Design warnings come out as `pit_warning`. |
 | `terrain.slope_mask` | `ground` → `out` (mask) | 1 at or below `min_deg`, 0 at or above `max_deg`, linear between (`invert` flips it). Edits nothing; feed it to scatter or biome rules. |
+| `terrain.erode_grid` | `ground` → `out`, `flow`, `deposit`, `wear` (masks) | Pipe-model hydraulic erosion; one terrain edit. See [Terrain erosion maps](terrain-erosion-maps.md). |
+| `terrain.erode_thermal_aniso` | `ground` → `out`, `flow`, `deposit`, `wear` (masks) | Talus slumping with a strata dip (`dip_deg`, `talus_dip`, `talus_scarp`); one terrain edit. See [Terrain erosion maps](terrain-erosion-maps.md). |
 
 Channels, fjords and pits read their whole line or outline, so in a tiled bake they extend the halo.
 

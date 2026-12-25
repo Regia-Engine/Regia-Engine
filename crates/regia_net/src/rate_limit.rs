@@ -49,6 +49,12 @@ impl ReliableRateLimiter {
     pub fn refused_total(&self) -> u64 {
         self.refused_total
     }
+
+    /// Replaces the cap (`0` = unlimited) from the current window on; messages the window already
+    /// admitted count against the new cap.
+    pub fn set_per_second(&mut self, per_second: u32) {
+        self.per_second = per_second;
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -59,7 +65,8 @@ struct SourceBudget {
 }
 
 /// A token bucket per source IP, for traffic that arrives before any session exists (handshakes,
-/// relay control). The bucket holds two seconds of its rate.
+/// relay control). The bucket holds two seconds of its rate, or the burst it was given
+/// ([`SourceLimiter::with_burst`]).
 ///
 /// The buckets are a fixed table indexed by a keyed hash of the IP, so forged sources cannot grow
 /// it. Several addresses can land in one slot and share its tokens. A drained slot refuses a
@@ -68,6 +75,8 @@ struct SourceBudget {
 #[derive(Clone)]
 pub struct SourceLimiter {
     per_second: u32,
+    /// Tokens a full bucket holds; `None` is two seconds of the rate.
+    burst: Option<u32>,
     slots: usize,
     table: Vec<SourceBudget>,
     key: [u8; 32],
@@ -89,11 +98,26 @@ impl SourceLimiter {
     pub fn new(per_second: u32, slots: usize, key: [u8; 32]) -> Self {
         Self {
             per_second,
+            burst: None,
             slots: slots.max(1),
             table: Vec::new(),
             key,
             refused_total: 0,
         }
+    }
+
+    /// The same limiter with a bucket of `burst` requests instead of two seconds of the rate, so a
+    /// wave of clients behind one address passes at once while the sustained rate stays low. `0`
+    /// keeps the two seconds. [`SourceLimiter::set_per_second`] does not change an explicit burst.
+    #[must_use]
+    pub fn with_burst(mut self, burst: u32) -> Self {
+        self.burst = (burst > 0).then_some(burst);
+        self
+    }
+
+    /// Requests a full bucket admits at once.
+    pub fn burst(&self) -> u32 {
+        self.burst.unwrap_or_else(|| self.per_second.saturating_mul(2))
     }
 
     /// Buckets in the table.
@@ -104,6 +128,12 @@ impl SourceLimiter {
     /// Requests refused since creation.
     pub fn refused_total(&self) -> u64 {
         self.refused_total
+    }
+
+    /// Replaces the rate (`0` = unlimited) without forgetting what each source has spent. A bucket
+    /// holding more than the burst of the new rate is cut down to it at its next refill.
+    pub fn set_per_second(&mut self, per_second: u32) {
+        self.per_second = per_second;
     }
 
     /// Admits one request from `ip` at `now_ms`. Every address of one IPv6 /64 (and both
@@ -117,6 +147,7 @@ impl SourceLimiter {
         }
         // One bucket per IPv4 address or IPv6 /64 (ADR-3283): a /64 rotating addresses is one source.
         let octets = crate::addr_block::AddrBlock::of(ip).key_bytes();
+        let burst = self.burst();
         let hash = blake3::keyed_hash(&self.key, &octets);
         let mut word = [0u8; 8];
         word.copy_from_slice(&hash.as_bytes()[..8]);
@@ -124,7 +155,6 @@ impl SourceLimiter {
         let Some(budget) = self.table.get_mut(index) else {
             return true;
         };
-        let burst = self.per_second.saturating_mul(2);
         match budget.last_ms {
             None => {
                 *budget = SourceBudget {
@@ -180,9 +210,27 @@ impl<K: std::hash::Hash + Eq> ReliableSendGovernor<K> {
             .try_admit(now_ms)
     }
 
+    /// Replaces the per-peer cap (`0` = unlimited) for every peer, those already counted included.
+    pub fn set_per_second(&mut self, per_second: u32) {
+        self.per_second = per_second;
+        for limiter in self.peers.values_mut() {
+            limiter.set_per_second(per_second);
+        }
+    }
+
     /// Forgets a peer.
     pub fn remove(&mut self, peer: &K) {
         self.peers.remove(peer);
+    }
+
+    /// Peers with a limiter.
+    pub fn len(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// True with no peer limiter.
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
     }
 
     /// Messages refused for `peer` since it was first seen.
@@ -227,6 +275,17 @@ mod tests {
         let mut open = SourceLimiter::new(0, 1, [1; 32]);
         assert!((0..1000).all(|i| open.admit(ip(i as u8), 0)));
         assert_eq!(open.slots(), 0, "never allocated");
+    }
+
+    /// An explicit burst admits a wave at once; the sustained rate stays what it was.
+    #[test]
+    fn an_explicit_burst_replaces_two_seconds_of_rate() {
+        let ip = IpAddr::from([10, 0, 0, 1]);
+        let mut l = SourceLimiter::new(10, 16, [1; 32]).with_burst(100);
+        assert_eq!(l.burst(), 100);
+        assert_eq!((0..300).filter(|_| l.admit(ip, 0)).count(), 100);
+        assert_eq!((0..300).filter(|_| l.admit(ip, 1_000)).count(), 10, "one second");
+        assert_eq!(SourceLimiter::new(10, 16, [1; 32]).with_burst(0).burst(), 20);
     }
 
     /// A huge forward clock jump refills a drained bucket instead of overflowing

@@ -16,3 +16,36 @@
   else mount();
 })();
 </script>
+<script>
+/* Copy page reads the sibling Markdown. View as Markdown is an ordinary link, so it works with scripts off. */
+(function () {
+  var COPY_LABEL = "Copy page";
+  var VIEW_LABEL = "View as Markdown";
+  function place() {
+    var tools = document.querySelector(".regia-page-tools");
+    var bar = document.querySelector("#menu-bar") || document.querySelector(".menu-bar");
+    if (!tools || !bar || tools.getAttribute("data-placed")) return;
+    var view = tools.querySelector(".regia-view-md");
+    var copy = tools.querySelector(".regia-copy-page");
+    if (view && !view.textContent) view.textContent = VIEW_LABEL;
+    if (copy && !copy.textContent) copy.textContent = COPY_LABEL;
+    bar.appendChild(tools);
+    tools.setAttribute("data-placed", "1");
+  }
+  document.addEventListener("click", function (ev) {
+    var button = ev.target.closest ? ev.target.closest(".regia-copy-page") : null;
+    if (!button) return;
+    var name = button.getAttribute("data-md");
+    if (!name || !window.fetch) return;
+    window.fetch(name).then(function (response) {
+      return response.text();
+    }).then(function (text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        return navigator.clipboard.writeText(text);
+      }
+    }).catch(function () {});
+  });
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", place);
+  else place();
+})();
+</script>

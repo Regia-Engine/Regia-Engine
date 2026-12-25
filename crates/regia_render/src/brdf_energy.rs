@@ -4,9 +4,10 @@
 //! [`BrdfEnergy::Legacy`] is the BRDF every frame shipped with: Lambert weighted by
 //! `1 − F(l·h)` and, with a material's `multi_scatter`, the GGX lobe scaled by Turquin's
 //! compensation and the diffuse by `1 − E_s(μo)` (the single-scatter albedo). A white dielectric
-//! seen at a grazing angle reflects more than it receives there: up to 1.12 of the incident energy
-//! with `multi_scatter` and 1.68 without it (the look-measure finding, gap row "BRDF energy
-//! excess").
+//! seen at a grazing angle reflects more than it receives there: 1.68 of the incident energy
+//! without `multi_scatter` (the look-measure finding, gap row "BRDF energy excess"). With
+//! `multi_scatter` it reached 1.12 while the DFG table's scale and bias used the Schlick-G term;
+//! with the height-correlated table (ADR-16237) `E_s` matches the lobe and it stays within 1.004.
 //!
 //! [`BrdfEnergy::Compensated`] is the Kulla & Conty 2017 form ("Revisiting Physically Based
 //! Shading at Imageworks", SIGGRAPH course notes, § "Energy compensation" and "Energy
@@ -173,9 +174,11 @@ pub fn single_scatter_albedo(f0: f32, s: DfgSample) -> f32 {
     ((f0 * s[0] + s[1]) / split * s[2]).clamp(0.0, 1.0)
 }
 
-/// The headroom added to the multiple-scattering lobe's normalization `1 − E_avg`: one step of
-/// the 8-bit table (`E_avg` is rounded to 1/255, and rounds to 1 on the smoothest rows). A larger
-/// denominator only takes energy away, so the lobe never reflects more than it should.
+/// The headroom added to the multiple-scattering lobe's normalization `1 − E_avg`, 1/255. The
+/// table's `E_avg` is a 32-point midpoint average of `E`, while the lobe integrates the bilinear
+/// table, whose clamped edge columns average up to about 2·10⁻⁴ lower; the headroom covers that
+/// gap and the binary16 rounding. A larger denominator only takes energy away, so the lobe never
+/// reflects more than it should.
 pub const MS_NORMALIZATION_MARGIN: f32 = 1.0 / 255.0;
 
 /// Highest roughness of the fit [`fresnel_bias_average`]: the last table row's centre (the table
@@ -184,13 +187,13 @@ const FIT_MAX_ROUGHNESS: f32 = 0.984_375;
 
 /// [`fresnel_bias_average`]'s polynomial in perceptual roughness, highest power first.
 const BIAS_AVERAGE_FIT: [f32; 7] = [
-    1.2292322,
-    -3.8261223,
-    4.299933,
-    -1.9304305,
-    0.18521781,
-    -0.0021520231,
-    0.047328003,
+    0.76836705,
+    -2.27123,
+    2.3012536,
+    -0.74550605,
+    -0.112312816,
+    0.015362726,
+    0.04742673,
 ];
 
 /// The cosine-weighted average over n·v of the Fresnel-bias part of [`single_scatter_albedo`],
@@ -319,11 +322,10 @@ mod tests {
     #[test]
     fn the_environment_weight_closes_the_split_sum_furnace() {
         let lut = crate::build_brdf_lut();
-        let n = lut.width as usize;
+        let n = lut.size;
         for y in 0..n {
             for x in 0..n {
-                let i = (y * n + x) * 4;
-                let s: DfgSample = std::array::from_fn(|k| f32::from(lut.rgba[i + k]) / 255.0);
+                let s: DfgSample = lut.texel(x, y);
                 for ms in [false, true] {
                     for f0 in [0.02f32, 0.04, 0.08] {
                         let w = compensated_env_diffuse(f0, s, ms);
@@ -351,11 +353,10 @@ mod tests {
     #[test]
     fn the_covered_weight_returns_only_what_a_specular_term_adds() {
         let lut = crate::build_brdf_lut();
-        let n = lut.width as usize;
+        let n = lut.size;
         for y in 0..n {
             for x in 0..n {
-                let i = (y * n + x) * 4;
-                let s: DfgSample = std::array::from_fn(|k| f32::from(lut.rgba[i + k]) / 255.0);
+                let s: DfgSample = lut.texel(x, y);
                 for f0 in [0.02f32, 0.04, 0.08, 1.0] {
                     assert_eq!(compensated_env_diffuse_covered(f0, s, 0.0, 0.0), 1.0);
                     let full = compensated_env_diffuse_covered(f0, s, 1.0, 1.0);

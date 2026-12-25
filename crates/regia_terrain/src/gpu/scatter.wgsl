@@ -241,9 +241,13 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     }
 
     var lit = colour * in.fade + colour * 0.15 * (1.0 - in.fade);
-    // Height fog (mirrors regia_render::fog).
+    // Height, linear, or underwater Beer-Lambert fog (mirrors regia_render::fog).
     let fp = frame.fog_params;
-    if (fp.w > 0.5 && fp.x > 0.0) {
+    if (fp.w > 3.5) {
+        let distance = length(in.world - frame.camera_pos_time.xyz);
+        let t = exp(-max(fp.xyz, vec3<f32>(0.0)) * max(distance, 0.0));
+        lit = mix(frame.fog_color.rgb, lit, t);
+    } else if (fp.w > 0.5 && fp.x > 0.0) {
         let distance = length(in.world - frame.camera_pos_time.xyz);
         let t = fog_amount(distance, in.world.y, fp);
         lit = mix(lit, frame.fog_color.rgb, t);
@@ -256,9 +260,9 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 
 // Fog amount over `distance` to a point at height `world_y` (mirrors `regia_render::fog_factor`):
 // exponential height fog `1 - exp(-tau)`, or the linear band `clamp((d - start) / (end - start))`
-// when `params.w > 1.5` (`FogMode::Linear`, params = (1 / (end - start), start, 0, 2); ADR-11442).
+// when `1.5 < params.w < 3.5` (`FogMode::Linear`, ADR-11442 / ADR-14253).
 fn fog_amount(distance: f32, world_y: f32, params: vec4<f32>) -> f32 {
-    if (params.w > 1.5) {
+    if (params.w > 1.5 && params.w < 3.5) {
         return clamp((distance - params.y) * params.x, 0.0, 1.0);
     }
     let height_density = params.x * exp(-params.y * (world_y - params.z));

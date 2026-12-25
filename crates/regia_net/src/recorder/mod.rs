@@ -1341,7 +1341,12 @@ pub(crate) fn take_keyframe(world: &mut World, tick: NetTick, sections: &mut BTr
     let _span = tracing::trace_span!("net_recorder_keyframe").entered();
     if let Some(g) = sections.remove(&KEYFRAME_PEER) {
         let mut w = BitWriter::with_capacity(g.section.bit_len().div_ceil(8) + 16);
-        w.write_bits(u64::from(TAG_TICK), 8);
+        let tag = if g.removal_runs {
+            runtime::TAG_TICK_RUNS
+        } else {
+            TAG_TICK
+        };
+        w.write_bits(u64::from(tag), 8);
         w.write_varint(u64::from(tick.0));
         w.append(&g.section);
         // No messages: a seek is silent (spec 103 § 8).

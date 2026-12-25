@@ -72,6 +72,10 @@ pub(super) struct ShadowInputs<'a> {
     pub heights_generation: u64,
     /// The runtime height bands applied so far: a cascade reselects for the ones in its box.
     pub edits: &'a EditLog,
+    /// How far the world displacement field can lift the drawn surface this frame, meters
+    /// (`WorldField::height_bound_m`, ADR-16462; 0 with no wave running). Every node's culling
+    /// box grows by it, so a node whose lifted crest reaches into a cascade stays in its list.
+    pub world_pad: f32,
 }
 
 /// One cascade's anchored selection and culled list.
@@ -84,6 +88,8 @@ pub(super) struct CascadeShadow {
     /// The anchored selection; node uniform slots `base..base + len`.
     pub selection: LodSelection,
     bounds: Vec<Bounds>,
+    /// The world displacement pad `bounds` were grown by ([`ShadowInputs::world_pad`]).
+    world_pad: f32,
     /// Cascade view-projection the list was culled with.
     stamp: Option<[[f32; 4]; 4]>,
     /// Indices into `selection` inside the cascade box.
@@ -153,6 +159,11 @@ impl CascadeShadow {
                 None,
                 level,
             );
+        }
+        // A wave starting, growing or ending changes the pad: the same selection is re-boxed
+        // and re-culled. With no wave the pad stays 0 and this runs only on reselection.
+        if reselect || inputs.world_pad.to_bits() != self.world_pad.to_bits() {
+            self.world_pad = inputs.world_pad;
             self.bounds = self
                 .selection
                 .nodes
@@ -167,8 +178,9 @@ impl CascadeShadow {
                     let (min_x, min_z, size) = frame.node_rect(draw.node);
                     // The heights under the drawn rectangle (ADR-13211).
                     let [lo, hi] = inputs.pyramid.node_min_max_in(draw.node, frame.span());
-                    // Cliff relief moves steep-face vertices up to `CLIFF_RELIEF_MAX_M`.
-                    let pad = super::CLIFF_RELIEF_MAX_M;
+                    // Cliff relief moves steep-face vertices up to `CLIFF_RELIEF_MAX_M`, and the
+                    // world displacement field lifts every vertex by up to `world_pad`.
+                    let pad = super::CLIFF_RELIEF_MAX_M + self.world_pad;
                     (
                         [min_x - pad, lo - pad, min_z - pad],
                         [min_x + size + pad, hi + pad, min_z + size + pad],
@@ -449,6 +461,7 @@ mod tests {
             root_level: root,
             heights_generation: 0,
             edits: &EditLog::default(),
+            world_pad: 0.0,
         };
         let vp = top_down(600.0);
         let texel = 2.0 * 600.0 / 2048.0;
@@ -520,6 +533,7 @@ mod tests {
             root_level: root,
             heights_generation: 0,
             edits: &EditLog::default(),
+            world_pad: 0.0,
         };
         let vp = top_down(1024.0);
         let mut cascade = CascadeShadow::default();
@@ -552,6 +566,7 @@ mod tests {
                 root_level: root,
                 heights_generation: 0,
                 edits: log,
+                world_pad: 0.0,
             };
             std::array::from_fn::<bool, 4, _>(|i| {
                 let r = radii[i];
@@ -590,6 +605,7 @@ mod tests {
             root_level: root,
             heights_generation: 0,
             edits: &log,
+            world_pad: 0.0,
         };
         late.update(&inputs, [0.0, 0.0], 0.05, &top_down(50.0));
         for _ in 0..=EDIT_LOG_CAP {
@@ -602,6 +618,7 @@ mod tests {
             root_level: root,
             heights_generation: 0,
             edits: &log,
+            world_pad: 0.0,
         };
         assert!(late.update(&inputs, [0.0, 0.0], 0.05, &top_down(50.0)));
     }
@@ -620,6 +637,7 @@ mod tests {
             root_level,
             heights_generation: 0,
             edits,
+            world_pad: 0.0,
         }
     }
 
@@ -827,5 +845,72 @@ mod tests {
             &small
         ));
         assert_eq!(cascade.edit_hits, 0, "an edit 300 m outside a ±400 m cascade");
+    }
+
+    /// A running world displacement wave (ADR-16462) grows every node's cascade box by the
+    /// field's bound: nodes within the pad of the cascade's edge join the list without a
+    /// reselection, and a pad back at 0 gives back the list and key of a cascade that never
+    /// saw a wave (the zero-wave path is unchanged).
+    #[test]
+    fn a_world_displacement_pad_grows_the_cascade_list_and_zero_restores_it() {
+        let map = map();
+        let config = CdlodConfig::default();
+        let root = 6;
+        let pyramid = MinMaxPyramid::build(&map, root).expect("pyramid");
+        let log = EditLog::default();
+        let with_pad = |world_pad: f32| ShadowInputs {
+            map: &map,
+            pyramid: &pyramid,
+            config: &config,
+            root_level: root,
+            heights_generation: 0,
+            edits: &log,
+            world_pad,
+        };
+        let vp = top_down(600.0);
+        let texel = 2.0 * 600.0 / 2048.0;
+        let mut still = CascadeShadow::default();
+        assert!(still.update(&with_pad(0.0), [0.0, 0.0], texel, &vp));
+        let mut waved = CascadeShadow::default();
+        assert!(waved.update(&with_pad(0.0), [0.0, 0.0], texel, &vp));
+        assert_eq!((&waved.list, waved.key), (&still.list, still.key));
+        // A wave starts: the same selection, re-boxed and re-culled.
+        assert!(
+            !waved.update(&with_pad(200.0), [0.0, 0.0], texel, &vp),
+            "a pad is not a reselection"
+        );
+        assert!(
+            waved.list.len() > still.list.len(),
+            "{} nodes with the pad, {} without",
+            waved.list.len(),
+            still.list.len()
+        );
+        for i in &still.list {
+            assert!(
+                waved.list.contains(i),
+                "node {i} left the list when the boxes grew"
+            );
+        }
+        // Every node the pad added lies within the pad of the cascade box, and outside it before.
+        for &i in waved.list.iter().filter(|i| !still.list.contains(i)) {
+            let (lo, hi) = still.bounds[i as usize];
+            assert!(
+                footprint(lo, hi, &vp).is_none(),
+                "node {i} was in the box already"
+            );
+            let grown = (
+                [lo[0] - 200.0, lo[1], lo[2] - 200.0],
+                [hi[0] + 200.0, hi[1], hi[2] + 200.0],
+            );
+            assert!(
+                footprint(grown.0, grown.1, &vp).is_some(),
+                "node {i} is farther than the pad"
+            );
+        }
+        assert_ne!(waved.key, still.key, "a grown list must redraw the cascade");
+        // The wave ends: the list and its key are the never-waved cascade's again.
+        assert!(!waved.update(&with_pad(0.0), [0.0, 0.0], texel, &vp));
+        assert_eq!((&waved.list, waved.key), (&still.list, still.key));
+        assert_eq!(waved.bounds, still.bounds);
     }
 }

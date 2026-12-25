@@ -12,6 +12,7 @@
 //! - [`on_fixed_ground`]: whether everything a body touches is fixed.
 //! - [`rotation_error`]: the angle-axis rotation between two rotations.
 
+use regia_core::math::det::{quat_mul, quat_rotate};
 use regia_core::math::{Mat3, Quat, Vec3};
 use regia_ecs::prelude::Entity;
 
@@ -43,7 +44,10 @@ pub fn body_dynamics(world: &PhysicsWorld, entity: Entity) -> Option<BodyDynamic
     let props = &body.mass_properties().local_mprops;
     let (position, rotation) = from_rapier_pose(body.position());
     let local_com = from_rapier_vec3(props.local_com);
-    let frame = rotation * crate::convert::from_rapier_rotation(props.principal_inertia_local_frame);
+    let frame = quat_mul(
+        rotation,
+        crate::convert::from_rapier_rotation(props.principal_inertia_local_frame),
+    );
     let axes = Mat3::from_quat(frame);
     let inverse_principal = from_rapier_vec3(props.inv_principal_inertia);
     let inverse_inertia = axes * Mat3::from_diagonal(inverse_principal) * axes.transpose();
@@ -54,7 +58,7 @@ pub fn body_dynamics(world: &PhysicsWorld, entity: Entity) -> Option<BodyDynamic
     };
     Some(BodyDynamics {
         mass,
-        center_of_mass: position + rotation * local_com,
+        center_of_mass: position + quat_rotate(rotation, local_com),
         inverse_inertia,
         linear: from_rapier_vec3(body.linvel()),
         angular: from_rapier_vec3(body.angvel()),
@@ -309,12 +313,15 @@ pub fn set_joint_drive(world: &mut PhysicsWorld, entity: Entity, drive: Option<J
     // imaginary part (twice its arcsine).
     let frame1 = crate::convert::from_rapier_rotation(joint.data.local_frame1.rotation);
     let frame2 = crate::convert::from_rapier_rotation(joint.data.local_frame2.rotation);
-    let mut measured = (frame1.inverse() * drive.target.inverse() * frame2).normalize();
+    let mut measured = crate::ccd::unit_rotation(quat_mul(
+        quat_mul(frame1.inverse(), drive.target.inverse()),
+        frame2,
+    ));
     if measured.w < 0.0 {
         measured = -measured;
     }
     let imaginary = [measured.x, measured.y, measured.z];
-    let axes = Mat3::from_quat(rotation * frame1);
+    let axes = Mat3::from_quat(quat_mul(rotation, frame1));
     for (index, (axis, part)) in ANGULAR_AXES.into_iter().zip(imaginary).enumerate() {
         let component = part.clamp(-1.0, 1.0);
         #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]

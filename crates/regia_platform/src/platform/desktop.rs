@@ -199,6 +199,18 @@ pub(crate) fn microphone_permission() -> crate::services::MicrophonePermission {
 
 pub(crate) fn request_microphone_permission() {}
 
+/// The system document picker is Android only.
+pub(crate) fn start_document_pick(_mimes: &str) -> Result<(), crate::services::ServiceError> {
+    Err(crate::services::ServiceError::Unsupported(
+        "pick_document: the system document picker is Android only",
+    ))
+}
+
+/// Never reached: [`start_document_pick`] always fails here.
+pub(crate) fn poll_document_pick() -> Option<crate::services::PickResult> {
+    None
+}
+
 /// Desktop IME is handled by winit's `set_ime_allowed`; there is no soft keyboard.
 #[cfg(has_window)]
 pub(crate) fn set_soft_input_visible(_visible: bool) {}
@@ -225,6 +237,11 @@ pub struct GamepadDeviceInfo {
 /// Always empty on desktop (gamepads come from gilrs in `regia_input`).
 pub fn enumerate_gamepads() -> Vec<GamepadDeviceInfo> {
     Vec::new()
+}
+
+/// `None` on desktop: gilrs in `regia_input` reads controller axes.
+pub fn native_pad_axes() -> Option<Vec<crate::NativePadAxes>> {
+    None
 }
 
 /// Desktop gamepad rumble goes through gilrs in `regia_input`; nothing to do here.

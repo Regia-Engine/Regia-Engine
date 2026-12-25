@@ -9,9 +9,10 @@
 //! volume ([`crate::kill_volume`]), and a flat ground
 //! plane standing in for depth collision (a particle more than the offset under it slides: it
 //! is put back at the offset above it with `v × 0.3`; or it dies). Curves are read through the same 8-sample LUT the GPU bakes
-//! ([`crate::curves::CURVE_SAMPLES`]). What the probe leaves out: curl noise, vortex and
-//! attractor forces (bounded, zero-mean wobble on the effects measured here), the screen-size
-//! floor and the soft-particle fade. The numbers are therefore a kinematic envelope, not
+//! ([`crate::curves::CURVE_SAMPLES`]). [`probe_steps`] leaves out curl noise, vortex and
+//! attractor forces (bounded, zero-mean wobble on the effects measured here).
+//! [`probe_steps_with_forces`] includes those three, matching the GPU update. Both leave out the
+//! screen-size floor and the soft-particle fade. The numbers are therefore a kinematic envelope, not
 //! pixels; the offscreen GPU tests cover the pixels.
 //!
 //! It is also the CPU reference of the v6 scene wind and event spawns: the wind term is the
@@ -302,6 +303,8 @@ struct StepWorld {
     dt: f32,
     ground: Option<f32>,
     wind: Vec3,
+    /// The instance's spawn scale, which multiplies the ground-follow distances.
+    scale: f32,
 }
 
 /// A curve read the way the GPU reads it: baked to [`CURVE_SAMPLES`] points, then linear.
@@ -394,6 +397,36 @@ pub fn probe_steps(
     steps: u32,
 ) -> (Vec<ProbeState>, ProbeEventStats) {
     let mut run = ProbeRun::for_def(def, settings, origin, forward);
+    for _ in 0..steps {
+        run.step(def, settings, origin, forward);
+    }
+    let states = run
+        .particles
+        .iter()
+        .map(|p| ProbeState {
+            emitter: p.emitter,
+            position: p.pos,
+            velocity: p.vel,
+            age: p.age,
+            life: p.life,
+        })
+        .collect();
+    (states, run.events.stats)
+}
+
+/// [`probe_steps`] plus the update kernel's curl, vortex and attractor, in that order, after
+/// gravity, wind and drag. The GPU pool and this function see the same motion. The screen-size
+/// floor and the soft-particle fade stay out: they change how a particle is drawn, not the pool.
+#[must_use]
+pub fn probe_steps_with_forces(
+    def: &VfxSystemDef,
+    origin: Vec3,
+    forward: Vec3,
+    settings: ProbeSettings,
+    steps: u32,
+) -> (Vec<ProbeState>, ProbeEventStats) {
+    let mut run = ProbeRun::for_def(def, settings, origin, forward);
+    run.forces = true;
     for _ in 0..steps {
         run.step(def, settings, origin, forward);
     }
@@ -645,6 +678,7 @@ impl ProbeRun {
             dt,
             ground: settings.ground,
             wind: settings.wind,
+            scale: self.instance.scale(),
         };
         // The kill volumes as this frame's GPU emitter records carry them.
         let axes = self.instance.axes();
@@ -725,7 +759,12 @@ fn integrate(
     kills: &[crate::kill_volume::ResolvedKillVolume],
     forces: &[crate::bounds::MotionForces],
 ) {
-    let StepWorld { dt, ground, wind } = world;
+    let StepWorld {
+        dt,
+        ground,
+        wind,
+        scale,
+    } = world;
     particles.retain_mut(|p| {
         let Some(emitter) = def.emitters.get(p.emitter) else {
             return false;
@@ -771,6 +810,12 @@ fn integrate(
             }
             p.pos.y = ground + collide.offset;
             p.vel *= 0.3;
+        }
+        if let (Some(follow), Some(ground)) = (u.ground_follow, ground)
+            && (ground - p.pos.y).abs() <= follow.reach * scale
+        {
+            p.pos.y = ground + follow.height * scale;
+            p.vel.y = 0.0;
         }
         true
     });

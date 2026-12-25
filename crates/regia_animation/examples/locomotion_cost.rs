@@ -47,6 +47,13 @@ const TIMED: [&str; 3] = ["foot_placement", "gait_rig_step", "gait_rig_pose"];
 static LOCOMOTION_NS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static STARTS: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
 }
 

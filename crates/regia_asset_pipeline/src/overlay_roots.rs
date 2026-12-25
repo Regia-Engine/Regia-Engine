@@ -912,4 +912,47 @@ mod tests {
         assert_eq!(again.overlay_fill.files, 0);
         assert!(!project.join("assets/props/crate.bin").exists());
     }
+
+    /// KI-TL-006: a cook that fails on a bad overlay table removes the previous
+    /// `overlay_fill.json`. The fill itself did not run, so the summary must not describe it.
+    #[test]
+    fn kib_asset_typed_integrity_bad_table_removes_stale_overlay_fill() {
+        let project = scratch("kib-overlay-stale");
+        let overlay = project.join("overlay");
+        put(&overlay.join("props/crate.bin"), b"payload");
+        gltf(
+            &project,
+            "props/crate.gltf",
+            r#"{"buffers":[{"uri":"crate.bin"}]}"#,
+        );
+        let manifest = format!(
+            "[cook.overlay_roots]\npaths = [{:?}]\n",
+            overlay.display().to_string()
+        );
+        fs::write(project.join("Regia.toml"), manifest).expect("manifest");
+        let options = crate::CookOptions::for_host(project.path().to_path_buf());
+        let platform = options.platform.clone();
+        let report = crate::cook_project(options).expect("cook");
+        assert_eq!(report.overlay_fill.files, 1, "{:?}", report.errors);
+        assert!(report.overlay_fill.configured);
+        let summary = regia_asset::cooked_cache_dir(project.path(), &platform).join(SUMMARY_FILE);
+        assert!(summary.is_file(), "a configured cook writes the summary");
+
+        fs::write(project.join("Regia.toml"), "[cook.overlay_roots]\nextra = 1\n").expect("bad");
+        let again =
+            crate::cook_project(crate::CookOptions::for_host(project.path().to_path_buf())).expect("cook");
+        assert!(
+            again
+                .errors
+                .iter()
+                .any(|(path, error)| path == "Regia.toml" && error.contains("unknown key")),
+            "{:?}",
+            again.errors
+        );
+        assert_eq!(again.overlay_fill.files, 0);
+        assert!(
+            !summary.exists(),
+            "a bad-table cook removes the previous overlay_fill.json"
+        );
+    }
 }

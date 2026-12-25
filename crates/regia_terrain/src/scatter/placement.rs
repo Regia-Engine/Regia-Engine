@@ -586,7 +586,6 @@ pub(crate) fn place_class_cell_on<H: PlacementHeights + ?Sized>(
 ) {
     // The map's true rectangle (KI-WD-039): a square map at the origin is `±half`, bit for bit.
     let (min, max) = (map.world_min(), map.world_max());
-    let extent = [map.world_width(), map.world_depth()];
     let cell = class.cell_size;
     let (corner, world) = match origin {
         PlacementOrigin::MapEdge => (min, false),
@@ -601,17 +600,6 @@ pub(crate) fn place_class_cell_on<H: PlacementHeights + ?Sized>(
     if world && (base_x + cell <= min[0] || base_z + cell <= min[1]) {
         return;
     }
-    let ground = Ground::new(map, origin);
-    let altitude_range = || match origin {
-        PlacementOrigin::World(WorldAnchor {
-            altitude_range: Some(range),
-            ..
-        }) => *range,
-        _ => {
-            let (lo, hi) = map.min_max_height();
-            [lo, hi]
-        }
-    };
     let mut rng = Rng::with_stream(
         cell_seed(seed ^ name_hash(&class.name), cx, cz),
         0x5ca7_7e52_0002_0001,
@@ -629,87 +617,146 @@ pub(crate) fn place_class_cell_on<H: PlacementHeights + ?Sized>(
         if x >= max[0] || z >= max[1] || (world && (x < min[0] || z < min[1])) {
             continue;
         }
-        // Thinning first: density map × procedural noise is the keep probability.
-        let mut keep = 1.0;
-        if let Some(density) = density_map {
-            keep *= density.sample_over(x, z, min, extent);
+        if let Some(instance) = place_candidate(
+            &CandidateContext {
+                seed,
+                class_index,
+                class,
+                density_map,
+                inputs,
+                origin,
+                total_weight,
+            },
+            map,
+            [x, z],
+            u,
+        ) {
+            out.push(instance);
         }
-        if class.noise_amount > 0.0 && class.noise_scale > 0.0 {
-            let n = crate::noise::fbm2(
-                x / class.noise_scale,
-                z / class.noise_scale,
-                (name_hash(&class.name) ^ seed) as u32,
-            );
-            // fbm2 is ~0..1; stretch the contrast so patches are bare or dense, not uniform.
-            let patch = ((n - 0.5) * 2.5 + 0.5).clamp(0.0, 1.0);
-            keep *= 1.0 - class.noise_amount + class.noise_amount * patch;
-        }
-        if u[8] >= keep {
-            continue;
-        }
-        if class.avoid_holes
-            && let Some(holes) = inputs.holes
-            && holes.contains(x, z)
-        {
-            continue;
-        }
-        if class.exclusions.iter().any(|zone| zone.contains(x, z)) {
-            continue;
-        }
-        let y = ground.height(map, x, z);
-        if y < class.height_min || y > class.height_max {
-            continue;
-        }
-        let normal = ground.normal(map, x, z);
-        // slope ∈ [min, max] ⇔ cos(max) ≤ n.y ≤ cos(min); the cosines come from a fixed series.
-        if normal[1] > cos_approx(class.slope_min) || normal[1] < cos_approx(class.slope_max) {
-            continue;
-        }
-        if class.layer_mask != 0
-            && let Some(layers) = inputs.layers
-        {
-            let weights = layers.weights_in(
-                // det_acos: the platform `acos` may differ in the last bit between targets, and
-                // the layer weight decides whether the instance exists (spec 26 § 1, ADR-5629).
-                det_acos(normal[1].clamp(-1.0, 1.0)),
-                y,
-                Some(altitude_range()),
-            );
-            let sum: f32 = weights
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i < 8 && class.layer_mask & (1u8 << i) != 0)
-                .map(|(_, w)| *w)
-                .sum();
-            if sum < class.layer_min_weight {
-                continue;
-            }
-        }
-        // Weighted mesh pick.
-        let mut pick = u[2] * total_weight;
-        let mut mesh = class.meshes.len() - 1;
-        for (i, m) in class.meshes.iter().enumerate() {
-            if pick < m.weight {
-                mesh = i;
-                break;
-            }
-            pick -= m.weight;
-        }
-        let m = &class.meshes[mesh];
-        // det_powf, not `powf`: the platform `powf` gave different scale bits on x86_64 Linux and
-        // aarch64 macOS (`placement_bits_are_pinned_for_every_platform`, ADR-5629).
-        let scale = m.min_scale + (m.max_scale - m.min_scale) * det_powf(u[3], m.scale_bias);
-        out.push(PlacedInstance {
-            class: class_index as u16,
-            mesh: mesh as u16,
-            position: [x, y, z],
-            up: tilted_up(normal, class, [u[5], u[6]]),
-            yaw: u[4] * class.yaw_jitter,
-            scale,
-            shade: 1.0 + (u[7] * 2.0 - 1.0) * class.tint_jitter,
-            normal,
-        });
     }
+}
+
+/// Shared class filters and transform inputs for one explicit candidate position.
+pub(super) struct CandidateContext<'a> {
+    pub(super) seed: u64,
+    pub(super) class_index: usize,
+    pub(super) class: &'a ScatterClass,
+    pub(super) density_map: Option<&'a DensityMap>,
+    pub(super) inputs: PlacementInputs<'a>,
+    pub(super) origin: &'a PlacementOrigin,
+    pub(super) total_weight: f32,
+}
+
+/// Applies the ordinary class filters, mesh pick and transforms to an explicit XZ point.
+pub(super) fn place_candidate<H: PlacementHeights + ?Sized>(
+    context: &CandidateContext<'_>,
+    map: &H,
+    position: [f32; 2],
+    u: [f32; 10],
+) -> Option<PlacedInstance> {
+    let CandidateContext {
+        seed,
+        class,
+        density_map,
+        inputs,
+        origin,
+        total_weight,
+        ..
+    } = *context;
+    let [x, z] = position;
+    let min = map.world_min();
+    let extent = [map.world_width(), map.world_depth()];
+    let ground = Ground::new(map, origin);
+    let altitude_range = || match origin {
+        PlacementOrigin::World(WorldAnchor {
+            altitude_range: Some(range),
+            ..
+        }) => *range,
+        _ => {
+            let (lo, hi) = map.min_max_height();
+            [lo, hi]
+        }
+    };
+    // Thinning first: density map × procedural noise is the keep probability.
+    let mut keep = 1.0;
+    if let Some(density) = density_map {
+        keep *= density.sample_over(x, z, min, extent);
+    }
+    if class.noise_amount > 0.0 && class.noise_scale > 0.0 {
+        let n = crate::noise::fbm2(
+            x / class.noise_scale,
+            z / class.noise_scale,
+            (name_hash(&class.name) ^ seed) as u32,
+        );
+        // fbm2 is ~0..1; stretch the contrast so patches are bare or dense, not uniform.
+        let patch = ((n - 0.5) * 2.5 + 0.5).clamp(0.0, 1.0);
+        keep *= 1.0 - class.noise_amount + class.noise_amount * patch;
+    }
+    if u[8] >= keep {
+        return None;
+    }
+    if class.avoid_holes
+        && let Some(holes) = inputs.holes
+        && holes.contains(x, z)
+    {
+        return None;
+    }
+    if class.exclusions.iter().any(|zone| zone.contains(x, z)) {
+        return None;
+    }
+    let y = ground.height(map, x, z);
+    if y < class.height_min || y > class.height_max {
+        return None;
+    }
+    let normal = ground.normal(map, x, z);
+    // slope ∈ [min, max] ⇔ cos(max) ≤ n.y ≤ cos(min); the cosines come from a fixed series.
+    if normal[1] > cos_approx(class.slope_min) || normal[1] < cos_approx(class.slope_max) {
+        return None;
+    }
+    if class.layer_mask != 0
+        && let Some(layers) = inputs.layers
+    {
+        let weights = layers.weights_in(
+            // det_acos: the platform `acos` may differ in the last bit between targets, and
+            // the layer weight decides whether the instance exists (spec 26 § 1, ADR-5629).
+            det_acos(normal[1].clamp(-1.0, 1.0)),
+            y,
+            Some(altitude_range()),
+        );
+        let sum: f32 = weights
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i < 8 && class.layer_mask & (1u8 << i) != 0)
+            .map(|(_, w)| *w)
+            .sum();
+        if sum < class.layer_min_weight {
+            return None;
+        }
+    }
+    // Weighted mesh pick.
+    let mut pick = u[2] * total_weight;
+    let mut mesh = class.meshes.len() - 1;
+    for (i, m) in class.meshes.iter().enumerate() {
+        if pick < m.weight {
+            mesh = i;
+            break;
+        }
+        pick -= m.weight;
+    }
+    let m = &class.meshes[mesh];
+    // det_powf, not `powf`: the platform `powf` gave different scale bits on x86_64 Linux and
+    // aarch64 macOS (`placement_bits_are_pinned_for_every_platform`, ADR-5629).
+    let scale = m.min_scale + (m.max_scale - m.min_scale) * det_powf(u[3], m.scale_bias);
+    Some(PlacedInstance {
+        class: context.class_index as u16,
+        mesh: mesh as u16,
+        position: [x, y, z],
+        up: tilted_up(normal, class, [u[5], u[6]]),
+        yaw: u[4] * class.yaw_jitter,
+        scale,
+        shade: 1.0 + (u[7] * 2.0 - 1.0) * class.tint_jitter,
+        normal,
+    })
 }
 
 /// Up axis: blend +Y toward the ground normal, cap the tilt, then add the random jitter. Square

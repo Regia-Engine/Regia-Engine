@@ -1009,6 +1009,11 @@ are planned.
   scale; diagnostic color preferences; color-vision simulation for the editor chrome and the viewport; an authoring
   guide for accessible editor panels (3264). `editor.theme_edit`, `editor.prefs_set` (planned names). The OS
   screen-reader bridge for the editor is w11 job 3120.
+- Three-tier design tokens (ADR-15346): primitive tokens -> semantic aliases -> per-mode overrides (`dark`, `amoled`,
+  `light`, `high-contrast`), one hot-reloaded `.tokens.ron` file per theme (`regia-brand.tokens.ron` for the editor,
+  `regia-ui.tokens.ron` and `.tokens.ron` materialization for the UI designer's game-UI themes), WCAG 2.x contrast
+  gate (`cargo xtask contrast-gate`: 4.5:1 normal text, 3:1 large text and icons), and agent methods `editor.theme_tokens`
+  and `editor.theme_contrast_report` (`book/agents/design-tokens.md`).
 
 ### 10.19 Project browser, samples, agents
 
@@ -1264,8 +1269,13 @@ stays set until orderly process teardown, including during an accepted reopen.
 Preferences `window.start_monitor` (`last_used`, `primary`, `fixed`) and
 `window.fixed_monitor` (the exact OS display name) apply at the next start. A
 missing fixed display falls back to the primary display, then an available display.
-Moving to another display centers and clamps the saved window; without saved
-placement the host uses its default size. `ui.dialog_button_order` is `platform`,
+Moving to another display centers and clamps the saved window. With no saved
+placement the host sizes the window to about 80% of the monitor's logical size,
+at least 1280×800 and at most the monitor, and centers it (ADR-16562). No known
+monitor uses 1440×900 logical points until the first configure. The resize floor
+comes from the default dock and the overlay headers. Saved size and position stay
+physical pixels in `editor_window_state.ron` and are converted with the current
+monitor's scale. `ui.dialog_button_order` is `platform`,
 `accept_first` or `accept_last`; platform defaults put acceptance last on Linux
 and macOS and first on Windows. The setting applies to the next editor-owned
 confirmation button row, including session recovery and Save all. Native file
@@ -1422,3 +1432,54 @@ color from these tokens; the captured gizmo scales with the size. Preferences �
 user overrides (`appearance.color_selection*`, `appearance.color_gizmo_hover`, `appearance.gizmo_size`,
 `appearance.gizmo_opacity`) over the theme. No content format changes: theme files store tokens as the
 `editor.get_theme` JSON (unknown keys ignored, absent keys default) and preferences are a key map.
+
+### Activity entry diff (ADR-16385)
+
+Status: proposed, not built. Lane ACTIVITYDIFF.
+
+Staged changes have a diff (`review.diff`), but a write an agent applied directly shows in Activity only as a method
+name and its targets. The user and the agent cannot see what the call changed without reading the scene. This
+subsection adds a per-entry diff for Activity rows that have an edit behind them. Agent-turn undo and named history
+markers belong to the self-playtest and plan work (IDEASSPARK, spec 23); this subsection only shows what one row
+changed.
+
+- **Entry flag.** `editor.activity` entries gain `has_diff: bool`: true when the row's edit is still in the undo stack or
+  the retained edit journal and recorded its before and after state.
+- **Method.** `editor.activity_diff { seq, max_values?: 200 }` (read permission) returns:
+
+```json
+{"seq": 812, "method": "scene.apply_edits", "who": "claude-code",
+ "entities": [{"id": 4211, "name": "Door", "change": "modified",
+   "fields": [{"component": "Door", "path": "key_item", "before": {"entity": 4199}, "after": null}]},
+  {"id": 4199, "name": "Key", "change": "despawned"}],
+ "assets": [{"path": "assets/ui/hud.ui.ron", "diff": "--- a/assets/ui/hud.ui.ron\n+++ b/assets/ui/hud.ui.ron\n@@ ..."}],
+ "truncated": false}
+```
+
+  Entity changes are `spawned`, `despawned`, `modified` or `reparented` (with `parent_before` / `parent_after`); field
+  values are the reflected values the undo entry holds, in the same JSON form `scene.get_entity` uses. Asset text changes
+  use the unified diff of `review.diff` (same line alignment and size cap). Binary assets report
+  `{"path", "bytes_before", "bytes_after"}` only. Past `max_values` field rows the answer sets `truncated: true`.
+- **Panel.** Each Activity row with `has_diff` gets a Diff button that opens the same view in the Activity panel's
+  detail pane, with the entity buttons that already select live targets. The view reads the data on demand; nothing is
+  computed while the panel is closed.
+- **Revert.** The diff view links to `editor.undo_to` for that row, which stays linear (it also undoes later entries,
+  and the view says how many). Reverting one row while keeping later ones is not offered: a later edit can depend on
+  it, and undoing a whole agent turn covers the common case.
+- **Errors.** `activity_not_found` (unknown or folded-out `seq`), `activity_no_diff` (the row has no edit behind it:
+  a read call, a refused call, or a row from an earlier process). Rows read back from an older audit file never have
+  a diff.
+- **Formats.** None changed. The diff lives in process memory with the undo stack; `.regia/agent/audit.jsonl` keeps its
+  fields. Sequence cursors stay process-local.
+- **Guide page.** `book/agents/review-notes.md` "Activity contract" gains the flag, the method and the errors; COVERAGE
+  rows for `editor.activity_diff` and `has_diff`.
+- **Tests and acceptance.** (1) Unit: an entry for `scene.set_property` diffs one field before and after; spawn,
+  despawn and reparent rows report their change kind. (2) Agent protocol: apply three edits through
+  `scene.apply_edits`, list `editor.activity`, and `editor.activity_diff` for that row returns all three; `undo_to`
+  that row and the diff of a later row reports `activity_not_found` or the redo state as the undo stack defines it.
+  (3) An asset text edit returns a unified diff equal to `review.diff` of the same change made as a proposal. (4) A
+  read call's row has `has_diff: false` and returns `activity_no_diff`. (5) Panel: the editor UI test opens the Diff
+  view for a row and selects an entity from it.
+- **Effort.** One lane, 3–5 h calendar on one work sessions with mini-pc builds: entry flag and method 2 h, panel view 1 h,
+  tests and guide 1 h, build waits. Coordinate the Activity panel layout with the IDEASSPARK undo-marker lane if both
+  run in the same week.

@@ -444,6 +444,13 @@ mod tests {
 
     thread_local! {
         /// `ui.theme_preview` calls that reached the UI side, whose preview opens a device.
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static PREVIEWS_ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 

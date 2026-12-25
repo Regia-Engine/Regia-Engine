@@ -13,7 +13,9 @@
 //   3D Perlin–Worley + Worley FBM base shape eroded by a smaller Worley FBM detail
 //   texture, per-type height gradients (Schneider & Vos, "Nubis", SIGGRAPH 2017).
 // - Light: Beer's law with a short march toward the sun, the "Beer–Powder" darkening of
-//   sun-facing edges (Schneider 2015), a dual-lobe Henyey–Greenstein phase and
+//   sun-facing edges (Schneider 2015), the approximate Mie droplet phase (Jendersie & d'Eon
+//   "An Approximate Mie Scattering Function for Fog and Cloud Rendering", SIGGRAPH 2023: a
+//   Henyey–Greenstein lobe blended with a Draine lobe, four parameters from `u.mie`) and
 //   Wrenninge-style multiple-scattering octaves (Hillaire, "Physically Based Sky,
 //   Atmosphere and Cloud Rendering in Frostbite", SIGGRAPH 2016 course), energy-
 //   conserving integration (Hillaire, "Physically-based & Unified Volumetric Rendering
@@ -124,6 +126,10 @@ struct CloudGpu {
     // Default-off light switches (ADR-3252, `clouds::cloud_fix_row`): x = the delta-scaled sun
     // shadow's optical-depth scale (0: plain Beer–Lambert, the expression before the switch).
     fix: vec4<f32>,
+    // The four parameters of the approximate Mie droplet phase (ADR-16293,
+    // `clouds::cloud_mie_row`): forward Henyey–Greenstein asymmetry, Draine asymmetry, Draine
+    // `alpha`, Draine weight.
+    mie: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: CloudGpu;
@@ -221,9 +227,27 @@ fn hg(cos_t: f32, g: f32) -> f32 {
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
-// Dual-lobe phase: a strong forward silver lining and a weaker back lobe.
-fn dual_hg(cos_t: f32, scale: f32) -> f32 {
-    return mix(hg(cos_t, 0.8 * scale), hg(cos_t, -0.3 * scale), 0.3);
+// Draine's phase function (Draine 2003): Henyey–Greenstein times a `(1 + alpha cos²)` factor,
+// normalised to integrate to 1. `alpha = 0` is Henyey–Greenstein. Mirrors
+// `regia::cloud_mie::draine`.
+fn draine(cos_t: f32, g: f32, alpha: f32) -> f32 {
+    let g2 = g * g;
+    let denom = max(1.0 + g2 - 2.0 * g * cos_t, 1e-4);
+    let base = (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
+    let norm = 1.0 + alpha * (1.0 + 2.0 * g2) / 3.0;
+    return base * (1.0 + alpha * cos_t * cos_t) / norm;
+}
+
+// The approximate Mie droplet phase (Jendersie & d'Eon 2023): the Henyey–Greenstein forward
+// peak blended with the Draine rainbow/glory lobe, the four parameters precomputed in `u.mie`.
+// `scale` softens the lobes toward isotropy for the multiple-scattering octaves (1 = the
+// physical phase), as `dual_hg`'s scale did.
+fn cloud_mie(cos_t: f32, scale: f32) -> f32 {
+    let w = u.mie.w;
+    let g_hg = u.mie.x * scale;
+    let g_dr = u.mie.y * scale;
+    let alpha = u.mie.z * scale;
+    return (1.0 - w) * hg(cos_t, g_hg) + w * draine(cos_t, g_dr, alpha);
 }
 
 // Interleaved gradient noise (Jimenez 2014), offset each frame.
@@ -397,7 +421,7 @@ fn shade_step(p: vec3<f32>, dens: f32, dt: f32, cos_t: f32, seed: f32) -> vec4<f
     // Multiple-scattering octaves: scattering, extinction and eccentricity
     // halve per octave (Wrenninge 2013, via Hillaire 2016). Octaves 1 and 2 are the
     // multiple scattering and carry the in-scatter probability.
-    let single = dual_hg(cos_t, 1.0) * exp(-tau_l);
+    let single = cloud_mie(cos_t, 1.0) * exp(-tau_l);
     var multi = 0.0;
     if (u.look.x > 0.0) {
         // Diffuse light (ADR-1408): the multiply scattered sun as a two-stream field whose
@@ -408,7 +432,7 @@ fn shade_step(p: vec3<f32>, dens: f32, dt: f32, cos_t: f32, seed: f32) -> vec4<f
         var b = 0.5;
         var c = 0.5;
         for (var o = 1; o < 3; o++) {
-            multi += a * dual_hg(cos_t, c) * exp(-b * tau_l);
+            multi += a * cloud_mie(cos_t, c) * exp(-b * tau_l);
             a *= u.sun_color.w;
             b *= 0.5;
             c *= 0.5;

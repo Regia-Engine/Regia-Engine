@@ -456,6 +456,19 @@ impl WindField {
         }
     }
 
+    /// A steady trade: 6 m/s along world +X and a low gustiness.
+    ///
+    /// The scene lines +X up with the trade. Gustiness is 0.08, below the default 0.15, so
+    /// fronts arrive more slowly. [`Self::default`] is unchanged.
+    #[must_use]
+    pub fn trade() -> Self {
+        Self {
+            mean_m_per_s: [6.0, 0.0],
+            gustiness: 0.08,
+            ..Self::default()
+        }
+    }
+
     /// The gustiness in effect (`0..1`).
     #[must_use]
     pub fn effective_gustiness(&self) -> f32 {

@@ -16,7 +16,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use super::{Slot, Subsystem, SubsystemMemory};
+use super::{Subsystem, SubsystemMemory};
 
 /// Owner rows the ledger has room for, the unused id 0 included.
 pub const MAX_OWNERS: usize = 64;
@@ -69,7 +69,6 @@ impl MemoryOwner {
     }
 }
 
-static OWNER_LEDGER: [Slot; MAX_OWNERS] = [const { Slot::new() }; MAX_OWNERS];
 static OWNER_INFO: [OnceLock<(Subsystem, &'static str)>; MAX_OWNERS] =
     [const { OnceLock::new() }; MAX_OWNERS];
 /// The next free id (1-based; 0 means "no owner").
@@ -99,12 +98,11 @@ fn register(owner: &MemoryOwner) -> u8 {
     id
 }
 
-/// The owner slot of a header byte, or `None` for 0 and unknown ids.
-pub(super) fn owner_slot(owner: u8) -> Option<&'static Slot> {
-    if owner == 0 {
-        return None;
-    }
-    OWNER_LEDGER.get(usize::from(owner))
+/// The ledger row of a header's owner byte (after the subsystem rows), or `None` for 0 and
+/// unknown ids.
+pub(super) fn owner_row(owner: u8) -> Option<usize> {
+    let id = usize::from(owner);
+    (id != 0 && id < MAX_OWNERS).then_some(Subsystem::COUNT + id)
 }
 
 /// The subsystem of owner row `owner`.
@@ -259,22 +257,14 @@ pub fn owner_snapshot() -> OwnerSnapshot {
         return out;
     }
     let next = usize::from(NEXT_OWNER.load(Ordering::Acquire)).min(MAX_OWNERS);
-    for id in 1..next {
-        let Some((subsystem, name)) = OWNER_INFO[id].get().copied() else {
+    for (id, info) in OWNER_INFO.iter().enumerate().take(next).skip(1) {
+        let Some((subsystem, name)) = info.get().copied() else {
             continue;
         };
-        let s = &OWNER_LEDGER[id];
-        let live_bytes = s.live_bytes.load(Ordering::Relaxed);
         out.rows[out.len] = OwnerMemory {
             name,
             subsystem,
-            memory: SubsystemMemory {
-                live_bytes,
-                peak_bytes: s.peak_bytes.load(Ordering::Relaxed).max(live_bytes),
-                live_allocations: s.live_allocations.load(Ordering::Relaxed),
-                total_allocations: s.total_allocations.load(Ordering::Relaxed),
-                total_bytes: s.total_bytes.load(Ordering::Relaxed),
-            },
+            memory: super::read_row(Subsystem::COUNT + id),
         };
         out.len += 1;
     }

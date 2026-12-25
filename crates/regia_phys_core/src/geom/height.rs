@@ -1162,6 +1162,53 @@ impl HeightGrid {
         self.peaks = self.build_peaks();
     }
 
+    /// Incrementally refresh only the peak tiles overlapping the half-open stored sample rectangle
+    /// `[col_start, col_end) × [row_start, row_end)` and widen the derived `lowest` bound.
+    ///
+    /// Runs in `O(dirty)` instead of scanning the full grid, keeping every refreshed tile equal to
+    /// [`Self::rebuild_peaks`].
+    pub fn rebuild_peaks_rect(&mut self, col_start: usize, col_end: usize, row_start: usize, row_end: usize) {
+        let c0 = col_start.min(self.cols);
+        let c1 = col_end.min(self.cols);
+        let r0 = row_start.min(self.rows);
+        let r1 = row_end.min(self.rows);
+        if c0 >= c1 || r0 >= r1 || self.max_x == 0 || self.max_z == 0 {
+            return;
+        }
+        let n = self.bound.tile();
+        let tile_cols = self.max_x.div_ceil(n);
+        let tile_rows = self.max_z.div_ceil(n);
+        if self.peaks.cols != tile_cols || self.peaks.max.len() != tile_cols * tile_rows {
+            self.rebuild_peaks();
+            return;
+        }
+        for iz in r0..r1 {
+            for ix in c0..c1 {
+                self.lowest = det_min(self.lowest, self.sample(ix, iz));
+            }
+        }
+        // Sample `s` on a tile boundary belongs to both adjacent peak tiles.
+        let tx0 = c0.saturating_sub(1) / n;
+        let tx1 = (c1 - 1).min(self.max_x) / n;
+        let tz0 = r0.saturating_sub(1) / n;
+        let tz1 = (r1 - 1).min(self.max_z) / n;
+        let tx1 = tx1.min(tile_cols - 1);
+        let tz1 = tz1.min(tile_rows - 1);
+        for tz in tz0..=tz1 {
+            let zs = tz * n..=((tz + 1) * n).min(self.max_z);
+            for tx in tx0..=tx1 {
+                let xs = tx * n..=((tx + 1) * n).min(self.max_x);
+                let mut top = f32::NEG_INFINITY;
+                for iz in zs.clone() {
+                    for ix in xs.clone() {
+                        top = det_max(top, self.sample(ix, iz));
+                    }
+                }
+                self.peaks.max[tz * tile_cols + tx] = top;
+            }
+        }
+    }
+
     /// Set the boundary handling rule ([`EdgeRule::Clamp`] by default).
     #[must_use]
     pub fn with_edge_rule(mut self, edge_rule: EdgeRule) -> Self {

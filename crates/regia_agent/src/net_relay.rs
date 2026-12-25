@@ -97,6 +97,7 @@ pub fn report_json(label: &str, report: &RelayReport) -> Value {
         );
         map.insert("forwarded".into(), json!(s.forwarded));
         map.insert("refreshed".into(), json!(s.refreshed));
+        map.insert("reclaimed".into(), json!(s.reclaimed));
         map.insert(
             "refusals".into(),
             json!({
@@ -108,6 +109,7 @@ pub fn report_json(label: &str, report: &RelayReport) -> Value {
                 "allocation_rate": s.forward_dropped,
                 "host_rate": s.host_rate_dropped,
                 "relay_rate": s.relay_rate_dropped,
+                "send_buffer": s.send_dropped,
             }),
         );
     }
@@ -118,6 +120,10 @@ pub fn report_json(label: &str, report: &RelayReport) -> Value {
                 "allocation_ports": c.allocation_ports,
                 "max_clients_per_host": c.max_clients_per_host,
                 "max_allocations_per_ip": c.max_allocations_per_ip,
+                "max_lobbies_per_ip": c.max_lobbies_per_ip,
+                "source_requests_per_second": c.source_requests_per_second,
+                "source_request_burst": c.source_request_burst,
+                "flow_bytes_per_second": c.flow_bytes_per_second,
                 "allocation_bytes_per_second": c.allocation_bytes_per_second,
                 "host_bytes_per_second": c.host_bytes_per_second,
                 "relay_bytes_per_second": c.relay_bytes_per_second,
@@ -236,7 +242,7 @@ mod tests {
         assert_eq!(r["nat"]["nominated"], 2);
         assert_eq!(r["nat"]["checks_sent"], 12);
         assert_eq!(r["allocations"], 2);
-        assert_eq!(r["caps"]["max_clients_per_host"], 40);
+        assert_eq!(r["caps"]["max_clients_per_host"], 64);
         assert_eq!(r["refusals"]["full"], 1);
         assert_eq!(r["refusals"]["permission"], 5);
         assert_eq!(r["allocation_list"][0]["bytes_to_client"], 20);

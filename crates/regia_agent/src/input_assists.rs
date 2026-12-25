@@ -180,12 +180,28 @@ fn snapshot(world: &World) -> Value {
                 .collect()
         })
         .unwrap_or_default();
+    // Device down-edge frames the latest fixed steps of this frame delivered for player 0.
+    // Empty lists are omitted: a banked frame clears the map, so only a step frame has rows.
+    let fixed_press_frames = world
+        .get_resource::<Actions>()
+        .map(|actions| {
+            let mut rows = serde_json::Map::new();
+            for name in actions.player(0).states.keys() {
+                let frames = actions.fixed_press_frames(name);
+                if !frames.is_empty() {
+                    rows.insert(name.clone(), json!(frames));
+                }
+            }
+            Value::Object(rows)
+        })
+        .unwrap_or_else(|| json!({}));
     json!({
         "assists": assists,
         "players": live.map(|l| keyed_json(&l.players)).unwrap_or(json!({})),
         "gamepads": live.map(|l| keyed_json(&l.gamepads)).unwrap_or(json!({})),
         "toggled_on": toggled_on,
         "triggered_this_frame": triggered_this_frame,
+        "fixed_press_frames": fixed_press_frames,
         "live": live.is_some(),
         "persisted": world.contains_resource::<GameSettings>(),
     })
@@ -301,6 +317,7 @@ mod tests {
         assert_eq!(out["live"], json!(false));
         assert_eq!(out["persisted"], json!(false));
         assert_eq!(out["triggered_this_frame"], json!([]));
+        assert_eq!(out["fixed_press_frames"], json!({}));
         assert!(world.get_resource::<InputAssists>().is_none());
     }
 

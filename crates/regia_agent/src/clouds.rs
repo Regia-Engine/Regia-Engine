@@ -94,6 +94,7 @@ fn clouds_json(settings: &CloudSettings, source: &str) -> Value {
         "genera": CloudGenus::NAMES,
         "delta_scaled_shadow": settings.delta_scaled_shadow,
         "two_stream_sky": settings.two_stream_sky,
+        "droplet_diameter_um": settings.droplet_diameter_um,
         "look": {
             "diffusion": settings.look.diffusion,
             "erosion": settings.look.erosion,
@@ -409,6 +410,9 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     }
     if let Some(on) = flag(params, "two_stream_sky")? {
         after.two_stream_sky = on;
+    }
+    if let Some(v) = number(params, "droplet_diameter_um")? {
+        after.droplet_diameter_um = v.clamp(5.0, 50.0);
     }
     // Every parameter is valid: only now change the pinned look (a refused call changes nothing).
     if let Some(mut weather) = world.get_resource_mut::<Weather>() {

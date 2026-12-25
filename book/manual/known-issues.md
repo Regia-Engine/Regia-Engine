@@ -232,3 +232,14 @@ These are not part of this version. The catalog lists them as `deferred`.
 ADR-8588 dropped the sample game. Templates (`blank`, `first_person`, `third_person`,
 `top_down`, `quick`, `net-game`) stay. Starter content was still thin at the 2026-11-01 truth
 pass: templates and samples, not a packaged starter set. Spec 61 stays partial.
+
+## Lava bodies
+
+`water.surface`, `water.probe`, `water.raycast` and floaters skip lava (KIF-2283). Lava answers
+through `lava_surface_at`, `lava_raycast_all`, `WaterQuery::lava_surface`,
+`WaterQuery::lava_raycast` and `WaterBody::lava_probe`, with no floater wake. On the composite
+path the crust takes the same sun visibility as water, and extra directional lights light it
+(KIF-2282). `LavaLook::cast_on` is the irradiance of a 1 m² melt patch and `LavaLook::heat_haze`
+is the weight a distortion pass reads (KIF-2284). The surface is still not drawn when the camera
+is below it, and it writes no depth. The distortion pass is not run from this crate. See
+[Water](../agents/water.md).

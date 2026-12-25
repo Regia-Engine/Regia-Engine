@@ -430,6 +430,9 @@ impl Audio {
         params: PlaybackParams,
         filter_cutoff_hz: Option<f32>,
     ) -> Result<SoundInstanceId, AudioError> {
+        // Count the request before a missing clip or a full voice list returns, so silence
+        // after Play is visible.
+        self.note_emitter_play(entity);
         let bus = params
             .bus
             .clone()
@@ -839,6 +842,7 @@ impl Audio {
         sounds: Option<&SoundAssets>,
         cues: Option<&CueAssets>,
     ) {
+        let _span = tracing::trace_span!("audio_emitter_autoplay").entered();
         let state = self.emitters.entry(update.entity).or_default();
         state.frame = update.frame;
         if update.emitter.has_cue() {
@@ -1056,6 +1060,8 @@ impl Audio {
         if !has_voices {
             return None;
         }
+        let _span = tracing::trace_span!("audio_emitter_one").entered();
+        let route_span = tracing::trace_span!("audio_emitter_route").entered();
         let listener_index = self.listener_index_for(update.frame.position);
         let (listener_entity, listener) = self.listeners[listener_index];
         let base = update.emitter;
@@ -1096,6 +1102,7 @@ impl Audio {
             .map(|o| o.apply(emitter));
         let emitter = extended.as_ref().unwrap_or(emitter);
         let spatial = spatialize(&listener, &frame, emitter);
+        drop(route_span);
         let state = self.emitters.get_mut(&update.entity)?;
         state.zone_scale = zone_scale;
         state.routed = route.is_some();
@@ -1212,6 +1219,38 @@ impl Audio {
             .collect();
         out.sort_by_key(|s| s.entity);
         out
+    }
+
+    /// How many emitter play requests [`Audio::take_emitter_play_requests`] keeps.
+    pub(crate) const EMITTER_PLAY_CAP: usize = 256;
+
+    /// Records that `entity` was asked to play. The oldest request drops past
+    /// `EMITTER_PLAY_CAP` (256).
+    pub fn note_emitter_play(&mut self, entity: Entity) {
+        if self.emitter_play_requests.len() == Self::EMITTER_PLAY_CAP {
+            self.emitter_play_requests.remove(0);
+        }
+        self.emitter_play_requests.push(entity);
+    }
+
+    /// Play requests since the last call, oldest first. The log is empty afterwards.
+    pub fn take_emitter_play_requests(&mut self) -> Vec<Entity> {
+        std::mem::take(&mut self.emitter_play_requests)
+    }
+
+    /// Loudest live voice on `entity`, in dB. `None` when that emitter has no live voice.
+    #[must_use]
+    pub fn emitter_peak_db(&self, entity: Entity) -> Option<f32> {
+        let state = self.emitters.get(&entity)?;
+        let mut peak: Option<f32> = None;
+        for id in &state.voice_ids {
+            let Some(voice) = self.voices.get(*id) else {
+                continue;
+            };
+            let db = voice.effective_volume_db();
+            peak = Some(peak.map_or(db, |best| best.max(db)));
+        }
+        peak
     }
 
     // ----------------------------------------------------------------------- reverb zones

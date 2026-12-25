@@ -152,7 +152,9 @@ Example: on Low, give the first body the one-tap refraction and pin the second t
     `terrain` (the terrain entity of a shoreline plane's runtime body, else `null`), and
     `shore` (its baked shore field's summary, else `null`; see "Shore").
   - `terrain_planes`: whether each terrain's shoreline plane gets a runtime body; `shore`: whether
-    shore fields are used.
+    shore fields are used; `wake`: whether floaters' wakes disturb the queried surface. `wake_field`
+    reports the wake field's `patches`, `live` (not yet decayed), `injected` and `dropped` counters
+    (`null` without a float wake field).
   - In `last_frame`, the swell's draw: `swell_bodies`, `swell_waves` (drawn, all bodies),
     `swell_waves_dropped` (the 128-wave frame table was full), `ring_cell_m`, `ring_half_cells`,
     `rings`, `ring_vertices`, `ring_triangles` and `ring_origin`; the shore fields bound:
@@ -174,6 +176,8 @@ Example: on Low, give the first body the one-tap refraction and pin the second t
   - `shore` (boolean): use the baked shore fields (default on; see "Shore");
   - `queries_follow_tier` (boolean, default off): water queries read the surface the tier draws
     instead of the shared CPU mirror (single-player only; see [FFT ocean](water-ocean.md));
+  - `wake` (boolean, default on): floaters leave wakes and ripples on the queried surface
+    (ADR-15176; see "Floating bodies");
   - `look` (a patch of the fields below), `ice` (a patch of `width`, `max_depth`, `color`,
     `clarity` over the current or default shelf, or `false` to remove it), `swell` (a patch of
     `waves`, `crest_foam`, `foam_onset` over the current or default swell, or `false` to remove
@@ -199,8 +203,12 @@ Example: on Low, give the first body the one-tap refraction and pin the second t
 | `wet_height`, `wet_width`, `wet_darkening` | Wet band height (m), width beside a ribbon (m), darkening | 0.12, 0.6, 0.45 |
 | `foam` | Whitewater at obstacles, 0..4 | 1 |
 | `glint` | Sun glint scale | 1 |
+| `glitter` | Sun-glitter strength, 0..8. 0 draws none. High and Ultra only (ADR-16468) | 0 |
 
-`WaterLook::lake()` and `WaterLook::ocean()` are the other presets.
+`WaterLook::lake()` and `WaterLook::ocean()` are the other presets. Their `glitter` is 0.25.
+The 0 in the table is the clear-stream value, which is also what a river starts at.
+`water.set { look: { glitter } }` patches one body: a patch that omits `glitter` leaves the
+body's value, and `glitter: 0` turns it off.
 
 ### Lava
 
@@ -233,7 +241,21 @@ Far away, where the plates are smaller than a pixel, the surface draws the patte
 radiance and crust cover instead (worked out on the CPU from the look), so distant lava keeps the
 brightness and color of the near surface.
 
-Light cast by the lava onto its surroundings and heat haze are not part of the look.
+On the composite path (High and Ultra) the crust is shadowed by the sun the same way the water
+is: screen-space visibility, and unshadowed when that march is off. Extra directional lights
+light the crust. With the sun unshadowed and no extra light, the crust term is the same
+sun-plus-ambient product as before. `LavaLook::crust_lit` is the CPU mirror of that term.
+
+`water.surface`, `water.probe`, `water.raycast` and floaters skip a lava body. They answer the
+highest non-lava surface, so water under a lava sheet stays wet and a floater does not float on
+lava or stir a wake on it. Lava is a separate query, and those queries do not add a wake:
+`WaterBody::lava_probe`, `lava_surface_at`, `lava_raycast_all`, `WaterQuery::lava_surface` and
+`WaterQuery::lava_raycast`.
+
+`LavaLook::cast_on(heat, offset)` is the irradiance a 1 m² horizontal melt patch sends to a
+receiver `offset` meters away (`n` is +Y). A zero, non-finite or downward offset returns zero.
+`LavaLook::heat_haze(heat)` is the 0..=1 weight a distortion pass reads, and `LavaLook::hooks_at`
+packs heat, crust cover, radiance and that weight. This crate does not bend the image.
 
 ### Debug views
 
@@ -314,8 +336,8 @@ A plane body can carry a **shore field** (spec 87, ADR-1828): per texel over the
 depth and the signed horizontal distance to the shoreline (positive in the water), baked from the
 bed under it. Each terrain's water plane gets one automatically (baked when the plane changes, and
 again at most every 32 frames after the terrain is deformed); a host bakes one for its own plane
-with `ShoreField::bake_terrain(map, level, min, max)` (or `ShoreField::bake` with any bed
-function) and inserts `WaterShore { field }` on the body's entity. Ribbons never use one.
+with `ShoreField::bake_terrain(map, level, min, max, period)` (or `ShoreField::bake` with any bed
+function) and inserts `WaterShore { field, period }` on the body's entity. Ribbons never use one.
 
 With a field:
 
@@ -337,8 +359,18 @@ With a field:
 max_depth_m, shoreline_texels }`, its `last_frame` the fields bound (`shore_fields`, at most 4 per
 frame; `shore_fields_dropped`, `shore_texels`). `water.set { shore: false }` ignores every field
 in the frame and the queries (the bakes are kept); `true` uses them again. A field is up to 1024
-texels a side (the cell grows on a larger plane, at least 0.25 m). Its bytes (`RGSH`, version 1)
-are a cache: a different version is refused and baked again.
+texels a side (the cell grows on a larger plane, at least 0.25 m). Its bytes (`RGSH`, version 2,
+which adds the travel-time field) are a cache: a different version is refused and baked again.
+
+**Travel-time refraction (ADR-16308, off by default).** The bake also solves a travel-time field
+`T` from each wet texel to the nearest shore at the swell's crest speed, with the crest direction
+`−∇T`, so a swell can bend to meet a curved beach instead of keeping one fixed direction.
+`water.set { shore_refraction: true }` blends the swell's phase and direction toward that field
+within 200 m of the shoreline (the phase becomes `−ω (t + T) + φ` and the direction `−∇T`), offshore
+unchanged; `false` (the default) draws the unrefracted swell, bit-identical to before the field
+was uploaded. The field is baked for the swell's dominant period, threaded from the body's swell
+(`Swell::dominant_period`, the default 8 s) and re-baked when the period or the level changes. Low
+binds no field either way. `water.state` reports the switch as `shore_refraction`.
 
 ## Floating bodies
 
@@ -359,9 +391,102 @@ the force it wrote the step the body leaves the water; a body that stays dry kee
 the host gave it. Same steps, same bits.
 
 `water.floaters { entity? }` lists them in entity order: `points`, `volume_m3`, `fluid_density`,
-the drags and `state` (the last step's `force`, `torque`, `submerged_volume_m3`,
+the drags, `state` (the last step's `force`, `torque`, `submerged_volume_m3`,
 `submerged_fraction`, `wet_points` and the water `tick`; `null` before the first step or without
-the plugin). `F0003` when `entity` has no `Floater`.
+the plugin) and `wake` (the body's injection trail: `last_pos` and `last_tick`; `null` before its
+first wet step). `F0003` when `entity` has no `Floater`.
+
+### Wakes
+
+A wet floating body moving through the water leaves a **wake** (ADR-15176): a localized, decaying
+ring wave plus foam at the body, stirred at the rate the body travels. The physics bridge injects a
+patch each time the floater's center travels `WAKE_SPACING` (0.25 m), with an amplitude scaled by
+its horizontal speed and its submerged share; a resting body stops traveling, so it stops injecting
+and the patches it left decay to nothing (they never add energy forever). The wake is a pure
+function of the patch history and the water tick, so the same fixed-step inputs replay the same
+surface, and rewinding the tick hides the not-yet-born patches.
+
+The wake is **authoritative**: `water.surface`, `water.raycast` and the buoyancy the floaters ride
+all add the wake's height, foam and a tilted normal, so the three agree. The field is bounded (at
+most `MAX_WAKE_PATCHES` = 256 patches, oldest overwritten first; `water.state` reports the
+overflow as `wake_field.dropped`). `water.set { wake: false }` ignores the field in the queries and
+stops the bridge injecting (the patches are kept); `true` uses it again. `water.state` answers
+`wake` (the switch) and `wake_field` (`patches`, `live`, `injected`, `dropped`). Without a floater
+the field is empty, so a scene with none draws exactly as before.
+
+## Hull bodies
+
+A dynamic rigid body can carry a `HullFloater` (`regia_terrain::water_body::HullFloater`) beside
+the sphere `Floater`. Each entry of `hulls` is one convex hull in the rigid-body frame, at most
+512 hulls, 256 vertices and 512 triangles. Buoyancy is the weight of the water the submerged
+part of those hulls displaces. Each wet face also takes a quadratic pressure drag and a skin
+drag along the velocity relative to the water, and a tilted surface adds a lift along the slope.
+There is no float flag. The body's `mass` against the displaced water decides whether it floats
+or sinks. `fluid_density` defaults to fresh water, 1000 kg/m³. A beach scene sets sea water,
+1025 kg/m³.
+
+The sample velocity is the water's `flow` at full strength. The log-law bed current, added mass,
+slam and air drag are not part of this force. A low-speed surface damper is, so a body can
+settle. The relative velocity at a point uses the arm from `center_of_mass`, because
+`linear_velocity` is the center-of-mass velocity.
+
+`hull_float_step` is the deterministic step: pure `f32`, `libm` square roots, one fixed order.
+It adds the body's weight. `BuoyancyPlugin` writes the same water force as an `ExternalForce`
+and does not add weight; the physics step applies weight. A body that also has a `Floater`
+keeps the sphere result. The hull system reads the wake and writes none.
+
+`water.hull_floaters` lists every `HullFloater` in entity order: hull count, closed volume,
+`fluid_density`, and the last step's force (`null` before the first step). Pass `entity` to ask
+for one body. `F0003` when that `entity` has no `HullFloater`.
+
+`water.hull_step` integrates without a world. Give `half` (three positive half-extents of one
+box) or `hulls` (each hull has `vertices` and `indices`), not both and not neither. Give `mass`
+or `density`. When `mass` is set it wins. When `mass` is absent, the step uses `density` times
+the closed hull volume. Optional fields, each with a default: `inv_inertia` (a box without it
+uses the solid-box diagonal; `hulls` without it do not spin), `center_of_mass`, `position`
+(default `[0, 0.1, 0]`), `rotation` (`[x, y, z, w]`; omitted is the identity),
+`linear_velocity`, `angular_velocity`, `fluid_density` (fresh 1000), `water_height` (0),
+`water_slope` (`[dh/dx, dh/dz]`, default `[0, 0]`), `flow` (0), `gravity` (9.81 m/s² downward),
+`dt` (1/64 s) and `steps` (1). `dt` that is not finite, not positive, or above 1 s is
+`hull_water_bad_params`. `steps` above 4096 is `hull_water_steps`. A hull that is empty, not
+finite, badly indexed, flat, or over the caps is `hull_water_bad_mesh`. The reply's
+`state_hash` is 16 hex digits.
+
+`physics.tincal_import` reads one `document`. The format string is `tincal-physics/1`. A missing
+`document`, a value that is not an object, or any other format is `tincal_physics_format`.
+`bodies` must be an object (`tincal_physics_body` otherwise). A hull `node` that starts with
+`collision_` is a convex proxy. The sidecar does not carry vertices: a host takes them from the
+glTF node of the same name. A collision set (collision-set v1) stores geometry only, so this
+import does not write one and does not bump that format. `density` alone is the shape density.
+A `mass` becomes `mass` divided by the collider volume, the sum of the positive hull `volume`
+fields. The body's own `volume` is the render mesh: it is kept and is not used for that density
+when hull volumes exist. When `mass` and `density` are both present, `mass` wins. When they
+differ by more than 5 percent the reply carries the warning `tincal_mass_density_disagree`.
+A `mass` or `density` that is present but not a positive finite number, or a body with neither,
+is `tincal_physics_density`. A hull `volume` that is missing or not positive when `mass` is set
+is `tincal_physics_volume`. Unknown optional fields are accepted. Dynamic `motion` maps to
+asleep at spawn.
+
+## Contact ripples
+
+A hull that crosses the waterline, a body with `Wading`, a body with `WaterSplash`, or
+`water.put_ripple` leaves a short-lived ripple sprite (ADR-16548). The sprite is an additive
+normal perturbation. It grows and fades, and it carries a spin taken from its position. Sprites
+are drawn into a camera-centred slope map that the water shader samples beside the procedural
+ripple normal. At most 64 sprites are kept; a new one past that drops the oldest.
+
+The sprite is render-only. It is not added to the wake, and buoyancy does not read it. A hull's
+water force is the same whether or not a sprite was recorded. `Wading.feet_drop` is the distance
+from the rigid-body origin down to the feet. A `WaterSplash` fires once when the body's origin
+crosses downward through the surface; `mass` of 0 uses the rigid body's mass. Going back above
+the surface arms another splash.
+
+`water.put_ripple` takes `pos` (`[x, y, z]`, metres), `size` (starting diameter, metres, greater
+than 0) and `strength` (slope amplitude, greater than 0). A missing field, a non-number, a
+non-finite value, or a size or strength that is not greater than 0 is `water_ripple_bad_params`.
+The reply names the field. `water.ripples` returns `count`, `live`, `dropped` and `capacity`.
+`count` and `live` are the sprites still drawing. A world with no field answers zeros and the
+capacity.
 
 ## Water extras
 
@@ -473,14 +598,36 @@ becomes 20).
 
 ### Extra directional lights and their shadows (ADR-10495)
 
-The frame hands the water its extra directional lights (the ones besides the sun, ADR-7211) with
-its shadow tile list and shadow atlas through `TranslucentLayer::bind_light_shadows`. The water
-then adds each light's glint and the light it sends into the water (in-scatter, foam), and looks
-each light up in its shadow cascades (ADR-10214) the way the meshes do: a 3 × 3 compare in the
-light's tile, the nearest cascade whose range holds the point, faded to lit over the last tenth of
-the last one. A light the frame does not shadow (its tier's cap, `cast_shadows` off) is shaded
-unshadowed. Without extra lights the water draws the same bytes as before. A device whose fragment
-stage has no storage buffers (WebGL2) shades the extra lights unshadowed.
+`FrameRenderer` forwards the frame's active extra directional lights (up to 3 besides the sun,
+ADR-7211, ADR-15783) with its shadow tile list and shadow atlas through `TranslucentLayer::bind_light_shadows`
+automatically. The water adds each light's glint, the light it sends into the water (in-scatter,
+foam, and the underwater column), its bed and underwater caustics (when caustics are enabled), and
+its volumetric light shafts (underwater and `shafts_from_above`), looking each light up in its own
+shadow cascades (ADR-10214): a 3 × 3 compare in the light's tile for surface, bed, and above-water
+shaft occluders, plus the submerged-caster test in the shaft march, faded to lit over the last
+tenth of the last cascade. A light the frame does not shadow (its tier's cap, `cast_shadows` off)
+is shaded unshadowed. Without extra lights bound, the extra caustic tiles and extra shaft loops do
+no work and the water draws byte-identical output. A device whose fragment stage has no storage
+buffers (WebGL2) shades the extra lights unshadowed.
+
+### Surface fog, aerial perspective and submerged particles (ADR-15783)
+
+- **Height fog and aerial perspective.** `FrameRenderer` binds the frame's active fog (`LayerFog`:
+  exponential height fog, linear distance fog, analytic aerial perspective, and the outdoor
+  physical-atmosphere aerial LUT and froxel fog when those passes ran) to translucent layers. The
+  water shader applies the same composed `(L, T)` fog to its own surface reflection, sun and
+  extra-light glints, in-scatter, foam, ice, and lava at the surface depth without double-fogging
+  the already-fogged refracted bed. When fog is disabled, the path is skipped completely.
+- **Submerged VFX particles.** When an active VFX layer (`regia_vfx`) requests the water surface
+  (`TranslucentLayer::wants_water_surface`), the water layer publishes a cached viewport-sized
+  surface depth and column-optics buffer (`LayerWaterSurface`: hardware surface depth, `sigma_t`,
+  surface transmittance, and underwater volume radiance). Billboards, mesh particles, and trail
+  ribbons depth-test against that surface: particles above the water stay unchanged; particles
+  below the water surface (seen from above) are attenuated by surface transmittance and
+  Beer–Lambert extinction along the submerged path (blocked by opaque lava, thick ice, or total
+  internal reflection outside Snell's window); underwater particles seen from below take water
+  extinction and column in-scatter matching the underwater fog. When no particle layer requests it
+  (including idle VFX frames), the surface pass does not run.
 
 `water.state` → `last_frame` reports `extra_lights` (the slots the frame bound that are on) and
 `extra_light_shadows` (of them, those with a shadow tile the water reads). No new method, setting
@@ -522,16 +669,12 @@ is the crest spacing the obstacle will raise, and `froude` above 1 marks fast, s
 
 ## Known limits
 
-- Lava: the crust is not shadowed by the sun and extra lights do not light it; `water.surface`,
-  `water.probe` and floaters treat a lava body like water. Like water, its surface is not drawn
-  where the camera is below it (looking up a steep ribbon), and it writes no depth.
+- Lava is not drawn where the camera is below the surface (looking up a steep ribbon), and it
+  writes no depth. `LavaLook::heat_haze` is a weight; this crate does not run the distortion pass.
 
 - Underwater: caustics and shafts are off unless `water.set_caustics` turns them on. The fog ends at
   a plane's or an outline lake's rectangle; a ribbon is fogged through the surface height at the
   eye treated as a local level (a stream's banks do not clip the fog).
-- Height fog and aerial perspective are not applied to the water's own reflection and glint (what
-  it refracts and reflects from the frame is already fogged).
-- Effects particles draw over the water, also where they are under it.
 - Screen-space reflection and refraction only know what is on screen; off-screen reflections fall
   back to the sky, unless the body lies on a `PlanarReflector`'s plane that drew a view this frame.
 - A sharp bend in a ribbon can overlap the inner bank's triangles; keep the point spacing well
@@ -543,11 +686,16 @@ is the crest spacing the obstacle will raise, and `froude` above 1 marks fast, s
 - Mesh bodies (ADR-14610) are shaded with an upward normal plus the ripples, like a ribbon, so a
   steep triangle shades as level water; queries report the triangle's true normal. They ignore
   baked shore fields and sound (water audio) as a loop around their bounding box.
-- Floaters do not disturb the water (no wakes or ripples from them), and each sphere is judged by
-  the surface over its center.
-- Extra directional lights (ADR-10495) light the surface, the water below it and the underwater column's in-scatter,
-  but not the shafts or the caustics, and their glint is not cut by the screen-space sun march (only by their shadow
-  cascades). They reach the water only when the frame renderer calls `TranslucentLayer::bind_light_shadows`.
+- Floaters leave wakes on the queried surface (`water.surface`, `water.raycast`, buoyancy;
+  see "Floating bodies"). The wake changes the height the queries and the forces use. It is not
+  drawn on the GPU: the rendered surface is the un-waked one, so on screen a moving body's wake
+  reads in the queries but not the picture. Contact ripples (ADR-16548) are the drawn rings.
+  They do not change the queried height or the force.
+- Extra directional lights (ADR-10495, ADR-15783) light the surface, the water below it, the underwater
+  column's in-scatter, caustics and volumetric shafts through their shadow cascades (up to 3 extra
+  directional lights). Their surface glint is cut by their shadow cascades rather than by the
+  screen-space sun march, and devices without fragment storage buffers (WebGL2) shade extra lights
+  unshadowed.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls
@@ -556,7 +704,12 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 
 ```json
 water.floaters
+water.hull_floaters
+water.hull_step {"half":[0.5,0.25,0.2],"density":500,"steps":1,"dt":0.015625,"fluid_density":1025}
+physics.tincal_import {"document":{"format":"tincal-physics/1","bodies":{"shell":{"density":450.0,"hulls":[{"node":"collision_shell","volume":0.001}]}}}}
 water.probe {"at": [[12.0, -3.5]]}
 water.raycast {"direction": [0.0, -0.4, 1.0], "max_distance": 500.0, "origin": [0.0, 30.0, -40.0]}
 water.surface {"at": [[12.0, -3.5], [40.0, 8.0]]}
+water.put_ripple {"pos":[1.0,0.0,2.0],"size":0.8,"strength":0.4}
+water.ripples
 ```

@@ -125,11 +125,11 @@ No parameters. Read-only. Returns the app's host directories (`null` when not co
 
 A focused window does not ask for Wayland's frame callback on any present mode, so its frames overlap as on
 X11 and Windows. On `Fifo` or `FifoRelaxed` the swapchain paces the loop; with vsync off (`Immediate`, `Mailbox`)
-only the frame cap does, also on a compositor that throttles frame callbacks. Every other window keeps it, because
-the runner detects a hidden workspace by the missing callback (`swapchain::wants_frame_callback`, ADR-1750, amended
-for the vsync-off modes by ADR-8170). The boot splash's present follows the same rule. So an unfocused Wayland window
-can run at a lower rate than the same window focused, once CPU plus GPU time passes a vblank. A focused window under
-a blanked panel keeps rendering.
+only the frame cap does, also on a compositor that throttles frame callbacks. Unfocused windows request callbacks
+by default, including during the boot splash (`swapchain::wants_frame_callback`, ADR-1750 and ADR-8170).
+After the application loses focus, the continuous runner services the game on a timer, even when the compositor
+withholds every callback. A background presentation opportunity can refresh a Linux Vulkan Immediate or
+Mailbox window if an image is ready. FIFO and FIFO-relaxed keep the last image while unfocused. A focused window under a blanked panel keeps rendering. See [focus-loss diagnostics](telemetry.md#diagnosing-focus-loss-stalls).
 
 ## Frame latency A/B (ADR-10922)
 
@@ -141,6 +141,6 @@ setting: the default does not change with it.
 
 A test harness that measures a window it does not focus inserts
 `regia_render::swapchain::FrameCallbackSettings { unfocused: false }` (ADR-10907): unfocused windows then skip the
-callback as a focused one does, so with vsync off only the frame cap paces them. The runner's hidden-workspace
-detection then sees no missing callback for an unfocused window; keep the default in a shipped game.
-`render.swapchain` reports the setting as `unfocused_frame_callback`.
+callback as a focused one does. This setting controls compositor callbacks. The background update and
+presentation deadlines still apply after an observed focus loss. `render.swapchain` reports the setting
+as `unfocused_frame_callback`.

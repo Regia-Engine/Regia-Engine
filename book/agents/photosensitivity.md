@@ -8,7 +8,7 @@ particle light; it does not alter a frozen `.vfx.ron` definition.
 The review's count is from [WCAG 2.2 SC 2.3.1](https://www.w3.org/WAI/WCAG22/Understanding/three-flashes-or-below-threshold.html).
 A start count is not a measurement of final image flashes, medical safety advice,
 or certification. Flashes inside already-running systems, animation, lightning
-outside `VfxScene`, UI, video and repeated emitter events are outside this gate.
+outside `VfxScene` (including `Weather::strike`), UI, video and repeated emitter events are outside this gate.
 Keep using [`seeing.flash_check`](seeing.md) on the complete captured output.
 
 ## Configure and inspect through the agent

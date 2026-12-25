@@ -73,6 +73,7 @@ pub(crate) fn get(world: &mut World, params: &Value) -> Result<Value, RpcError> 
             "truncated": false,
             "limit": limit,
             "draws": [],
+            "overrides": 0,
         }));
     };
     let stats = list.stats();
@@ -116,6 +117,7 @@ pub(crate) fn get(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         "truncated": draws.len() < stats.items,
         "limit": limit,
         "draws": draws,
+        "overrides": stats.overrides,
     }))
 }
 
@@ -133,6 +135,7 @@ mod tests {
         let mut world = World::new();
         let none = get(&mut world, &json!({})).expect("answers without a list");
         assert_eq!(none["present"], false);
+        assert_eq!(none["overrides"], 0);
         let mesh = Arc::new(CpuMesh {
             vertices: Vec::new(),
             indices: Vec::new(),
@@ -154,6 +157,7 @@ mod tests {
         world.insert_resource(list);
         let answer = get(&mut world, &json!({ "limit": 2 })).expect("answers");
         assert_eq!(answer["present"], true);
+        assert_eq!(answer["overrides"], 0);
         assert_eq!(answer["items"], 3);
         assert_eq!(answer["hidden"], 1);
         assert_eq!(answer["listed"], 2);

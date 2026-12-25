@@ -297,13 +297,19 @@ fn add_agent(_app: &mut App, agent: bool) {
 }
 
 /// A panic ends a server with code 70 after the crash report is written (spec 76 § 5); restarting
-/// is the supervisor's job.
-fn exit_70_on_panic() {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        previous(info);
-        std::process::exit(ExitCode::Crash.code());
-    }));
+/// is the supervisor's job. The hook first writes the server's crash record (build id, uptime,
+/// live connections, last tick) into `log_dir`.
+fn exit_70_on_panic(log_dir: &Path) {
+    regia_net::server_host::install_panic_exit(log_dir.to_path_buf(), server_build_id);
+}
+
+/// The build id of a crash record: the game's version, commit and profile, and the engine version.
+fn server_build_id() -> String {
+    let build = regia_platform::crash::BuildInfo::detect();
+    format!(
+        "{}+{}.{} (engine {})",
+        build.version, build.git_hash, build.profile, build.engine
+    )
 }
 
 /// Ends the process with `code` after printing `lines`.
@@ -371,7 +377,7 @@ pub fn run_with(game: impl Plugins, configure: impl FnOnce(&mut App)) -> AppExit
     let log = start_logging(Some(log_dir.clone()), Some(host.settings().keep_log_files));
     // Before the plugins: the platform's report hook wraps this one, so a panic writes its report
     // and then exits 70, also from a game's `Plugin::build`.
-    exit_70_on_panic();
+    exit_70_on_panic(&log_dir);
     // A native fault (SIGSEGV in C code or a driver) exits 70 too (spec 76 § 5, ADR-2440).
     if let Err(err) = regia_net::server_host::install_native_crash_exit() {
         tracing::info!(target: "regia", "server host: native crash exit code not installed: {err}");

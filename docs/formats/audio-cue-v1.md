@@ -1,11 +1,13 @@
-# Audio cue format — `.cue.ron` v1, v2 and v3
+# Audio cue format — `.cue.ron` v1, v2, v3 and v4
 
 Published in M8 (`specs/16` § 2). **Version 1 is frozen** for shipped content: loaders keep
 accepting this shape; new fields get serde defaults and a version bump with a migrator
 (`specs/12` § 4a). **v2 (ADR-272)** adds three optional fields (`version`, `filter_cutoff_hz`,
 `filter_offset_octaves`); a file without them is v1 and plays exactly as before. **v3
 (ADR-1697)** adds one optional field (`caption`, § "v3 captions" below); v1 and v2 files load
-unchanged.
+unchanged. **v4 (ADR-16443)** adds the `StealPolicy::Random` variant. A file that names
+`steal: Random` and whose `version` is below 4 fails to load. `Oldest`, `Quietest` and `None`
+still load at every version.
 
 A cue is a randomised sound container: a list of weighted variations plus the rules used to pick,
 vary and limit playback. The runtime types are `regia_audio::SoundCueDef` (file form) and
@@ -43,7 +45,8 @@ vary and limit playback. The runtime types are `regia_audio::SoundCueDef` (file 
     // Maximum simultaneous instances of this cue. Default: unlimited.
     max_concurrent: Some(4),
     // What happens past the limit: `Oldest` (default) steal the oldest, `Quietest` steal the
-    // quietest, `None` refuse the new play.
+    // quietest, `Random` (v4) steal one live play chosen from the world seed, `None` refuse
+    // the new play.
     steal: Oldest,
 
     // Minimum time between plays. Default: zero. `std::time::Duration` serializes as
@@ -94,8 +97,9 @@ vary and limit playback. The runtime types are `regia_audio::SoundCueDef` (file 
   draw the pick and the pitch/volume ranges from a generator seeded by the event
   (`cue_event_seed(event_id, tick)`), so one event replays the same variation. `play_cue` keeps
   using the shared audio generator.
-- `regia upgrade-project --write` stamps `version: 3` into v1/v2 cue files (the migrator only
-  stamps the version; every newer field is optional, so nothing else changes).
+- `regia upgrade-project --write` stamps `version: 4` into v1/v2/v3 cue files (the migrator only
+  stamps the version; every newer field is optional, so nothing else changes). `steal: Random`
+  is legal only at version 4 or newer.
 
 ## v3 captions (ADR-1697)
 

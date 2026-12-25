@@ -17,6 +17,13 @@ pub type AllocCount = fn() -> u64;
 static PROBE: OnceLock<AllocCount> = OnceLock::new();
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static HARNESS: Cell<u64> = const { Cell::new(0) };
 }
 

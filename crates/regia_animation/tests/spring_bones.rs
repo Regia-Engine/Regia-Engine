@@ -196,3 +196,41 @@ fn a_hitch_catches_up_instead_of_dropping_substeps() {
         "the end pose is bit-identical however the frame time was split"
     );
 }
+
+/// `.spring.ron` v2 carries optional per-joint angle limits (cone half-angle and twist min/max)
+/// and round-trips through RON while keeping v1 documents loading unchanged (ADR-15797).
+#[test]
+fn spring_v2_angle_limits_round_trip() {
+    let text = r#"(
+        format_version: 2,
+        step_hz: 60.0,
+        chains: [(
+            name: "ponytail",
+            joints: ["tail_0", "tail_1", "tail_2"],
+            stiffness: 0.2,
+            damping: 0.1,
+            joint_limits: [
+                (joint: "tail_0", cone_half_angle: Some(0.6), twist_min: Some(-0.25), twist_max: Some(0.25)),
+                (joint: "tail_1", cone_half_angle: Some(0.9)),
+            ],
+        )],
+    )"#;
+    let setup = SpringBoneSetup::from_ron_str(text).expect("v2 spring");
+    assert_eq!(setup.format_version, 2);
+    assert_eq!(setup.chains[0].joint_limits.len(), 2);
+    assert_eq!(setup.chains[0].joint_limits[0].joint, "tail_0");
+    assert_eq!(setup.chains[0].joint_limits[0].cone_half_angle, Some(0.6));
+    assert_eq!(setup.chains[0].joint_limits[0].twist_min, Some(-0.25));
+    assert_eq!(setup.chains[0].joint_limits[0].twist_max, Some(0.25));
+    assert_eq!(setup.chains[0].joint_limits[1].joint, "tail_1");
+    assert_eq!(setup.chains[0].joint_limits[1].cone_half_angle, Some(0.9));
+    assert_eq!(setup.chains[0].joint_limits[1].twist_min, None);
+    assert_eq!(setup.chains[0].joint_limits[1].twist_max, None);
+    let saved = setup.to_ron_string().expect("save");
+    assert!(saved.contains("joint_limits"), "{saved}");
+    assert!(saved.contains("cone_half_angle"), "{saved}");
+    assert!(saved.contains("twist_min"), "{saved}");
+    assert!(saved.contains("twist_max"), "{saved}");
+    let back = SpringBoneSetup::from_ron_str(&saved).expect("reload");
+    assert_eq!(back, setup);
+}

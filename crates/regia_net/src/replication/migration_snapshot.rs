@@ -83,7 +83,7 @@ pub(crate) fn fingerprints(world: &World) -> Vec<(String, u64)> {
 }
 
 fn components(world: &World) -> Vec<RepComponent> {
-    let mut comps = world.resource::<ReplicationRegistry>().comps.clone();
+    let mut comps = world.resource::<ReplicationRegistry>().comps.as_ref().clone();
     if let Some(types) = world.get_resource::<MigrationTypes>() {
         comps.extend(types.components.comps.iter().cloned());
     }
@@ -420,7 +420,7 @@ impl Snapshot {
             }
             for (c, bytes) in registry.iter().zip(&s.components) {
                 if let Some(bytes) = bytes {
-                    (c.decode_full)(&mut BitReader::new(bytes), &detached)
+                    (c.decode_full)(&mut BitReader::new(bytes), &detached, None)
                         .map_err(|_| "ecs_migration_decode")?;
                 }
             }
@@ -588,7 +588,7 @@ impl Snapshot {
             }
             for (c, bytes) in registry.iter().zip(&s.components) {
                 if let Some(bytes) = bytes {
-                    let value = (c.decode_full)(&mut BitReader::new(bytes), &cx)
+                    let value = (c.decode_full)(&mut BitReader::new(bytes), &cx, None)
                         .map_err(|_| "ecs_migration_decode")?;
                     (c.install_authority)(world, e, &value);
                 } else {

@@ -11,6 +11,7 @@
 //! solver has one wind velocity (its global term plus every field sampled at the solver's
 //! particle centroid); per-particle field sampling is a follow-up.
 
+use regia_core::math::det::quat_rotate;
 use regia_core::math::{Quat, Vec3, det_powf};
 use regia_ecs::prelude::*;
 
@@ -222,7 +223,7 @@ impl WindField {
             WindFieldKind::Directional { speed } => {
                 let inside = self.radius.is_none_or(|r| d < r);
                 if inside {
-                    rotation * Vec3::NEG_Z * speed
+                    quat_rotate(rotation, Vec3::NEG_Z) * speed
                 } else {
                     Vec3::ZERO
                 }
@@ -235,7 +236,7 @@ impl WindField {
                 axis,
                 falloff,
             } => {
-                let axis = (rotation * axis).normalize_or_zero();
+                let axis = quat_rotate(rotation, axis).normalize_or_zero();
                 axis.cross(offset).normalize_or_zero() * (strength * weight(falloff))
             }
         };

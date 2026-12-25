@@ -174,3 +174,38 @@ fn lobby_hub_status_reports_presence_games_and_generations() {
         .expect_err("unknown key");
     assert_eq!(err["data"]["code"], "hub_bad_params", "{err}");
 }
+
+/// `lobby.hub_status` lists the newest refusals not yet taken, with their code and member and
+/// never an address, and how many the refusal log dropped (ADR-16453).
+#[test]
+fn lobby_hub_status_lists_recent_refusals_without_addresses() {
+    let mut hub = HubServer::with_secret(HubSettings::default(), [9; 32]);
+    let ann = hub.connect("ann", 0).expect("ann");
+    hub.set_member_address(ann, "10.20.30.41".parse().expect("ip"));
+    assert!(
+        hub.join(ann, regia_net::lobby::LobbyId(9_999), None, 0).is_err(),
+        "no such lobby"
+    );
+    hub.set_refusal_capacity(1);
+    assert!(hub.join(ann, regia_net::lobby::LobbyId(9_998), None, 0).is_err());
+
+    let mut h = Harness::new();
+    h.app
+        .world_mut()
+        .get_resource_or_insert_with(NetAgentState::default)
+        .publish_hub("hub", hub.report());
+    let v = h.call("lobby.hub_status", json!({})).expect("answers");
+    let r = &v["hubs"][0];
+    let recent = r["refusals"]["recent"].as_array().expect("recent refusals");
+    assert_eq!(recent.len(), 1, "the log keeps one: {r}");
+    assert_eq!(recent[0]["code"], "lobby_not_found", "{r}");
+    assert_eq!(r["refusals"]["dropped"], 1, "the older refusal was dropped: {r}");
+    assert_eq!(
+        r["refused"]["lobby_not_found"], 2,
+        "every refusal is still counted: {r}"
+    );
+    assert!(
+        !v.to_string().contains("10.20.30.41"),
+        "no session address in the report: {v}"
+    );
+}

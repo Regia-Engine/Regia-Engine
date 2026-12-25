@@ -96,7 +96,8 @@ pub fn foliage_transmission_words() -> [[f32; 4]; 2] {
     profile.map(|(variance, w)| [w[0] / total[0], w[1] / total[1], w[2] / total[2], variance])
 }
 
-/// `GrassClassGpu` in `grass_common.wgsl` (128 bytes).
+/// `GrassClassGpu` in `grass_common.wgsl` (160 bytes). The last two vec4s are the season map
+/// (ADR-16411). Zeros leave the blade colour unchanged.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct GrassClassGpu {
@@ -108,6 +109,10 @@ struct GrassClassGpu {
     green_tip: [f32; 4],
     misc: [f32; 4],
     seed: [u32; 4],
+    /// xyz = delta, w = brightness.
+    season_delta: [f32; 4],
+    /// xyz = axis, w = mode (`1` runs the map).
+    season_axis: [f32; 4],
 }
 
 /// `GrassDrawArgs` in `grass_cull.wgsl`.
@@ -300,6 +305,10 @@ pub struct GrassLayer {
     trample_on: bool,
     /// Trample stamps applied this frame.
     trample_stamps: u32,
+    /// Scene grass look from [`TerrainGrassHandle::set_season_remap`]. A per-class entry wins.
+    season_remap: Option<regia_render::SeasonRemap>,
+    /// Per-class maps. A `None` slot uses the scene map on this layer.
+    class_remap: Vec<Option<regia_render::SeasonRemap>>,
 }
 
 /// Whether a frame needs the surface-weather variant: the terrain's own rule
@@ -485,6 +494,8 @@ impl GrassLayer {
             trample_upload: None,
             trample_on: false,
             trample_stamps: 0,
+            season_remap: None,
+            class_remap: Vec::new(),
         };
         layer.upload_mask();
         Ok(layer)
@@ -495,6 +506,17 @@ impl GrassLayer {
     #[must_use]
     pub fn handle(&self) -> TerrainGrassHandle {
         self.handle.clone()
+    }
+
+    /// Sets one class's luminance-preserving colour (ADR-16411). `None` clears that class so it
+    /// uses [`TerrainGrassHandle::set_season_remap`]. An identity map is stored as absent.
+    /// `class` is the index in the grass set; an index past the uploaded classes is kept until
+    /// a class exists there.
+    pub fn set_class_season_remap(&mut self, class: usize, remap: Option<regia_render::SeasonRemap>) {
+        if self.class_remap.len() <= class {
+            self.class_remap.resize(class + 1, None);
+        }
+        self.class_remap[class] = remap.filter(|remap| remap.is_active());
     }
 
     /// The set this layer draws.
@@ -1065,6 +1087,7 @@ impl GrassLayer {
         self.time = self.handle.time();
         self.clock_moved |= self.time.to_bits() != self.prev_time.to_bits();
         self.gust = self.handle.gust();
+        self.season_remap = self.handle.season_remap();
         self.trample_upload = self.handle.take_trample();
         if let Some(u) = &self.trample_upload {
             self.trample_on |= !u.frame.stamps.is_empty() || !u.frame.restamps.is_empty();
@@ -1463,7 +1486,20 @@ impl GrassLayer {
             let patches = &self.patches[..self.patch_count as usize];
             upload.write_if_changed(&mut g.patches_cache, &g.patches, bytemuck::cast_slice(patches));
             let mut classes = [GrassClassGpu::default(); MAX_GRASS_CLASSES];
+            let season_active =
+                self.season_remap.is_some() || self.class_remap.iter().any(|remap| remap.is_some());
+            let _season_span = season_active.then(|| tracing::info_span!("grass_season_remap").entered());
             for (i, (slot, c)) in classes.iter_mut().zip(&self.set.classes).enumerate() {
+                let remap = self
+                    .class_remap
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .or(self.season_remap)
+                    .filter(|remap| remap.is_active());
+                let (season_delta, season_axis) = remap
+                    .map(regia_render::SeasonRemap::gpu_words)
+                    .unwrap_or(([0.0; 4], [0.0; 4]));
                 *slot = GrassClassGpu {
                     shape: [
                         c.blade_height[0],
@@ -1493,6 +1529,8 @@ impl GrassLayer {
                         c.sway_speed,
                     ],
                     seed: [c.stream_seed(self.set.seed), i as u32, 0, 0],
+                    season_delta,
+                    season_axis,
                 };
             }
             upload.write_if_changed(&mut g.classes_cache, &g.classes, bytemuck::cast_slice(&classes));
@@ -1963,7 +2001,7 @@ mod tests {
     #[test]
     fn gpu_structs_match_the_wgsl_sizes() {
         assert_eq!(size_of::<GrassParams>(), 448);
-        assert_eq!(size_of::<GrassClassGpu>(), 128);
+        assert_eq!(size_of::<GrassClassGpu>(), 160);
         assert_eq!(size_of::<GrassPatch>(), 32);
         assert_eq!(size_of::<GrassLod>(), 16);
         assert_eq!(size_of::<GrassDrawArgs>(), 32);
@@ -2252,5 +2290,49 @@ mod tests {
         assert_eq!(grass_wind(Some([0.0, 0.0])), Some(([1.0, 0.0], 0.0)));
         let (_, storm) = grass_wind(Some([0.0, -40.0])).expect("wind");
         assert_eq!(storm, GRASS_WIND_MAX_SCALE);
+    }
+
+    /// Every grass module the pipelines build parses and passes naga validation with no device:
+    /// the generator, the trample stamps, and the blade draw composed the way
+    /// `ensure_pipelines` (dry) and `ensure_weather_pipeline` (surface weather) compose it, over
+    /// both height-read variants. A call into `terrain.wgsl` with a stale argument list fails
+    /// here at `--lib` speed instead of at pipeline creation on a device.
+    #[test]
+    fn every_grass_variant_validates_without_a_device() {
+        let terrain = include_str!("terrain.wgsl");
+        let hw = super::super::hw_height_source();
+        let modules = [
+            ("grass_cull.wgsl", cull_source()),
+            ("grass_trample.wgsl", trample_source().to_owned()),
+            (
+                "grass.wgsl",
+                draw_source(&super::super::without_surface_weather(terrain)),
+            ),
+            ("grass.wgsl (hw height)", draw_source(&hw)),
+            ("grass.wgsl (surface weather)", weather_draw_source(terrain)),
+            (
+                "grass.wgsl (surface weather, hw height)",
+                weather_draw_source(&hw),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, source) in &modules {
+            let module = match naga::front::wgsl::parse_str(source) {
+                Ok(module) => module,
+                Err(err) => {
+                    failures.push(format!("{name}: {}", err.emit_to_string(source)));
+                    continue;
+                }
+            };
+            if let Err(err) = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            {
+                failures.push(format!("{name}: naga validation: {err:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

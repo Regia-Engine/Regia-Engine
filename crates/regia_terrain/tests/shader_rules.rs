@@ -13,12 +13,16 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-const SHADERS: [(&str, &str); 5] = [
+const SHADERS: [(&str, &str); 9] = [
     ("terrain.wgsl", include_str!("../src/gpu/terrain.wgsl")),
     ("vt.wgsl", include_str!("../src/gpu/vt.wgsl")),
     ("scatter.wgsl", include_str!("../src/gpu/scatter.wgsl")),
     ("water.wgsl", include_str!("../src/gpu/water.wgsl")),
     ("sky.wgsl", include_str!("../src/gpu/sky.wgsl")),
+    ("horizon_draw.wgsl", include_str!("../src/gpu/horizon_draw.wgsl")),
+    ("horizon_bake.wgsl", include_str!("../src/gpu/horizon_bake.wgsl")),
+    ("sand_wet.wgsl", include_str!("../src/gpu/sand_wet.wgsl")),
+    ("wave_wet.wgsl", include_str!("../src/gpu/wave_wet.wgsl")),
 ];
 
 /// The composed impostor modules (cull; draw over both terrain variants).

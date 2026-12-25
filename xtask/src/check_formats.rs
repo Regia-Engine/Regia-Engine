@@ -21,13 +21,13 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 /// The committed table: format name → (current version, schema hash).
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct FormatHashes {
     formats: BTreeMap<String, FormatEntry>,
 }
 
 /// One format's committed record.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct FormatEntry {
     /// The current format version.
     version: u32,
@@ -1035,6 +1035,13 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             fingerprint: regia_net::capture::netcapture_schema_fingerprint(),
             migration_sources: regia_net::capture::netcapture_migration_sources(),
         },
+        // Playtest telemetry (`.rgnt`, ADR-16174): the opt-in server, relay and client recorder.
+        LiveFormat {
+            name: regia_net::playtest::format::FORMAT_NAME,
+            version: u32::from(regia_net::playtest::format::FORMAT_VERSION),
+            fingerprint: regia_net::playtest::format::rgnt_schema_fingerprint(),
+            migration_sources: regia_net::playtest::format::rgnt_migration_sources(),
+        },
         LiveFormat {
             name: "server-toml",
             version: regia_net::server_host::config::SERVER_TOML_FORMAT_VERSION,
@@ -1092,6 +1099,20 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             version: u32::from(regia_net::version_probe::PROBE_VERSION),
             fingerprint: regia_net::formats::version_probe_schema_fingerprint(),
             migration_sources: regia_net::formats::version_probe_migration_sources(),
+        },
+        // The keyed byte-range delta (ADR-16100): a binary wire layout fingerprinted by its description.
+        LiveFormat {
+            name: "range-delta",
+            version: regia_net::range_delta::RANGE_DELTA_VERSION,
+            fingerprint: regia_net::formats::range_delta_schema_fingerprint(),
+            migration_sources: regia_net::formats::range_delta_migration_sources(),
+        },
+        // The compressed game payload (ADR-16964): a binary wire layout fingerprinted by its description.
+        LiveFormat {
+            name: "compressed-payload",
+            version: u32::from(regia_net::COMPRESSED_PAYLOAD_VERSION),
+            fingerprint: regia_net::formats::compressed_payload_schema_fingerprint(),
+            migration_sources: regia_net::formats::compressed_payload_migration_sources(),
         },
         // The lockstep desync bundle (spec 120 § 7.6, ADR-8455).
         LiveFormat {
@@ -1289,6 +1310,13 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             version: regia_terrain::EDIT_LAYERS_FORMAT_VERSION,
             fingerprint: regia_terrain::edit_layers::edit_layers_schema_fingerprint(),
             migration_sources: regia_terrain::edit_layers::edit_layers_migration_sources(),
+        },
+        // Spline cut-and-fill corridor profiles (`<name>.corridor.ron` v1, spec 82 § 16, ADR-16089).
+        LiveFormat {
+            name: "corridor",
+            version: regia_terrain::CORRIDOR_FORMAT_VERSION,
+            fingerprint: regia_terrain::corridor_schema_fingerprint(),
+            migration_sources: regia_terrain::corridor_migration_sources(),
         },
         // The deterministic navmesh (`NVM2`, a partner game's cooked mesh copied whole; enters at v2, ADR-8174).
         LiveFormat {
@@ -1616,7 +1644,7 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             name: "launch-profiles",
             version: regia_asset_pipeline::launch_profiles::FORMAT_VERSION,
             fingerprint: regia_asset_pipeline::launch_profiles::schema_fingerprint(),
-            migration_sources: Vec::new(),
+            migration_sources: regia_asset_pipeline::launch_profiles::migration_sources(),
         },
         // Named formation slots (`.formation.ron` v1, ADR-8358). Version 1 is the first published shape.
         LiveFormat {
@@ -1894,6 +1922,32 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
         fingerprint: regia_physics::recorder::physrec_schema_fingerprint(),
         migration_sources: regia_physics::recorder::physrec_migration_sources(),
     });
+    formats.push(LiveFormat {
+        name: "terrain-layer-rules",
+        version: regia_terrain::rules::LAYER_RULES_FORMAT_VERSION,
+        fingerprint: regia_terrain::rules::rules_schema_fingerprint(),
+        migration_sources: Vec::new(),
+    });
+    formats.push(LiveFormat {
+        name: "handoff-route",
+        version: regia_net::handoff::HANDOFF_ROUTE_FORMAT_VERSION,
+        fingerprint: regia_net::handoff::handoff_route_schema_fingerprint(),
+        migration_sources: regia_net::handoff::handoff_route_migration_sources(),
+    });
+    // Single-file bundle containers (`.regiabundle`), ADR-16560. v1 is the first version.
+    formats.push(LiveFormat {
+        name: "regiabundle",
+        version: regia_handoff::REGIABUNDLE_VERSION,
+        fingerprint: regia_handoff::regiabundle_schema_fingerprint(),
+        migration_sources: regia_handoff::regiabundle_migration_sources(),
+    });
+    // Live dial overlay files (`.tune.ron`), ADR-16389. v1 is the first version.
+    formats.push(LiveFormat {
+        name: regia_tune::TUNE_FORMAT,
+        version: regia_tune::TUNE_FORMAT_VERSION,
+        fingerprint: regia_tune::tune_schema_fingerprint(),
+        migration_sources: regia_tune::tune_migration_sources(),
+    });
     formats
 }
 
@@ -2101,8 +2155,17 @@ fn recording_warning(problem: &str) -> bool {
 }
 
 /// The last release's format table anchors the one-step rule, including patch releases
-/// that move a frozen format (ADR-7724, ADR-11115, ADR-13371).
-const RELEASE_BASELINE: &str = "docs/formats/format-hashes-v0.8.1.ron";
+/// that move a frozen format (ADR-7724, ADR-11115, ADR-13371). [`release_baseline_problem`] fails the
+/// plain check when the newest release tag below the workspace version shipped a different table.
+const RELEASE_BASELINE: &str = "docs/formats/format-hashes-v0.9.1.ron";
+
+/// The v0.9.0 table, the v0.9.1 line's baseline; kept in the tree with its own test.
+#[cfg(test)]
+const V090_BASELINE: &str = "docs/formats/format-hashes-v0.9.0.ron";
+
+/// The v0.8.1 table, the v0.9 line's baseline; kept in the tree with its own test.
+#[cfg(test)]
+const V081_BASELINE: &str = "docs/formats/format-hashes-v0.8.1.ron";
 
 /// Historical fingerprints used to check the previous upgrade guide against its frozen formats.
 #[cfg(test)]
@@ -2209,6 +2272,98 @@ fn load_baseline(root: &Path, since: &str) -> anyhow::Result<(FormatHashes, Stri
     let table: FormatHashes =
         ron::from_str(&text).with_context(|| format!("parsing the baseline table {since}"))?;
     Ok((table, since.to_string()))
+}
+
+/// A release tag's version: `v<a>.<b>.<c>` or `<a>.<b>.<c>`, three integers and nothing else, so release
+/// candidates (`v0.8.3-rc1`), four-part tags (`v0.1.7.1`) and other tags are not releases. A dated
+/// rolling-release name (`v2026.12.24`) parses the same way and sorts after every `0.x` version.
+fn tag_version(tag: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
+    let mut next = || parts.next().and_then(|p| p.parse::<u32>().ok());
+    let version = (next()?, next()?, next()?);
+    parts.next().is_none().then_some(version)
+}
+
+/// A dated rolling-release version (`2026.12.24`) rather than a `0.x` or `1.x` semantic version.
+fn is_dated(version: (u32, u32, u32)) -> bool {
+    version.0 >= 1000
+}
+
+/// The newest release tag before the workspace version `workspace` (`0.9.2`; a `-suffix` is ignored): the
+/// greatest release tag below it, where a dated tag also counts while the workspace still carries a semantic
+/// version, because rolling releases name their tags by date whether or not the workspace version follows.
+fn last_release_tag<'a>(tags: &[&'a str], workspace: &str) -> Option<&'a str> {
+    let current = tag_version(workspace.split('-').next().unwrap_or(workspace))?;
+    tags.iter()
+        .filter_map(|tag| tag_version(tag).map(|version| (version, *tag)))
+        .filter(|&(version, _)| version < current || (is_dated(version) && !is_dated(current)))
+        .max()
+        .map(|(_, tag)| tag)
+}
+
+/// The `[workspace.package] version` of the root `Cargo.toml`.
+fn workspace_version(root: &Path) -> anyhow::Result<String> {
+    let text = std::fs::read_to_string(root.join("Cargo.toml")).context("reading Cargo.toml")?;
+    let value: toml::Table = toml::from_str(&text).context("parsing Cargo.toml")?;
+    value
+        .get("workspace")
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .context("no [workspace.package] version in Cargo.toml")
+}
+
+/// Checks that [`RELEASE_BASELINE`] holds the table of the last release: the newest release tag merged into
+/// `HEAD` below the workspace version ([`last_release_tag`]) must have shipped the same table, so a release
+/// that changed a format cannot leave the baseline behind. A release that changed no format ships the
+/// baseline's table and passes without a new file (ADR-13630). The baseline also passes when its file names a
+/// newer release than any tag this clone has. Returns `None`, with a note on stderr, when git, the tags or the
+/// workspace version are not available (an exported tree).
+fn release_baseline_problem(root: &Path) -> Option<String> {
+    let workspace = match workspace_version(root) {
+        Ok(version) => version,
+        Err(err) => {
+            eprintln!("note: release baseline not checked: {err:#}");
+            return None;
+        }
+    };
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["tag", "--merged", "HEAD"])
+        .output();
+    let tags = match out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => {
+            eprintln!("note: release baseline not checked: no git tags in this tree");
+            return None;
+        }
+    };
+    let tags: Vec<&str> = tags.lines().map(str::trim).collect();
+    let tag = last_release_tag(&tags, &workspace)?;
+    let shipped = match load_baseline(root, tag) {
+        Ok((table, _)) => table,
+        Err(err) => return Some(format!("release baseline: {err:#}")),
+    };
+    // A missing or unreadable baseline file is already an error of the one-step check.
+    let (baseline, _) = load_baseline(root, RELEASE_BASELINE).ok()?;
+    if baseline == shipped {
+        return None;
+    }
+    let baseline_version = RELEASE_BASELINE
+        .strip_prefix("docs/formats/format-hashes-")
+        .and_then(|name| name.strip_suffix(".ron"))
+        .and_then(tag_version);
+    if baseline_version.is_some_and(|version| Some(version) > tag_version(tag)) {
+        return None;
+    }
+    Some(format!(
+        "release baseline: {tag} (the last release before workspace version {workspace}) shipped a format table \
+         that {RELEASE_BASELINE} does not hold; record it with `git show {tag}:docs/formats/format-hashes.ron > \
+         docs/formats/format-hashes-{tag}.ron` and point RELEASE_BASELINE in xtask/src/check_formats.rs at it \
+         (book/changing-a-content-format.md)"
+    ))
 }
 
 /// Where the old-bytes corpus lives (`docs/specs/12-assets.md` § 4a, ADR-2743).
@@ -2388,8 +2543,10 @@ fn write_format_hashes(root: &Path, live: &FormatHashes) -> anyhow::Result<()> {
 /// Run `check-formats`. `update` re-records the committed hashes; otherwise the check fails when a
 /// shape changed without a version bump, a version bumped without a migrator, or a format moved more
 /// than one version step since the last release (ADR-7724). `since` names that release's table (a
-/// file or a git tag, `--since-tag`); `None` is the committed copy of the last release's table.
+/// file or a git tag, `--since-tag`); `None` is the committed copy of the last release's table, which
+/// must then match the last release tag's table (ADR-16090).
 pub fn run(root: &Path, update: bool, since: Option<&str>) -> anyhow::Result<std::process::ExitCode> {
+    let default_baseline = since.is_none();
     let since = since.unwrap_or(RELEASE_BASELINE);
     if update {
         // Recording is never refused (a new or provisional format needs it), but a change the
@@ -2439,6 +2596,9 @@ pub fn run(root: &Path, update: bool, since: Option<&str>) -> anyhow::Result<std
     match load_baseline(root, since) {
         Ok((baseline, label)) => errors.extend(check_since_release(&baseline, &live, &label)),
         Err(err) => errors.push(format!("{err:#}")),
+    }
+    if default_baseline {
+        errors.extend(release_baseline_problem(root));
     }
 
     errors.extend(corpus_problems(root));
@@ -2981,11 +3141,11 @@ mod tests {
         );
     }
 
-    /// Each previously shipped row is present at its permitted version. The two newly
-    /// registered formats also participate in the one-step and unchanged-shape checks.
+    /// The v0.8.1 table records the patch release: each v0.8.0 row is present, `hub-toml` and `source-lint`
+    /// one step on, and the two formats v0.8.1 registered (`cooked-model`, `opaque-blob`) are in it.
     #[test]
-    fn the_release_baseline_is_the_v081_table() {
-        let (baseline, label) = load_baseline(&repo_root(), RELEASE_BASELINE).expect("the release baseline");
+    fn the_v081_table_records_the_patch_release() {
+        let (baseline, label) = load_baseline(&repo_root(), V081_BASELINE).expect("the v0.8.1 table");
         assert!(label.ends_with("format-hashes-v0.8.1.ron"), "{label}");
         let (v080, previous) = load_baseline(&repo_root(), V080_BASELINE).expect("the v0.8.0 table");
         assert_eq!(baseline.formats.len(), 261, "{label}");
@@ -3005,6 +3165,158 @@ mod tests {
         }
         assert_eq!(baseline.formats["cooked-model"].version, 2);
         assert_eq!(baseline.formats["opaque-blob"].version, 1);
+    }
+
+    /// The v0.9.0 table records the minor release: every v0.8.1 row is in it at most one step on (11 steps;
+    /// `rig-graph` v1 only through its pinned fingerprint widening), the 12 formats v0.9.0 added are in it,
+    /// and a format v0.9.0 moved fails against it when it moves a second step.
+    #[test]
+    fn the_v090_table_records_the_minor_release() {
+        let (baseline, label) = load_baseline(&repo_root(), V090_BASELINE).expect("the v0.9.0 table");
+        assert!(label.ends_with("format-hashes-v0.9.0.ron"), "{label}");
+        assert_eq!(
+            baseline.formats.len(),
+            273,
+            "{label}: v0.9.0 ships 273 format rows"
+        );
+        let (v081, previous) = load_baseline(&repo_root(), V081_BASELINE).expect("the v0.8.1 table");
+        let errors = check_since_release(&v081, &baseline, &previous);
+        assert!(errors.is_empty(), "v0.9.0 is one step past v0.8.1: {errors:#?}");
+        let stepped = v081
+            .formats
+            .iter()
+            .filter(|(name, row)| baseline.formats[*name].version == row.version + 1)
+            .count();
+        assert_eq!(stepped, 11, "{label}: v0.9.0 moved 11 formats one step");
+        assert_eq!(baseline.formats.len() - v081.formats.len(), 12, "{label}");
+        for (name, shipped) in [
+            ("scene", 16),
+            ("meta", 4),
+            ("animedit", 2),
+            ("sequence", 7),
+            ("editor-view-state", 2),
+            ("rig-graph", 1),
+            ("collision-model", 1),
+            ("vfx", 8),
+        ] {
+            let row = baseline.formats.get(name).map(|row| row.version);
+            assert_eq!(row, Some(shipped), "{label}: `{name}` as v0.9.0 ships it");
+        }
+        let mut live = baseline.clone();
+        if let Some(row) = live.formats.get_mut("scene") {
+            row.version = 18;
+        }
+        let errors = check_since_release(&baseline, &live, &label);
+        assert!(
+            errors.iter().any(|e| e.starts_with("scene: v16 in")),
+            "{errors:#?}"
+        );
+    }
+
+    /// The release baseline is the v0.9.1 table. Every v0.9.0 row is in it at most one step on. Five formats
+    /// changed shape at the version v0.9.0 shipped (additive changes: new defaulted fields, new types and
+    /// enum variants, so every v0.9.0 file still loads; ADR-16090); the check names exactly those five against
+    /// the v0.9.0 table, and nothing else.
+    #[test]
+    fn the_release_baseline_is_the_v091_table() {
+        let (baseline, label) = load_baseline(&repo_root(), RELEASE_BASELINE).expect("the release baseline");
+        assert!(label.ends_with("format-hashes-v0.9.1.ron"), "{label}");
+        assert_eq!(
+            baseline.formats.len(),
+            283,
+            "{label}: v0.9.1 ships 283 format rows"
+        );
+        let (v090, previous) = load_baseline(&repo_root(), V090_BASELINE).expect("the v0.9.0 table");
+        let errors = check_since_release(&v090, &baseline, &previous);
+        let mut in_place: Vec<&str> = errors
+            .iter()
+            .map(|e| {
+                assert!(e.contains(": shape changed since"), "{e}");
+                e.split(':').next().unwrap_or_default()
+            })
+            .collect();
+        in_place.sort_unstable();
+        assert_eq!(
+            in_place,
+            ["animedit", "editor-view-state", "meta", "scene", "sequence"],
+            "{errors:#?}"
+        );
+        let stepped = v090
+            .formats
+            .iter()
+            .filter(|(name, row)| baseline.formats[*name].version == row.version + 1)
+            .count();
+        assert_eq!(stepped, 16, "{label}: v0.9.1 moved 16 formats one step");
+        assert_eq!(baseline.formats.len() - v090.formats.len(), 10, "{label}");
+        for (name, shipped) in [("vfx", 9), ("ui", 13), ("material", 8), ("scene", 16)] {
+            let row = baseline.formats.get(name).map(|row| row.version);
+            assert_eq!(row, Some(shipped), "{label}: `{name}` as v0.9.1 ships it");
+        }
+    }
+
+    /// `vfx` v9 shipped in v0.9.1. Against the v0.9.1 table a change at v9 fails and the one-step bump to
+    /// v10 passes; the v0.8.1 table, where `vfx` is v8, judged both the other way round.
+    #[test]
+    fn a_shipped_vfx_v9_change_needs_v10_against_the_release_baseline() {
+        let root = repo_root();
+        let (baseline, label) = load_baseline(&root, RELEASE_BASELINE).expect("the release baseline");
+        let (v081, v081_label) = load_baseline(&root, V081_BASELINE).expect("the v0.8.1 table");
+        let changed_hash = "00".repeat(32);
+        let mut in_place = baseline.clone();
+        let mut bumped = baseline.clone();
+        if let Some(row) = in_place.formats.get_mut("vfx") {
+            assert_eq!(row.version, 9, "{label}");
+            row.hash.clone_from(&changed_hash);
+        }
+        if let Some(row) = bumped.formats.get_mut("vfx") {
+            row.version = 10;
+            row.hash = changed_hash;
+        }
+        let vfx = |errors: Vec<String>| -> Vec<String> {
+            errors.into_iter().filter(|e| e.starts_with("vfx:")).collect()
+        };
+        let refused = vfx(check_since_release(&baseline, &in_place, &label));
+        assert!(
+            refused.len() == 1 && refused[0].contains("bump v9 -> v10"),
+            "{refused:#?}"
+        );
+        assert!(vfx(check_since_release(&baseline, &bumped, &label)).is_empty());
+        assert!(vfx(check_since_release(&v081, &in_place, &v081_label)).is_empty());
+        let old = vfx(check_since_release(&v081, &bumped, &v081_label));
+        assert!(old.len() == 1 && old[0].starts_with("vfx: v8 in"), "{old:#?}");
+    }
+
+    /// The last release before the workspace version: three-part tags only, below the workspace version, and a
+    /// dated rolling-release tag after every `0.x` release.
+    #[test]
+    fn the_last_release_tag_is_the_newest_below_the_workspace_version() {
+        let tags = [
+            "v0.8.0",
+            "v0.9.0",
+            "v0.9.1",
+            "v0.1.7.1",
+            "v0.8.3-rc1",
+            "green-20261005-1240",
+            "v0.10.0-beta",
+        ];
+        assert_eq!(last_release_tag(&tags, "0.9.2"), Some("v0.9.1"));
+        assert_eq!(last_release_tag(&tags, "0.9.1"), Some("v0.9.0"));
+        assert_eq!(last_release_tag(&tags, "0.9.2-dev"), Some("v0.9.1"));
+        assert_eq!(last_release_tag(&tags, "0.8.0"), None);
+        assert_eq!(last_release_tag(&[], "0.9.2"), None);
+        let rolling = ["v0.9.1", "v2026.12.24", "2026.12.31"];
+        assert_eq!(last_release_tag(&rolling, "0.9.2"), Some("2026.12.31"));
+        assert_eq!(last_release_tag(&rolling, "2026.12.31"), Some("v2026.12.24"));
+        assert_eq!(last_release_tag(&rolling, "2027.1.7"), Some("2026.12.31"));
+        assert_eq!(tag_version("v0.10.0"), Some((0, 10, 0)));
+        assert_eq!(tag_version("v0.9"), None);
+    }
+
+    /// The committed baseline is the table of the last release tag in this clone (skipped where the tree has
+    /// no git history, such as an exported tree).
+    #[test]
+    fn the_release_baseline_is_the_last_release_tags_table() {
+        assert_eq!(release_baseline_problem(&repo_root()), None);
     }
 
     /// The v0.6.0 table (the v0.7 line's baseline, ADR-10183) stays in the tree as v0.6.0 shipped it: the

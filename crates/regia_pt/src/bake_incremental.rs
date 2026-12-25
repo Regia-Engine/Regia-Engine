@@ -50,8 +50,22 @@ use std::time::Instant;
 #[cfg(test)]
 thread_local! {
     /// Mesh buffer bytes [`SceneDigest::new`] has hashed on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MESH_BYTES_HASHED: Cell<u64> = const { Cell::new(0) };
     /// Item overlap tests [`SceneDigest::cell_hash`] has run on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CELL_ITEM_TESTS: Cell<u64> = const { Cell::new(0) };
 }
 

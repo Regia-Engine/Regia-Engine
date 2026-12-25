@@ -25,6 +25,9 @@ pub mod versions {
     /// `com.google.android.play:asset-delivery`: the store's asset-pack Java API, linked only when the
     /// project has fast-follow or on-demand chunks (specs/40 § 2.6, ADR-1876).
     pub const ASSET_DELIVERY_VERSION: &str = "2.2.2";
+    /// `com.google.android.gms:play-services-code-scanner`: Google Code Scanner for companion handoff
+    /// QR scanning without a `CAMERA` permission (spec 146, ADR-16558).
+    pub const CODE_SCANNER_VERSION: &str = "16.1.0";
 }
 
 /// Native library name GameActivity loads (`lib<name>.so`); the Android crate's `[lib] name`.

@@ -143,6 +143,10 @@ pub struct TextureImporterSettings {
     /// Also cook a glTF-referenced L16 image as a standalone heightfield when `true`.
     /// Unreferenced L16 images default to heightfields; `false` cooks them as textures.
     pub heightfield: Option<bool>,
+    /// Opt the desktop BC7 cook into the rate-distortion post-pass (`crate::bc7_rdo`, ADR-16305):
+    /// each BC7 level's blocks are rewritten to compress better for a bounded quality loss. Off by
+    /// default, and only the BC7 paths are affected (normal maps are BC5, masks BC4).
+    pub bc7_rdo: Option<bool>,
 }
 
 impl TextureImporterSettings {
@@ -181,6 +185,13 @@ impl TextureImporterSettings {
     #[must_use]
     pub fn compress(&self) -> bool {
         self.compress.unwrap_or(true)
+    }
+
+    /// Whether the BC7 cook applies the rate-distortion post-pass (`crate::bc7_rdo`, ADR-16305);
+    /// off unless `bc7_rdo: Some(true)`.
+    #[must_use]
+    pub fn bc7_rdo(&self) -> bool {
+        self.bc7_rdo.unwrap_or(false)
     }
 
     /// The usage to cook as: the override, else `default`.
@@ -233,6 +244,9 @@ impl TextureImporterSettings {
         }
         if let Some(heightfield) = self.heightfield {
             out = format!("{out};heightfield={heightfield}");
+        }
+        if self.bc7_rdo.is_some() {
+            out = format!("{out};bc7_rdo={:?}", self.bc7_rdo);
         }
         out
     }
@@ -327,6 +341,9 @@ impl TextureImporterSettings {
         }
         if let Some(heightfield) = self.heightfield {
             field(&mut out, "heightfield", heightfield.to_string(), &mut first);
+        }
+        if let Some(bc7_rdo) = self.bc7_rdo {
+            field(&mut out, "bc7_rdo", bc7_rdo.to_string(), &mut first);
         }
         out.push(')');
         out

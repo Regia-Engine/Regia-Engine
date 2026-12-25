@@ -27,9 +27,12 @@
 use rapier3d::dynamics::{MassProperties, RigidBodyActivation, RigidBodyType};
 use rapier3d::geometry::{InteractionGroups, SharedShape};
 use regia_app::FixedTime;
+use regia_core::math::det::quat_mul;
 use regia_core::math::{Affine3A, Quat, Vec3};
+use regia_ecs::ecs::lifecycle::HookContext;
+use regia_ecs::ecs::world::DeferredWorld;
 use regia_ecs::prelude::*;
-use regia_ecs::spawn_order::{SpawnKey, SpawnOrder};
+use regia_ecs::spawn_order::{SpawnKey, SpawnOrder, SpawnOrderRemoval};
 use regia_scene::layers::LayerParked;
 use regia_scene::level::LevelSettings;
 use regia_scene::{GlobalTransform, Transform};
@@ -49,7 +52,7 @@ use crate::events::{
 use crate::hover::HoverController;
 use crate::layers::PhysicsLayers;
 use crate::vehicle::VehicleController;
-use crate::world::{BodyBudget, Gravity, PhysicsSettings, PhysicsWorld};
+use crate::world::{BodyBudget, BodyRemovalBatch, Gravity, PhysicsSettings, PhysicsWorld};
 
 // ---------------------------------------------------------------------------
 // Shape conversion (spec 15 § 2 ColliderShape)
@@ -143,7 +146,10 @@ pub fn shape_to_shared_shape(shape: &ColliderShape) -> Option<SharedShape> {
                     tracing::warn!(index, "compound collider child is invalid");
                     return None;
                 };
-                let pose = to_rapier_pose(offset.translation, offset.rotation * shape_axis_rotation(child));
+                let pose = to_rapier_pose(
+                    offset.translation,
+                    quat_mul(offset.rotation, shape_axis_rotation(child)),
+                );
                 rapier_shapes.push((pose, shared));
             }
             Some(SharedShape::compound(rapier_shapes))
@@ -370,7 +376,6 @@ pub fn sync_added_bodies(
     (body_order, legacy_order): BodySpawnOrders,
     mut commands: Commands,
 ) {
-    let _span = debug_span!("sync_added_bodies").entered();
     // Non-finite inputs dropped in this pass (poses fallen back to the origin, body fields
     // substituted with defaults); added to the world's counter once the field borrows end.
     let mut non_finite = 0u64;
@@ -456,7 +461,6 @@ pub fn sync_added_colliders(
     (collider_order, legacy_order): ColliderSpawnOrders,
     mut commands: Commands,
 ) {
-    let _span = debug_span!("sync_added_colliders").entered();
     let mut non_finite = 0u64;
 
     // Spawn order (see `sync_added_bodies`): collider handles and broad-phase order follow it.
@@ -598,7 +602,6 @@ pub fn sync_layer_table_changes(
     if !layers.is_changed() {
         return;
     }
-    let _span = debug_span!("sync_layer_table_changes").entered();
 
     // Compute every new group first, in handle order, so the write sequence below is
     // deterministic run to run.
@@ -663,7 +666,6 @@ pub fn sync_collider_changes(
     transforms: Query<&'static Transform>,
     mut commands: Commands,
 ) {
-    let _span = debug_span!("sync_collider_changes").entered();
     let mut non_finite = 0u64;
     // Not archetype order, and not entity ids (thread timing under parallel `Commands::spawn`):
     // each rebuild hands out a fresh rapier handle, and the order decides the broad phase and
@@ -773,7 +775,6 @@ pub fn sync_parked(
     vehicles: ParkedChassisQuery,
     mut commands: Commands,
 ) {
-    let _span = tracing::debug_span!("sync_parked").entered();
     for (entity, handle) in &parking {
         // The motion leaves with the body, so it comes back even if nothing tracked it in ECS.
         if let Some(rb) = handle.and_then(|handle| physics.bodies.get(handle.to_handle())) {
@@ -808,7 +809,7 @@ pub fn sync_parked(
 
 /// Removes rapier objects for removed components and despawned entities (spec 15 § 1).
 ///
-/// Works from the records the plugin's `Remove` observers keep in [`PhysicsWorld`] (see
+/// Works from the removal records the plugin's `on_remove` hooks keep in [`PhysicsWorld`] (see
 /// `PendingRemovals`), not from `RemovedComponents`: those messages are cleared every frame,
 /// and a frame without a fixed step would lose them. A body removed with its `RigidBody`
 /// component also strips the `ColliderHandle` of every collider that went with it, so the
@@ -821,19 +822,27 @@ pub fn sync_removed(
     live_joint_handles: Query<(), With<JointHandle>>,
     mut commands: Commands,
 ) {
-    let _span = debug_span!("sync_removed").entered();
     let mut pending = std::mem::take(&mut physics.pending_removals);
     // Marker removals are `sync_joints`' to apply (it runs after this system).
     physics.pending_removals.joint_no_contacts = std::mem::take(&mut pending.joint_no_contacts);
 
     // A handle component left its entity (despawn, or physics removed it): drop the rapier
     // object it named, unless that entity has been given a different one since.
+    // A mass despawn removes its bodies as one batch: the backend takes them in one submission.
+    let bodies_span = debug_span!("sync_removed_bodies", count = pending.body_handles.len()).entered();
+    let mut batch = BodyRemovalBatch::default();
     for (entity, handle) in pending.body_handles {
         if physics.body_handle_of(entity) == Some(handle) {
-            let owners = physics.remove_body_listing_colliders(handle);
-            strip_collider_handles(owners, &live_collider_handles, &mut commands);
+            physics.remove_body_batched(handle, &mut batch);
         }
     }
+    physics.finish_body_removals(&mut batch);
+    strip_collider_handles(
+        std::mem::take(&mut batch.owners),
+        &live_collider_handles,
+        &mut commands,
+    );
+    drop(bodies_span);
     for (entity, handle) in pending.collider_handles {
         if physics.collider_handle_of(entity) == Some(handle) {
             physics.remove_collider(handle);
@@ -885,7 +894,72 @@ fn strip_collider_handles(
     }
 }
 
-/// Observer: a `RigidBodyHandle` is leaving its entity (removal or despawn).
+// The removal records of bodies and colliders are component hooks, not observers: an observer
+// runs as a system (parameter fetch, resource access checks) once per removed component per
+// entity, which on a mass despawn of thousands of items costs milliseconds. A hook is one
+// function call. Both see the removals in the same order and while the component is still on
+// the entity, so the `PendingRemovals` vectors fill identically. The observers below stay as
+// the fallback when a hook slot belongs to someone else.
+
+/// `on_remove` hook of `RigidBodyHandle`: records the handle leaving its entity.
+pub(crate) fn body_handle_removed(mut world: DeferredWorld<'_>, context: HookContext) {
+    let Some(handle) = world
+        .get::<RigidBodyHandle>(context.entity)
+        .map(RigidBodyHandle::to_handle)
+    else {
+        return;
+    };
+    if let Some(mut physics) = world.get_resource_mut::<PhysicsWorld>() {
+        physics
+            .pending_removals
+            .body_handles
+            .push((context.entity, handle));
+        physics.field_body_membership_dirty = true;
+    }
+}
+
+/// `on_remove` hook of `ColliderHandle`: records the handle leaving its entity.
+pub(crate) fn collider_handle_removed(mut world: DeferredWorld<'_>, context: HookContext) {
+    let Some(handle) = world
+        .get::<ColliderHandle>(context.entity)
+        .map(ColliderHandle::to_handle)
+    else {
+        return;
+    };
+    if let Some(mut physics) = world.get_resource_mut::<PhysicsWorld>() {
+        physics
+            .pending_removals
+            .collider_handles
+            .push((context.entity, handle));
+    }
+}
+
+/// Spawn-order removal callback of `RigidBody`: records the component leaving its entity.
+pub(crate) struct BodyRemovalRecord;
+
+impl SpawnOrderRemoval for BodyRemovalRecord {
+    fn removed(mut world: DeferredWorld<'_>, context: HookContext) {
+        if let Some(mut physics) = world.get_resource_mut::<PhysicsWorld>() {
+            physics.pending_removals.bodies.push(context.entity);
+        }
+    }
+}
+
+/// Spawn-order removal callback of `Collider`: records the component leaving its entity.
+pub(crate) struct ColliderRemovalRecord;
+
+impl SpawnOrderRemoval for ColliderRemovalRecord {
+    fn removed(mut world: DeferredWorld<'_>, context: HookContext) {
+        if let Some(mut physics) = world.get_resource_mut::<PhysicsWorld>() {
+            physics.pending_removals.colliders.push(context.entity);
+            physics.field_body_membership_dirty = true;
+        }
+    }
+}
+
+/// Observer: a `RigidBodyHandle` is leaving its entity (removal or despawn). Used only when the
+/// component's `on_remove` hook slot was taken before the plugin could install
+/// [`body_handle_removed`].
 pub(crate) fn record_body_handle_removal(
     on: On<Remove<RigidBodyHandle>>,
     handles: Query<&'static RigidBodyHandle>,
@@ -897,10 +971,13 @@ pub(crate) fn record_body_handle_removal(
             .pending_removals
             .body_handles
             .push((entity, handle.to_handle()));
+        physics.field_body_membership_dirty = true;
     }
 }
 
-/// Observer: a `ColliderHandle` is leaving its entity (removal or despawn).
+/// Observer: a `ColliderHandle` is leaving its entity (removal or despawn). Used only when the
+/// component's `on_remove` hook slot was taken before the plugin could install
+/// [`collider_handle_removed`].
 pub(crate) fn record_collider_handle_removal(
     on: On<Remove<ColliderHandle>>,
     handles: Query<&'static ColliderHandle>,
@@ -915,17 +992,20 @@ pub(crate) fn record_collider_handle_removal(
     }
 }
 
-/// Observer: a `RigidBody` component is leaving its entity.
+/// Observer: a `RigidBody` component is leaving its entity. Used only when spawn-order tracking
+/// of `RigidBody` was started without [`BodyRemovalRecord`].
 pub(crate) fn record_body_removal(on: On<Remove<BodyComp>>, physics: Option<ResMut<PhysicsWorld>>) {
     if let Some(mut physics) = physics {
         physics.pending_removals.bodies.push(on.event().entity);
     }
 }
 
-/// Observer: a `Collider` component is leaving its entity.
+/// Observer: a `Collider` component is leaving its entity. Used only when spawn-order tracking
+/// of `Collider` was started without [`ColliderRemovalRecord`].
 pub(crate) fn record_collider_removal(on: On<Remove<ColliderComp>>, physics: Option<ResMut<PhysicsWorld>>) {
     if let Some(mut physics) = physics {
         physics.pending_removals.colliders.push(on.event().entity);
+        physics.field_body_membership_dirty = true;
     }
 }
 
@@ -989,7 +1069,6 @@ pub fn sync_body_properties(
     parents: Query<&'static GlobalTransform>,
     mut commands: Commands,
 ) {
-    let _span = debug_span!("sync_body_properties").entered();
     // Non-finite field pushes dropped in this pass, added to the world's counter after the
     // rapier body borrows end.
     let mut non_finite = 0u64;
@@ -1160,7 +1239,6 @@ pub fn sync_kinematic_poses(
     )>,
     parents: Query<&'static GlobalTransform>,
 ) {
-    let _span = debug_span!("sync_kinematic_poses").entered();
     for (handle, body, transform, parent) in &kinematic {
         if body.kind != BodyKind::Kinematic {
             continue;
@@ -1206,8 +1284,6 @@ pub fn sync_velocity_and_forces(
     impulses: Query<(Entity, &'static RigidBodyHandle, &'static ExternalImpulse)>,
     mut commands: Commands,
 ) {
-    let _span = debug_span!("sync_velocity_and_forces").entered();
-
     for (handle, body, velocity) in &velocities {
         if body.kind != BodyKind::Dynamic {
             continue; // kinematic velocity comes from the next pose; static never moves
@@ -1278,6 +1354,38 @@ type StepQuery<'w, 's> = Query<
     ),
 >;
 
+/// Resolves the step execution settings for [`step_physics`].
+///
+/// When the host left `PhysicsSettings::execution` at its default (`Strict`) and opted into
+/// `ScheduleExecutor::DeterministicParallel` with more than one thread, promotes the step to
+/// bit-identical `Fast` parallel execution unless the build is locked to `Strict`.
+fn effective_step_execution(
+    configured: crate::execution::PhysicsExecution,
+    executor: Option<&regia_app::ScheduleExecutorSetting>,
+) -> crate::execution::PhysicsExecution {
+    if configured != crate::execution::PhysicsExecution::default()
+        || crate::execution::LOCKSTEP_REFUSES_FAST_MODE
+    {
+        return configured;
+    }
+    let Some(setting) = executor else {
+        return configured;
+    };
+    if setting.applied() != regia_app::ScheduleExecutor::DeterministicParallel {
+        return configured;
+    }
+    let threads = setting.applied_deterministic_threads();
+    if threads == 1 {
+        return configured;
+    }
+    crate::execution::PhysicsExecution {
+        mode: crate::execution::PhysicsMode::Fast,
+        workers: threads,
+        min_parallel_collisions: 64,
+        min_parallel_contacts: 256,
+    }
+}
+
 /// Steps the rapier world once per `FixedUpdate` run and writes dynamic poses back to the
 /// ECS (spec 15 § 1). Events are buffered by the [`crate::events`] bridge and flushed by
 /// [`flush_physics_events`].
@@ -1285,6 +1393,7 @@ type StepQuery<'w, 's> = Query<
 #[allow(clippy::too_many_arguments)]
 pub fn step_physics(
     settings: Res<PhysicsSettings>,
+    executor: Option<Res<regia_app::ScheduleExecutorSetting>>,
     level: Option<Res<LevelSettings>>,
     fixed: Res<FixedTime>,
     mut gravity: ResMut<Gravity>,
@@ -1295,7 +1404,6 @@ pub fn step_physics(
     mut commands: Commands,
     mut swept: crate::ccd_step::SweptQuery,
 ) {
-    let _span = debug_span!("step_physics").entered();
     let _mem = regia_core::memory::enter(regia_core::memory::Subsystem::Physics);
 
     // Gravity: the level's when a level is loaded, else the settings' (specs/15 § 1).
@@ -1340,8 +1448,11 @@ pub fn step_physics(
         world.removed_stepped.extend(world.removed_awaiting_step.drain());
     }
     physics.wake_start_asleep();
+    physics.execution = effective_step_execution(settings.execution, executor.as_deref());
     let outcome = physics.step_world(from_rapier_vec3(gravity_vec), params);
+    let stepped = std::time::Instant::now();
     physics.last_step_secs = outcome.elapsed_secs;
+    physics.last_step_times = outcome.times;
     physics.step_count += 1;
     physics.settle_start_asleep();
     physics.push_sleep_transitions();
@@ -1360,6 +1471,7 @@ pub fn step_physics(
     let mut to_despawn = Vec::new();
     let mut extra_non_finite = 0u64;
 
+    let write_back_span = debug_span!("step_write_back").entered();
     #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     let v2_has_raw = physics.bodies.has_pending_changes();
     #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
@@ -1367,44 +1479,15 @@ pub fn step_physics(
     #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
     let v2_reader = v2_guard.as_ref().map(|g| g.read());
 
-    for (entity, handle, mut transform, mut velocity, mut pose, mut previous_pose, parent, debris_tag) in
-        &mut bodies
-    {
-        // Snapshot everything needed in one lookup, before any mutable access.
-        #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
-        let state_opt = if let Some(ref v2) = v2_reader {
-            let rapier_handle = handle.to_handle();
-            v2.body_state_with_raw(*handle, None).or_else(|| {
-                physics.bodies.with_untracked(|store| {
-                    let rb = store.set.get(rapier_handle)?;
-                    let ov = v2.pending_overlay(rapier_handle);
-                    let (translation, rotation) = ov
-                        .and_then(|o| o.pose)
-                        .unwrap_or_else(|| crate::convert::from_rapier_pose(rb.position()));
-                    let linear = ov
-                        .and_then(|o| o.linear)
-                        .unwrap_or_else(|| from_rapier_vec3(rb.linvel()));
-                    let angular = ov
-                        .and_then(|o| o.angular)
-                        .unwrap_or_else(|| from_rapier_vec3(rb.angvel()));
-                    Some(crate::backend::BodyState {
-                        is_dynamic: rb.is_dynamic(),
-                        is_kinematic: rb.is_kinematic(),
-                        translation,
-                        rotation,
-                        linear,
-                        angular,
-                    })
-                })
-            })
-        } else {
-            physics.body_state(*handle)
-        };
-        #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
-        let state_opt = physics.body_state(*handle);
-        let Some(state) = state_opt else {
-            continue;
-        };
+    let mut process_body = |state: crate::backend::BodyState,
+                            entity: Entity,
+                            handle: RigidBodyHandle,
+                            mut transform: Option<Mut<'_, Transform>>,
+                            mut velocity: Option<Mut<'_, Velocity>>,
+                            mut pose: Option<Mut<'_, PhysicsPose>>,
+                            mut previous_pose: Option<Mut<'_, PreviousPhysicsPose>>,
+                            parent: Option<&ChildOf>,
+                            debris_tag: Option<Mut<'_, DebrisTag>>| {
         let (is_dynamic, is_kinematic) = (state.is_dynamic, state.is_kinematic);
         let (world_t, world_r) = (state.translation, state.rotation);
         let (linvel, angvel) = (state.linear, state.angular);
@@ -1491,8 +1574,93 @@ pub fn step_physics(
             };
             if crate::sync::debris_expired(current_time, spawn_time, tag.lifetime_secs) {
                 budget.remove(entity);
-                to_despawn.push((entity, *handle));
+                to_despawn.push((entity, handle));
             }
+        }
+    };
+
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    if let Some(ref v2) = v2_reader {
+        let mut static_non_finite = 0u64;
+        physics.bodies.with_untracked(|store| {
+            for (entity, handle, transform, velocity, pose, previous_pose, parent, debris_tag) in &mut bodies
+            {
+                let rapier_handle = handle.to_handle();
+                let state_opt = v2.body_state_with_raw(*handle, None).or_else(|| {
+                    let rb = store.set.get(rapier_handle)?;
+                    if !rb.is_dynamic() && !rb.is_kinematic() && debris_tag.is_none() {
+                        let p = rb.position();
+                        if !p.translation.is_finite() || !p.rotation.is_finite() {
+                            static_non_finite += 1;
+                        }
+                        return None;
+                    }
+                    let ov = v2.pending_overlay(rapier_handle);
+                    let (translation, rotation) = ov
+                        .and_then(|o| o.pose)
+                        .unwrap_or_else(|| crate::convert::from_rapier_pose(rb.position()));
+                    let linear = ov
+                        .and_then(|o| o.linear)
+                        .unwrap_or_else(|| from_rapier_vec3(rb.linvel()));
+                    let angular = ov
+                        .and_then(|o| o.angular)
+                        .unwrap_or_else(|| from_rapier_vec3(rb.angvel()));
+                    Some(crate::backend::BodyState {
+                        is_dynamic: rb.is_dynamic(),
+                        is_kinematic: rb.is_kinematic(),
+                        translation,
+                        rotation,
+                        linear,
+                        angular,
+                    })
+                });
+                if let Some(state) = state_opt {
+                    process_body(
+                        state,
+                        entity,
+                        *handle,
+                        transform,
+                        velocity,
+                        pose,
+                        previous_pose,
+                        parent,
+                        debris_tag,
+                    );
+                }
+            }
+        });
+        extra_non_finite += static_non_finite;
+    } else {
+        for (entity, handle, transform, velocity, pose, previous_pose, parent, debris_tag) in &mut bodies {
+            if let Some(state) = physics.body_state(*handle) {
+                process_body(
+                    state,
+                    entity,
+                    *handle,
+                    transform,
+                    velocity,
+                    pose,
+                    previous_pose,
+                    parent,
+                    debris_tag,
+                );
+            }
+        }
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    for (entity, handle, transform, velocity, pose, previous_pose, parent, debris_tag) in &mut bodies {
+        if let Some(state) = physics.body_state(*handle) {
+            process_body(
+                state,
+                entity,
+                *handle,
+                transform,
+                velocity,
+                pose,
+                previous_pose,
+                parent,
+                debris_tag,
+            );
         }
     }
 
@@ -1508,6 +1676,8 @@ pub fn step_physics(
         physics.remove_body_id(handle);
         commands.entity(entity).despawn();
     }
+    drop(write_back_span);
+    physics.last_step_times.write_back_ms = stepped.elapsed().as_secs_f64() * 1.0e3;
 }
 
 // ---------------------------------------------------------------------------
@@ -1550,8 +1720,6 @@ pub fn flush_physics_events(
     mut joint_broken: ResMut<Messages<JointBroken>>,
     mut sleep: SleepMessages,
 ) {
-    let _span = debug_span!("flush_physics_events").entered();
-
     let step = physics.step_count;
     let dt = fixed.step().as_secs_f32();
     let mut seq: u32 = 0;
@@ -2021,5 +2189,54 @@ mod non_finite_tests_rest {
             gap.as_ref().is_none_or(|c| c.dist > 0.0),
             "a box clear of the quad must not penetrate, got {gap:?}"
         );
+    }
+
+    #[test]
+    fn effective_step_execution_promotes_only_multi_thread_det_parallel_default() {
+        use crate::execution::{LOCKSTEP_REFUSES_FAST_MODE, PhysicsExecution, PhysicsMode};
+        use regia_app::{App, ScheduleExecutor, ScheduleExecutorSetting};
+
+        let mut app = App::new();
+        app.set_schedule_executor(ScheduleExecutor::SingleThreaded);
+        app.update();
+        let single = app.world().resource::<ScheduleExecutorSetting>();
+        assert_eq!(
+            effective_step_execution(PhysicsExecution::default(), Some(single)),
+            PhysicsExecution::default()
+        );
+
+        app.set_schedule_executor(ScheduleExecutor::DeterministicParallel);
+        app.world_mut()
+            .resource_mut::<ScheduleExecutorSetting>()
+            .deterministic_threads = 1;
+        app.update();
+        let det1 = app.world().resource::<ScheduleExecutorSetting>();
+        assert_eq!(
+            effective_step_execution(PhysicsExecution::default(), Some(det1)),
+            PhysicsExecution::default()
+        );
+
+        app.world_mut()
+            .resource_mut::<ScheduleExecutorSetting>()
+            .deterministic_threads = 4;
+        app.update();
+        let det4 = app.world().resource::<ScheduleExecutorSetting>();
+        let promoted = effective_step_execution(PhysicsExecution::default(), Some(det4));
+        if LOCKSTEP_REFUSES_FAST_MODE {
+            assert_eq!(promoted, PhysicsExecution::default());
+        } else {
+            assert_eq!(promoted.mode, PhysicsMode::Fast);
+            assert_eq!(promoted.workers, 4);
+            assert_eq!(promoted.min_parallel_collisions, 64);
+            assert_eq!(promoted.min_parallel_contacts, 256);
+        }
+
+        // An explicit host override is preserved unchanged.
+        let custom = PhysicsExecution {
+            mode: PhysicsMode::Strict,
+            workers: 2,
+            ..PhysicsExecution::default()
+        };
+        assert_eq!(effective_step_execution(custom, Some(det4)), custom);
     }
 }

@@ -4,6 +4,7 @@
 
 use super::*;
 
+#[tracing::instrument(skip_all)]
 pub(super) fn build_ibl(
     d: &wgpu::Device,
     q: &crate::device::TrackedQueue,
@@ -23,7 +24,7 @@ pub(super) fn build_ibl(
         maps.lower.as_ref(),
     );
     let (pref_tex, pref) = upload_rgba_mips(d, q, &maps.prefilter, maps.half.as_ref());
-    let (_, brdf) = upload_rgba(d, q, maps.brdf.width, maps.brdf.height, &maps.brdf.rgba);
+    let brdf = upload_brdf_lut(d, q, &maps.brdf);
     let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("ibl"),
         address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -316,6 +317,45 @@ pub(super) fn upload_ltc_table(d: &wgpu::Device, q: &crate::device::TrackedQueue
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(size * 16),
+            rows_per_image: Some(size),
+        },
+        extent3d(size, size),
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// The split-sum DFG table (`crate::ibl::BrdfLut`) as an `Rgba16Float` texture: 8-bit steps
+/// (1/255) were a 2-10 % error on a dielectric's bias, whose values are a few hundredths.
+pub(super) fn upload_brdf_lut(
+    d: &wgpu::Device,
+    q: &crate::device::TrackedQueue,
+    lut: &crate::ibl::BrdfLut,
+) -> wgpu::TextureView {
+    let size = lut.size.max(1);
+    let bytes = lut.rgba16f();
+    crate::frame_stats::note_texture(Some("brdf lut"), bytes.len() as u64);
+    let texture = d.create_texture(&wgpu::TextureDescriptor {
+        label: Some("brdf lut"),
+        size: extent3d(size, size),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let (padded, bytes_per_row) = crate::outdoor::pad_rows_bytes(&bytes, size * 8, size);
+    q.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &padded,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(bytes_per_row),
             rows_per_image: Some(size),
         },
         extent3d(size, size),

@@ -173,20 +173,11 @@ pub(crate) fn camera_missing() -> RpcError {
 }
 
 fn tonemap_name(op: TonemapOperator) -> &'static str {
-    match op {
-        TonemapOperator::AgX => "agx",
-        TonemapOperator::AcesFitted => "aces_fitted",
-        TonemapOperator::Neutral => "neutral",
-    }
+    op.name()
 }
 
 fn parse_tonemap(name: &str) -> Option<TonemapOperator> {
-    match name.to_ascii_lowercase().replace('-', "_").as_str() {
-        "agx" => Some(TonemapOperator::AgX),
-        "aces_fitted" | "aces" => Some(TonemapOperator::AcesFitted),
-        "neutral" => Some(TonemapOperator::Neutral),
-        _ => None,
-    }
+    TonemapOperator::from_name(name)
 }
 
 pub(crate) fn shape_json(shape: &PostVolumeShape) -> Value {
@@ -213,7 +204,8 @@ fn eye_json(eye: Option<EyeRange>) -> Value {
 
 /// Every override field by wire name (`null` when the volume does not set it).
 fn overrides_json(o: &PostOverrides) -> Value {
-    json!({
+    // Two objects: one `json!` over every field exceeds the macro's default recursion limit.
+    let legacy = json!({
         "exposure_compensation": o.exposure_compensation,
         "exposure_min_ev100": o.exposure_min_ev100,
         "exposure_max_ev100": o.exposure_max_ev100,
@@ -239,7 +231,36 @@ fn overrides_json(o: &PostOverrides) -> Value {
         "lens_flare_threshold": o.lens_flare_threshold,
         "lens_dirt_intensity": o.lens_dirt_intensity,
         "chromatic_aberration": o.chromatic_aberration,
-    })
+    });
+    let photo = json!({
+        "curve_shadows": o.curve_shadows,
+        "curve_darks": o.curve_darks,
+        "curve_lights": o.curve_lights,
+        "curve_highlights": o.curve_highlights,
+        "split_shadows": o.split_shadows,
+        "split_darks": o.split_darks,
+        "split_lights": o.split_lights,
+        "curve_master": o.curve_master,
+        "curve_red": o.curve_red,
+        "curve_green": o.curve_green,
+        "curve_blue": o.curve_blue,
+        "mixer_hue": o.mixer_hue,
+        "mixer_sat": o.mixer_sat,
+        "mixer_lum": o.mixer_lum,
+        "vibrance": o.vibrance,
+        "wheel_shadows": o.wheel_shadows,
+        "wheel_midtones": o.wheel_midtones,
+        "wheel_highlights": o.wheel_highlights,
+        "wheel_blending": o.wheel_blending,
+        "wheel_balance": o.wheel_balance,
+        "whites": o.whites,
+        "blacks": o.blacks,
+        "local_highlights": o.local_highlights,
+        "local_shadows": o.local_shadows,
+        "clarity": o.clarity,
+        "local_tone": o.local_tone,
+    });
+    merge_objects(legacy, photo)
 }
 
 fn volume_json(entity: Entity, volume: &PostVolume) -> Value {
@@ -261,7 +282,7 @@ fn volume_json(entity: Entity, volume: &PostVolume) -> Value {
 /// The blended value of every overridable field (the eye excepted: see `render.get_exposure`).
 fn resolved_json(post: &PostSettings) -> Value {
     let local = post.local_exposure;
-    json!({
+    let legacy = json!({
         "exposure_compensation": post.exposure_compensation,
         "exposure_min_ev100": post.auto_exposure_min_ev100,
         "exposure_max_ev100": post.auto_exposure_max_ev100,
@@ -286,7 +307,45 @@ fn resolved_json(post: &PostSettings) -> Value {
         "lens_flare_threshold": post.lens_effects.flare_threshold,
         "lens_dirt_intensity": post.lens_effects.dirt_intensity,
         "chromatic_aberration": post.lens_effects.chromatic_aberration,
-    })
+    });
+    let p = &post.grade.photo;
+    let photo = json!({
+        "curve_shadows": p.curve_shadows,
+        "curve_darks": p.curve_darks,
+        "curve_lights": p.curve_lights,
+        "curve_highlights": p.curve_highlights,
+        "split_shadows": p.split_shadows,
+        "split_darks": p.split_darks,
+        "split_lights": p.split_lights,
+        "curve_master": p.curve_master,
+        "curve_red": p.curve_red,
+        "curve_green": p.curve_green,
+        "curve_blue": p.curve_blue,
+        "mixer_hue": p.mixer_hue,
+        "mixer_sat": p.mixer_sat,
+        "mixer_lum": p.mixer_lum,
+        "vibrance": p.vibrance,
+        "wheel_shadows": p.wheel_shadows,
+        "wheel_midtones": p.wheel_midtones,
+        "wheel_highlights": p.wheel_highlights,
+        "wheel_blending": p.wheel_blending,
+        "wheel_balance": p.wheel_balance,
+        "whites": p.whites,
+        "blacks": p.blacks,
+        "local_highlights": p.local_highlights,
+        "local_shadows": p.local_shadows,
+        "clarity": p.clarity,
+        "local_tone": p.local_tone,
+    });
+    merge_objects(legacy, photo)
+}
+
+/// `a` with every key of `b` added (both are JSON objects).
+fn merge_objects(mut a: Value, b: Value) -> Value {
+    if let (Value::Object(into), Value::Object(from)) = (&mut a, b) {
+        into.extend(from);
+    }
+    a
 }
 
 /// The view's post settings before volumes: the project's (`RenderSettings::resolve_post`, or
@@ -451,6 +510,69 @@ fn parse_shape(value: &Value) -> Result<PostVolumeShape, RpcError> {
     }
 }
 
+/// Eight finite numbers in `lo..=hi`. Absent is `Ok(None)`; null is `Ok(Some(None))`.
+fn eight(
+    map: &Map<String, Value>,
+    key: &str,
+    lo: f64,
+    hi: f64,
+) -> Result<Option<Option<[f32; 8]>>, RpcError> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => {
+            let Some(array) = value.as_array().filter(|a| a.len() == 8) else {
+                return Err(invalid(
+                    "invalid_override",
+                    format!("override `{key}` must be 8 numbers from {lo} to {hi}, or null"),
+                ));
+            };
+            let mut out = [0.0f32; 8];
+            for (slot, item) in out.iter_mut().zip(array) {
+                let Some(v) = item.as_f64().filter(|v| v.is_finite() && (lo..=hi).contains(v)) else {
+                    return Err(invalid(
+                        "invalid_override",
+                        format!("override `{key}` must be 8 numbers from {lo} to {hi}, or null"),
+                    ));
+                };
+                *slot = v as f32;
+            }
+            Ok(Some(Some(out)))
+        }
+    }
+}
+
+/// A wheel `[hue degrees, saturation 0..100, luminance −100..100]`.
+fn wheel(map: &Map<String, Value>, key: &str) -> Result<Option<Option<[f32; 3]>>, RpcError> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => {
+            let bad = || {
+                invalid(
+                    "invalid_override",
+                    format!(
+                        "override `{key}` must be [hue, saturation 0..100, luminance -100..100], or null"
+                    ),
+                )
+            };
+            let Some(array) = value.as_array().filter(|rows| rows.len() == 3) else {
+                return Err(bad());
+            };
+            let hue = array[0].as_f64().filter(|v| v.is_finite()).ok_or_else(bad)?;
+            let sat = array[1]
+                .as_f64()
+                .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+                .ok_or_else(bad)?;
+            let lum = array[2]
+                .as_f64()
+                .filter(|v| v.is_finite() && (-100.0..=100.0).contains(v))
+                .ok_or_else(bad)?;
+            Ok(Some(Some([hue as f32, sat as f32, lum as f32])))
+        }
+    }
+}
+
 /// Applies a partial `overrides` object onto `o` (`null` clears a field).
 fn apply_overrides(o: &mut PostOverrides, value: &Value) -> Result<(), RpcError> {
     let map = value
@@ -498,7 +620,7 @@ fn apply_overrides(o: &mut PostOverrides, value: &Value) -> Result<(), RpcError>
         Some(v) => Some(Some(v.as_str().and_then(parse_tonemap).ok_or_else(|| {
             invalid(
                 "invalid_override",
-                "override `tonemap` must be agx, aces_fitted or neutral, or null",
+                "override `tonemap` must be agx, aces_fitted, neutral or none, or null",
             )
         })?)),
     };
@@ -569,6 +691,45 @@ fn apply_overrides(o: &mut PostOverrides, value: &Value) -> Result<(), RpcError>
         scalar("chromatic_aberration", 0.0, 0.05)?,
     ];
     let colors = [rgb("lift")?, rgb("gamma")?, rgb("gain")?, rgb("fog_tint")?];
+    let amount = |key: &str| scalar(key, -100.0, 100.0);
+    let curve_shadows = amount("curve_shadows")?;
+    let curve_darks = amount("curve_darks")?;
+    let curve_lights = amount("curve_lights")?;
+    let curve_highlights = amount("curve_highlights")?;
+    let split_shadows = scalar("split_shadows", 0.0, 100.0)?;
+    let split_darks = scalar("split_darks", 0.0, 100.0)?;
+    let split_lights = scalar("split_lights", 0.0, 100.0)?;
+    let vibrance = amount("vibrance")?;
+    let wheel_blending = scalar("wheel_blending", 0.0, 100.0)?;
+    let wheel_balance = amount("wheel_balance")?;
+    let whites = amount("whites")?;
+    let blacks = amount("blacks")?;
+    let local_highlights = amount("local_highlights")?;
+    let local_shadows = amount("local_shadows")?;
+    let clarity = amount("clarity")?;
+    let knots = |key: &str| eight(map, key, 0.0, 1.0);
+    let bands = |key: &str| eight(map, key, -100.0, 100.0);
+    let curve_master = knots("curve_master")?;
+    let curve_red = knots("curve_red")?;
+    let curve_green = knots("curve_green")?;
+    let curve_blue = knots("curve_blue")?;
+    let mixer_hue = bands("mixer_hue")?;
+    let mixer_sat = bands("mixer_sat")?;
+    let mixer_lum = bands("mixer_lum")?;
+    let wheel_shadows = wheel(map, "wheel_shadows")?;
+    let wheel_midtones = wheel(map, "wheel_midtones")?;
+    let wheel_highlights = wheel(map, "wheel_highlights")?;
+    let local_tone = match map.get("local_tone") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::Bool(on)) => Some(Some(*on)),
+        Some(_) => {
+            return Err(invalid(
+                "invalid_override",
+                "override `local_tone` must be true, false, or null",
+            ));
+        }
+    };
     let scalars = [
         &mut o.exposure_compensation,
         &mut o.exposure_min_ev100,
@@ -608,6 +769,55 @@ fn apply_overrides(o: &mut PostOverrides, value: &Value) -> Result<(), RpcError>
     }
     if let Some(value) = eye {
         o.eye = value;
+    }
+    let amounts = [
+        (&mut o.curve_shadows, curve_shadows),
+        (&mut o.curve_darks, curve_darks),
+        (&mut o.curve_lights, curve_lights),
+        (&mut o.curve_highlights, curve_highlights),
+        (&mut o.split_shadows, split_shadows),
+        (&mut o.split_darks, split_darks),
+        (&mut o.split_lights, split_lights),
+        (&mut o.vibrance, vibrance),
+        (&mut o.wheel_blending, wheel_blending),
+        (&mut o.wheel_balance, wheel_balance),
+        (&mut o.whites, whites),
+        (&mut o.blacks, blacks),
+        (&mut o.local_highlights, local_highlights),
+        (&mut o.local_shadows, local_shadows),
+        (&mut o.clarity, clarity),
+    ];
+    for (slot, value) in amounts {
+        if let Some(value) = value {
+            *slot = value;
+        }
+    }
+    let curves = [
+        (&mut o.curve_master, curve_master),
+        (&mut o.curve_red, curve_red),
+        (&mut o.curve_green, curve_green),
+        (&mut o.curve_blue, curve_blue),
+        (&mut o.mixer_hue, mixer_hue),
+        (&mut o.mixer_sat, mixer_sat),
+        (&mut o.mixer_lum, mixer_lum),
+    ];
+    for (slot, value) in curves {
+        if let Some(value) = value {
+            *slot = value;
+        }
+    }
+    let wheels = [
+        (&mut o.wheel_shadows, wheel_shadows),
+        (&mut o.wheel_midtones, wheel_midtones),
+        (&mut o.wheel_highlights, wheel_highlights),
+    ];
+    for (slot, value) in wheels {
+        if let Some(value) = value {
+            *slot = value;
+        }
+    }
+    if let Some(value) = local_tone {
+        o.local_tone = value;
     }
     Ok(())
 }
@@ -1190,5 +1400,66 @@ mod tests {
             assert!(guide.contains(method), "guide lacks {method}");
             assert!(book.contains(method), "book lacks {method}");
         }
+    }
+
+    #[test]
+    fn photographic_overrides_store_and_a_bad_row_changes_nothing() {
+        let mut world = World::new();
+        let entity = world.spawn(at(0.0)).id();
+        let out = set_post_volume(
+            &mut world,
+            &json!({
+                "entity": entity.to_bits(),
+                "shape": { "kind": "unbound" },
+                "overrides": {
+                    "vibrance": 30.0,
+                    "curve_master": [0.0, 0.1, 0.2, 0.4, 0.55, 0.7, 0.85, 1.0],
+                    "wheel_shadows": [12.0, 40.0, -10.0],
+                    "local_tone": false
+                }
+            }),
+        )
+        .expect("grade overrides");
+        assert_eq!(out["after"]["overrides"]["vibrance"], 30.0);
+        let stored = world.get::<PostVolume>(entity).expect("volume").overrides;
+        assert_eq!(stored.vibrance, Some(30.0));
+        assert_eq!(
+            stored.curve_master,
+            Some([0.0, 0.1, 0.2, 0.4, 0.55, 0.7, 0.85, 1.0])
+        );
+        assert_eq!(stored.wheel_shadows, Some([12.0, 40.0, -10.0]));
+        assert_eq!(stored.local_tone, Some(false));
+        let err = set_post_volume(
+            &mut world,
+            &json!({
+                "entity": entity.to_bits(),
+                "overrides": { "curve_master": [0.0, 1.0] }
+            }),
+        )
+        .expect_err("short curve");
+        assert_eq!(reason(&err), "invalid_override");
+        assert_eq!(
+            world
+                .get::<PostVolume>(entity)
+                .expect("volume")
+                .overrides
+                .vibrance,
+            Some(30.0)
+        );
+        set_post_volume(
+            &mut world,
+            &json!({
+                "entity": entity.to_bits(),
+                "overrides": { "vibrance": null, "local_tone": null }
+            }),
+        )
+        .expect("clear");
+        let cleared = world.get::<PostVolume>(entity).expect("volume").overrides;
+        assert_eq!(cleared.vibrance, None);
+        assert_eq!(cleared.local_tone, None);
+        assert_eq!(
+            cleared.curve_master,
+            Some([0.0, 0.1, 0.2, 0.4, 0.55, 0.7, 0.85, 1.0])
+        );
     }
 }

@@ -16,8 +16,8 @@ use std::sync::Arc;
 use regia_app::prelude::*;
 use regia_render::shading_model::{MaterialShading, ShadingModel};
 use regia_render::{
-    CpuMaterial, MeshRenderer, RenderSettings, RuntimeRenderer, SubsurfaceFactors, SubsurfaceKernel,
-    SubsurfaceProfile, SubsurfaceStats, SubsurfaceUnsupported,
+    CpuMaterial, MeshRenderer, RenderSettings, RuntimeRenderer, SkinScatterPath, SubsurfaceFactors,
+    SubsurfaceKernel, SubsurfaceProfile, SubsurfaceStats, SubsurfaceUnsupported,
 };
 use serde_json::{Map, Value, json};
 
@@ -196,9 +196,14 @@ pub(crate) fn report(world: &mut World) -> Value {
                 )
             });
     let materials = materials_json(world);
+    let path = world
+        .get_resource::<RuntimeRenderer>()
+        .map(|renderer| renderer.0.skin_scatter())
+        .unwrap_or(SkinScatterPath::PreIntegrated);
     json!({
         "enabled": requested,
         "kernel": kernel.name(),
+        "path": path.name(),
         "materials": materials,
         "frame": world
             .get_resource::<RuntimeRenderer>()
@@ -206,9 +211,11 @@ pub(crate) fn report(world: &mut World) -> Value {
     })
 }
 
-/// `render.set_subsurface { enabled?, kernel? }`: switches the active profile's knob and picks the
-/// blur's kernel (`screen` or `tangent`). At least one is needed. Returns the knob before and after
-/// (`before`, `after`) and the kernel's (`kernel.before`, `kernel.after`).
+/// `render.set_subsurface { enabled?, kernel?, path? }`: switches the active profile's knob, picks
+/// the blur's kernel (`screen` or `tangent`) and the skin scatter path (`pre_integrated` or
+/// `screen`). At least one is needed. `path: screen` also turns the knob on. `pre_integrated` does
+/// not turn it off. Returns the knob, the kernel and the path before and after; the path after is
+/// the one the renderer holds, which without a renderer is still the path before.
 pub(crate) fn set_enabled(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let enabled = crate::params::opt_bool(params, "enabled")?;
     let kernel = match crate::params::opt_str(params, "kernel")? {
@@ -218,35 +225,68 @@ pub(crate) fn set_enabled(world: &mut World, params: &Value) -> Result<Value, Rp
                 .ok_or_else(|| RpcError::invalid_params("`kernel` must be screen or tangent"))?,
         ),
     };
-    if enabled.is_none() && kernel.is_none() {
-        return Err(RpcError::invalid_params(
-            "give `enabled` (true or false), `kernel` (screen or tangent) or both",
-        ));
-    }
-    let Some(mut settings) = world.get_resource_mut::<RenderSettings>() else {
-        return Err(RpcError::not_found(
-            "no RenderSettings resource in this app",
-            "add regia_render::RenderPlugin (a host driving FrameRenderer itself sets \
-             FrameQuality::subsurface_scattering and FrameQuality::subsurface_kernel)",
-        ));
+    let path = match crate::params::opt_str(params, "path")? {
+        None => None,
+        Some(name) => Some(
+            SkinScatterPath::from_name(name)
+                .ok_or_else(|| RpcError::invalid_params("`path` must be pre_integrated or screen"))?,
+        ),
     };
-    let before = settings.profile.subsurface_scattering;
-    let kernel_before = settings.profile.subsurface_kernel;
-    let after = enabled.unwrap_or(before);
-    let kernel_after = kernel.unwrap_or(kernel_before);
-    if before != after {
-        settings.profile.subsurface_scattering = after;
+    if enabled.is_none() && kernel.is_none() && path.is_none() {
+        return Err(RpcError::invalid_params(
+            "give `enabled` (true or false), `kernel` (screen or tangent), `path` \
+             (pre_integrated or screen), or a combination",
+        ));
     }
-    if kernel_before != kernel_after {
-        settings.profile.subsurface_kernel = kernel_after;
-    }
+    let path_before = world
+        .get_resource::<RuntimeRenderer>()
+        .map(|renderer| renderer.0.skin_scatter())
+        .unwrap_or(SkinScatterPath::PreIntegrated);
+    let (before, after, kernel_before, kernel_after) = {
+        let Some(mut settings) = world.get_resource_mut::<RenderSettings>() else {
+            return Err(RpcError::not_found(
+                "no RenderSettings resource in this app",
+                "add regia_render::RenderPlugin (a host driving FrameRenderer itself sets \
+                 FrameQuality::subsurface_scattering and FrameQuality::subsurface_kernel)",
+            ));
+        };
+        let before = settings.profile.subsurface_scattering;
+        let kernel_before = settings.profile.subsurface_kernel;
+        let mut after = enabled.unwrap_or(before);
+        if path == Some(SkinScatterPath::Screen) {
+            after = true;
+        }
+        let kernel_after = kernel.unwrap_or(kernel_before);
+        if before != after {
+            settings.profile.subsurface_scattering = after;
+        }
+        if kernel_before != kernel_after {
+            settings.profile.subsurface_kernel = kernel_after;
+        }
+        (before, after, kernel_before, kernel_after)
+    };
+    // The path lives on the renderer. Without one nothing holds it, so the reply names the path
+    // in effect, the one `render.subsurface` reports, not the one the call asked for.
+    let path_after = match path {
+        Some(path) => world
+            .get_resource_mut::<RuntimeRenderer>()
+            .map_or(path_before, |mut renderer| {
+                renderer.0.set_skin_scatter(path);
+                renderer.0.skin_scatter()
+            }),
+        None => path_before,
+    };
     Ok(json!({
         "before": before,
         "after": after,
         "kernel": { "before": kernel_before.name(), "after": kernel_after.name() },
+        "path": { "before": path_before.name(), "after": path_after.name() },
         "note": "applies from the next frame; read render.subsurface. Only materials with the factors \
                  scatter (material.set_subsurface); terrain grass takes the foliage transmission with \
-                 the switch. A preset change (render.set_profile) replaces the profile and turns it off",
+                 the switch. path screen turns the switch on and uploads the Burley skin row; \
+                 pre_integrated keeps the Gaussian row and does not turn the switch off. A preset \
+                 change (render.set_profile) replaces the profile and turns the switch off; the \
+                 kernel returns to screen and the path stays",
     }))
 }
 
@@ -401,6 +441,92 @@ mod tests {
         assert_eq!(both["after"], true);
         assert_eq!(both["kernel"]["after"], "screen");
         assert_eq!(report(&mut world)["kernel"], "screen");
+        assert_eq!(report(&mut world)["path"], "pre_integrated");
+    }
+
+    /// `path: screen` turns the blur on and records the path; `pre_integrated` does not turn it off.
+    #[test]
+    fn the_skin_path_switches_and_screen_turns_the_blur_on() {
+        let mut world = World::new();
+        world.insert_resource(RenderSettings::default());
+        world.insert_resource(RuntimeRenderer(regia_render::FrameRenderer::new()));
+        assert!(set_enabled(&mut world, &json!({ "path": "wide" })).is_err());
+        assert_eq!(report(&mut world)["enabled"], false);
+        let on = set_enabled(&mut world, &json!({ "path": "screen" })).expect("screen");
+        assert_eq!(on["after"], true);
+        assert_eq!(on["path"]["after"], "screen");
+        assert!(world.resource::<RenderSettings>().profile.subsurface_scattering);
+        assert_eq!(
+            world.resource::<RuntimeRenderer>().0.skin_scatter(),
+            SkinScatterPath::Screen
+        );
+        let back = set_enabled(&mut world, &json!({ "path": "pre_integrated" })).expect("pre");
+        assert_eq!(back["after"], true, "pre_integrated leaves the switch on");
+        assert_eq!(back["path"]["before"], "screen");
+        assert_eq!(
+            world.resource::<RuntimeRenderer>().0.skin_scatter(),
+            SkinScatterPath::PreIntegrated
+        );
+    }
+
+    /// The path lives on the renderer, not on the profile. A preset change replaces the profile,
+    /// so the switch goes off and the kernel returns to screen, and the path is the one still set.
+    /// The schema and the book say that, and do not tell an agent to set the path again.
+    #[test]
+    fn a_preset_change_turns_the_switch_off_and_keeps_the_path() {
+        let mut world = World::new();
+        world.insert_resource(RenderSettings::default());
+        world.insert_resource(RuntimeRenderer(regia_render::FrameRenderer::new()));
+        let set = set_enabled(&mut world, &json!({ "path": "screen", "kernel": "tangent" })).expect("set");
+        assert_eq!(set["kernel"]["after"], "tangent");
+        let before = report(&mut world);
+        assert_eq!(
+            (
+                before["enabled"].clone(),
+                before["kernel"].clone(),
+                before["path"].clone()
+            ),
+            (json!(true), json!("tangent"), json!("screen"))
+        );
+        crate::render_profile::set(&mut world, &json!({ "preset": "desktop_high" })).expect("preset");
+        let after = report(&mut world);
+        assert_eq!(after["enabled"], false, "a preset turns the switch off");
+        assert_eq!(after["kernel"], "screen", "a preset replaces the kernel");
+        assert_eq!(after["path"], "screen", "a preset does not touch the path");
+        let schema = crate::schema::METHODS
+            .iter()
+            .find(|m| m.name == "render.set_subsurface")
+            .expect("render.set_subsurface is in the schema"); // invariant: test-only (cfg(test))
+        let reply = set_enabled(&mut world, &json!({ "path": "screen" }))
+            .expect("screen")
+            .to_string();
+        for text in [schema.description, reply.as_str()] {
+            assert!(text.contains("the path stays"), "{text}");
+            assert!(!text.contains("set the path again"), "{text}");
+        }
+        let book = include_str!("../../../book/agents/subsurface.md");
+        assert!(
+            !book.contains("set the path again"),
+            "the book page sends agents to set the path after a preset change"
+        );
+        assert!(
+            book.contains("the path stays"),
+            "the book page does not say the path stays on the renderer"
+        );
+    }
+
+    /// Without a renderer nothing holds the path. The reply then names the path in effect, the
+    /// one `render.subsurface` reports, instead of the one the call asked for.
+    #[test]
+    fn without_a_renderer_the_reply_names_the_path_in_effect() {
+        let mut world = World::new();
+        world.insert_resource(RenderSettings::default());
+        let on = set_enabled(&mut world, &json!({ "path": "screen" })).expect("screen");
+        assert_eq!(
+            on["path"],
+            json!({ "before": "pre_integrated", "after": "pre_integrated" })
+        );
+        assert_eq!(report(&mut world)["path"], "pre_integrated");
     }
 
     /// ADR-3170: `render.subsurface` counts the scene's scattering materials by why they cannot.

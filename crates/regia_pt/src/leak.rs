@@ -33,6 +33,13 @@ use regia_core::glam::{Mat4, Vec3};
 #[cfg(test)]
 thread_local! {
     /// Heap traversal stacks [`LeakGeometry`] allocated for a segment walk on this thread (tests).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     pub(crate) static MESH_SPAN_HEAP_STACKS: Cell<u64> = const { Cell::new(0) };
 }
 

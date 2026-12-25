@@ -463,3 +463,59 @@ fn a_release_and_press_in_one_frame_keeps_the_hold_timer() {
         "a release the fixed steps never saw keeps the hold time"
     );
 }
+
+/// Two full down edges banked inside one fixed step both reach that step.
+///
+/// Four render frames per fixed step: a 1 Hz fixed loop and 250 ms frames, so the durations
+/// divide evenly and the stepped frames are 4, 8 and 12. The key goes down on frame 6, up on
+/// frame 7, down on frame 8 and up on frame 12. Frames 6 and 7 run no step, so the completed
+/// tap and the new down both sit in the gap since the step on frame 4. The frame-level press
+/// view must name frames 6 and 8. A single banked press is still reported on one frame only
+/// (the other tests in this file).
+#[test]
+fn two_down_edges_inside_one_fixed_step_report_both_presses() {
+    let mut app = app_at(jump_on(InputSource::key("KeyA")), 4.0, 1.0, "Jump");
+    let mut press_frames = Vec::new();
+    let mut step_presses: Vec<(u64, Vec<u64>)> = Vec::new();
+    for frame in 1u64..=12 {
+        match frame {
+            6 => send_key(&mut app, "KeyA", ButtonState::Pressed),
+            7 => send_key(&mut app, "KeyA", ButtonState::Released),
+            8 => send_key(&mut app, "KeyA", ButtonState::Pressed),
+            12 => send_key(&mut app, "KeyA", ButtonState::Released),
+            _ => {}
+        }
+        app.update();
+        assert_eq!(
+            app.world().resource::<Time>().frame_count(),
+            frame,
+            "manual frames are numbered from 1"
+        );
+        if app.world().resource::<Actions>().just_pressed_this_frame("Jump") {
+            press_frames.push(frame);
+        }
+        let delivered = app
+            .world()
+            .resource::<Actions>()
+            .fixed_press_frames("Jump")
+            .to_vec();
+        if !delivered.is_empty() {
+            step_presses.push((frame, delivered));
+        }
+    }
+    assert_eq!(
+        counts(&app).step_pattern,
+        vec![0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+        "exactly four render frames per fixed step"
+    );
+    assert_eq!(
+        press_frames,
+        vec![6, 8],
+        "both down edges inside the step are presses; a banked tap must not hide the down on the step frame"
+    );
+    assert_eq!(
+        step_presses,
+        vec![(8, vec![6, 8])],
+        "the fixed step on frame 8 delivers both device down edges"
+    );
+}

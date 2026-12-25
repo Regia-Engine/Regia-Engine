@@ -153,6 +153,19 @@ impl SyntheticScene {
         camera: RestirCamera,
         previous: Option<&RestirCamera>,
     ) -> Self {
+        Self::with_lights(width, height, camera, previous, scatter_lights(light_count, seed))
+    }
+
+    /// The scene seen from `camera` with an explicit light list (the corridor tests build their
+    /// own lights). `previous` is as in [`Self::with_camera`].
+    #[must_use]
+    pub fn with_lights(
+        width: u32,
+        height: u32,
+        camera: RestirCamera,
+        previous: Option<&RestirCamera>,
+        lights: Vec<ManyLight>,
+    ) -> Self {
         let n = (width * height) as usize;
         let mut g = GBuffer {
             width,
@@ -197,7 +210,7 @@ impl SyntheticScene {
         Self {
             camera,
             gbuffer: g,
-            lights: scatter_lights(light_count, seed),
+            lights,
         }
     }
 }
@@ -233,6 +246,28 @@ pub fn scatter_lights(count: u32, seed: u32) -> Vec<ManyLight> {
             }
         })
         .collect()
+}
+
+/// A corridor of 37 small torches (10 lm) plus one big lamp (400 lm) at its far end: the many-small-
+/// lights scene where a far bright light wins power-weighted sampling everywhere (ADR-16277). The
+/// torches sit 2 m up along the corridor's length; the lamp's radius reaches the whole corridor so
+/// it dominates power-weighted sampling at every floor point while the near torches matter more
+/// locally.
+#[must_use]
+pub fn corridor_lights() -> Vec<ManyLight> {
+    let mut lights = Vec::with_capacity(38);
+    for i in 0..37 {
+        let x = ((i * 17) % 37) as f32 * (20.0 / 37.0);
+        lights.push(ManyLight::point([x, 2.0, 8.0], [1.0, 0.9, 0.7], 10.0, 8.0, 0.05));
+    }
+    lights.push(ManyLight::point(
+        [20.0, 3.0, 8.0],
+        [1.0, 1.0, 1.0],
+        400.0,
+        30.0,
+        0.5,
+    ));
+    lights
 }
 
 /// The matrix the GPU passes reconstruct with: kept beside the camera so a test can feed the same.

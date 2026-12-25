@@ -1,6 +1,6 @@
-// The example of docs/formats/motiondb-ron.md (v2: contact labels and the gait phase, ADR-2858).
+// The example of docs/formats/motiondb-ron.md (v3: per-clip custom feature channels, ADR-15797).
 (
-  format_version: 2,
+  format_version: 3,
   skeleton: "characters/hero.skeleton",
   schema: (
     root_joint: "hips",
@@ -20,7 +20,11 @@
   entries: [
     ( clip: "anim/walk.clip", looping: true, tags: ["walk"],
       spans: [ ( kind: landing_bias(-0.5), range: (0.0, 0.2) ),
-               ( kind: tag(["stop"]), range: (0.5, 0.6) ) ] ),
+               ( kind: tag(["stop"]), range: (0.5, 0.6) ) ],
+      custom_features: [
+        ( name: "style", value: scalar(0.5), weight: 1.5 ),
+        ( name: "aim_dir", value: vector([0.0, 0.0, 1.0]), weight: 0.75 ),
+      ] ),
     ( clip: "anim/run.clip", looping: true, tags: ["run"], trim: (0.1, 0.2) ),
     ( clip: "anim/stop.clip", tags: ["stop"], distance_matched: true ),
   ],

@@ -293,3 +293,100 @@ disabled volumes and texture cameras do nothing), `regia_vfx/tests/weather_volum
 unit tests in `regia_vfx::weather::volumes` (weights, empty and inverted shapes, tiers, rates), and
 `regia_agent::weather_volumes` (weights, blend order, the local weather the renderer reads,
 F0002).
+
+## Lightning (ADR-16458)
+
+Nothing flashes until a caller starts a strike. There is no thunder. `Weather::strike` (or the
+agent call below) starts one cloud-to-ground bolt on the frame it is called, when that call
+happens before `PostUpdate`. The flash, the emissive bolt and a short point light last
+`duration_s` seconds of game time and then are gone. At most eight strikes are live; a ninth
+ends the oldest.
+
+The bolt's shape is a pure function of the strike and its `seed` (SplitMix64, then midpoint
+displacement and coarser branches). Equal strikes produce an equal `geometry_hash` on every
+platform. The flash is a sum of return strokes, each decaying as `1 / (1 + (Δt / τ)²)`, faded
+over the last quarter of `duration_s` and exactly zero from then on.
+
+While a strike is live, the HDR sky, the cloud ambient and the fog's in-scatter gain the flash
+radiance, strongest toward the bolt. Surfaces gain a shadowless fill of `π × radiance` from
+that source, combined with the sky body's fill by illuminance. An airless level ignores the
+flash. The LDR sky path does not add it. The bolt casts no shadow and does not light rain or
+snow. Strikes are outside the `VfxScene` flash-start gate.
+
+`render.get_weather` adds `lightning`: `{ strikes: [{ id, seed, age_s, duration_s, envelope,
+geometry_hash }], sky_flash }`. `sky_flash` is null until the next frame's driver has written
+it. `strikes` is empty when nothing is live.
+
+`render.weather_strike` starts one strike and answers `{ id, strike, channel_top,
+light_position, peak_sky_radiance, vertices, triangles, geometry_hash }`. It creates `Weather`
+from the current cloud layer when there is none. The same object is accepted as `render.set_weather`'s
+`strike` field; the set result then includes `strike`. A bad strike answers `F0002` and changes
+nothing, including when it arrives on `render.set_weather`.
+
+Fields (defaults in parentheses):
+
+- `position` (required): where the bolt meets the ground, `[x, y, z]` world meters.
+- `seed` (0): integer seed of the bolt and of the stroke times.
+- `intensity` (40): peak illuminance from the sky, lux. Radiance is `intensity / π`.
+- `duration_s` (0.4): seconds until the flash, bolt and light are gone. Must be above 0.
+- `color`: linear RGB tint, normalized to unit luminance.
+- `cloud_base_m` (1500): height of the cloud base above `position`, meters.
+- `bolt_radius_m` (0.8): radius of the main channel, meters. Branches are half as thick.
+- `bolt_radiance` (1e6): peak surface radiance of the bolt, cd/m².
+- `detail` (6): midpoint-displacement levels of the main channel, clamped to 1..=8.
+- `jaggedness` (0.3): how far each midpoint moves across its segment, as a fraction of its length, clamped to 0..=1.
+- `branches` (4): branches off the main channel, at most 12.
+- `strokes` (3): return strokes, clamped to 1..=8.
+- `light_lumens` (2e9): peak luminous power of the bolt's point light. 0 draws no light.
+- `light_radius_m` (3000): influence radius of that light, meters.
+
+```json
+{ "method": "render.weather_strike", "params": { "position": [0.0, 0.0, 2000.0], "seed": 7 } }
+{ "method": "render.set_weather", "params": { "preset": "storm", "strike": { "position": [0.0, 0.0, 0.0], "seed": 1 } } }
+```
+
+Checks: `regia_vfx/tests/lightning.rs` (bit-equal geometry, the pinned hash, the envelope, a
+strike that lights its frame and is gone after `duration_s`), `regia_vfx/tests/lightning_frame.rs`
+(GPU: the strike frame is brighter than the frames before it and the frame after the duration
+is back at that baseline; skipped when no device comes up), `regia_render` `sky_flash_tests`
+(zero flash adds nothing; a flash lights the sky rows, the fill and the ambient; two fills
+combine by illuminance), `regia_scene` `sky_flash_sanitizes_its_radiance`, and
+`regia_agent::weather` (the hash is stable across ids, `render.set_weather`'s `strike` matches
+it, a bad strike answers `F0002` and leaves `Weather` absent).
+
+## Dust and ash (ADR-16458)
+
+Nothing dry falls until `precipitation_kind` is `dust`, `ash` or `custom:N`. `auto`, `rain`,
+`snow` and `sleet` are water and draw no motes. There is no new method: `render.set_weather`,
+`render.get_weather` and `render.precipitation` grow fields.
+
+A dust, ash or custom weather drops no water and does not wet surfaces. Its loading is
+`precipitation²` (`rates.particulate`, `0..1`). Extinction is `3.912 × precipitation² /
+visibility_m` of the look. The fog stays the air's grey; the look's tint colors the motes.
+
+Looks live in `config/weather.ron` (format v2) under `particulates`:
+
+- `dust` (default): visibility 500 m, tint `[0.55, 0.42, 0.28]`, fall 0.4 m/s, size 1.5 mm, opacity 0.6.
+- `ash` (default): visibility 800 m, tint `[0.25, 0.25, 0.25]`, fall 0.8 m/s, size 3.0 mm, opacity 0.8.
+- `custom`: a list. `custom:N` uses entry `N`.
+
+A v1 file still loads. `regia upgrade-project` rewrites only `format_version`. A preset that names
+`Custom(N)` past the list is refused at load. At run time a handle past the list uses the dust
+look. `render.set_weather` rejects `custom:N` past the list with `F0002` and changes nothing,
+including the weather that was already set.
+
+Motes use the snow budget and the flake draw, after the flakes. With loading 0 the instance count
+stays the flake count. `render.get_weather` `rates` includes `particulate`, and
+`precipitation_kind` is the label (`dust`, `ash`, `custom:N`, or a water name).
+`render.precipitation` `drawn` and `wanted` include `particulates`. Hail is still rejected.
+
+```json
+{ "method": "render.set_weather", "params": { "precipitation_kind": "dust", "precipitation": 1.0 } }
+{ "method": "render.set_weather", "params": { "precipitation_kind": "custom:0", "precipitation": 0.5 } }
+```
+
+Checks: `regia_vfx` weather model tests (a particulate thickens the air and drops no water; a blend
+keeps the loaded look), `regia_vfx` weather config tests (a v1 file loads, looks validate, a
+`Custom` past the list is refused), `regia_vfx` precip tests (`a_dust_storm_draws_motes_and_no_water`),
+`regia_agent::weather` (`set_takes_the_particulate_kinds`: dust and ash set, `custom:0` past an
+empty list answers `F0002` and leaves the weather), and the format corpus fixture `weather/v2.ron`.

@@ -14,10 +14,11 @@ One mesh entity's model, or (no `entity`) every entity that has one.
 ```
 
 With `entity`: `{ entity, model: "standard" | "skin" | "eye" | "emissive", skin? | eye?, sheen:
-{ color, roughness } | null, thin_film, fog, sky_layer, material_key, shares_material_with: [entity] }`.
+{ color, roughness } | null, thin_film, fog, sky_layer, sky_mesh, material_key, shares_material_with: [entity] }`.
 Without: `{ entities: [...], table: { materials, shaded_draws, conflicts } | null, renderer:
 { materials, sky_layer: { drawn, ignored } } | null }`. `fog` and `sky_layer` are the material's
-switches ([Sky materials](sky-materials.md)). `table`
+switches ([Sky materials](sky-materials.md)). `sky_mesh` is true when the entity draws as a sky mesh: its `SkyMesh`
+marker or the material's own `sky_mesh` switch. `table`
 is the last extracted frame: `conflicts` counts draws whose entity disagrees with an earlier
 entity on the same material (that entity's model is drawn, not theirs). `renderer.materials` is
 how many materials the runtime renderer shades with a non-standard model.
@@ -58,8 +59,12 @@ Returns `{ before, after }`.
 | `iris_radius` | 0.16 | Iris (limbus) radius. |
 | `limbus_width`, `limbus_darkening` | 0.025, 0.6 | The dark ring at the iris edge. |
 | `iris_depth` | 0.04 | Depth of the iris under the cornea at the pupil (0 = no refraction). |
-| `cornea_ior`, `cornea_roughness` | 1.376, 0.05 | Refraction index and the wet cornea's specular roughness. |
+| `cornea_ior`, `cornea_roughness` | 1.376, 0.05 | Refraction index and the cornea clearcoat's roughness. |
 | `socket_occlusion`, `occlusion_start`, `occlusion_end` | 0.35, 0.3, 0.5 | Darkening toward the eyeball's edge. |
+| `tear_roughness`, `tear_weight` | 0.02, 1 | A sharper water-film specular lobe on the cornea and the sclera. Weight 0 leaves the clearcoat only. |
+| `meniscus_strength`, `meniscus_v`, `meniscus_width` | 0, 0.68, 0.04 | Optional lower-lid tear line. Strength 0 draws no band. v is the band's centre (larger v is lower on the lab sphere map). |
+
+On Adreno the forward shader compiles the tear film and the tear line out (ADR-15773): an eye there draws the cornea clearcoat alone, whatever `tear_weight` and `meniscus_strength` say.
 
 Check it worked: `seeing.screenshot` before and after the edit and compare; the entity's material
 must not be shared with an entity that should stay standard (`shares_material_with`), and

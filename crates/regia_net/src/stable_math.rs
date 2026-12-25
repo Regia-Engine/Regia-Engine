@@ -89,6 +89,10 @@ pub(crate) fn quat_mul(a: Quat, b: Quat) -> Quat {
 /// Rotates `v` by the (near-)unit quaternion `q` with the two-cross formula
 /// `t = 2 q_v × v; v + q_w t + q_v × t`, all scalar IEEE ops (glam's `Quat * Vec3` uses
 /// SIMD dot products and fused multiply-adds).
+#[cfg_attr(
+    not(feature = "ecs"),
+    allow(dead_code, reason = "only the ECS dilation offset rotates by it (ADR-16136)")
+)]
 pub(crate) fn quat_rotate_vec3(q: Quat, v: Vec3) -> Vec3 {
     let u = Vec3::new(q.x, q.y, q.z);
     let t = 2.0 * u.cross(v);

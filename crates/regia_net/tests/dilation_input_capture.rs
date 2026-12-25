@@ -479,3 +479,87 @@ fn the_rig_uses_the_default_prediction_settings() {
     let s = hub.clients[0].world.resource::<NetSettings>().prediction.clone();
     assert_eq!(s, PredictionSettings::default());
 }
+
+/// Spec 120 addendum A1 test 4 (ADR-16447): stepping input delay 0 -> 4 -> 1 during a run moves
+/// the predicted present via § 9.3 fractional dilation (never jumping a tick or hitching the
+/// rendered pawn), and every one-step press applies exactly once on both client and server.
+#[test]
+fn input_delay_stepping_zero_to_four_to_one_applies_every_press_once_without_jump() {
+    const TOTAL_STEPS: usize = 3_600;
+    // 4 ticks each way -> RTT = 9 ticks (150 ms at 60 Hz), lead >= 6 so d = 4 fits under lead - 1.
+    let mut hub = rig(51, 2, 4, TOTAL_STEPS as u64);
+
+    // Phase 1: d = 0 (policy off) for 300 steps.
+    hub.run(300);
+    for c in &hub.clients {
+        assert_eq!(c.world.resource::<ClientPrediction>().input_delay_ticks(), 0);
+    }
+
+    // Phase 2: step d from 0 -> 4 (takes ~80 steps via 5% dilation). Run 400 steps.
+    for c in &mut hub.clients {
+        regia_net::predict::set_input_delay(&mut c.world, InputDelayPolicy::fixed(4)).expect("set d=4");
+    }
+    hub.run(400);
+    for c in &hub.clients {
+        let cp = c.world.resource::<ClientPrediction>();
+        assert_eq!(cp.input_delay_ticks(), 4, "peer {}: d should reach 4", c.peer.0);
+    }
+
+    // Phase 3: lower d from 4 -> 1 (3 calm windows of 5 s = 900 steps + dilation). Run 2,900 steps.
+    for c in &mut hub.clients {
+        regia_net::predict::set_input_delay(&mut c.world, InputDelayPolicy::fixed(1)).expect("set d=1");
+    }
+    hub.run(2_900);
+    for c in &hub.clients {
+        let cp = c.world.resource::<ClientPrediction>();
+        assert_eq!(
+            cp.input_delay_ticks(),
+            1,
+            "peer {}: d should settle to 1 after calm windows",
+            c.peer.0
+        );
+    }
+
+    // Every one-step press issued was applied exactly once on client (first time) and server.
+    let events = check_presses(&hub, "input_delay 0->4->1");
+    assert!(
+        events > 0,
+        "expected dilation events during 0 -> 4 -> 1 transitions"
+    );
+
+    // Verify the predicted present never jumped a tick (> 2 or backward) and the rendered pawn
+    // moved smoothly within [0.5 * STEP_M, 1.5 * STEP_M] on every frame after warmup.
+    for c in &hub.clients {
+        let trace = &c.world.resource::<Trace>().0;
+        let last = trace.last().expect("frames ran");
+        assert_eq!(
+            (last.corrections, last.resyncs, last.resets),
+            (0, 0, 0),
+            "peer {}: clean link with d stepping 0 -> 4 -> 1 must not mispredict or resync",
+            c.peer.0
+        );
+        let start = trace.iter().position(|r| r.rendered_x.is_some()).expect("hero") + 120;
+        for (i, w) in trace[start..].windows(2).enumerate() {
+            assert!(
+                w[1].tick >= w[0].tick && w[1].tick - w[0].tick <= 2,
+                "peer {} frame {}: present tick jumped {} -> {}",
+                c.peer.0,
+                start + i + 1,
+                w[0].tick,
+                w[1].tick
+            );
+            let (Some(a), Some(b)) = (w[0].rendered_x, w[1].rendered_x) else {
+                continue;
+            };
+            let moved = b - a;
+            assert!(
+                (0.5 * STEP_M..=1.5 * STEP_M).contains(&moved),
+                "peer {} frame {}: rendered pawn hitched {moved} m (steady {STEP_M}); ticks {} -> {}",
+                c.peer.0,
+                start + i + 1,
+                w[0].tick,
+                w[1].tick
+            );
+        }
+    }
+}

@@ -168,7 +168,8 @@ budget (`renderer.budget` for your layout) says which applies.
               "finest_below_m": 3.5, "room_rule": true, "screen_bytes": 16588800,
               "seed_updates": 4, "visibility_blend": true, "screen_max": [960, 540],
               "recent_weight": 3, "front_weights": true, "edge_visibility": false,
-              "irradiance_gradients": 1.0,
+              "irradiance_gradients": 1.0, "moving_caster_frames": 0,
+              "moving_caster_hysteresis": 0.6,
               "young_budget": 3072, "young_settle_frames": 116 }, "..."],
   "renderer": { "tier": "low", "custom": false, "active": false, "enabled_override": null,
                 "budget": { "probes": 19200, "...": "..." }, "settled_frames": null,
@@ -223,6 +224,13 @@ budget (`renderer.budget` for your layout) says which applies.
   lookup time (`gpu_stages_ms.irradiance`, `lookup`). If a crease near a sun patch's edge looks smeared, check
   that it is 1: a 0 where the tier sets 1 means a host replaced the tier's settings
   (`renderer.custom` is then true).
+- Per tier (ADR-16364): `moving_caster_frames` and `moving_caster_hysteresis` are the moving-caster hold, 0 (off)
+  and 0.6 on every tier. A host that sets `DdgiSettings::moving_caster_frames` above 0 makes a probe whose rays
+  meet a rigid mesh whose matrix changed since the last frame blend at `moving_caster_hysteresis` instead of its
+  own (0.97 on the finest cascade) for that many frames after the last such hit, so the bounce light near a
+  moving door or vehicle follows it instead of trailing it for a second or more. It costs one word of probe
+  memory per probe (counted in `probe_bytes`) and no ray; probes away from moving meshes keep their long
+  average. A host value makes `renderer.custom` true.
 
 ### render.set_dynamic_gi
 

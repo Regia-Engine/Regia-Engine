@@ -122,6 +122,28 @@ impl CookOptions {
     }
 }
 
+/// A table error returns before overlay fill. Remove a previous summary so it cannot describe a
+/// fill this cook did not do. Clearing is a warning, the same way a failed summary write is: the
+/// table error is still the cook result.
+fn finish_bad_table(
+    mut report: CookReport,
+    cache_dir: &Path,
+    started: Instant,
+    source: &str,
+    err: String,
+) -> Result<CookReport, CookError> {
+    report.errors.push((source.to_string(), err));
+    if let Err(clear_err) =
+        crate::overlay_roots::sync_summary(cache_dir, &crate::overlay_roots::OverlayFillSummary::default())
+    {
+        report
+            .warnings
+            .push(format!("overlay fill summary was not cleared: {clear_err}"));
+    }
+    report.elapsed_ms = started.elapsed().as_millis();
+    Ok(report)
+}
+
 /// Cook every asset under `assets/`, with the project's shared cook cache (`Regia.toml`
 /// `[cook.shared_cache]`, off by default; ADR-2612).
 pub fn cook_project(options: CookOptions) -> Result<CookReport, CookError> {
@@ -175,39 +197,32 @@ pub fn cook_project_cancellable(
     // A bad `[cook.textures]` table fails the cook before anything is cooked with the wrong
     // formats (ADR-2063).
     if let Some(err) = inputs.texture_policy_error() {
-        report.errors.push(("Regia.toml".to_string(), err.to_string()));
-        report.elapsed_ms = started.elapsed().as_millis();
-        return Ok(report);
+        return finish_bad_table(report, &cache_dir, started, "Regia.toml", err.to_string());
     }
     // A bad `[cook] texture_quality` fails the cook the same way (ADR-7217).
     if let Some(err) = inputs.texture_quality_error() {
-        report.errors.push(("Regia.toml".to_string(), err.to_string()));
-        report.elapsed_ms = started.elapsed().as_millis();
-        return Ok(report);
+        return finish_bad_table(report, &cache_dir, started, "Regia.toml", err.to_string());
     }
     // A bad `[content.diet]` fails the cook the same way (ADR-8461): no texture may cook without
     // the cap the project asked for.
     if let Some(err) = inputs.diet_error() {
-        report.errors.push(("Regia.toml".to_string(), err.to_string()));
-        report.elapsed_ms = started.elapsed().as_millis();
-        return Ok(report);
+        return finish_bad_table(report, &cache_dir, started, "Regia.toml", err.to_string());
     }
     // A bad `config/import_rules.ron` fails the cook the same way (ADR-3321): no source may cook
     // with settings its rules could not contribute.
     if let Some(err) = inputs.import_rules_error() {
-        report.errors.push((
-            regia_asset::import_rules::IMPORT_RULES_FILE.to_string(),
+        return finish_bad_table(
+            report,
+            &cache_dir,
+            started,
+            regia_asset::import_rules::IMPORT_RULES_FILE,
             err.to_string(),
-        ));
-        report.elapsed_ms = started.elapsed().as_millis();
-        return Ok(report);
+        );
     }
     // A bad `[cook.shared_cache]` table fails the cook the same way; an unreachable cache is a
     // warning (ADR-2612).
     if let Err(err) = crate::cook_cache::attach(&mut inputs, shared, &mut report.warnings) {
-        report.errors.push(("Regia.toml".to_string(), err));
-        report.elapsed_ms = started.elapsed().as_millis();
-        return Ok(report);
+        return finish_bad_table(report, &cache_dir, started, "Regia.toml", err);
     }
     // Missing glTF buffers and images are filled from `[cook.overlay_roots]` before discovery,
     // so the cook sees one tree. A bad table fails the cook the same way as the shared cache
@@ -232,9 +247,7 @@ pub fn cook_project_cancellable(
             report.overlay_fill = fill;
         }
         Err(err) => {
-            report.errors.push(("Regia.toml".to_string(), err));
-            report.elapsed_ms = started.elapsed().as_millis();
-            return Ok(report);
+            return finish_bad_table(report, &cache_dir, started, "Regia.toml", err);
         }
     }
     // The LOD class table's own problems, once per cook (each glTF re-reads it).
@@ -1912,6 +1925,18 @@ fn cook_imported(
                 vec![],
             )
         }
+        // Spring-bone setups (`.spring.ron` v1/v2, ADR-15980): validated and cooked as canonical v2 RON.
+        "ron" if crate::spring_cook::is_spring_ron(source) => {
+            let (id, settings_hash, payload) = crate::spring_cook::cook_spring_ron(source, bytes)?;
+            (
+                crate::spring_cook::SPRING_IMPORTER.to_string(),
+                settings_hash,
+                id,
+                crate::spring_cook::SPRING_TYPE_PATH.to_string(),
+                payload,
+                vec![],
+            )
+        }
         other => {
             return Err(CookError::UnsupportedExtension(other.to_string()));
         }
@@ -3512,16 +3537,23 @@ pub(crate) fn cook_rgba8_payload(
     let (width, height, rgba8) = settings.fit(img.width, img.height, img.rgba8);
     let img = regia_asset::CookedImage { width, height, rgba8 };
     // `compress: false` (or an image too small for a block) stays RGBA8.
+    let rdo_lambda = if settings.bc7_rdo() {
+        crate::bc7_rdo::BC7_RDO_DEFAULT_LAMBDA
+    } else {
+        0.0
+    };
     let cooked = settings.compress().then(|| {
-        crate::texture_compress::cook_texture_rgba8_coverage(
-            img.width,
-            img.height,
-            &img.rgba8,
-            usage,
-            platform,
-            settings.quality_or(crate::project_texture_quality::default_texture_quality()),
-            settings.coverage_cutoff(usage),
-        )
+        crate::bc7_rdo::with_bc7_rdo(rdo_lambda, || {
+            crate::texture_compress::cook_texture_rgba8_coverage(
+                img.width,
+                img.height,
+                &img.rgba8,
+                usage,
+                platform,
+                settings.quality_or(crate::project_texture_quality::default_texture_quality()),
+                settings.coverage_cutoff(usage),
+            )
+        })
     });
     match cooked {
         Some(Ok(tex)) => {

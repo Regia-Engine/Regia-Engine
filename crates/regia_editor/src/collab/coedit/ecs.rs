@@ -63,6 +63,16 @@ impl EditorCommand for AuthoredEntry {
     fn activity_targets(&self) -> (Vec<u64>, Vec<String>) {
         self.inner.activity_targets()
     }
+
+    fn history_author(&self) -> Option<crate::history_author::HistoryAuthor> {
+        if self.author.remote {
+            Some(crate::history_author::HistoryAuthor::collaborator(
+                self.author.label.clone(),
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 fn schema(message: impl Into<String>) -> Refusal {

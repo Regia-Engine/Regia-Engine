@@ -55,3 +55,4 @@ Specs written from the public-sources spec set (ADR-1526, behavior only; ADR-157
 | [142 — Physics v2: the deterministic core](142-physics-v2.md) | Physics v2 plan (Strict/Fast modes, pluggable deterministic math, state codec and hash; grows lane by lane; ADR-14144) | `regia_phys_core`, `regia_detsim`, `xtask` |
 | [137 — Georeferenced terrain generation](137-georeferenced-terrain.md) | P-250, v1 O-PARITY | `regia_asset`, `regia_asset_pipeline`, `regia_editor` |
 | [138 — Model-driven asset creation](138-generative-asset-workflow.md) | P-372, v1 O-PARITY; PNG first slice | `regia_editor` |
+| [146 — Agent workflow addenda](146-agent-workflow-addenda.md) | ADR-16384 (proposed): agent turns, project brief, proposal preview, playtest, tuning panels, presence, mobile RAM ceiling, AI usage | `regia_editor`, `regia_agent`, `regia_render`, `regia_platform` |

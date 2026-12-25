@@ -38,6 +38,10 @@
 //! mutates no saved world state, and yields identical results in [`Mode::Strict`] and
 //! [`Mode::Fast`] at any concurrency level.
 
+use super::contacts::{
+    ContactManifold, ContactQuery, ContactQueryError, ContactScratch, PlacedShape, append_shape_contacts,
+    visit_triangle_contacts,
+};
 use core::cmp::Ordering;
 
 use crate::body::{BodyType, QueryGeometry};
@@ -603,6 +607,21 @@ impl ClosestPointInput {
 /// `source == HitSource::Body` and stable body ids. [`UnifiedQueryWorld`] sorts the merged output
 /// into [`QueryHit::cmp_order`].
 pub trait BodyQueryBackend: Sync {
+    /// Appends geometric contacts. Custom backends override this to support contact batches.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` unless the backend implements this operation.
+    fn overlap_contacts(
+        &self,
+        query: &ContactQuery<'_>,
+        mode: Mode,
+        out: &mut Vec<ContactManifold>,
+        scratch: &mut ContactScratch,
+    ) -> Result<(), ContactQueryError> {
+        let _ = (query, mode, out, scratch);
+        Err(ContactQueryError::Unsupported)
+    }
+
     /// Append all ray hits against bodies passing `filter` into `out`.
     fn ray_cast(&self, ray: RayInput, filter: &QueryFilter, mode: Mode, out: &mut Vec<QueryHit>);
 
@@ -701,6 +720,21 @@ fn fold_column_extent(acc: BodyColumnExtent, aabb: Aabb, xz: [f32; 2]) -> BodyCo
 /// Implementations must take `&self`, mutate no saved state, and emit hits with
 /// `source == HitSource::Static` and stable static ids.
 pub trait StaticQueryBackend: Sync {
+    /// Appends geometric contacts. Custom backends override this to support contact batches.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` unless the backend implements this operation.
+    fn overlap_contacts(
+        &self,
+        query: &ContactQuery<'_>,
+        mode: Mode,
+        out: &mut Vec<ContactManifold>,
+        scratch: &mut ContactScratch,
+    ) -> Result<(), ContactQueryError> {
+        let _ = (query, mode, out, scratch);
+        Err(ContactQueryError::Unsupported)
+    }
+
     /// Append all ray hits against static geometry passing `filter` into `out`.
     fn ray_cast(&self, ray: RayInput, filter: &QueryFilter, mode: Mode, out: &mut Vec<QueryHit>);
 
@@ -732,6 +766,16 @@ pub trait StaticQueryBackend: Sync {
 pub struct EmptyBodyBackend;
 
 impl BodyQueryBackend for EmptyBodyBackend {
+    fn overlap_contacts(
+        &self,
+        _query: &ContactQuery<'_>,
+        _mode: Mode,
+        _out: &mut Vec<ContactManifold>,
+        _scratch: &mut ContactScratch,
+    ) -> Result<(), ContactQueryError> {
+        Ok(())
+    }
+
     fn ray_cast(&self, _ray: RayInput, _filter: &QueryFilter, _mode: Mode, _out: &mut Vec<QueryHit>) {}
     fn shape_cast(
         &self,
@@ -767,6 +811,16 @@ impl BodyQueryBackend for EmptyBodyBackend {
 pub struct EmptyStaticBackend;
 
 impl StaticQueryBackend for EmptyStaticBackend {
+    fn overlap_contacts(
+        &self,
+        _query: &ContactQuery<'_>,
+        _mode: Mode,
+        _out: &mut Vec<ContactManifold>,
+        _scratch: &mut ContactScratch,
+    ) -> Result<(), ContactQueryError> {
+        Ok(())
+    }
+
     fn ray_cast(&self, _ray: RayInput, _filter: &QueryFilter, _mode: Mode, _out: &mut Vec<QueryHit>) {}
     fn shape_cast(
         &self,
@@ -831,6 +885,36 @@ impl<'a> BruteForceBodyBackend<'a> {
 }
 
 impl BodyQueryBackend for BruteForceBodyBackend<'_> {
+    fn overlap_contacts(
+        &self,
+        query: &ContactQuery<'_>,
+        _mode: Mode,
+        out: &mut Vec<ContactManifold>,
+        scratch: &mut ContactScratch,
+    ) -> Result<(), ContactQueryError> {
+        for (idx, body) in self.world.bodies.iter().enumerate() {
+            if !body.alive
+                || !query
+                    .filter
+                    .accepts_body(idx as u64, body.body_type, self.body_layer(idx))
+            {
+                continue;
+            }
+            append_shape_contacts(
+                query,
+                PlacedShape {
+                    shape: body.shape.query_shape(query.filter.geometry).0,
+                    pose: body.transform,
+                },
+                HitSource::Body,
+                idx as u64,
+                scratch,
+                out,
+            );
+        }
+        Ok(())
+    }
+
     fn capture_tap(&self) -> Option<&dyn QueryTap> {
         Some(self.world)
     }
@@ -1016,6 +1100,35 @@ pub struct BodyEntry<'a> {
 pub struct SliceBodyBackend<'a>(pub &'a [BodyEntry<'a>]);
 
 impl BodyQueryBackend for SliceBodyBackend<'_> {
+    fn overlap_contacts(
+        &self,
+        query: &ContactQuery<'_>,
+        _mode: Mode,
+        out: &mut Vec<ContactManifold>,
+        scratch: &mut ContactScratch,
+    ) -> Result<(), ContactQueryError> {
+        for entry in self.0 {
+            if !query
+                .filter
+                .accepts_body(entry.stable_id, entry.body_type, entry.layer_mask)
+            {
+                continue;
+            }
+            append_shape_contacts(
+                query,
+                PlacedShape {
+                    shape: entry.shape,
+                    pose: entry.transform,
+                },
+                HitSource::Body,
+                entry.stable_id,
+                scratch,
+                out,
+            );
+        }
+        Ok(())
+    }
+
     fn ray_cast(&self, ray: RayInput, filter: &QueryFilter, _mode: Mode, out: &mut Vec<QueryHit>) {
         if !ray.is_valid() || !filter.include_bodies {
             return;
@@ -1363,6 +1476,51 @@ impl<'a> StaticScene<'a> {
 }
 
 impl StaticQueryBackend for StaticScene<'_> {
+    fn overlap_contacts(
+        &self,
+        query: &ContactQuery<'_>,
+        _mode: Mode,
+        out: &mut Vec<ContactManifold>,
+        scratch: &mut ContactScratch,
+    ) -> Result<(), ContactQueryError> {
+        for entry in &self.shapes {
+            if !query.filter.accepts_static(entry.stable_id, entry.layer_mask) {
+                continue;
+            }
+            append_shape_contacts(
+                query,
+                PlacedShape {
+                    shape: entry.shape,
+                    pose: entry.transform,
+                },
+                HitSource::Static,
+                entry.stable_id,
+                scratch,
+                out,
+            );
+        }
+        for entry in &self.tri_sources {
+            if !query.filter.accepts_static(entry.stable_id, entry.layer_mask) {
+                continue;
+            }
+            visit_triangle_contacts(
+                PlacedShape {
+                    shape: query.shape,
+                    pose: query.pose,
+                },
+                entry.source,
+                entry.transform,
+                query.margin,
+                scratch,
+                &mut |mut m| {
+                    m.stable_id = entry.stable_id;
+                    out.push(m);
+                },
+            );
+        }
+        Ok(())
+    }
+
     fn ray_cast(&self, ray: RayInput, filter: &QueryFilter, _mode: Mode, out: &mut Vec<QueryHit>) {
         if !ray.is_valid() || !filter.include_statics {
             return;

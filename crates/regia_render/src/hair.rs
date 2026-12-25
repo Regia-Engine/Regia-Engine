@@ -28,6 +28,8 @@
 //! 2003 (the lobe layout), Wyman & McGuire 2017 (hashed alpha), Jimenez 2014 (interleaved
 //! gradient noise).
 
+pub mod cards;
+
 use crate::lab_frame::{ALPHA_BLEND, ALPHA_MASK, LabMaterial};
 
 /// How a hair card resolves its alpha.

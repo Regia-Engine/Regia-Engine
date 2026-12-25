@@ -208,6 +208,8 @@ at 0.75, SGSR + SMAA scored below the old 0.85 bilinear + FXAA preset on all six
 Hi-Z — at every render scale, including the 0.67 budget; the forward pass writes a surface code into the HDR
 alpha for its composite. The lab, editor and probe-capture qualities keep the floor-only linear march.
 
+**Planar reflections (ADR-14607, ADR-15274).** A `PlanarReflector` draws the scene mirrored across its plane, clipped by an oblique near plane, through the frame's frustum and occlusion against that view. Calm water samples the most horizontal reflection. An opaque mirror (perceptual roughness under 0.01) is composited from the same textures after screen-space reflections, ahead of the probes. `RenderProfile.max_planar_reflectors` caps active reflectors: 0 on Mobile and the Steam Deck, 1 on Desktop Low, 2 on Desktop High, Ultra and Cinematic. A `PlanarReflectionBudget` resource replaces that row, which is how a lower tier turns the pass on. Spec 06 § 4 is the frame budget (desktop p99 ≤ 6.9 ms at 1080p High). This spec has no per-pass millisecond row for the reflection; a measured GPU time is compared with that frame budget.
+
 No preset uses MSAA: the shared (native) terrain draw and the planet sky (sky bodies, airless and Mars skies) run on single-sample HDR frames only, and an MSAA frame skips them (Mobile High moved from MSAA 4x to bilinear+FXAA at look-r2 round 8; the current preset is SMAA 1x at render scale 0.85). A map's exposure band (`LevelLook` `min_ev100`/`max_ev100`) also sets the fixed EV of a profile without auto exposure (Mobile Low): the band centre.
 
 **Small tiers (Deck, Desktop Low)** also run GPU-driven indirect draws and paged (retained) sun cascades. On every shipping preset, static geometry's TAAU motion comes from the depth buffer in one fullscreen pass (`RenderProfile::depth_velocity`): per-draw work does not dominate small frames (look-r2 round 9), and per-pixel camera motion is exact where per-vertex motion interpolates across large triangles (Desktop High and Ultra since round 10).
@@ -510,6 +512,16 @@ lane A ships on v0.5.1; if a partner game's shell can call `QualityTier::VeryLow
 delete its own profile). (3) Owner: a real 8 GB integrated-GPU laptop for the build machines? Recommended: not for v0.5.1; the
 N150 row proves the footprint, and a purchase only if a partner game's testers report paging on 8 GB machines.
 
+### Runtime sky meshes (ADR-16538)
+
+`SkyMesh` marks a mesh entity as a backdrop; `LabMaterial::as_sky_mesh()` supplies the same setup
+for direct frame submissions. Extraction caches a derived material per source `Arc` without
+editing shared materials. The dome draws first in the sky layer after opaque draws, at far depth,
+without depth writes or fog. Opaque geometry covers it, and other sky overlays cover the dome.
+This uses the existing sky-layer pass instead of a separate before-opaque pass. Multiple domes
+keep submission order. `LabMaterial::sky_mesh` defaults to false; neither it nor the runtime marker
+adds a field to a serialized scene format. `material.shading` reports the marker/material switch.
+
 ## 4. Render graph
 
 - `RenderGraph`: nodes declare inputs/outputs (textures, buffers) by name, create transient resources
@@ -521,11 +533,16 @@ N150 row proves the footprint, and a purchase only if a partner game's testers r
   - wraps each node with a CPU tracing span named `render_graph_node`.
 - Sub-graphs per **view** (camera): main camera, editor viewports, render-to-texture cameras, shadow
   views, reflection probe capture.
-- Plugins (UI, debug draw, editor overlays, VFX) insert nodes at named slots: `after_opaque`,
+- Plugins (UI, debug draw, editor overlays, VFX) insert nodes at named slots: `before_blended`
+  (inside the forward pass, between its opaque and blended draws; ADR-16538), `after_opaque`,
   `after_transparent`, `before_post`, `after_post`, `overlay`.
+  MSAA resolves opaque color before `before_blended`; a writing hook's resolved result is
+  expanded to the color samples before transparency resumes. Read-only observers keep the
+  original samples. `AfterOpaque` remains after all forward draws. `GraphSlot` is non-exhaustive;
+  downstream matches need a wildcard arm.
 - **Pass extension point** (ADR-1552): a host implements `FramePass` and calls
   `FrameRenderer::register_pass`; the frame records it into its own encoder at its slot, in registration
-  order (`after_opaque`, `after_transparent` and `before_post`: the scene-referred linear HDR image, on
+  order (`before_blended`, `after_opaque`, `after_transparent` and `before_post`: the scene-referred linear HDR image, on
   frames with one; `after_post` and `overlay`: the display image). `FRAME_STEPS` is the frame's
   recording order with the slots; `render.graph` publishes it with the registered passes' counters and the
   last GPU timings (`book/agents/render-graph.md`). A frame with no registered pass is unchanged. The
@@ -990,3 +1007,35 @@ minimum in § 2 cannot run on WebGL2. A capability-selected low raster path and
 asynchronous adapter/device startup are still required. The implementation audit
 is in `docs/plans/web-games/bringup-audit.md`; spec 141 on the web-games-spec lane
 sets the fuller proposed browser contract. No native golden or minimum is relaxed.
+
+### Photographic grade (ADR-15276, proposed)
+
+`ColorGrade.photo` holds the photographic grade. Global operations (parametric tone with
+movable splits, monotone master and per-channel point curves, an 8-band OkLCh mixer,
+vibrance, three-way wheels, whites and blacks) bake into the existing grading LUT, so a
+pixel does not pay more than the LUT sample that is already there. When every new amount
+is the default and no user LUT is set, the LUT stays off and lift / gamma / gain stays on
+the analytic path. Local highlights, shadows and clarity are one post pass after exposure
+and before bloom: a guided filter on log luminance at half resolution. The pass is off on
+the mobile and Deck presets, and on Android, unless the grade's `local_tone` switch forces
+it on. `gate_local_tone` runs after the lens-effects gate. Post volumes blend the new
+fields with the existing ones (spec 30).
+
+## Baked alpha-card inputs (ADR-15545)
+
+The existing hair-card model accepts optional runtime `LabMaterial::card_maps`: packed linear
+root-to-tip/depth/strand-ID/roughness RGBA and tangent-space flow XY. Every channel falls back
+independently; empty or unavailable textures keep the original tangent, v ramp, procedural
+shift and lobe widths. Root-to-tip also controls root darkening. Optical depth attenuates
+reflected light with a bounded exponential; it is a baked layer approximation. Flow follows the differentiated tangent frame under foliage sway (symmetric 1/64 m central
+difference, ADR-15781). Both shadow alpha and the depth prepass
+read the mapped ramp coordinate.
+
+The export packing, factor ranges, import/cook APIs, agent edits and generated lab are in
+[Hair cards](../../book/agents/hair-cards.md#baked-card-maps). Existing KTX2 formats and encoders
+are reused. Temporal alpha mips preserve mean opacity; fixed-cutoff mips reuse coverage
+preservation. Hashed hair resolves on TSR/TAA by default. Coverage retains ADR-245's Hashed
+resolution until an MSAA coverage pipeline exists. Mobile lite shading retains its existing
+standard-surface fallback for hair; use the full forward path or a graph (including foliage
+adoption) for the strand model. The Adreno card-map block uses the existing bounded forward
+variants and does not raise the proven base-shader ceiling.

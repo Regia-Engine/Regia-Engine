@@ -50,7 +50,7 @@ fn a_frame_uses_a_block_exactly_when_its_uniform_test_passes() {
         baked_volume: true,
         pane_trace: true,
     });
-    assert_eq!(all, ForwardExtras::ALL);
+    assert_eq!(all, ForwardExtras::ALL.without(ForwardExtras::CARD_MAPS));
     assert_eq!(
         all.names(),
         [
@@ -73,7 +73,7 @@ fn a_frame_uses_a_block_exactly_when_its_uniform_test_passes() {
 
 #[test]
 fn the_sets_are_bit_flags_over_the_blocks() {
-    assert_eq!(ForwardExtras::every().count(), 128);
+    assert_eq!(ForwardExtras::every().count(), 256);
     let mut bits = 0;
     for block in FORWARD_EXTRA_BLOCKS {
         assert_eq!(block.flag.bits().count_ones(), 1, "{}", block.name);
@@ -144,7 +144,9 @@ fn an_unkeyed_module_goes_without_the_five_adreno_blocks_only_on_adreno() {
     );
     assert_eq!(
         ForwardExtras::ALL.without(UNKEYED_OFF),
-        ForwardExtras::MESH_OCCLUDERS.union(ForwardExtras::PANE_TRACE),
+        ForwardExtras::MESH_OCCLUDERS
+            .union(ForwardExtras::PANE_TRACE)
+            .union(ForwardExtras::CARD_MAPS),
         "nor the pane trace, which every module had before ADR-10861"
     );
 }
@@ -167,6 +169,7 @@ fn a_keyed_module_gets_the_off_defines_of_its_missing_blocks_only() {
         names,
         [
             "FORWARD_NO_AMBIENT_VOLUMES",
+            "FORWARD_NO_CARD_MAPS",
             "FORWARD_NO_DEBUG_VIEWS",
             "FORWARD_NO_INTERIOR_BAKE",
             "FORWARD_NO_MESH_OCCLUDERS",
@@ -323,6 +326,8 @@ fn every_keyed_adreno_variant_fits_and_the_base_has_headroom() {
     let mut over = Vec::new();
     let mut table = Vec::new();
     let mut transmit_short = Vec::new();
+    // Keep the measured drop budget on its original block domain; card sets also retain their
+    // material model and pass the same expression ceiling below.
     // Every set measured once, on as many threads as there are cores.
     let measured = in_parallel(ForwardExtras::every().collect(), |extras| {
         (adreno_variant_sizes(extras), adreno_sizes(extras))
@@ -400,7 +405,10 @@ fn every_keyed_adreno_variant_fits_and_the_base_has_headroom() {
                     kept_t_traced.names()
                 ));
             }
-            if dropped_t != ForwardExtras::NONE {
+            if extras.contains(ForwardExtras::CARD_MAPS) && !kept_t.contains(ForwardExtras::CARD_MAPS) {
+                over.push(format!("card math was dropped for {:?}", extras.names()));
+            }
+            if dropped_t != ForwardExtras::NONE && !extras.contains(ForwardExtras::CARD_MAPS) {
                 transmit_short.push(format!("{:?} drops {:?}", extras.names(), dropped_t.names()));
             }
         }
@@ -554,9 +562,10 @@ const FAMILY_SINGLE_DROPS: [(ForwardFamily, ForwardExtras); 2] = [
     (ForwardFamily::VisbufferLightmap, ForwardExtras::EXTRA_LIGHTS),
 ];
 
-/// Upper bound on the `(family, set)` pairs (10 families x 64 sets) that drop a block
-/// (ADR-10861); lower it when an Adreno size cut lands.
-const FAMILY_DROP_PAIRS: usize = 301;
+/// Upper bound on the `(family, set)` pairs (11 families x 64 sets) that drop a block
+/// (ADR-10861). The other ten families drop 295 pairs, under the previous bound of 301.
+/// `detail_uv1` adds 21 pairs (ADR-16444). Lower it when an Adreno size cut lands.
+const FAMILY_DROP_PAIRS: usize = 322;
 
 /// ADR-10861: every forward family's Adreno composition, for every block set a frame can give it
 /// (the pane trace changes no family entry), measured; what [`family_extras`] keeps of each is
@@ -578,6 +587,8 @@ fn every_family_variant_fits_under_the_adreno_ceiling() {
             .collect();
     let mut over = Vec::new();
     let mut table = Vec::new();
+    // The original drop-count budget remains over its original 64 sets; the additional card
+    // sets must fit the same ceiling while retaining the material model.
     let mut drops: Vec<String> = Vec::new();
     for family in ForwardFamily::EVERY {
         let size = |set: ForwardExtras| measured[&(family, set)];
@@ -618,7 +629,14 @@ fn every_family_variant_fits_under_the_adreno_ceiling() {
             if kept_size > ADRENO_FAMILY_LINKED {
                 over.push(format!("{} {:?} keeps {kept_size}", family.name(), set.names()));
             }
-            if dropped != ForwardExtras::NONE {
+            if set.contains(ForwardExtras::CARD_MAPS) && !kept.contains(ForwardExtras::CARD_MAPS) {
+                over.push(format!(
+                    "{} dropped card math for {:?}",
+                    family.name(),
+                    set.names()
+                ));
+            }
+            if dropped != ForwardExtras::NONE && !set.contains(ForwardExtras::CARD_MAPS) {
                 drops.push(format!(
                     "{} {:?} drops {:?}",
                     family.name(),
@@ -640,7 +658,7 @@ fn every_family_variant_fits_under_the_adreno_ceiling() {
     // the validation gate's sample graph does.
     let graph_all = measured[&(
         ForwardFamily::Graph,
-        ForwardExtras::ALL.without(ForwardExtras::PANE_TRACE),
+        ForwardExtras::ALL.without(ForwardExtras::PANE_TRACE.union(ForwardExtras::CARD_MAPS)),
     )];
     if !graph_all.is_some_and(|size| size <= ADRENO_FAMILY_LINKED) {
         over.push(format!("the sample graph with every block: {graph_all:?}"));
@@ -738,4 +756,13 @@ fn the_forward_variants_book_names_the_variant_size_test() {
         !book.contains("every_keyed_adreno_variant_stays_under_the_budget"),
         "book/agents/forward-variants.md names a variant size test that does not exist"
     );
+}
+
+#[test]
+fn families_that_exclude_hair_do_not_compile_card_map_math() {
+    for name in ["VISBUFFER", "OIT"] {
+        let mut defs = HashMap::from([(name.to_string(), ShaderDefValue::Bool(true))]);
+        add_extras_defs(&mut defs, ForwardExtras::ALL);
+        assert!(defs.contains_key("FORWARD_NO_CARD_MAPS"), "{name}");
+    }
 }

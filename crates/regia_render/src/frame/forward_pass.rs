@@ -113,6 +113,8 @@ pub(super) struct ForwardInputs<'a> {
     pub(super) lightmap: &'a lightmap_forward::LightmapFrame,
     /// The thin film's variants (`thin_film_gpu`, ADR-1977).
     pub(super) film: &'a thin_film_gpu::FilmFrame,
+    /// The `DETAIL_UV1` pipelines, culled and cull-none (ADR-16444).
+    pub(super) detail_uv1_sets: &'a [Option<crate::pipeline_warm::DeferredPipeline<wgpu::RenderPipeline>>; 2],
     pub(super) single_indirect: &'a Option<wgpu::Buffer>,
     pub(super) texture_table_group: &'a Option<wgpu::BindGroup>,
     pub(super) timer: &'a Option<(FrameStamps, f32)>,
@@ -231,13 +233,19 @@ pub(super) fn background_clear(
     }
 }
 
-/// Records the forward colour pass.
+/// Records the `before_blended` slot's passes into the frame encoder while the forward pass is ended.
+pub(super) type BeforeBlendedHook<'a> =
+    &'a mut dyn FnMut(&mut wgpu::CommandEncoder) -> Result<(), RenderError>;
+
+/// Records the forward color pass. `before_blended`, when set, runs once between the opaque run
+/// and the blended run, after resolving opaque color when multisampled.
 pub(super) fn record_forward(
     fields: ForwardFields<'_>,
     encoder: &mut wgpu::CommandEncoder,
     pipes: &ForwardPipes<'_>,
     inputs: &ForwardInputs<'_>,
     state: ForwardState<'_>,
+    before_blended: Option<BeforeBlendedHook<'_>>,
 ) -> Result<Option<crate::draw_replay::ReplayLog>, RenderError> {
     let ForwardFields {
         entries,
@@ -285,6 +293,7 @@ pub(super) fn record_forward(
         glass_bgs,
         mask_sets,
         film,
+        detail_uv1_sets,
         lightmap,
         single_indirect,
         texture_table_group,
@@ -336,6 +345,7 @@ pub(super) fn record_forward(
     };
     let forward_depth = msaa_depth.as_ref().unwrap_or(depth_view);
     let _crumb = crate::breadcrumbs::frame_pass("opaque");
+    let discard_msaa = resolve.is_some() && oit.is_none() && refract.is_none() && physical_sky.is_none();
     let mut pass = encoder.segmented_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("forward"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -349,7 +359,11 @@ pub(super) fn record_forward(
                 } else {
                     wgpu::LoadOp::Clear(clear_color)
                 },
-                store: wgpu::StoreOp::Store,
+                store: if discard_msaa {
+                    wgpu::StoreOp::Discard
+                } else {
+                    wgpu::StoreOp::Store
+                },
             },
         })],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -403,11 +417,18 @@ pub(super) fn record_forward(
             (false, false, true) => &["output", "msaa_depth"],
             (false, false, false) => &["output", "depth"],
         };
+    let blended_resolved_targets: &'static [&'static str] = match (msaa_color.is_some(), linear_hdr) {
+        (true, true) => &["msaa_color", "hdr_color"],
+        (true, false) => &["msaa_color", "output"],
+        (false, true) => &["hdr_color"],
+        (false, false) => &["output"],
+    };
     let blended_replacement_targets: &'static [&'static str] = match (msaa_color.is_some(), linear_hdr) {
         (true, _) => &["msaa_color"],
         (false, true) => &["hdr_color"],
         (false, false) => &["output"],
     };
+    let mut pass_targets = opaque_targets;
     let mut tally = crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref())
         .recording_targets("forward", "opaque", target_name, opaque_targets);
     // The replay scratch is single-sample. An MSAA frame's pipelines cannot target it.
@@ -553,6 +574,15 @@ pub(super) fn record_forward(
             tally.set_pipeline_named(&mut pass, pipe, "thin_film");
             tally.set_bind_group(&mut pass, 3, binding.bind_group(), &[]);
             mask_bound = true;
+        } else if draw.detail_uv1
+            && lite_tested.is_none()
+            && let Some(pipe) = detail_uv1_sets[usize::from(draw.cull_off)]
+                .as_ref()
+                .and_then(|set| set.try_get())
+            && meshes.get(&draw.mesh).is_some_and(|mesh| mesh.uv1.is_some())
+        {
+            tally.set_pipeline_named(&mut pass, pipe, "detail_uv1");
+            mask_bound = true;
         } else if (draw.graph, draw.cull_off) != bound_graph
             || mask_bound
             || lite_test.is_some() != bound_tested
@@ -585,7 +615,7 @@ pub(super) fn record_forward(
             missing_draw_entry(&entries.skips, "material", draw.material);
             continue;
         };
-        if lightmapped.is_some() || graph.is_some_and(|graph| graph.uv1) {
+        if lightmapped.is_some() || draw.detail_uv1 || graph.is_some_and(|graph| graph.uv1) {
             let Some(uv1) = mesh.uv1.as_ref() else {
                 continue;
             };
@@ -636,12 +666,38 @@ pub(super) fn record_forward(
         pass.draw(0..3, 0..1);
     }
     if let Some(sky) = physical_sky.filter(|_| !solid_clear) {
-        // The sky samples opaque depth, so release its attachment first. Its old late
-        // replacement erased additive/alpha-blended meshes wherever depth stayed clear.
+        if samples == 1 {
+            // Single-sample forward pass: draw physical sky inline at z = 1.0 with hardware
+            // Equal depth compare, keeping HDR and depth on-tile with no pass split.
+            sky.draw_background_inline(&mut pass);
+            pass.set_bind_group(0, view_bg, &[]);
+        } else {
+            // MSAA fallback: sample single-sample opaque depth in a separate pass.
+            drop(pass);
+            sky.draw_background(encoder, pass_color);
+            mesh_binds.forget();
+            pass = oit_gpu::begin_blended_run(encoder, pass_color, forward_depth, resolve, false);
+            pass_targets = blended_resolved_targets;
+            pass.set_bind_group(0, view_bg, &[]);
+            pass.set_viewport(draw_vp[0], draw_vp[1], draw_vp[2], draw_vp[3], 0.0, 1.0);
+            pass.set_scissor_rect(sc_x, sc_y, sc_w, sc_h);
+        }
+    }
+    // `before_blended` passes (ADR-16538): the color holds the lit opaque image and the sky
+    // background, and the depth holds opaque geometry only. Ending the pass resolves MSAA color;
+    // the hook expands a written result back to its samples before the blended run resumes.
+    if let Some(hook) = before_blended {
         drop(pass);
-        sky.draw_background(encoder, pass_color);
+        {
+            let _span = tracing::info_span!("before_blended").entered();
+            hook(encoder)?;
+        }
         mesh_binds.forget();
-        pass = oit_gpu::begin_blended_run(encoder, pass_color, forward_depth);
+        let store_depth = pass_targets == opaque_targets;
+        pass = oit_gpu::begin_blended_run(encoder, pass_color, forward_depth, resolve, store_depth);
+        if !store_depth {
+            pass_targets = blended_resolved_targets;
+        }
         pass.set_bind_group(0, view_bg, &[]);
         pass.set_viewport(draw_vp[0], draw_vp[1], draw_vp[2], draw_vp[3], 0.0, 1.0);
         pass.set_scissor_rect(sc_x, sc_y, sc_w, sc_h);
@@ -651,6 +707,7 @@ pub(super) fn record_forward(
         record_sky_layer(
             &mut pass,
             &SkyLayerDraws {
+                scene,
                 draws,
                 entries,
                 meshes,
@@ -661,16 +718,21 @@ pub(super) fn record_forward(
                 pipes,
                 texture_table_group,
                 target_name,
-                targets: if physical_sky.is_some() {
-                    blended_replacement_targets
-                } else {
-                    opaque_targets
-                },
+                targets: pass_targets,
                 viewport: draw_vp,
             },
             &mut mesh_binds,
             draw_counts,
         );
+    }
+    // The far-field panorama sits over the sky and under every blended draw (ADR-16492).
+    // MSAA skips it: the depth test is the single-sample clear of 1.
+    if samples == 1
+        && let Some(draw) = shared_draw.as_ref()
+    {
+        let _span = tracing::info_span!("horizon_backdrop").entered();
+        draw.draw_horizon(&mut pass);
+        pass.set_bind_group(0, view_bg, &[]);
     }
     // Translucent draws accumulate and composite here, over the opaque image and under the rest of
     // the blended run: glass draws over them, and the refraction copy below sees them (ADR-2065).
@@ -699,7 +761,8 @@ pub(super) fn record_forward(
         draw_counts.translucent = draw_counts.translucent.plus(counts);
         // A new pass holds no buffers.
         mesh_binds.forget();
-        pass = oit_gpu::begin_blended_run(encoder, pass_color, forward_depth);
+        pass = oit_gpu::begin_blended_run(encoder, pass_color, forward_depth, resolve, false);
+        pass_targets = blended_resolved_targets;
         pass.set_bind_group(0, view_bg, &[]);
         pass.set_viewport(draw_vp[0], draw_vp[1], draw_vp[2], draw_vp[3], 0.0, 1.0);
         pass.set_scissor_rect(sc_x, sc_y, sc_w, sc_h);
@@ -829,16 +892,12 @@ pub(super) fn record_forward(
         pass.set_bind_group(3, refract_bg, &[]);
         pass.set_viewport(draw_vp[0], draw_vp[1], draw_vp[2], draw_vp[3], 0.0, 1.0);
         pass.set_scissor_rect(sc_x, sc_y, sc_w, sc_h);
+        pass_targets = blended_replacement_targets;
     }
     // Translucent draws that stay in the original forward pass share its resolve target and stored
-    // depth attachment; any replacement pass (`physical_sky`, `oit`, or `refract`) binds read-only
-    // depth (`depth_ops: None`) and `resolve_target: None` (ADR-11724).
-    let translucent_targets: &'static [&'static str] =
-        if physical_sky.is_none() && oit.is_none() && refract.is_none() {
-            opaque_targets
-        } else {
-            blended_replacement_targets
-        };
+    // depth attachment; replacement passes bind read-only depth (`depth_ops: None`) and keep or
+    // drop the resolve target per pass descriptor (ADR-11724, ADR-16538).
+    let translucent_targets: &'static [&'static str] = pass_targets;
     // With the front layer, a run of consecutive transmissive draws multiplies first and
     // adds its panes' own light after (`deferred`), flushed before any other blended
     // draw and at the end. Without it each pane adds right after its multiply.
@@ -1092,6 +1151,7 @@ pub(super) fn record_forward(
 
 /// What [`record_sky_layer`] draws with.
 struct SkyLayerDraws<'a, 'p> {
+    scene: &'a FrameScene<'a>,
     draws: &'a [Draw],
     entries: &'a lifecycle::EntryLifecycle,
     meshes: &'a crate::key_hash::KeyMap<u64, MeshEntry>,
@@ -1103,16 +1163,17 @@ struct SkyLayerDraws<'a, 'p> {
     texture_table_group: &'a Option<wgpu::BindGroup>,
     target_name: &'static str,
     /// The attachments of the pass the layer draws into: the forward pass's own list, or the
-    /// replacement blended run's color target after `physical_sky` (read-only depth, no resolve).
+    /// replacement blended run's targets after `physical_sky` or `before_blended`.
     targets: &'static [&'static str],
     viewport: [f32; 4],
 }
 
 /// The sky layer (`LabMaterial::sky_layer`, ADR-10908): the frame's visible `Draw::sky_layer`
-/// draws in submission order (draw list order), with the viewport's depth range collapsed onto the
-/// far plane. Every fragment lands at depth 1, so the blended pipelines' `LessEqual` test passes
-/// only where the depth is still the clear (no opaque surface: the sky), and nothing writes depth.
-/// Restores the full depth range for the draws after it. A draw whose blend variant is not built yet waits a frame.
+/// draws with sky meshes (`LabMaterial::sky_mesh`, ADR-16538) first and then submission order,
+/// with the viewport's depth range collapsed onto the far plane. Every fragment lands at depth 1,
+/// so the blended pipelines' `LessEqual` test passes only where the depth is still the clear (no
+/// opaque surface: the sky), and nothing writes depth. Restores the full depth range for the draws
+/// after it. A draw whose blend variant is not built yet waits a frame.
 fn record_sky_layer(
     pass: &mut wgpu::RenderPass<'_>,
     sky: &SkyLayerDraws<'_, '_>,
@@ -1125,63 +1186,75 @@ fn record_sky_layer(
     let mut tally = crate::frame_stats::DrawTally::with_texture_table(sky.texture_table_group.as_ref())
         .recording_targets("forward", "translucent", sky.target_name, sky.targets);
     let p = sky.pipes;
-    for draw in sky.draws.iter().filter(|draw| draw.visible && draw.sky_layer) {
-        let Some(mesh) = sky.meshes.get(&draw.mesh) else {
-            missing_draw_entry(&sky.entries.skips, "mesh", draw.mesh);
-            continue;
-        };
-        let Some(object) = sky.objects.get(&draw.uniform_key()) else {
-            missing_draw_entry(&sky.entries.skips, "object", draw.object);
-            continue;
-        };
-        let Some(material) = sky.materials.get(&draw.material) else {
-            missing_draw_entry(&sky.entries.skips, "material", draw.material);
-            continue;
-        };
-        let ds = draw.cull_off;
-        let graph = draw.graph.and_then(|key| sky.graph_sets.get(&(key, ds)));
-        let film_draw = if draw.film && graph.is_none() {
-            sky.film.pipeline(ds, draw.alpha_mode).zip(material.film.as_ref())
-        } else {
-            None
-        };
-        let pipeline = match (graph, draw.alpha_mode) {
-            (Some(graph), ALPHA_PREMULTIPLIED) => Some(graph.premul.get()),
-            (Some(graph), ALPHA_ADDITIVE) => Some(graph.add.get()),
-            (Some(graph), _) => Some(graph.blend.get()),
-            (None, ALPHA_PREMULTIPLIED) if ds => p.premul_pipe_ds.try_get(),
-            (None, ALPHA_PREMULTIPLIED) => p.premul_pipe.try_get(),
-            (None, ALPHA_ADDITIVE) if ds => p.add_pipe_ds.try_get(),
-            (None, ALPHA_ADDITIVE) => p.add_pipe.try_get(),
-            (None, _) if ds => p.blend_pipe_ds.try_get(),
-            (None, _) => p.blend_pipe.try_get(),
-        };
-        let Some(pipeline) = film_draw.map(|(pipe, _)| pipe).or(pipeline) else {
-            continue;
-        };
-        if graph.is_some_and(|graph| graph.uv1) {
-            let Some(uv1) = mesh.uv1.as_ref() else {
+    let is_sky_mesh = |draw: &Draw| {
+        sky.scene
+            .meshes
+            .get(draw.src)
+            .is_some_and(|mesh| mesh.material.sky_mesh)
+    };
+    for sky_mesh_group in [true, false] {
+        for draw in sky
+            .draws
+            .iter()
+            .filter(|draw| draw.visible && draw.sky_layer && is_sky_mesh(draw) == sky_mesh_group)
+        {
+            let Some(mesh) = sky.meshes.get(&draw.mesh) else {
+                missing_draw_entry(&sky.entries.skips, "mesh", draw.mesh);
                 continue;
             };
-            mesh_binds.vertex(pass, 1, uv1);
-        }
-        tally.set_bind_group(pass, 1, &object.bg, &[]);
-        tally.set_bind_group(pass, 2, &material.bg, material.offsets());
-        mesh_binds.mesh(pass, &mesh.vb, &mesh.ib);
-        tally.identify(|| draw_identity(draw));
-        tally.set_pipeline_named(
-            pass,
-            pipeline,
-            if film_draw.is_some() {
-                "thin_film_blend"
+            let Some(object) = sky.objects.get(&draw.uniform_key()) else {
+                missing_draw_entry(&sky.entries.skips, "object", draw.object);
+                continue;
+            };
+            let Some(material) = sky.materials.get(&draw.material) else {
+                missing_draw_entry(&sky.entries.skips, "material", draw.material);
+                continue;
+            };
+            let ds = draw.cull_off;
+            let graph = draw.graph.and_then(|key| sky.graph_sets.get(&(key, ds)));
+            let film_draw = if draw.film && graph.is_none() {
+                sky.film.pipeline(ds, draw.alpha_mode).zip(material.film.as_ref())
             } else {
-                blend_pipeline_name(graph.is_some(), false, draw.alpha_mode)
-            },
-        );
-        if let Some((_, binding)) = film_draw {
-            tally.set_bind_group(pass, 3, binding.bind_group(), &[]);
+                None
+            };
+            let pipeline = match (graph, draw.alpha_mode) {
+                (Some(graph), ALPHA_PREMULTIPLIED) => Some(graph.premul.get()),
+                (Some(graph), ALPHA_ADDITIVE) => Some(graph.add.get()),
+                (Some(graph), _) => Some(graph.blend.get()),
+                (None, ALPHA_PREMULTIPLIED) if ds => p.premul_pipe_ds.try_get(),
+                (None, ALPHA_PREMULTIPLIED) => p.premul_pipe.try_get(),
+                (None, ALPHA_ADDITIVE) if ds => p.add_pipe_ds.try_get(),
+                (None, ALPHA_ADDITIVE) => p.add_pipe.try_get(),
+                (None, _) if ds => p.blend_pipe_ds.try_get(),
+                (None, _) => p.blend_pipe.try_get(),
+            };
+            let Some(pipeline) = film_draw.map(|(pipe, _)| pipe).or(pipeline) else {
+                continue;
+            };
+            if graph.is_some_and(|graph| graph.uv1) {
+                let Some(uv1) = mesh.uv1.as_ref() else {
+                    continue;
+                };
+                mesh_binds.vertex(pass, 1, uv1);
+            }
+            tally.set_bind_group(pass, 1, &object.bg, &[]);
+            tally.set_bind_group(pass, 2, &material.bg, material.offsets());
+            mesh_binds.mesh(pass, &mesh.vb, &mesh.ib);
+            tally.identify(|| draw_identity(draw));
+            tally.set_pipeline_named(
+                pass,
+                pipeline,
+                if film_draw.is_some() {
+                    "thin_film_blend"
+                } else {
+                    blend_pipeline_name(graph.is_some(), false, draw.alpha_mode)
+                },
+            );
+            if let Some((_, binding)) = film_draw {
+                tally.set_bind_group(pass, 3, binding.bind_group(), &[]);
+            }
+            tally.draw_indexed(pass, mesh.indices(), mesh.base_vertex, 0..1);
         }
-        tally.draw_indexed(pass, mesh.indices(), mesh.base_vertex, 0..1);
     }
     draw_counts.translucent = draw_counts.translucent.plus(tally.finish());
     pass.set_viewport(x, y, w, h, 0.0, 1.0);
@@ -1243,34 +1316,21 @@ pub(super) fn prepare_gpu_color(
     if !mdi {
         return Ok(None);
     }
-    // The record id is the draw index, so a shared object key does not share a slot.
-    // A repeated id keeps the first draw, same as a linear scan. A scan is quadratic in
-    // the instance count (the 100k stress scene spends seconds here). The map and the
-    // bytes are scratch: a steady frame of 100k instances allocates neither (ADR-385).
-    let mut draw_at = scratch.object_draw.take();
+    // The record id is the draw index, so a shared object key does not share a slot and no
+    // lookup is needed. The bytes are scratch: a steady frame allocates nothing (ADR-385).
     let mut bytes = scratch.object_bytes.take();
-    scratch::pack_gpu_objects(
-        &mut bytes,
-        &mut draw_at,
-        draws
-            .iter()
-            .enumerate()
-            .map(|(index, _)| scratch::gpu_record_id(index)),
-        culler.draws(),
-        |index| {
-            let draw = &draws[index];
-            ObjectData {
-                model: draw.model,
-                skin: [
-                    draw.joint_base,
-                    draw.lod_dither.to_bits(),
-                    draw.over[0],
-                    draw.over[1],
-                ],
-            }
-        },
-    );
-    scratch.object_draw.give(draw_at);
+    scratch::pack_gpu_objects(&mut bytes, draws.len(), culler.draws(), |index| {
+        let draw = &draws[index];
+        ObjectData {
+            model: draw.model,
+            skin: [
+                draw.joint_base,
+                draw.lod_dither.to_bits(),
+                draw.over[0],
+                draw.over[1],
+            ],
+        }
+    });
     {
         let mut sink = crate::staging::LiveBelt {
             belt,
@@ -1355,7 +1415,7 @@ pub(super) fn count_forward_draws(stats: &mut DrawStats, draws: &[Draw], gpu_col
             mesh: draw.mesh,
             material: draw.material,
             graph: draw.graph,
-            solo: (draw.mask || draw.film || draw.subsurface).then_some(draw.object),
+            solo: (draw.mask || draw.film || draw.subsurface || draw.detail_uv1).then_some(draw.object),
             instanced: instanced_draw(draw),
         }));
     skinned_counts.apply(stats);

@@ -473,7 +473,7 @@ pub fn signal_pressure(source: PressureSource) -> bool {
         let mut guard = GATE.lock().unwrap_or_else(PoisonError::into_inner);
         let gate = guard.get_or_insert_with(PressureGate::default);
         let before = gate.persistent();
-        let decision = gate.offer(source, Instant::now());
+        let decision = gate.offer(source, pressure_now());
         (decision, gate.persistent() > before)
     };
     if !decision.trim {
@@ -532,7 +532,49 @@ pub fn texture_mips_held() -> bool {
     GATE.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
-        .is_some_and(|gate| gate.mips_held(Instant::now()))
+        .is_some_and(|gate| gate.mips_held(pressure_now()))
+}
+
+/// The pinned pressure clock (`None` = the wall clock).
+#[cfg(any(test, feature = "test-hooks"))]
+static PINNED_NOW: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The instant the pressure gate reads: the wall clock, or the pinned instant while a test pins
+/// it ([`pin_pressure_clock`]).
+fn pressure_now() -> Instant {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(pinned) = *PINNED_NOW.lock().unwrap_or_else(PoisonError::into_inner) {
+        return pinned;
+    }
+    Instant::now()
+}
+
+/// Test hook (cargo feature `test-hooks`): pins the clock that [`signal_pressure`] and
+/// [`texture_mips_held`] read (the per-source minimum intervals, [`BUDGET_STEP_WINDOW`] and
+/// [`MIP_HOLD`]) at the current instant and returns it. From then on pressure time moves only
+/// by [`advance_pressure_clock`], so a test measures those windows in simulated time, however
+/// slowly the host renders its frames.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn pin_pressure_clock() -> Instant {
+    let now = Instant::now();
+    *PINNED_NOW.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
+    now
+}
+
+/// Test hook (cargo feature `test-hooks`): moves the pinned pressure clock forward by `by` and
+/// returns the new instant; pins it at the current instant first if it was not pinned.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn advance_pressure_clock(by: Duration) -> Instant {
+    let mut pinned = PINNED_NOW.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = pinned.unwrap_or_else(Instant::now) + by;
+    *pinned = Some(now);
+    now
+}
+
+/// Test hook (cargo feature `test-hooks`): returns the pressure gate to the wall clock.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn unpin_pressure_clock() {
+    *PINNED_NOW.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 /// Test hook (cargo feature `test-hooks`): ends the mip hold now instead of after [`MIP_HOLD`].

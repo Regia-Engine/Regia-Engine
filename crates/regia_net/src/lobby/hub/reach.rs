@@ -66,6 +66,20 @@ impl<S: DatagramSocket> DatagramSocket for ReachSocket<S> {
         }
     }
 
+    fn socket_report(&self) -> Option<crate::socket::SocketReport> {
+        match self {
+            Self::Direct(s) => s.socket_report(),
+            Self::Path(s) => s.socket_report(),
+        }
+    }
+
+    fn raise_send_buffer(&mut self, bytes: usize) -> Option<crate::socket::SocketReport> {
+        match self {
+            Self::Direct(s) => s.raise_send_buffer(bytes),
+            Self::Path(s) => s.raise_send_buffer(bytes),
+        }
+    }
+
     fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Direct(s) => s.local_addr(),

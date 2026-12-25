@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 
 use regia_core::math::Vec3;
 use regia_script_lua::{
-    LuaErrorCode, LuaLimits, LuaMods, MAX_ERRORS_KEPT, ModFiles, ModStatus, ModWorld, NoWorld, ScriptValue,
+    LUAMOD_FORMAT_VERSION, LuaErrorCode, LuaLimits, LuaMods, MAX_ERRORS_KEPT, ModFiles, ModStatus, ModWorld,
+    NoWorld, ScriptValue,
 };
 
 fn manifest(id: &str, extra: &str) -> String {
@@ -695,7 +696,10 @@ fn manifests_and_sizes_are_checked_before_any_lua_runs() {
     let newer = ModFiles::from_map([
         (
             "luamod.ron".to_owned(),
-            manifest("newer", "").replace("format_version: 1", "format_version: 2"),
+            manifest("newer", "").replace(
+                "format_version: 1",
+                &format!("format_version: {}", LUAMOD_FORMAT_VERSION + 1),
+            ),
         ),
         ("main.lua".to_owned(), String::new()),
     ]);

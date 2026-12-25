@@ -41,11 +41,11 @@ impl BandDisk for MemoryDisk {
             let m = &self.meshlets[c as usize];
             lists.extend_from_slice(
                 &self.sections.vertices
-                    [m.vertex_offset as usize..(m.vertex_offset + m.vertex_count) as usize],
+                    [super::super::residency::u32_index_range(m.vertex_offset, m.vertex_count)],
             );
             tris.extend_from_slice(
                 &self.sections.triangles
-                    [m.triangle_offset as usize..(m.triangle_offset + m.triangle_count) as usize],
+                    [super::super::residency::u32_index_range(m.triangle_offset, m.triangle_count)],
             );
         }
         if let Ok(mut queue) = self.queue.lock() {

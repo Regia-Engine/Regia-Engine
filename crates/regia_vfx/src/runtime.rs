@@ -126,6 +126,8 @@ struct VfxLayer {
     forward: Option<Arc<Mutex<ForwardFeedState>>>,
     /// Ambient life (ADR-3024); `None` where the host owns the layer without it.
     ambient: Option<AmbientLifeHandle>,
+    /// Published water surface depth and column optics for the current frame (ADR-15783).
+    pending_water: Mutex<Option<regia_render::LayerWaterSurface>>,
 }
 
 impl VfxLayer {
@@ -249,8 +251,15 @@ impl TranslucentLayer for VfxLayer {
         // clock stops while idle, as `VfxGpu::is_idle` allows; the next spawn starts a new window.
         let idle = gpu.is_idle();
         self.effects_idle.store(idle, Ordering::Relaxed);
+        let water_surface = self.pending_water.lock().ok().and_then(|mut slot| slot.take());
         if !idle {
             gpu.set_depth_view(Some(depth));
+            gpu.set_water_surface(
+                water_surface.as_ref(),
+                camera.hdr,
+                camera.display_exposure,
+                camera.exposure,
+            );
         }
         let vfx_camera = VfxCamera {
             eye: Vec3::from_array(camera.eye),
@@ -298,6 +307,16 @@ impl TranslucentLayer for VfxLayer {
     fn bind_decal_targets(&self, receiver: Option<&wgpu::TextureView>, scene: Option<&wgpu::TextureView>) {
         let Ok(mut gpu) = self.gpu.lock() else { return };
         gpu.set_material_views(receiver, scene);
+    }
+
+    fn wants_water_surface(&self) -> bool {
+        self.live() && self.gpu.lock().is_ok_and(|gpu| !gpu.is_idle())
+    }
+
+    fn bind_water_surface(&self, surface: Option<&regia_render::LayerWaterSurface>) {
+        if let Ok(mut slot) = self.pending_water.lock() {
+            *slot = surface.cloned();
+        }
     }
 
     fn precipitation_occlusion_request(&self) -> Option<regia_render::PrecipOcclusionRequest> {
@@ -399,6 +418,7 @@ impl TranslucentLayer for VfxLayer {
             effects_idle: AtomicBool::new(self.effects_idle.load(Ordering::Relaxed)),
             forward: self.forward.clone(),
             ambient: self.ambient.clone(),
+            pending_water: Mutex::new(None),
         }))
     }
 
@@ -461,6 +481,7 @@ fn runtime_layer(
         effects_idle: AtomicBool::new(false),
         forward: Some(Arc::clone(&handle.forward)),
         ambient: None,
+        pending_water: Mutex::new(None),
     }
 }
 
@@ -486,6 +507,7 @@ pub fn translucent_layer_with_dt(gpu: Arc<Mutex<VfxGpu>>, dt: Arc<Mutex<f32>>) -
         effects_idle: AtomicBool::new(false),
         forward: None,
         ambient: None,
+        pending_water: Mutex::new(None),
     })
 }
 
@@ -506,6 +528,7 @@ pub fn translucent_layer_with_precipitation(
         effects_idle: AtomicBool::new(false),
         forward: None,
         ambient: None,
+        pending_water: Mutex::new(None),
     })
 }
 
@@ -528,6 +551,7 @@ pub fn translucent_layer_with_ambient_life(
         effects_idle: AtomicBool::new(false),
         forward: None,
         ambient: Some(ambient),
+        pending_water: Mutex::new(None),
     })
 }
 
@@ -979,10 +1003,18 @@ fn install_runtime_layer(world: &mut World, now: bool) {
     }
     let mut layer = runtime_layer(&handle, precip, Some(device.queue.clone()));
     layer.ambient = ambient;
-    world
-        .resource_mut::<RuntimeRenderer>()
-        .0
-        .set_translucent_layers(vec![Arc::new(layer)]);
+    {
+        let mut renderer = world.resource_mut::<RuntimeRenderer>();
+        let mut layers: Vec<Arc<dyn TranslucentLayer>> = renderer
+            .0
+            .translucent_layers()
+            .iter()
+            .filter(|existing| existing.capture_name() != "vfx")
+            .cloned()
+            .collect();
+        layers.push(Arc::new(layer));
+        renderer.0.set_translucent_layers(layers);
+    }
     world.insert_resource(handle);
     tracing::info!(target: "regia_vfx", "vfx runtime layer installed");
 }

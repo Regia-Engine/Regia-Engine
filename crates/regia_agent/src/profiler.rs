@@ -740,6 +740,16 @@ pub mod modules {
             "Awake bodies",
             "regia_physics::PhysicsWorld::islands.num_active_bodies()",
         ),
+        metric(
+            "queries",
+            "Scene queries",
+            "regia_physics::PhysicsWorld::query_stats().queries",
+        ),
+        metric(
+            "query_ms",
+            "Scene query time (ms)",
+            "regia_physics::PhysicsWorld::query_stats().ms",
+        ),
     ];
 
     const UI: &[Metric] = &[
@@ -873,6 +883,7 @@ pub mod modules {
             Module::Physics => match world.get_resource::<regia_physics::PhysicsWorld>() {
                 Some(physics) => {
                     let stats = physics.stats();
+                    let queries = physics.query_stats();
                     let islands: std::collections::HashSet<u32> = physics
                         .bodies
                         .iter()
@@ -887,6 +898,8 @@ pub mod modules {
                         n(stats.contact_pairs),
                         n(islands.len()),
                         n(physics.islands.num_active_bodies()),
+                        Some(queries.queries as f64),
+                        Some(queries.ms),
                     ]
                 }
                 None => vec![None; PHYSICS.len()],
@@ -1623,6 +1636,11 @@ fn finish_export(table: &str, full: Value) -> Value {
         }
     }
     answer
+}
+
+/// Ranked causes from the frame profiler. The rule table is [`crate::profiler_advise`].
+pub fn advise(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    crate::profiler_advise::advise(world, params)
 }
 
 #[cfg(test)]

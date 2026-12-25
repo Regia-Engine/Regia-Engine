@@ -613,6 +613,7 @@ fn steal_name(s: StealPolicy) -> &'static str {
     match s {
         StealPolicy::Oldest => "oldest",
         StealPolicy::Quietest => "quietest",
+        StealPolicy::Random => "random",
         StealPolicy::None => "none",
     }
 }
@@ -717,7 +718,12 @@ pub fn cue_editor_panel(ui: &mut egui::Ui, world: &mut World) {
                 n = steal_name(steal)
             ))
             .show_ui(ui, |ui| {
-                for s in [StealPolicy::Oldest, StealPolicy::Quietest, StealPolicy::None] {
+                for s in [
+                    StealPolicy::Oldest,
+                    StealPolicy::Quietest,
+                    StealPolicy::Random,
+                    StealPolicy::None,
+                ] {
                     ui.selectable_value(&mut steal, s, steal_name(s));
                 }
             });
@@ -982,9 +988,10 @@ fn parse_steal(s: &str) -> Result<StealPolicy, RpcError> {
     match s {
         "oldest" => Ok(StealPolicy::Oldest),
         "quietest" => Ok(StealPolicy::Quietest),
+        "random" => Ok(StealPolicy::Random),
         "none" => Ok(StealPolicy::None),
         other => Err(RpcError::invalid_params(format!(
-            "`steal` must be oldest, quietest or none, got `{other}`"
+            "`steal` must be oldest, quietest, random or none, got `{other}`"
         ))),
     }
 }
@@ -1190,7 +1197,7 @@ const EDIT_PARAMS: &[ParamSchema] = &[
         name: "steal",
         kind: "string",
         required: false,
-        description: "set: oldest, quietest or none (what happens at max_concurrent).",
+        description: "set: oldest, quietest, random or none (what happens at max_concurrent).",
     },
     ParamSchema {
         name: "pitch_min",

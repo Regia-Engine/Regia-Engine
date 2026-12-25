@@ -426,3 +426,271 @@ procedural appearance intact. Samples align with heightfield endpoints; no conte
 binding layout changes. The process regression covers material visibility, zero opacity,
 restored opacity and saved-weight reload with the sculpt tool inactive. Final acceptance
 results are recorded in progress and the work report.
+
+## 16. Whole-terrain erosion with maps (ADR-16079)
+
+`regia_terrain::erode_terrain` erodes a full terrain or a region of it and returns the new heights
+with seven by-product maps. The CPU result is the contract: a compute version must match it within a
+tolerance that its own ADR records.
+
+- **Water.** The pipe-model grid of ADR-15404 (`erosion_maps`), one step at a time. Rain follows a
+  pattern (`uniform`, `patches`, `highland`) whose weights average 1, so a pattern moves the rain
+  without changing its amount. An optional still water level takes water and sediment in. A terrain
+  run uses three terms that `grid_erode` does not: the capacity takes the bed slope along the water's
+  direction, so water that runs uphill out of a hollow lays sediment down; it is scaled by
+  `min(depth / channel_depth_m, 1)`, so cutting gathers in channels; and `flow` sums the volume that
+  ran through a sample, so a still pool does not count as flow.
+- **Settling.** A pair of neighbors (eight directions, diagonal steps longer by √2) whose drop is
+  above `distance · tan(talus angle)` moves half of the excess from the higher to the lower sample.
+  The sweep runs over eight groups of disjoint pairs in a fixed order, so each group can run on
+  several threads with the same result. A sweep also runs after every `settle_every` water steps.
+  Settling stops when every pair is within `settle_tolerance_m` or at `settle_sweeps`; the result
+  says which (`settled`, `max_excess_m`).
+- **Materials.** One talus angle, or one per material index. The editor takes the strongest terrain
+  layer of each sample. A pair uses the angle of its higher sample, the ground that would slide.
+- **Maps.** `flow`, `wetness`, `deposit`, `wear`, `talus`, `slope_failure`, `loose`
+  (`TerrainErosionMap`). The ids are stable. `deposit - wear + talus - slope_failure` is the height
+  change of every sample. `loose` is that sum, never below 0. `wetness` has the absolute range 0 to 1;
+  the others are scaled by their largest value when saved. Masks use the existing 16-bit grayscale
+  raster; nothing about the format changes.
+- **Wetness.** The share of water a sample held late in the run, compared with the depth that the
+  same rain and evaporation give a flat cell, eased from twice to four times that depth. Ground
+  under the water level is 1. Wetness then spreads outward, losing `distance / wet_reach_m` along
+  the ground and `climb / wet_rise_m` upward.
+- **Regions.** `ErosionWindow` holds the rectangle that changes and the padded window that is
+  simulated. The change eases in from each side of the rectangle that meets unchanged ground and is
+  scaled by an optional mask.
+- **Determinism.** `f64` heights, per-row random streams, deterministic trigonometry. Output bytes do not
+  depend on the thread count; a hash test pins them.
+- **Editor.** Job `terrain_erosion:<n>` (one at a time) on copies of the heights, mask and layers.
+  The end is one undo step of heights and maps, through the active edit layer. A job whose ground
+  changed under it applies nothing. The maps are session state until they are saved.
+- **Agents.** `editor.terrain_erode`, `editor.terrain_erosion_status`, `editor.terrain_erosion_maps`,
+  `editor.terrain_erosion_save`; guide page `book/agents/terrain-erosion-maps.md`.
+- **Memory.** Estimated at 72 bytes per simulated sample, refused above 4 GiB in the editor.
+- **Tests.** `regia_terrain` `tests/terrain_erosion.rs` (talus limit, mass conservation, sediment
+  budget, depth limit, map ranges and the height identity, region and mask, cancel, fixed output bytes),
+  `regia_editor` `tests/terrain_erosion_job.rs` (undo of heights and maps, cancel, an edit during the
+  run, region and mask, saved masks read back, refusals, edit layers).
+
+## 17. Spline cut-and-fill corridors (ADR-16089)
+
+Roads, rail beds, canals, levees and ramps carved into or built above a terrain along a spline
+with real cut banks, fill embankments, catch points, non-destructive edit-layer output, mask
+rasters and earthwork volume tables. Module `regia_terrain::corridor`. Existing frozen
+`.road.ron` v1 (`regia_procgen::road`) is unchanged.
+
+### 16.1 Cross-section profile (`<name>.corridor.ron` v1)
+
+Format name `corridor`, `CORRIDOR_FORMAT_VERSION = 1` (`docs/formats/corridor-ron.md`).
+All geometric dimensions are stored in `f64` meters or percent and validated before use:
+
+- `bed_half_width_left_m`, `bed_half_width_right_m`: half-widths of the bed on the left (`o < 0`)
+  and right (`o > 0`) of the centerline (`>= 0`, `<= 1000`, at least one `> 0` or total `>= 0`).
+- `cross_fall_pct`: outward crown slope in percent (`-50..=50`, default `2.0`). Positive drops
+  away from the centerline (`-c · |o|` where `c = cross_fall_pct / 100`); negative forms a
+  trough.
+- `superelevation`: optional `Superelevation { factor_m, max_pct }` (`factor_m >= 0`, `max_pct` in
+  `0..=50`). From signed horizontal curvature `kappa` (positive turning right), the banking
+  slope is `e = clamp(kappa · factor_m, -max_pct / 100, max_pct / 100)`. Transition from crown
+  uses `t = min(1, |e| / max(|c|, 1e-9))` when `c != 0` else `1`, giving bed height relative to
+  centerline `y_bed(o) = (1 - t) · (-c · |o|) + t · (-e · o)`: a right turn raises the left
+  (outside) edge and lowers the right (inside) edge.
+- `ditch`: optional `CorridorDitch { width_m, depth_m }` (`width_m > 0`, `depth_m >= 0`). Placed
+  immediately outside each bed edge over `u in (0, width_m]`: linear foreslope over
+  `[0, width_m / 2]` from the bed edge height down by `depth_m`, then flat invert over
+  `[width_m / 2, width_m]` at `y_edge - depth_m`. The section half-width on each side is
+  `W_sec = bed_half_width + ditch.width_m` (or `bed_half_width` when `ditch` is `None`).
+- `cut_slope_hv`, `fill_slope_hv`: separate horizontal-to-vertical bank slope ratios `H:V`
+  (`0.05..=20.0`, defaults `1.5` and `2.0`).
+- `max_cut_m`, `max_fill_m`: maximum allowed cut below ground and fill above ground (`> 0`,
+  `<= 1000`, defaults `30.0`).
+- `cut_bench`: optional `CutBench { interval_m, width_m }` (`interval_m > 0`, `width_m > 0`).
+  Every `interval_m` of cut rise above the section edge inserts a flat horizontal bench of
+  `width_m`. For horizontal distance `d >= 0` past the section edge with pitch
+  `P = interval_m · cut_slope_hv + width_m`, `k = floor(d / P)`, `r = d - k · P`:
+  `h_cut(d) = k · interval_m + min(r / cut_slope_hv, interval_m)`. Without a bench,
+  `h_cut(d) = d / cut_slope_hv`.
+- `catch_rounding_m`: optional parabolic catch-point rounding width (`0..=50`, default `0.0`).
+
+### 16.2 Horizontal alignment and vertical profile
+
+- **Horizontal alignment:** reuses `regia_scene::spline::Spline` (`TangentMode::Auto` is
+  centripetal Catmull-Rom after Yuksel, Schaefer and Keyser 2011). The spline is transformed into
+  world space and projected onto XZ (`y = 0`) for true horizontal stationing `s in [0, L]` at
+  fixed sample spacing `sample_spacing_m` (default `1.0` m, `f64`). At each station `i`: XZ
+  position `c_i`, unit tangent `t_i`, unit right normal `r_i = (-t_i.z, t_i.x)`, and signed
+  horizontal curvature `kappa_i` from centered finite differences of unit tangents.
+- **Vertical profile (`VerticalProfile`):**
+  - `mode`: `FollowGround` (samples terrain bilinear height along the centerline plus
+    `elevation_offset_m`, optional symmetric moving-average `smooth_window_m`) or `SplineY` (uses
+    the world spline's own Y elevation plus `elevation_offset_m`).
+  - `max_grade_pct`: maximum longitudinal grade (`0.1..=100.0`, default `8.0`, `g_max = max_grade_pct / 100`).
+    Enforced by the exact `O(N)` McShane-Whitney Lipschitz envelope midpoint:
+    lower envelope `L[i] = min(z[i], L[i±1] + g_max · ds)`, upper envelope
+    `U[i] = max(z[i], U[i±1] - g_max · ds)`, `z*(s) = 0.5 · (L(s) + U(s))`. Any profile already
+    within `max_grade_pct` (flat or constant-grade planes) is preserved bit for bit.
+  - Parabolic vertical curves (`vertical_curve_k_m`, default `15.0` m per 1% grade change; `0.0`
+    disables): Ramer-Douglas-Peucker simplification (`vpi_tolerance_m`, default `0.05` m) extracts
+    grade-break VPIs (every chord preserves `|G| <= g_max`), and each interior VPI with algebraic
+    grade difference `A = |G_2 - G_1| · 100` receives a symmetric parabolic curve of length
+    `L_k = K · A` (clamped so adjacent curves never overlap):
+    `z(x) = z_PVC + G_1 · x + ((G_2 - G_1) / (2 · L_k)) · x^2` for `x in [0, L_k]`.
+- **Station/offset lookup:** per grid cell `(col, row)` at world XZ `(x, z)` in `f64`, find the
+  nearest point on the sampled horizontal centerline polyline (ties broken by smallest segment
+  index). For open splines, cells strictly past the start (`(p - p_0) · t_0 < -1e-9`) or end
+  (`(p - p_N) · t_N > 1e-9`) are outside the footprint. Signed offset is `o = (p - q) · r` (using
+  the signed magnitude at interior convex bends so the bank wraps cleanly).
+
+### 16.3 Catch-point rule, clamping, edit layer and masks
+
+- At each station `i` and each side (left/right), the section edge `(W_sec, y_hinge)` is compared
+  against terrain height `g(0)` at the edge:
+  - `g(0) > y_hinge` (cut): march outward along the cross-section ray in `f64` steps of
+    `0.5 · min(dx, dz)` until `y_hinge + h_cut(d) >= g(d)`, then refine the first crossing by 32
+    bisection iterations to obtain `d_catch`.
+  - `g(0) < y_hinge` (fill): march outward until `y_hinge - d / fill_slope_hv <= g(d)` and bisect
+    to obtain `d_catch`.
+  - `g(0) == y_hinge`: `d_catch = 0`.
+  - Interpolated catch distance along each segment determines the footprint boundary and the
+    left/right catch-line polylines for preview.
+- Per cell inside the footprint:
+  - If `|o| <= W_sec`: `y_design` is the bed/ditch section height.
+  - Else (`d = |o| - W_sec > 0`): if `d > d_catch + h_r` (where `h_r = min(0.5 · catch_rounding_m, d_catch)`),
+    the cell is outside the footprint and left unchanged bit for bit. Inside `d <= d_catch - h_r`,
+    `y_design` is the cut or fill slope line (leaving ground unchanged if already daylighted
+    locally). In the catch-rounding band `[d_catch - h_r, d_catch + h_r]` (`h_r > 0`), a parabolic
+    fillet `delta_round(t) = delta_0 · (1 - t)^2` (`t = (d - (d_catch - h_r)) / (2 · h_r)`)
+    blends `C^1`-smoothly from the slope line to the natural ground.
+  - Clamp `delta = y_design - y_ground` to `[-max_cut_m, +max_fill_m]`. Any clamped cell records
+    its station, clamp kind (`Cut` / `Fill`) and excess depth in `clamped_stations`.
+- **Apply:** writes only modified cells into a new (or named) `EditLayerBlend::Add` layer on
+  `TerrainEditLayers`, recomputes the dirty rectangle into `Terrain::map`, refreshes
+  `Terrain::minmax` and `TerrainEdits`, and pushes one `EditLayerLogEntry::Stack` so the apply is
+  non-destructive and undoable in a single step. Cells outside the footprint are untouched bit for
+  bit.
+- **Mask rasters (`CorridorMasks`):** three `width × height` row-major `u8` (`0..=255`) rasters
+  aligned 1:1 with the heightfield: `cut_mask` (lowered cells), `fill_mask` (raised cells) and
+  `bank_mask` (cut/fill slope cells outside the bed). Convertible directly to `DensityMap` (scatter)
+  and `RegionMask`, optionally written as 8-bit grayscale PNGs, stored in `TerrainCorridorMasks`
+  on the terrain entity, and optionally painted to a material channel in the edit layer's weights.
+
+### 16.4 Earthwork volumes and discretization bound
+
+- **Cell-sum volume:** `V_cut_cell = sum_{delta < 0} (-delta) · A_cell`,
+  `V_fill_cell = sum_{delta > 0} (+delta) · A_cell` in `f64` in strict row-major order, with
+  boundary sample weights (`0.5` on map edges, `0.25` on corners; `1.0` for all interior cells).
+- **Average-end-area (AEA) table & mass-haul ordinate:** at each station `s_i`, integrate
+  `A_cut(s_i)` and `A_fill(s_i)` laterally across `[-W_left, +W_right]` using exact breakpoints
+  (bed edges, ditch edges, catch points, rounding limits) and sub-cell trapezoidal steps. Between
+  consecutive stations `s_{i-1}, s_i` with `ds = s_i - s_{i-1}`:
+  `dV_cut = 0.5 · (A_cut(s_{i-1}) + A_cut(s_i)) · ds`,
+  `dV_fill = 0.5 · (A_fill(s_{i-1}) + A_fill(s_i)) · ds`,
+  `mass_haul_ordinate[i] = cumulative_cut[i] - cumulative_fill[i]`.
+- **Derived discretization bound:** for cell diagonal `h = sqrt(dx^2 + dz^2)`, end areas `A_0, A_N`
+  (zero for closed splines), footprint boundary cells `B` (4-neighbor outside footprint), lateral
+  slope kink factor `M_slope = max(1 / cut_slope_hv, 1 / fill_slope_hv) + 1`, and curvature terms:
+  `bound = h · (A_0 + A_N) + 0.5 · A_cell · sum_{p in B} |delta(p)| + 0.5 · sum_i |kappa_i| · W_i · (A_cut_i + A_fill_i) · ds_i + 0.25 · h^2 · L · M_slope`.
+  `|V_cut_cell - V_cut_aea| <= bound` and `|V_fill_cell - V_fill_aea| <= bound`.
+
+### 16.5 Agent protocol and editor UI
+
+- **Agent methods** (`regia_agent::terrain_corridor`, guide page `book/agents/terrain-corridor.md`,
+  error codes `corridor_*`): `terrain.corridor_preview` (read), `terrain.corridor_apply` (edit),
+  `terrain.corridor_volumes` (read). Two-segment `<area>.<name>` names follow the protocol
+  invariant (ADR-16089).
+- **Editor:** Corridor section in the Terrain panel (`regia_editor::terrain_corridor`): pick spline
+  entity, pick/load `.corridor.ron` profile (or edit fields inline), toggle viewport preview of
+  footprint and left/right catch lines, apply as one undoable edit layer, inspect the station
+  earthwork volume and mass-haul table.
+- **Determinism:** pure `f64` math in fixed order, no `HashMap`, no parallel reduction variance.
+  `CorridorResult::determinism_hash` computes a BLAKE3 digest over modified heights, masks,
+  volumes and clamped stations.
+
+### 16.6 Road-linked corridors (ADR-16096)
+
+Frozen `.road.ron` v1 (`regia_procgen::road::RoadProfile`, spec 64 § 7.1) and `RoadOf` v1 are not
+modified. Linking happens strictly from the corridor side via an optional `source_road` field on
+`<name>.corridor.ron` v1 (`CorridorRoadSource`, `docs/formats/corridor-ron.md`) and road-reference
+parameters on the agent and editor entry points:
+
+- **Source selector (`CorridorRoadSource`):**
+  - `road_asset`: project-relative path to a `.road.ron` v1 file (must be non-empty, relative, and
+    confined to the project root). A missing or unreadable road asset is reported as a structured
+    error (`corridor_road_not_found` / `corridor_road_parse_error`), never a panic.
+  - `road_name`: optional entity `Name` filter (`None` matches every scene entity carrying both
+    `Spline` and `RoadOf` whose `profile == road_asset`).
+  - `station_range_m`: optional `[start_m, end_m]` horizontal station slice along each matched road
+    spline (`0 <= start_m < end_m <= 1_000_000`). `None` grades the full road length.
+  - `extra_width_m`: additional width added to each bed half-width beyond the road's carriageway
+    and shoulders (`0..=500`, default `0.0`).
+  - `sync_cross_section`: when `true` (default), derives `bed_half_width_left_m = width_m / 2 +
+    shoulders_m.0 + extra_width_m`, `bed_half_width_right_m = width_m / 2 + shoulders_m.1 +
+    extra_width_m`, and `cross_fall_pct = cross_slope_pct` from the loaded `.road.ron` asset.
+- **Re-derivation on road edit:** the road resolver computes a deterministic BLAKE3
+  `road_revision_hash` over every matched road entity's id, `Spline` control points/tangents/closed
+  flag, world transform bits, `.road.ron` file bytes, and active `CorridorProfile`. Editing any
+  linked road spline or `.road.ron` asset changes the revision hash and deterministically re-derives
+  the corridor footprint, heights, masks and `determinism_hash`. The editor's Corridor panel polls
+  this revision hash to keep live preview synchronized automatically when `live_road_sync` is
+  enabled.
+- **Agent parameters:** `terrain.corridor_preview`, `terrain.corridor_apply`, and
+  `terrain.corridor_volumes` accept `road_asset`, `road_entity`, `road_entities`, `road_name`,
+  `station_range_m`, and `include_connected_roads` (in addition to `profile.source_road`, which
+  resolves automatically when neither `spline_entity` nor `points` is passed).
+
+### 16.7 Multi-road junction blending rule and height-step bound (ADR-16096)
+
+When two or more linked roads meet (crossing, T-junction, Y-fork, or multi-arm cluster), evaluating
+branches independently and adding deltas or hard-switching by priority would double-carve overlaps
+or leave vertical steps at bed edges and T-ends. Multi-branch evaluation
+(`evaluate_corridor_network`) blends overlapping cut-and-fill surfaces deterministically in `f64`
+through three stages:
+
+1. **Detection & clustering (XZ):** find all segment crossings between ordered branch pairs
+   `a < b` and all open-end T-junction meets where an endpoint of branch `a` lies within
+   `W_sec(b) + margin(a) + 0.5 m` of branch `b` (or within `W_sec(a) + W_sec(b) + max(margin) +
+   0.5 m` of another open endpoint). For T-ends with a non-zero gap to the met centerline, extend a
+   straight connector to the meet point on branch `b` so the centerline joins without an open
+   notch. Cluster meets whose junction zones overlap by deterministic union-find into clusters
+   `J = 0, 1, ...` with center `c_J` (arithmetic mean of meet XZ points).
+2. **Junction elevation table & cross-section wash-out:** for each cluster `J` with participating
+   branches `B_J`:
+   - Common elevation `y_J` is the section-width-weighted average of participating branches'
+     pre-junction vertical elevations at their meet stations `s_{J,b}`:
+     `y_J = sum_{b in B_J} W_b · y_b^{(0)}(s_{J,b}) / sum_{b in B_J} W_b`
+     where `W_b = W_sec_left(b) + W_sec_right(b)`.
+   - Branch `b`'s junction core half-length along its centerline covers the oblique overlap
+     parallelogram plus its junction margin:
+     `R_core(J, b) = max_{b' != b} ((W_sec(b') + W_sec(b) · |cos theta|) / max(|sin theta|, 0.25)) + margin(b) + max_{m in J} ||c_m - c_J||`.
+   - Longitudinal transition length
+     `L_trans(J, b) = max(2 · R_core(J, b), |y_J - y_b^{(0)}(s_{J,b})| / g_max(b), 4 · h_cell)`.
+   - Define the `C^2` quintic Hermite core weight `beta(s) = 1` for `|s - s_{J,b}| <= R_core`,
+     `beta(s) = 1 - u^3 · (10 - 15u + 6u^2)` for `u = (|s - s_{J,b}| - R_core) / L_trans in (0, 1)`,
+     and `0` outside. Blend `y_b(s) = (1 - beta) · y_b^{(0)}(s) + beta · y_J`, and scale
+     `cross_fall_pct`, `superelevation`, and `ditch.depth_m` by `alpha(s) = 1 - beta(s)` so crown,
+     banking, and ditches wash out smoothly to a level, ditch-free intersection table at `y_J`
+     across every overlapping bed.
+3. **Per-cell partition-of-unity surface composition:** at each heightfield cell `p`:
+   - If only one branch covers `p`, use its exact delta and masks (bit-identical to single-corridor
+     evaluation).
+   - If two or more branches cover `p`:
+     - **Bed-priority zone:** for any branch with `|o_b| < W_sec(b)`, define
+       `B_b = S(|o_b| / W_sec(b))` where `S(t) = 1 - t^2 · (3 - 2t)` (`1` at centerline, `C^1`-smoothly
+       `0` at the section edge). Whenever `sum_b B_b > 0`, combine deltas with normalized weights
+       `w_b = B_b / sum_k B_k` (so a crossing road's bank never bumps or dips an active road's bed,
+       while overlapping beds at the junction table share `y_J` with zero step across bed edges).
+     - **Shared bank zone:** when no branch has `B_b > 0` (`|o_b| >= W_sec(b)` for all covering
+       branches), compose banks by exact cut/fill envelope: `delta = min(0, min_b delta_b) +
+       max(0, max_b delta_b)` (lower envelope for overlapping cuts, upper envelope for overlapping
+       fills, continuous zero-crossing where cut and fill banks meet). Because `min` and `max`
+       preserve the Lipschitz slope constant `max_b(slope_b)` and vanish cleanly at every outer
+       daylight catch point (`delta_b -> 0`), overlapping banks match each bed edge without
+       steepening or steps.
+- **Stated junction step tolerance:** for every detected junction `J`, `CorridorJunction` records
+  `max_bed_step_m` (max height difference between 4-adjacent roadbed cells inside `R_core`) and
+  `max_excess_step_m` (max excess height jump above the natural grid design slope
+  `max(g_max, 1/cut_slope_hv, 1/fill_slope_hv, ditch_foreslope, bed_cross_slope) · h_grid` across
+  all 4-adjacent footprint cells within the junction blend zone). Under this rule,
+  `max_bed_step_m <= 0.02 m` inside the level junction core and `max_excess_step_m <= 0.05 m`
+  across the full junction transition and overlapping cut-and-fill banks.

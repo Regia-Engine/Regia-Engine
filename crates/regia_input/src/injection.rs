@@ -130,6 +130,24 @@ impl InputInjection {
         self.held.get(action).copied()
     }
 
+    /// Actions driven this frame, one entry each, sorted by name. A scheduled window wins over a
+    /// hold through [`Self::value_for`]. The route trace calls this only while recording.
+    pub(crate) fn driven_actions(&self, frame: u64) -> Vec<(&str, Vec3)> {
+        let mut names = std::collections::BTreeSet::new();
+        for injection in &self.scheduled {
+            if injection.covers(frame) {
+                names.insert(injection.action.as_str());
+            }
+        }
+        for name in self.held.keys() {
+            names.insert(name.as_str());
+        }
+        names
+            .into_iter()
+            .filter_map(|name| self.value_for(name, frame).map(|value| (name, value)))
+            .collect()
+    }
+
     /// Drops expired scheduled entries; called by [`crate::evaluate_actions`].
     pub fn prune(&mut self, frame: u64) {
         self.scheduled.retain(|i| !i.expired_at(frame));

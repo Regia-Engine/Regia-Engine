@@ -102,6 +102,7 @@ fn haze(sigma: f32, wall_m: f32) -> Haze {
         rr_start: 3,
         jitter: true,
         samples_per_submit: 128,
+        pick_light: Default::default(),
     };
     let img = tracer().render(&scene, &settings).expect("render");
     let n = img.beauty.len().max(1) as f32;

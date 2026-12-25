@@ -11,9 +11,10 @@ use std::time::Duration;
 use regia_app::{App, FixedTime, TimeUpdateStrategy};
 use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::Entity;
+use regia_physics::character::move_character_unpushed;
 use regia_physics::{
     BodyKind, CharacterBody, CharacterMove, Collider, ColliderShape, PhysicsPlugin, PhysicsWorld, RigidBody,
-    Velocity, move_character,
+    RigidBodyHandle, Velocity, move_character,
 };
 use regia_scene::Transform;
 
@@ -280,6 +281,69 @@ fn walking_into_a_dynamic_box_pushes_it() {
         velocity.linear.x > 0.0,
         "the push impulse moves the crate: {velocity:?}"
     );
+}
+
+/// The speed along +x a crate leaves with after one move into it that must not push the crate itself
+/// (`listed`) or some other body, and the move.
+fn unpushed_move_into_a_crate(listed: bool) -> (f32, CharacterMove, Entity) {
+    let mut app = physics_app();
+    ground(&mut app);
+    let mut spawn = |at: Vec3| {
+        app.world_mut()
+            .spawn((
+                Transform::from_translation(at),
+                RigidBody::dynamic(),
+                Collider {
+                    shape: ColliderShape::Box {
+                        half_extents: Vec3::splat(0.5),
+                    },
+                    friction: 0.0,
+                    ..Collider::default()
+                },
+                Velocity::default(),
+            ))
+            .id()
+    };
+    let crate_e = spawn(Vec3::new(0.9, 0.5, 0.0));
+    let other = spawn(Vec3::new(0.0, 0.5, 8.0));
+    settle(&mut app);
+    let skipped = *app
+        .world()
+        .get::<RigidBodyHandle>(if listed { crate_e } else { other })
+        .expect("the crates have bodies");
+    let moved = move_character_unpushed(
+        &mut app.world_mut().resource_mut::<PhysicsWorld>(),
+        &CharacterBody::default(),
+        RADIUS,
+        HALF_HEIGHT,
+        (Vec3::new(0.0, REST_Y, 0.0), Quat::IDENTITY),
+        Vec3::new(0.3, 0.0, 0.0),
+        50.0_f32.to_radians(),
+        0.0,
+        0.0,
+        None,
+        DT,
+        DT,
+        false,
+        &[skipped],
+    );
+    app.update();
+    let speed = app.world().get::<Velocity>(crate_e).map_or(0.0, |v| v.linear.x);
+    (speed, moved, crate_e)
+}
+
+/// A body listed as unpushed still blocks the character and is reported, but gets no impulse; a
+/// body that is not listed is pushed as usual.
+#[test]
+fn an_unpushed_body_blocks_without_being_pushed() {
+    let (speed, moved, crate_e) = unpushed_move_into_a_crate(true);
+    assert!(moved.hits.contains(&crate_e), "the crate is among the hits");
+    assert!(moved.translation.x < 0.3, "the crate blocks part of the move");
+    assert!(speed.abs() < 1e-3, "the listed crate stays: {speed} m/s");
+
+    let (speed, moved, crate_e) = unpushed_move_into_a_crate(false);
+    assert!(moved.hits.contains(&crate_e), "the crate is among the hits");
+    assert!(speed > 0.1, "the other crate is pushed: {speed} m/s");
 }
 
 /// The platform velocity at the character turns about the platform's

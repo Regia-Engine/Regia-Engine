@@ -379,6 +379,18 @@ const OTHER_CRATES_ALLOWLIST: &[AllowEntry] = &[
         reason: FIRST_TABLE,
     },
     AllowEntry {
+        file: "vfx particle graph",
+        wgsl_struct: "Emitter",
+        reason: "no row yet: the material-graph billboards are the `vfx particle render` module with the fragment \
+                 stage swapped, so they bind the same `Emitter` (no row there either); convert with it",
+    },
+    AllowEntry {
+        file: "vfx particle graph",
+        wgsl_struct: "Frame",
+        reason: "no row yet: the material-graph billboards are the `vfx particle render` module with the fragment \
+                 stage swapped, so they bind the same `Frame` (no row there either); convert with it",
+    },
+    AllowEntry {
         file: "vfx particle render",
         wgsl_struct: "Emitter",
         reason: FIRST_TABLE,

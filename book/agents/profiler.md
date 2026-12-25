@@ -23,6 +23,7 @@ window (View → Profiler), writes captures with its Capture button, and reads o
 | `profiler.find { query, exact?, case_sensitive?, thread?, min_ms?, max_ms?, start_ms?, end_ms?, frame_range?, frame?, frames?, direction?, from?, wrap?, limit? }` | read | Searches spans across the multi-frame timeline by substring (`query`, case-insensitive unless `case_sensitive: true`, whole-name when `exact: true`), combining optional `thread`, `min_ms`, `max_ms`, and range (`start_ms`, `end_ms`, `frame_range`) conditions with all-of logic over up to `frames` (1–300) ending at `frame`. Steps in start-time order by `direction` (`next`, `prev`, `first`, `last`) from optional cursor `from` (`{ thread, start_ns, end_ns, depth }`) with optional `wrap` (default `false`), listing up to `limit` (1–5,000, default 50) matches. Needs the timeline on. |
 | `profiler.call_trees { span, depth?, start_ms?, end_ms?, frame_range?, frame?, frames?, threads?, clip_to_range? }` | read | Caller and callee trees for span name `span` over the same multi-frame range as `profiler.range_table` (`start_ms`, `end_ms` or `frame_range`, up to `frames` 1–300 ending at `frame`). `depth` is 1–32 (default 8). `threads` keeps named threads. `clip_to_range` trims each counted duration to the overlap. A caller's inclusive time is the selected span's time attributed through that caller, not the caller's own duration. Callee inclusive time is the callee's own duration. Needs the timeline on. |
 | `profiler.export { table, format?, path?, confirm?, start_ms?, end_ms?, frame_range?, frame?, frames?, mode?, include_empty_frames?, clip_to_range?, sort?, descending?, group?, filter?, threads?, names?, max_spans? }` | edit_scene | Writes one table as RFC 4180 CSV (`mutating: true`, ADR-15790). `table` is `frame_history`, `span_table`, `monitors` or `timeline_spans`. `format` defaults to `csv`; any other value is `bad_format`. `path` is a project-relative file ending in `.csv` (default `captures/profiler/<table>.csv`). `confirm` writes a table of more than 1,000,000 rows; without it the answer is an estimate and the file is not written. `span_table` takes the same range and sort arguments as `profiler.range_table`. `monitors` takes `names`. `timeline_spans` takes `frame`, `frames`, `threads`, `max_spans` (default the full retained window), and keeps spans that intersect `start_ms`/`end_ms` or `frame_range`. The file write is not a document edit. |
+| `profiler.advise { frames?, target_ms?, top?, verify?, verify_frames? }` | read | Ranks likely causes from the frames the profiler already kept. See [What to change first](#what-to-change-first). `verify: true` measures up to three settings changes and needs `edit_scene`. |
 
 Results:
 
@@ -319,6 +320,7 @@ Tabs:
   | Physics | `bodies`, `contacts` | `PhysicsWorld::stats()` `bodies`, `contact_pairs` |
   | Physics | `islands` | distinct persistent islands of the dynamic bodies (rapier's island manager) |
   | Physics | `active_bodies` | `PhysicsWorld::islands.num_active_bodies()` |
+  | Physics | `queries`, `query_ms` | `PhysicsWorld::query_stats()`: scene queries of the last completed frame (each query of a batch counts) and the time callers spent in them |
   | UI | `nodes` | `UiLayoutStats::nodes_walked` (the last layout run) |
   | UI | `layout_ms` | the frame profiler's `ui_layout` span in the last frame (0 when not recorded) |
   | UI | `draw_batches` | `SharedUiRenderer::batch_count` |
@@ -618,3 +620,59 @@ Each of those tables has an **Export CSV** button. The Timeline tab also has **E
 Error codes (`data.code`): `profiler_bad_format`, `profiler_bad_table`, `profiler_bad_path`, `profiler_bad_flag` (`confirm` is not a boolean), `profiler_no_project`, `profiler_write_failed`.
 
 `editor.log_counts { mark_read?, clear? }` answers `{ warnings, errors, phrase }`. `phrase` is the tab's screen-reader description: `0 warnings, 0 errors` when both are zero, otherwise the sides above zero joined with a comma, warnings first (`2 warnings, 1 error`). The dock tab label stays `Output Log` at zero and otherwise appends the phrase in parentheses. Counts include every warning and error ingested since the last read, including collapsed repeats and lines the filter hides. Focusing the Output Log tab, or opening the log drawer, marks them read. `mark_read` zeros them on the next editor frame. `clear` drops the kept lines and zeros the counts; the Clear button does that immediately. A non-boolean flag is `log_bad_flag`. Counts are view state and stay off the undo stack.
+
+## What to change first
+
+`profiler.advise` ranks causes a caller can act on. It reads the in-memory profiler (the same frames `profiler.frame` keeps), the newest GPU pass sample, and the settings values those rules name. It does not write a capture file. `profile-capture` stays v2.
+
+The Profiler window's Advise tab calls the same function with `verify` left false and lists one line per cause. It does not change a setting. Measure a change with the agent method.
+
+| Param | Kind | Required | Meaning |
+|---|---|---|---|
+| `frames` | integer | no | Frames to read, 30–300, default 240. |
+| `target_ms` | number | no | Frame budget in milliseconds, 0.01–1000, default 16.67. |
+| `top` | integer | no | Most causes to return, 1–32, default 8. |
+| `verify` | boolean | no | Measure the top settings changes and revert them. Default false. Needs `edit_scene`. |
+| `verify_frames` | integer | no | Frames in each verify window, 30–480, default 240. |
+
+A missing key is fine. A key of the wrong JSON kind, or a number outside its range, is `profiler_advise_bad_params` (JSON-RPC `-32602`). Fewer than 30 kept frames, including a process with no profiler, is `profiler_no_frames` (`-32001`). A second verify while one is running, or a verify started with no reply channel, is `profiler_verify_busy` (`-32600`). `verify: true` without `edit_scene` is `F0012` and does not start a session.
+
+The answer is `{ frames, frame_ms: { p50, p95 }, target_ms, bound, causes, unexplained_ms, notes }`. `bound` is `gpu`, `cpu`, `present`, `balanced` or `unknown`. Each cause is `{ rank, id, area, evidence, text, change, estimate, confidence }` plus the optional fields below. `area` is `render`, `cpu` or `present`. `estimate` is `modeled` until a verify writes `measured`. `change` is either `{ method, params }` (an agent call the caller may make) or `{ doc }` (a guide anchor).
+
+`saving_ms` is `{ low, high }` in milliseconds. It is an estimate, not a promise: `low` and `high` are the band the rule's model allows. A rule that cannot model a steady saving omits `saving_ms` and is ranked after every cause that has one. Ranking uses `saving_ms.high`. When the frame p50 is already inside `target_ms`, the same order is kept and `notes` says so. A cause whose area is `render` in a `cpu` frame, or `cpu` in a `gpu` frame, is reported with `confidence: low`. `unexplained_ms` is the frame p50 minus the milliseconds some cause claimed. A pass, span, wait or cascade is claimed once, even when two rules could name it.
+
+`spike_ms` is set by `pipeline_create_in_frame` and is not a steady saving. `measured_ms`, `frame_ms_before` (`{ p50 }`) and `frame_ms_after` (`{ p50 }`) appear after a verify that recorded both windows. `verify_skipped` is `not_revertible` when a dry run cannot write the previous value back (the change is not applied) or `not_enough_frames` when a window stays under 30 kept frames (an applied change is still reverted).
+
+| Rule id | What it reads | Saving |
+|---|---|---|
+| `gpu_pass_resolution` | A pass whose cost tracks pixels, on a GPU-bound frame | That pass's mean milliseconds times `(1 - next_scale² / scale²)` for the next lower step on the ladder 1.0, 0.75, 0.67, 0.5, 1/3. When the pass time correlates with pixel area at 0.8 or more, the center is the slope times the area change and the band is ±10% (`confidence: high`). Otherwise the band is ±25%. The costliest such pass other than screen-space GI is one `graphics.render_scale` cause. Pass timestamps overlap, so the rule does not add them. |
+| `gpu_feature_off` | An optional pass that is not still able to step down in resolution (a GI probe pass, or a pixel pass already at the lowest step) | High is the pass mean. Low is half of it, because removing a pass can move cost elsewhere. |
+| `shadow_cascades` | Shadow pass time and, when present, per-cascade sun times | The farthest cascade (index 3) when that split exists: high is its mean, low is half. Without the split the cause has `confidence: low` and no `saving_ms`. |
+| `pipeline_create_in_frame` | Frames flagged as creating a pipeline | No `saving_ms`. `spike_ms` is the slowest flagged frame. `change.doc` is `book/agents/hitches.md#pipeline-creates`. A live window has no per-frame create flag, so this rule stays silent there. |
+| `cpu_span_per_entity` | A span whose time correlates at 0.8 or more with an entity count | Per-entity slope times the mean count above 1000. The live profiler does not store a count per frame, so the rule runs on a planted series. |
+| `cpu_main_thread_wait` | Wait spans (`present`, `acquire`, `swapchain`, or a name containing `wait`) on a CPU-bound frame, plus the newest acquire wait | High is the wait mean. Low is 0, because the work behind the wait may not move. Present wait is not added into this cause. |
+| `present_bound` | The frame is waiting on vsync or the swapchain | No `saving_ms`. The answer contains only this cause. |
+
+`post` and `water` run after the upscale, at the output size, so they are not resolution causes. Screen-space GI, while quarter gather is off, is its own `gpu_pass_resolution` cause. The suggested call is `render.set_ssgi_gather` with `step` 4 (linear scale 0.5). Step 2 clears that override. `graphics.shadow_quality` is the suggested write for a cascade cause when the current quality is a finite value above 0; otherwise that cause links this guide.
+
+`verify: true` takes the top causes whose `change` is a settings call, at most three. For each one it records `verify_frames` frames, applies the change, waits 30 frames, records again, and reverts. Both windows run in this process. Frames recorded while a pipeline is created, or while texture streaming is held, are dropped. The call replies when the last window closes. The schema row stays `read` and `mutating: false`; the handler checks `edit_scene` itself.
+
+```json
+profiler.advise { "frames": 40, "target_ms": 16.67, "top": 8 } → {
+  "frames": 40,
+  "frame_ms": {"p50": 22.0, "p95": 22.0},
+  "target_ms": 16.67,
+  "bound": "gpu",
+  "causes": [
+    {"rank": 1, "id": "gpu_pass_resolution", "area": "render",
+     "evidence": {"pass": "forward", "ms_mean": 8.0, "share": 0.364, "scale": 0.75},
+     "text": "forward averages 8.0 ms (36% of a 22.0 ms frame) and scales with pixel count. The next graphics.render_scale step is 0.75.",
+     "change": {"method": "settings.set", "params": {"path": "graphics.render_scale", "value": 0.75}},
+     "saving_ms": {"low": 2.625, "high": 4.375}, "estimate": "modeled", "confidence": "medium"}
+  ],
+  "unexplained_ms": 14.0,
+  "notes": []
+}
+```
+
+The numbers above are the model's band for one 8 ms forward pass at scale 1.0 stepping to 0.75 (`8 * (1 - 0.75²) = 3.5`, then ±25%, so 2.625 to 4.375). A measured `measured_ms` replaces that band's role: read it together with `frame_ms_before` and `frame_ms_after`. A miss outside the band is a model limit, not a second card.

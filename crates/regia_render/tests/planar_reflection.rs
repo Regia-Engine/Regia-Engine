@@ -92,6 +92,7 @@ fn settings() -> PlanarReflectionSettings {
         resolution_scale: 0.5,
         max_distance: 200.0,
         clip_plane_bias: 0.05,
+        ..PlanarReflectionSettings::default()
     }
 }
 
@@ -251,4 +252,43 @@ fn camera_under_the_plane_is_refused() {
     renderer
         .render_offscreen(&device, &lab.as_frame_scene_with_quality(quality()))
         .unwrap_or_else(|err| panic!("main frame after a refusal: {err}"));
+}
+
+/// One reflector at half the framebuffer. `REGIA_PLANAR_GPU_MS=1` draws 1920×1080 so the
+/// reflection is 960×540 and prints `gpu_ms` (two frames behind; 0 until a timed frame lands).
+/// The check is the view size. It does not assert a wall-clock budget.
+#[test]
+fn one_reflector_at_half_scale_matches_the_framebuffer() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(device) = device() else { return };
+    let wide = regia_core::brand::env_var("REGIA_PLANAR_GPU_MS").ok().as_deref() == Some("1");
+    let (width, height) = if wide { (1920, 1080) } else { (W, H) };
+    let mut lab = scene(CUBE_ABOVE);
+    lab.width = width;
+    lab.height = height;
+    let mut renderer = FrameRenderer::new();
+    renderer.set_ddgi_enabled(Some(false));
+    renderer.set_gpu_timing(&device, true);
+    let mut last = None;
+    for _ in 0..4 {
+        let frame = renderer
+            .render_planar_reflection(
+                &device,
+                0,
+                lab.as_frame_scene_with_quality(quality()),
+                ReflectionPlane::horizontal(0.0),
+                &settings(),
+            )
+            .unwrap_or_else(|err| panic!("planar reflection: {err}"));
+        last = Some(frame);
+    }
+    let frame = last.unwrap_or_else(|| panic!("four frames"));
+    let expect = settings().extent([width, height]);
+    assert_eq!(frame.size, expect, "half scale of {width}x{height}");
+    eprintln!(
+        "planar_reflection gpu_ms={} size={:?} framebuffer={width}x{height}",
+        frame.timing.gpu_ms, frame.size
+    );
 }

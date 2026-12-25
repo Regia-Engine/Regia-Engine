@@ -52,6 +52,8 @@ pub mod grass;
 mod grass_trample;
 pub mod impostor;
 // The passes the shared draw ran last frame (ADR-8470).
+/// GPU bake and draw of the far-field horizon strip (ADR-16492).
+pub mod horizon;
 pub mod pass_selections;
 mod shadow_lists;
 pub mod shared;
@@ -81,13 +83,18 @@ pub use warm::{TerrainWarm, terrain_warm_formats, terrain_warm_job, warm_terrain
 /// `(name, source)` pairs for `cargo xtask check-shaders`. The same files are
 /// created through `regia_render::wgsl_source` when the pipelines are built.
 #[must_use]
-pub fn shader_sources() -> [(&'static str, &'static str); 5] {
+pub fn shader_sources() -> [(&'static str, &'static str); 10] {
     [
         ("terrain.wgsl", include_str!("terrain.wgsl")),
+        ("world_displacement.wgsl", include_str!("world_displacement.wgsl")),
         ("vt.wgsl", include_str!("vt.wgsl")),
         ("scatter.wgsl", include_str!("scatter.wgsl")),
         ("water.wgsl", include_str!("water.wgsl")),
         ("sky.wgsl", include_str!("sky.wgsl")),
+        ("horizon_draw.wgsl", include_str!("horizon_draw.wgsl")),
+        ("horizon_bake.wgsl", include_str!("horizon_bake.wgsl")),
+        ("sand_wet.wgsl", include_str!("sand_wet.wgsl")),
+        ("wave_wet.wgsl", include_str!("wave_wet.wgsl")),
     ]
 }
 
@@ -382,6 +389,19 @@ struct FrameUniform {
     /// The frame's extra directional lights (`TerrainGpu::set_extra_lights`, ADR-7254): per slot
     /// the travel direction (`w` = 1 when on), then colour · lux scaled like the sun's illuminance.
     extra_dir: [[f32; 4]; 2 * regia_render::MAX_EXTRA_DIRECTIONAL], // @448, 96 B
+    /// Display displacement waves (`TerrainGpu::set_display_displacement`, ADR-16086): per wave
+    /// direction `x`, `z`, `1 / wavelength` and amplitude (`0` = off).
+    display_waves: [[f32; 4]; crate::MAX_DISPLAY_WAVES], // @544, 64 B
+    /// Per wave its phase at this frame's display time, turns in `[0, 1)`.
+    display_phase: [f32; 4], // @608, 16 B
+    /// The same phases one frame earlier (the velocity pass's previous position).
+    display_phase_prev: [f32; 4], // @624, 16 B
+    /// World displacement field (`TerrainGpu::set_world_displacement`, ADR-16462): `x` = waves
+    /// drawn, the rest 0.
+    world_head: [u32; 4], // @640, 16 B
+    /// Per drawn wave (`crate::WorldRows::waves`): `(center x, center z, radius, height)` at the
+    /// drawn tick, then `(half width, radius, height, 0)` at the previous tick.
+    world_waves: [[f32; 4]; crate::WORLD_WAVE_ROWS], // @656, 1024 B
 }
 
 #[repr(C)]
@@ -409,13 +429,19 @@ struct LayerSlotUniform {
     params: [f32; 4],           // @32, 16 B — tiling, blend_sharpness, triplanar, texel size
     params2: [f32; 4],          // @48, 16 B — detail strength, height blend, has height, has albedo
     params3: [f32; 4],          // @64, 16 B — has_orm, weather porosity, weather snow, stack weather flags
+    // Aspect filter (v6): min_deg, max_deg, fade_deg, invert. `min_deg < 0` = no filter.
+    aspect: [f32; 4], // @80, 16 B
+    // Curvature filter (v6): radius_m (signed; sign = invert), min, max, fade. `radius_m == 0` = no filter.
+    curvature: [f32; 4], // @96, 16 B
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct LayersUniform {
     count: [f32; 4],                       // @0,  16 B
-    slots: [LayerSlotUniform; MAX_LAYERS], // @16, 80*N B
+    slots: [LayerSlotUniform; MAX_LAYERS], // @16, 112*N B
+    // has_any_aspect, has_any_curvature, 0, 0 — gate the per-fragment aspect/curvature work.
+    flags: [f32; 4], // @16 + 112*N
 }
 
 /// Photoreal material + sim-ground uniform (WGSL `Material`, binding 12 of group 1).
@@ -430,8 +456,9 @@ struct MaterialUniform {
     /// Sim ground mapping: `half_width`, `world_width`, `height_scale`, `height_offset`
     /// (enabled when `world_width > 0`).
     sim: [f32; 4], // @32
-    /// `tiles` per side, `1/tiles`, 0 (the old one-lane residency mask; [`Self::macro_mask`]
-    /// replaced it, ADR-3367), macro texel.
+    /// `tiles` per side, `1/tiles`, beach water encode (`0` off; otherwise `water_y + 1000`,
+    /// ADR-16544), macro texel. The old one-lane residency mask moved to [`Self::macro_mask`]
+    /// (ADR-3367).
     tiles: [f32; 4], // @48
     /// Road segment world XZ: `ax, az, bx, b_z`.
     road0: [f32; 4], // @64
@@ -452,7 +479,7 @@ struct MaterialUniform {
     ground: [f32; 4], // @176
     /// Snow amount, snow line (m), aspect, melt edge.
     winter: [f32; 4], // @192
-    /// Snow patch size (m), mud wetness, hoarfrost, 0.
+    /// Snow patch size (m), mud wetness, hoarfrost, cover-map enable.
     winter2: [f32; 4], // @208
     /// Macro tile residency (ADR-3367, [`crate::material::macro_residency`]): bit `i` set when
     /// tile `i` is resident, 256 bits (a 16 × 16 grid). WGSL `array<vec4<u32>, 2>`.
@@ -739,7 +766,7 @@ struct WaterUniform {
     deep: [f32; 4],        // @32, 16 B
     foam: [f32; 4],        // @48, 16 B
     wave_params: [f32; 4], // @64, 16 B — foam_width, max_depth, alpha, wave_amp
-    freq_pad: [f32; 4],    // @80, 16 B — wave_freq, refraction flag, padding
+    freq_pad: [f32; 4],    // @80, 16 B — wave_freq, refraction flag, contact map, half extent (m)
 }
 
 /// The water uniform for `water` over the map's `world_width` square centred on `origin`;
@@ -803,7 +830,8 @@ fn water_scene_stand_in(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Text
 }
 
 /// The water plane's bind group (group 1 of the water pipeline): the height texture, the
-/// terrain uniform, the plane's uniform and the refraction sources `scene` (color, depth).
+/// terrain uniform, the plane's uniform, the refraction sources `scene` (color, depth) and the
+/// contact-ripple map (a 1×1 zero stand-in while `freq_pad[2]` is 0, ADR-16548).
 fn water_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -811,6 +839,7 @@ fn water_bind_group(
     terrain_buffer: &wgpu::Buffer,
     water_buffer: &wgpu::Buffer,
     scene: (&wgpu::TextureView, &wgpu::TextureView),
+    contact: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("terrain water bind"),
@@ -836,14 +865,18 @@ fn water_bind_group(
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(scene.1),
             },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(contact),
+            },
         ],
     })
 }
 
 // Size asserts.
-const _: () = assert!(size_of::<FrameUniform>() == 544);
+const _: () = assert!(size_of::<FrameUniform>() == 1680);
 const _: () = assert!(size_of::<TerrainUniform>() == 64);
-const _: () = assert!(size_of::<LayersUniform>() == 16 + 80 * MAX_LAYERS);
+const _: () = assert!(size_of::<LayersUniform>() == 16 + 112 * MAX_LAYERS + 16);
 const _: () = assert!(size_of::<MaterialUniform>() == 416);
 const _: () = assert!(std::mem::offset_of!(MaterialUniform, macro_mask) == 224);
 const _: () = assert!(std::mem::offset_of!(MaterialUniform, weather) == 288);
@@ -872,6 +905,11 @@ const _: () = assert!(std::mem::offset_of!(FrameUniform, fill_dir) == 400);
 const _: () = assert!(std::mem::offset_of!(FrameUniform, fill_color) == 416);
 const _: () = assert!(std::mem::offset_of!(FrameUniform, texture_lod) == 432);
 const _: () = assert!(std::mem::offset_of!(FrameUniform, extra_dir) == 448);
+const _: () = assert!(std::mem::offset_of!(FrameUniform, display_waves) == 544);
+const _: () = assert!(std::mem::offset_of!(FrameUniform, display_phase) == 608);
+const _: () = assert!(std::mem::offset_of!(FrameUniform, display_phase_prev) == 624);
+const _: () = assert!(std::mem::offset_of!(FrameUniform, world_head) == 640);
+const _: () = assert!(std::mem::offset_of!(FrameUniform, world_waves) == 656);
 
 /// One cascade matrix for the shared shadow pass (group 4).
 #[repr(C)]
@@ -985,8 +1023,13 @@ pub const BAND_PASSES: usize = 5;
 pub const BAND_CAMERAS: usize = 2;
 /// The shadow atlas with the precipitation occlusion tile (spec 99 § 6.4), in the engine group.
 pub(crate) const ENGINE_PRECIP_BINDING: u32 = 18;
+/// Far-field canopy density clipmap bindings in the engine-CSM group (ADR-16450).
+pub(crate) const ENGINE_CANOPY_UNIFORM_BINDING: u32 = 20;
+pub(crate) const ENGINE_CANOPY_TV_BINDING: u32 = 21;
+pub(crate) const ENGINE_CANOPY_COL_BINDING: u32 = 22;
+pub(crate) const ENGINE_CANOPY_SAMP_BINDING: u32 = 23;
 
-#[allow(clippy::too_many_arguments)] // one bind group: four cascades, sampler, uniform, AO, contact, probes, lights, cloud map
+#[allow(clippy::too_many_arguments)] // one bind group: cascades, sampler, uniform, AO, contact, probes, lights, cloud map, canopy medium
 pub(crate) fn engine_csm_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -999,6 +1042,12 @@ pub(crate) fn engine_csm_bind_group(
     lights: Option<(&regia_render::EngineLights, &wgpu::TextureView)>,
     cloud: &wgpu::TextureView,
     precip: &wgpu::TextureView,
+    canopy: Option<(
+        &wgpu::Buffer,
+        &wgpu::TextureView,
+        &wgpu::TextureView,
+        &wgpu::Sampler,
+    )>,
 ) -> wgpu::BindGroup {
     fn depth(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
         wgpu::BindGroupEntry {
@@ -1058,6 +1107,31 @@ pub(crate) fn engine_csm_bind_group(
             binding: ENGINE_LIGHT_PROFILES_BINDING,
             resource: wgpu::BindingResource::TextureView(profiles),
         }))
+        .chain(
+            canopy
+                .map(|(u_buf, tv, col, samp)| {
+                    [
+                        wgpu::BindGroupEntry {
+                            binding: ENGINE_CANOPY_UNIFORM_BINDING,
+                            resource: u_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: ENGINE_CANOPY_TV_BINDING,
+                            resource: wgpu::BindingResource::TextureView(tv),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: ENGINE_CANOPY_COL_BINDING,
+                            resource: wgpu::BindingResource::TextureView(col),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: ENGINE_CANOPY_SAMP_BINDING,
+                            resource: wgpu::BindingResource::Sampler(samp),
+                        },
+                    ]
+                })
+                .into_iter()
+                .flatten(),
+        )
         .collect::<Vec<_>>(),
     })
 }
@@ -1079,6 +1153,8 @@ const _: () = assert!(std::mem::offset_of!(LayerSlotUniform, slope_alt) == 16);
 const _: () = assert!(std::mem::offset_of!(LayerSlotUniform, params) == 32);
 const _: () = assert!(std::mem::offset_of!(LayerSlotUniform, params2) == 48);
 const _: () = assert!(std::mem::offset_of!(LayerSlotUniform, params3) == 64);
+const _: () = assert!(std::mem::offset_of!(LayerSlotUniform, aspect) == 80);
+const _: () = assert!(std::mem::offset_of!(LayerSlotUniform, curvature) == 96);
 
 const _: () = assert!(std::mem::offset_of!(LayersUniform, count) == 0);
 const _: () = assert!(std::mem::offset_of!(LayersUniform, slots) == 16);
@@ -1236,6 +1312,9 @@ pub struct TerrainGpu {
     /// pipelines run the cloud reads; without one they run [`without_cloud_map`]'s source
     /// (ADR-7886).
     shared_cloud_map: bool,
+    /// The frame binds an active far-field canopy density clipmap ([`Self::set_engine_canopy_medium`],
+    /// ADR-16450): when off, `without_canopy_medium` strips the reads from the shared terrain shader.
+    shared_canopy_medium: bool,
     /// Frames shaded with the surface-weather variant.
     surface_weather_frames: u64,
     /// [`TerrainGpu::warm_shared`] builds the surface-weather variant too.
@@ -1296,6 +1375,8 @@ pub struct TerrainGpu {
     material_aniso_sampler: wgpu::Sampler,
     material_buffer: wgpu::Buffer,
     material_state: MaterialUniform,
+    /// Beach water height in metres. `None` keeps `tiles.z` at 0 (beach shade off).
+    beach_water_y: Option<f32>,
     material_textures: MaterialTextures,
     /// Scatter contact map + window uniform (neutral until `set_contact`).
     contact: ContactBinding,
@@ -1325,6 +1406,8 @@ pub struct TerrainGpu {
     splat_texel: f32,
     /// Authored source retained for independent capture draws.
     painted_weights: Option<std::sync::Arc<crate::LayerWeightMap>>,
+    /// CPU mip mirror of the authored splat array textures for dirty-rect runtime updates.
+    splat_mips: Option<[Vec<crate::material::Rgba8Image>; 2]>,
     /// The installed tile atlas ([`Self::set_tile_atlas`]), `None` when off.
     tile_atlas: Option<TileAtlasStats>,
     /// Layer side cap for the tile atlas ([`Self::set_tile_atlas_side_cap`]).
@@ -1441,6 +1524,8 @@ pub struct TerrainGpu {
     water_plane: Option<(WaterPlane, wgpu::Buffer)>,
     /// 1×1 refraction sources (scene color, scene depth) bound while no scene copy is.
     water_scene_stand_in: (wgpu::TextureView, wgpu::TextureView),
+    /// 1×1 zero `Rgba16Float` contact map. `freq_pad[2]` stays 0, so the shader does not sample it.
+    water_contact_stand_in: wgpu::TextureView,
     /// `render_offscreen` binds its scene copy for screen-space refraction.
     water_refraction: bool,
 
@@ -1470,6 +1555,13 @@ pub struct TerrainGpu {
     /// The engine-CSM group carries the light bindings and the shared shader lights the
     /// terrain with them (`local_lights_fit`).
     local_lights: bool,
+    /// The engine-CSM group carries the far-field canopy medium bindings (desktop devices only,
+    /// ADR-16450).
+    canopy_medium_supported: bool,
+    /// Active or stand-in canopy medium bindings `(uniform, tv_3d, col_2d_array, sampler)`.
+    engine_canopy: Option<(wgpu::Buffer, wgpu::TextureView, wgpu::TextureView, wgpu::Sampler)>,
+    /// Stand-in canopy medium bindings when the canopy medium is disabled.
+    engine_canopy_dummy: Option<(wgpu::Buffer, wgpu::TextureView, wgpu::TextureView, wgpu::Sampler)>,
     /// The host wants the local lights ([`Self::set_local_lights_enabled`]).
     local_lights_enabled: bool,
     /// 4² depth placeholder a new camera's engine-CSM group binds until the engine's cascades
@@ -1502,6 +1594,16 @@ pub struct TerrainGpu {
     /// Sun cascade view-projection of the last `update_frame`, and the
     /// view-projection plus scatter generation the cascade was last rendered with.
     sun_cache: std::sync::Mutex<SunShadowCache>,
+    /// The display displacement's frame rows at the display time last set
+    /// ([`Self::set_display_displacement`], ADR-16086); all zero = off.
+    display_rows: crate::DisplayRows,
+    /// The phases of the display time set before that (the velocity pass's previous frame).
+    display_phase_prev: [f32; 4],
+    /// The waves and display time of the last [`Self::set_display_displacement`].
+    display_state: Option<(crate::DisplayDisplacement, f64)>,
+    /// The world displacement field's rows last set ([`Self::set_world_displacement`],
+    /// ADR-16462); no waves = at rest.
+    world_rows: crate::WorldRows,
     /// Bumped whenever the scatter casters change.
     scatter_generation: u64,
     /// Sun cascade renders since construction.
@@ -1541,6 +1643,10 @@ pub struct TerrainGpu {
     /// sun only once that has turned more than [`VT_SUN_TOLERANCE_RAD`] away (hysteresis), so
     /// a host that re-sends a drifting or jittering sun every frame does not flush the cache.
     vt_key_sun: Option<[f32; 3]>,
+    /// Detail fade and triplanar slope the agent edits (ADR-16444).
+    detail: crate::TerrainDetailHandle,
+    /// Generation of `detail` last copied into the material uniform.
+    detail_applied: u64,
 }
 
 /// How far the sun may turn from the one the cached pages were keyed with before the virtual
@@ -1862,6 +1968,7 @@ impl TerrainGpu {
             // The map's own per-tile surface (`set_tile_atlas`, ADR-11442): header, index and
             // per-rectangle albedo / normal / parameter layers; a 1×1 zero texel (off) otherwise.
             filterable_texture_entry(24),
+            filterable_texture_entry(25),
         ];
         if hw_filter {
             terrain_entries.push(wgpu::BindGroupLayoutEntry {
@@ -1943,6 +2050,7 @@ impl TerrainGpu {
                     },
                     count: None,
                 },
+                texture_entry(6, wgpu::ShaderStages::FRAGMENT),
             ],
         });
 
@@ -2157,7 +2265,125 @@ impl TerrainGpu {
                 local_lights
                     .then(|| regia_render::shared_light_profiles_layout_entry(ENGINE_LIGHT_PROFILES_BINDING)),
             )
+            .chain(
+                regia_render::canopy_medium::forward_binding_supported(&d.limits())
+                    .then(|| {
+                        [
+                            uniform_entry(ENGINE_CANOPY_UNIFORM_BINDING, wgpu::ShaderStages::FRAGMENT, false),
+                            wgpu::BindGroupLayoutEntry {
+                                binding: ENGINE_CANOPY_TV_BINDING,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                    view_dimension: wgpu::TextureViewDimension::D3,
+                                    multisampled: false,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: ENGINE_CANOPY_COL_BINDING,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                                    multisampled: false,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: ENGINE_CANOPY_SAMP_BINDING,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                                count: None,
+                            },
+                        ]
+                    })
+                    .into_iter()
+                    .flatten(),
+            )
             .collect::<Vec<_>>(),
+        });
+        let canopy_medium_supported = regia_render::canopy_medium::forward_binding_supported(&d.limits());
+        let engine_canopy_dummy = canopy_medium_supported.then(|| {
+            let u_buf = make_uniform_buffer(
+                "terrain engine canopy dummy",
+                size_of::<regia_render::CanopyMediumUniform>() as u64,
+            );
+            let tv_tex = d.create_texture(&wgpu::TextureDescriptor {
+                label: Some("terrain canopy dummy tv"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            device.queue.write_texture(
+                tv_tex.as_image_copy(),
+                &[255u8, 255u8],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(2),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let tv_view = tv_tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D3),
+                ..Default::default()
+            });
+            let col_tex = d.create_texture(&wgpu::TextureDescriptor {
+                label: Some("terrain canopy dummy col"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            device.queue.write_texture(
+                col_tex.as_image_copy(),
+                &[31u8, 56, 15, 255],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let col_view = col_tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            let samp = d.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("terrain canopy dummy sampler"),
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                address_mode_w: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                ..Default::default()
+            });
+            (u_buf, tv_view, col_view, samp)
         });
         // Zeroed probe stand-ins (flags 0: the shader takes no probe light).
         let engine_gi_dummy = (
@@ -2236,6 +2462,9 @@ impl TerrainGpu {
             local_lights.then_some((&engine_lights_dummy, &engine_ao_dummy)),
             &engine_ao_dummy,
             &engine_csm_dummy,
+            engine_canopy_dummy
+                .as_ref()
+                .map(|(u, tv, col, s)| (u, tv, col, s)),
         );
 
         let terrain_uniform = TerrainUniform {
@@ -2384,6 +2613,35 @@ impl TerrainGpu {
 
         // ---- Water ----
         let water_scene_stand_in = water_scene_stand_in(d);
+        let water_contact_tex = d.create_texture(&wgpu::TextureDescriptor {
+            label: Some("terrain water contact stand-in"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        device.queue.write_texture(
+            water_contact_tex.as_image_copy(),
+            &[0u8; 8],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let water_contact_stand_in = water_contact_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let water_plane = water.map(|water| {
             let buffer = make_uniform_buffer("terrain water params", size_of::<WaterUniform>() as u64);
             device.queue.write_buffer(
@@ -2401,6 +2659,7 @@ impl TerrainGpu {
                 &terrain_buffer,
                 buffer,
                 (&water_scene_stand_in.0, &water_scene_stand_in.1),
+                &water_contact_stand_in,
             )
         });
 
@@ -2411,7 +2670,10 @@ impl TerrainGpu {
         // per device (`RenderDevice::shared_pipelines`), by the first terrain or a warm job
         // (`terrain_warm_job`), so a terrain made later compiles nothing. A runtime terrain
         // (`offscreen_eager` false, ADR-11035) builds them on its first offscreen operation.
-        let terrain_source = device_source(d, without_surface_weather(include_str!("terrain.wgsl")));
+        let terrain_source = device_source(
+            d,
+            without_canopy_medium(&without_surface_weather(include_str!("terrain.wgsl"))),
+        );
         let shared = std::sync::Arc::clone(device.shared_pipelines());
         let offscreen_layouts = OffscreenLayouts {
             frame: frame_layout.clone(),
@@ -2488,6 +2750,7 @@ impl TerrainGpu {
             shared_ground_look: false,
             shared_surface_weather: false,
             shared_cloud_map: false,
+            shared_canopy_medium: false,
             surface_weather_frames: 0,
             warm_surface_weather: false,
             shared_cost_view: false,
@@ -2519,6 +2782,7 @@ impl TerrainGpu {
             material_aniso_sampler,
             material_buffer,
             material_state: material_uniform,
+            beach_water_y: None,
             texture_bytes: height_texture_bytes + material_textures.bytes(),
             height_texture_bytes,
             height_mips: SharedHeightMips::new(height_mips),
@@ -2530,6 +2794,7 @@ impl TerrainGpu {
             layer_mip_skip: 0,
             splat_texel: 0.0,
             painted_weights: None,
+            splat_mips: None,
             tile_atlas: None,
             tile_side_cap: crate::tile_atlas::TILE_ATLAS_MAX_SIDE,
             tile_handle: crate::tile_atlas::TerrainTileAtlasHandle::linked(),
@@ -2593,6 +2858,7 @@ impl TerrainGpu {
             water_layout,
             water_plane,
             water_scene_stand_in,
+            water_contact_stand_in,
             water_refraction: true,
             shadow_view,
             shadow_bind,
@@ -2614,6 +2880,9 @@ impl TerrainGpu {
             engine_lights_dummy,
             engine_light_profiles: engine_ao_dummy.clone(),
             local_lights,
+            canopy_medium_supported,
+            engine_canopy: engine_canopy_dummy.clone(),
+            engine_canopy_dummy,
             local_lights_enabled: true,
             engine_csm_dummy,
             engine_ao_dummy,
@@ -2624,6 +2893,10 @@ impl TerrainGpu {
             engine_csm_bytes: Vec::new(),
             cascade_bytes: Vec::new(),
             sun_cache: std::sync::Mutex::new(SunShadowCache::default()),
+            display_rows: crate::DisplayRows::default(),
+            display_phase_prev: [0.0; 4],
+            display_state: None,
+            world_rows: crate::WorldRows::default(),
             scatter_generation: 0,
             sun_renders: std::sync::atomic::AtomicU64::new(0),
             config: config.clone(),
@@ -2642,6 +2915,8 @@ impl TerrainGpu {
             vt_edit_counters: std::sync::Mutex::new(VtEditCounters::default()),
             vt_frame_terms: [0.0; 4],
             vt_key_sun: None,
+            detail: crate::TerrainDetailHandle::default(),
+            detail_applied: 0,
         };
         aniso_path::record_created_draw(
             gpu.anisotropy_footprint,
@@ -3057,6 +3332,7 @@ impl TerrainGpu {
             sim_height: old.sim_height,
             splat: old.splat,
             tile_maps: old.tile_maps,
+            cover_maps: old.cover_maps,
         };
         self.sim_bytes = sim_bytes;
         let p = &material.params;
@@ -3077,10 +3353,16 @@ impl TerrainGpu {
             p.triplanar_auto_slope,
             p.macro_normal_strength,
         ];
-        self.material_state.tiles = [tiles as f32, 1.0 / tiles as f32, 0.0, macro_texel];
+        self.material_state.tiles = [
+            tiles as f32,
+            1.0 / tiles as f32,
+            crate::wave_wet::beach_water_encode(self.beach_water_y),
+            macro_texel,
+        ];
         (self.material_state.macro_mask, self.material_state.macro_prefix) = mask;
         self.queue
             .write_buffer(&self.material_buffer, 0, bytemuck::bytes_of(&self.material_state));
+        self.sync_detail_published();
         self.terrain_bind = self.build_terrain_bind();
         self.texture_bytes = self.height_texture_bytes + self.material_textures.bytes() + self.sim_bytes;
         Ok(())
@@ -3093,6 +3375,63 @@ impl TerrainGpu {
     pub fn set_layer_mip_skip(&mut self, skip: u32) {
         self.bump_surface();
         self.layer_mip_skip = skip;
+    }
+
+    /// Installs packed snow (R), sand (G) and wetness (B) masks in linear RGBA8,
+    /// aligned to the terrain sample endpoints. `None` restores the unconfigured look.
+    /// All cover sampling is stripped from the shared shader when no ground look is active.
+    ///
+    /// # Errors
+    /// Returns [`TerrainError::Gpu`] for invalid dimensions, bytes or device limits.
+    pub fn set_cover_maps(&mut self, image: Option<&crate::Rgba8Image>) -> Result<(), TerrainError> {
+        if let Some(image) = image {
+            let limit = self.device.limits().max_texture_dimension_2d;
+            if image.width < 2
+                || image.height < 2
+                || image.width > limit
+                || image.height > limit
+                || !image.data_len_matches()
+            {
+                return Err(TerrainError::Gpu(regia_render::RenderError::Readback(
+                    "invalid terrain cover image".into(),
+                )));
+            }
+        }
+        let off = crate::Rgba8Image::solid(1, 1, [0; 4]);
+        self.material_textures.cover_maps = GpuArrayTexture::upload(
+            &self.device,
+            &self.queue,
+            "terrain cover masks",
+            &[image.unwrap_or(&off)],
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        self.material_state.winter2[3] = f32::from(image.is_some());
+        self.bump_surface();
+        self.terrain_bind = self.build_terrain_bind();
+        self.texture_bytes = self.height_texture_bytes + self.material_textures.bytes() + self.sim_bytes;
+        let rows = self.ground_look_uniforms();
+        let on = rows.iter().flatten().any(|v| *v != 0.0);
+        self.queue
+            .write_buffer(&self.material_buffer, 0, bytemuck::bytes_of(&self.material_state));
+        if on != self.shared_ground_look {
+            self.shared_ground_look = on;
+            self.rebuild_ground_look_variant();
+        }
+        Ok(())
+    }
+
+    /// Sets the beach water level, in metres. `None` turns the beach wetness look off
+    /// (`tiles.z` stays 0). `Some(y)` stores `y + 1000` in `tiles.z`, so a sea level of 0
+    /// is distinct from off. A level of `-1000` encodes as off.
+    ///
+    /// The beach albedo reads the cover map's blue channel, so the look also needs
+    /// [`Self::set_cover_maps`]. The material buffer is updated in place. This does not
+    /// change the ground-look rows.
+    pub fn set_beach_water_y(&mut self, water_y: Option<f32>) {
+        self.beach_water_y = water_y.filter(|y| y.is_finite());
+        self.material_state.tiles[2] = crate::wave_wet::beach_water_encode(self.beach_water_y);
+        self.queue
+            .write_buffer(&self.material_buffer, 0, bytemuck::bytes_of(&self.material_state));
     }
 
     /// Installs splat weight packs over the whole map (`docs/formats/terrain.md` § 9: `macro/pack0.png` holds
@@ -3159,6 +3498,7 @@ impl TerrainGpu {
         self.bump_surface();
         self.material_textures.splat = splat;
         self.painted_weights = None;
+        self.splat_mips = None;
         self.splat_texel = texel;
         self.write_layers_uniform();
         self.terrain_bind = self.build_terrain_bind();
@@ -3191,11 +3531,181 @@ impl TerrainGpu {
             ))));
         }
         let packs = painted_weight_packs(paint, self.layers_desc.count());
-        self.set_splat_weights(Some([&packs[0], &packs[1]]))?;
+        let chains = [gpu_mip_chain(&packs[0]), gpu_mip_chain(&packs[1])];
+        self.set_splat_chains(chains)?;
         // Private uniform sign: authored coverage rather than cooked band multipliers.
         self.splat_texel = -self.splat_texel;
         self.painted_weights = Some(std::sync::Arc::new(paint.clone()));
         self.write_layers_uniform();
+        Ok(())
+    }
+
+    /// Installs precomputed RGBA8 mip chains into `self.material_textures.splat` and retains them
+    /// for incremental dirty-rect updates.
+    fn set_splat_chains(
+        &mut self,
+        chains: [Vec<crate::material::Rgba8Image>; 2],
+    ) -> Result<(), TerrainError> {
+        let bad = |message: String| TerrainError::Gpu(regia_render::RenderError::Readback(message));
+        let (w, h) = (chains[0][0].width, chains[0][0].height);
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        if w == 0 || h == 0 || w > max_dim || h > max_dim {
+            return Err(bad(format!(
+                "splat packs {w}x{h} exceed the texture limit {max_dim}"
+            )));
+        }
+        let splat = GpuArrayTexture::upload_chains(
+            &self.device,
+            &self.queue,
+            "terrain splat weights",
+            &[chains[0].as_slice(), chains[1].as_slice()],
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        self.bump_surface();
+        self.material_textures.splat = splat;
+        self.splat_mips = Some(chains);
+        self.splat_texel = 1.0 / w.max(h) as f32;
+        self.write_layers_uniform();
+        self.terrain_bind = self.build_terrain_bind();
+        self.texture_bytes = self.height_texture_bytes + self.material_textures.bytes() + self.sim_bytes;
+        Ok(())
+    }
+
+    /// Updates a dirty sub-rectangle of the authored painted material-layer weights on the GPU
+    /// without re-uploading untouched texels or flushing the terrain virtual texture (ADR-15936).
+    ///
+    /// When no matching authored splat texture is bound yet, allocates a zero-initialized mip chain
+    /// in O(texels) without CPU box-filtering before stamping `patch.dirty`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TerrainError::Gpu`] when `patch.map_width` or `patch.map_height` exceeds the
+    /// texture limit.
+    pub(crate) fn update_painted_weights_rect(
+        &mut self,
+        map: &TerrainMap,
+        patch: PaintedWeightPatch<'_>,
+    ) -> Result<(), TerrainError> {
+        let PaintedWeightPatch {
+            map_width,
+            map_height,
+            layers,
+            dirty,
+            pack0,
+            pack1,
+        } = patch;
+        if dirty.is_empty() || dirty.col_end > map_width || dirty.row_end > map_height {
+            return Ok(());
+        }
+        let w = dirty.col_end - dirty.col_start;
+        let h = dirty.row_end - dirty.row_start;
+        if pack0.len() != (w * h) as usize || pack1.len() != (w * h) as usize {
+            return Ok(());
+        }
+        let _span = tracing::info_span!(
+            target: "regia_terrain",
+            "terrain.update_painted_weights_rect",
+            w,
+            h
+        )
+        .entered();
+        let needs_alloc = self.splat_texel >= 0.0
+            || self.splat_mips.as_ref().is_none_or(|c| {
+                c[0].first()
+                    .is_none_or(|m| m.width != map_width || m.height != map_height)
+            });
+        if needs_alloc {
+            let max_dim = self.device.limits().max_texture_dimension_2d;
+            if map_width == 0 || map_height == 0 || map_width > max_dim || map_height > max_dim {
+                return Err(TerrainError::Gpu(regia_render::RenderError::Readback(format!(
+                    "painted weights {map_width}x{map_height} exceed the texture limit {max_dim}"
+                ))));
+            }
+            let zero_chains = [
+                zero_mip_chain(map_width, map_height),
+                zero_mip_chain(map_width, map_height),
+            ];
+            self.set_splat_chains(zero_chains)?;
+            self.splat_texel = -self.splat_texel;
+            self.painted_weights =
+                crate::LayerWeightMap::new(map_width, map_height, layers.clamp(1, crate::MAX_LAYERS as u32))
+                    .ok()
+                    .map(std::sync::Arc::new);
+            self.write_layers_uniform();
+        }
+
+        // Keep CPU capture mirror in step over the dirty rectangle.
+        if let Some(paint_arc) = self.painted_weights.as_mut() {
+            let paint = std::sync::Arc::make_mut(paint_arc);
+            let active_layers = paint.layers().min(crate::MAX_LAYERS as u32);
+            for (r, row) in (dirty.row_start..dirty.row_end).enumerate() {
+                for (c, col) in (dirty.col_start..dirty.col_end).enumerate() {
+                    let i = r * w as usize + c;
+                    let p0 = pack0[i];
+                    let p1 = pack1[i];
+                    for layer in 0..active_layers {
+                        let v = if layer < 4 {
+                            p0[layer as usize]
+                        } else {
+                            p1[(layer - 4) as usize]
+                        };
+                        paint.set(layer, col, row, v);
+                    }
+                }
+            }
+        }
+
+        if let Some(chains) = self.splat_mips.as_mut() {
+            // Stamp mip 0 over the dirty rect.
+            let stride = map_width as usize;
+            for (r, row) in (dirty.row_start..dirty.row_end).enumerate() {
+                let dst_base = (row as usize * stride + dirty.col_start as usize) * 4;
+                for c in 0..w as usize {
+                    let idx = r * w as usize + c;
+                    let off = dst_base + c * 4;
+                    chains[0][0].data[off..off + 4].copy_from_slice(&pack0[idx]);
+                    chains[1][0].data[off..off + 4].copy_from_slice(&pack1[idx]);
+                }
+            }
+            upload_splat_rect(
+                &self.queue,
+                &self.material_textures.splat.texture,
+                0,
+                &chains[0][0],
+                &chains[1][0],
+                *dirty,
+            );
+            // Update coarser mip levels only over the texels whose box-filter footprint overlaps
+            // the previous level's dirty rect, matching `gpu_mip_chain` bit for bit.
+            let mut prev_rect = *dirty;
+            let mip_count = chains[0].len();
+            for level in 1..mip_count {
+                let (sw, sh) = (chains[0][level - 1].width, chains[0][level - 1].height);
+                let (dw, dh) = (chains[0][level].width, chains[0][level].height);
+                let next_rect = dependent_mip_rect(prev_rect, sw, sh, dw, dh);
+                for chain in chains.iter_mut() {
+                    let (head, tail) = chain.split_at_mut(level);
+                    let src = &head[level - 1];
+                    let dst = &mut tail[0];
+                    update_mip_rect(src, dst, next_rect);
+                }
+                upload_splat_rect(
+                    &self.queue,
+                    &self.material_textures.splat.texture,
+                    level as u32,
+                    &chains[0][level],
+                    &chains[1][level],
+                    next_rect,
+                );
+                prev_rect = next_rect;
+            }
+        }
+
+        if self.vt.is_some() {
+            self.note_height_edit(map, dirty);
+        } else {
+            self.bump_surface();
+        }
         Ok(())
     }
 
@@ -3511,6 +4021,7 @@ impl TerrainGpu {
             sim_height: old.sim_height,
             splat: old.splat,
             tile_maps: old.tile_maps,
+            cover_maps: old.cover_maps,
         };
         self.sim_bytes = sim_bytes;
         let enabled = f32::from(!cooked.layer_albedo.is_empty() || !cooked.macro_albedo_tiles.is_empty());
@@ -3533,12 +4044,13 @@ impl TerrainGpu {
         self.material_state.tiles = [
             macro_tiles.max(1) as f32,
             1.0 / macro_tiles.max(1) as f32,
-            0.0,
+            crate::wave_wet::beach_water_encode(self.beach_water_y),
             macro_texel,
         ];
         (self.material_state.macro_mask, self.material_state.macro_prefix) = mask;
         self.queue
             .write_buffer(&self.material_buffer, 0, bytemuck::bytes_of(&self.material_state));
+        self.sync_detail_published();
         self.terrain_bind = self.build_terrain_bind();
         self.texture_bytes = self.height_texture_bytes + self.material_textures.bytes() + self.sim_bytes;
         Ok(())
@@ -3690,6 +4202,46 @@ impl TerrainGpu {
         f(&self.height_mips.snapshot())
     }
 
+    /// Sets the display displacement (ADR-16086, [`crate::DisplayDisplacement`]) and the display
+    /// time its waves are drawn at, for the next frame uniform. Every terrain vertex pass moves
+    /// by the same analytic offset, and the colour pass tilts its normals by the analytic
+    /// gradient. The waves are not validated here ([`crate::TerrainDisplayDisplacement::set`]
+    /// validates them); the default (all amplitudes zero) is off and draws exactly as before.
+    ///
+    /// The previous call's phases become the velocity pass's previous frame when only the time
+    /// changed; new waves start with no motion.
+    pub fn set_display_displacement(&mut self, displacement: &crate::DisplayDisplacement, time_s: f64) {
+        let rows = displacement.gpu_rows(time_s);
+        self.display_phase_prev = match self.display_state {
+            Some((prev, t)) if prev == *displacement && t != time_s => self.display_rows.phase,
+            Some((prev, t)) if prev == *displacement && t == time_s => self.display_phase_prev,
+            _ => rows.phase,
+        };
+        self.display_rows = rows;
+        self.display_state = Some((*displacement, time_s));
+    }
+
+    /// The display displacement's frame rows last set ([`Self::set_display_displacement`]).
+    #[must_use]
+    pub fn display_rows(&self) -> crate::DisplayRows {
+        self.display_rows
+    }
+
+    /// Sets the world displacement field (ADR-16462, [`crate::WorldDisplacement`]) at its drawn
+    /// tick for the next frame uniform. Every terrain vertex pass adds the field's height to the
+    /// same offset the display displacement feeds, the colour pass tilts its normals by the
+    /// field's gradient, and the velocity pass reprojects with the field at the previous tick.
+    /// A field at rest (no wave drawn) draws exactly as before.
+    pub fn set_world_displacement(&mut self, field: &crate::WorldField) {
+        self.world_rows = field.gpu_rows();
+    }
+
+    /// The world displacement rows last set ([`Self::set_world_displacement`]).
+    #[must_use]
+    pub fn world_rows(&self) -> &crate::WorldRows {
+        &self.world_rows
+    }
+
     /// Sets the strata and near-field relief lighting of the photoreal material path
     /// ([`TerrainRelief`]; on by default). The legacy (no material) look ignores it.
     pub fn set_relief(&mut self, relief: TerrainRelief) {
@@ -3718,14 +4270,46 @@ impl TerrainGpu {
         let [ground, winter, winter2] = rows;
         self.material_state.ground = ground;
         self.material_state.winter = winter;
-        self.material_state.winter2 = winter2;
+        let cover_on = self.material_state.winter2[3];
+        self.material_state.winter2 = [winter2[0], winter2[1], winter2[2], cover_on];
         self.queue
             .write_buffer(&self.material_buffer, 0, bytemuck::bytes_of(&self.material_state));
-        let on = rows.iter().flatten().any(|v| *v != 0.0);
+        let on = cover_on > 0.0 || rows.iter().flatten().any(|v| *v != 0.0);
         if on != self.shared_ground_look {
             self.shared_ground_look = on;
             self.rebuild_ground_look_variant();
         }
+    }
+
+    /// The handle `terrain.detail` reads. Insert it as [`crate::TerrainDetailControl`].
+    #[must_use]
+    pub fn detail_handle(&self) -> crate::TerrainDetailHandle {
+        self.detail.clone()
+    }
+
+    /// Copies a newer [`crate::TerrainDetailHandle`] generation into the material uniform.
+    /// `macro_normal_strength` (the fourth lane) stays as the installed material left it.
+    pub fn apply_detail(&mut self) {
+        let (generation, knobs) = self.detail.get();
+        if generation == self.detail_applied {
+            return;
+        }
+        self.detail_applied = generation;
+        self.material_state.params1[0] = knobs.detail_fade_start;
+        self.material_state.params1[1] = knobs.detail_fade_end;
+        self.material_state.params1[2] = knobs.triplanar_auto_slope;
+        self.queue
+            .write_buffer(&self.material_buffer, 0, bytemuck::bytes_of(&self.material_state));
+    }
+
+    /// The knobs just written by a material install are the ones a later prepare keeps.
+    fn sync_detail_published(&mut self) {
+        let params = self.material_state.params1;
+        self.detail_applied = self.detail.set(crate::TerrainDetailKnobs {
+            detail_fade_start: params[0],
+            detail_fade_end: params[1],
+            triplanar_auto_slope: params[2],
+        });
     }
 
     /// The frame's surface weather (spec 99 § 6.4): the material rows, and the switch to the
@@ -3840,7 +4424,12 @@ impl TerrainGpu {
     /// the plain debug views instead of [`without_debug_views`] (ADR-14360).
     fn ground_look_shader(&self, lights: bool) -> Option<(String, wgpu::ShaderModule)> {
         let full = self.shared_ground_look || self.shared_cost_view;
-        if !full && !self.shared_surface_weather && !self.shared_cloud_map && !self.shared_debug_view {
+        if !full
+            && !self.shared_surface_weather
+            && !self.shared_cloud_map
+            && !self.shared_canopy_medium
+            && !self.shared_debug_view
+        {
             return None;
         }
         let mut source =
@@ -3850,6 +4439,9 @@ impl TerrainGpu {
         }
         if !self.shared_cloud_map {
             source = without_cloud_map(&source);
+        }
+        if !self.shared_canopy_medium {
+            source = without_canopy_medium(&source);
         }
         if !full {
             source = without_cost_views(&without_ground_look(&source));
@@ -3939,6 +4531,7 @@ impl TerrainGpu {
             &self.terrain_buffer,
             buffer,
             sources,
+            &self.water_contact_stand_in,
         ));
     }
 
@@ -4153,6 +4746,37 @@ impl TerrainGpu {
         self.rebuild_engine_csm_bind();
     }
 
+    /// Binds the engine's far-field canopy density clipmap for the shared color pass
+    /// (`None`: off; `without_canopy_medium` strips its reads so off-state cost is zero,
+    /// ADR-16450).
+    pub fn set_engine_canopy_medium(
+        &mut self,
+        medium: Option<(
+            &wgpu::Buffer,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            &wgpu::Sampler,
+        )>,
+    ) {
+        if !self.canopy_medium_supported {
+            return;
+        }
+        let on = medium.is_some();
+        if on != self.shared_canopy_medium {
+            self.shared_canopy_medium = on;
+            self.rebuild_ground_look_variant();
+        }
+        let want = match medium {
+            Some((u, tv, col, s)) => Some((u.clone(), tv.clone(), col.clone(), s.clone())),
+            None => self.engine_canopy_dummy.clone(),
+        };
+        if want == self.engine_canopy {
+            return;
+        }
+        self.engine_canopy = want;
+        self.rebuild_engine_csm_bind();
+    }
+
     /// Binds the shadow atlas with the precipitation occlusion tile for the shared colour pass
     /// (`None`: the frame has none; only the surface-weather variant reads it).
     pub fn set_engine_precip_occlusion(&mut self, atlas: Option<&wgpu::TextureView>) {
@@ -4230,6 +4854,7 @@ impl TerrainGpu {
                 .then_some((&self.engine_lights, &self.engine_light_profiles)),
             &self.engine_cloud,
             self.engine_precip.as_ref().unwrap_or(view(0)),
+            self.engine_canopy.as_ref().map(|(u, tv, col, s)| (u, tv, col, s)),
         );
     }
 
@@ -4846,6 +5471,11 @@ impl TerrainGpu {
                     0.0
                 },
             ],
+            display_waves: self.display_rows.waves,
+            display_phase: self.display_rows.phase,
+            display_phase_prev: self.display_phase_prev,
+            world_head: self.world_rows.head,
+            world_waves: self.world_rows.waves,
         }
     }
 
@@ -5733,13 +6363,11 @@ impl TerrainGpu {
     /// with the look or a cost view on come from [`Self::ground_look_shader`].
     fn shared_variant(&self, lights: bool) -> (String, wgpu::ShaderModule, bool) {
         let lights = lights && self.local_lights;
-        let source = without_debug_views(&without_cloud_map(&without_surface_weather(&without_cost_views(
-            &without_ground_look(&shared_source_with_far(
-                self.height_sampler.is_some(),
-                lights,
-                self.far_occluder_storage,
-            )),
-        ))));
+        let source = without_canopy_medium(&without_debug_views(&without_cloud_map(
+            &without_surface_weather(&without_cost_views(&without_ground_look(
+                &shared_source_with_far(self.height_sampler.is_some(), lights, self.far_occluder_storage),
+            ))),
+        )));
         let source = device_source(&self.device, self.footprint_source(source));
         // Once per device: every terrain (and the warm job's) shares the module and the sets.
         let shader = self.shared_pipelines.get_or_create(
@@ -7090,7 +7718,8 @@ fn ktx2_extent_fits(width: u32, height: u32, max_dimension: u32) -> bool {
 }
 
 /// Maps a KTX2 `Format` to the wgpu block-compressed format and its bytes-per-block: BCn from a
-/// desktop cook, ASTC or ETC2 / EAC from an Android cook.
+/// desktop cook, ASTC or ETC2 / EAC from an Android cook, BC2 or an explicit RGBA8 mip chain
+/// (a 1×1 block of 4 bytes) from a host's own KTX2 files.
 fn bcn_format(format: ktx2::Format) -> Option<(wgpu::TextureFormat, u32)> {
     use ktx2::Format;
     use wgpu::{AstcBlock as B, AstcChannel as C};
@@ -7103,6 +7732,8 @@ fn bcn_format(format: ktx2::Format) -> Option<(wgpu::TextureFormat, u32)> {
         Format::BC1_RGB_SRGB_BLOCK | Format::BC1_RGBA_SRGB_BLOCK => {
             (wgpu::TextureFormat::Bc1RgbaUnormSrgb, 8)
         }
+        Format::BC2_UNORM_BLOCK => (wgpu::TextureFormat::Bc2RgbaUnorm, 16),
+        Format::BC2_SRGB_BLOCK => (wgpu::TextureFormat::Bc2RgbaUnormSrgb, 16),
         Format::BC3_UNORM_BLOCK => (wgpu::TextureFormat::Bc3RgbaUnorm, 16),
         Format::BC3_SRGB_BLOCK => (wgpu::TextureFormat::Bc3RgbaUnormSrgb, 16),
         Format::BC4_UNORM_BLOCK => (wgpu::TextureFormat::Bc4RUnorm, 8),
@@ -7125,6 +7756,8 @@ fn bcn_format(format: ktx2::Format) -> Option<(wgpu::TextureFormat, u32)> {
         Format::ETC2_R8G8B8A8_SRGB_BLOCK => (wgpu::TextureFormat::Etc2Rgba8UnormSrgb, 16),
         Format::EAC_R11_UNORM_BLOCK => (wgpu::TextureFormat::EacR11Unorm, 8),
         Format::EAC_R11G11_UNORM_BLOCK => (wgpu::TextureFormat::EacRg11Unorm, 16),
+        Format::R8G8B8A8_UNORM => (wgpu::TextureFormat::Rgba8Unorm, 4),
+        Format::R8G8B8A8_SRGB => (wgpu::TextureFormat::Rgba8UnormSrgb, 4),
         _ => return None,
     };
     Some((format, block_bytes))
@@ -7147,16 +7780,29 @@ impl GpuArrayTexture {
         layers: &[&crate::material::Rgba8Image],
         format: wgpu::TextureFormat,
     ) -> Self {
-        let width = layers.first().map_or(1, |l| l.width);
-        let height = layers.first().map_or(1, |l| l.height);
         let chains: Vec<Vec<crate::material::Rgba8Image>> = layers.iter().map(|l| gpu_mip_chain(l)).collect();
+        let refs: Vec<&[crate::material::Rgba8Image]> = chains.iter().map(Vec::as_slice).collect();
+        Self::upload_chains(device, queue, label, &refs, format)
+    }
+
+    /// Uploads precomputed RGBA8 mip chains as one 2D array texture.
+    fn upload_chains(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        chains: &[&[crate::material::Rgba8Image]],
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let width = chains.first().and_then(|c| c.first()).map_or(1, |l| l.width);
+        let height = chains.first().and_then(|c| c.first()).map_or(1, |l| l.height);
         let mips = chains.first().map_or(1, |c| c.len() as u32);
+        let layer_count = chains.len().max(1) as u32;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width,
                 height,
-                depth_or_array_layers: layers.len().max(1) as u32,
+                depth_or_array_layers: layer_count,
             },
             mip_level_count: mips,
             sample_count: 1,
@@ -7166,13 +7812,13 @@ impl GpuArrayTexture {
             view_formats: &[],
         });
         let mut bytes = 0u64;
-        for (level, first) in chains.first().into_iter().flatten().enumerate() {
+        for (level, first) in chains.first().into_iter().flat_map(|c| c.iter()).enumerate() {
             let (mw, mh) = (first.width, first.height);
             let row = mw * 4;
             let padded_row =
                 row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-            let mut data = Vec::with_capacity((padded_row * mh * layers.len().max(1) as u32) as usize);
-            for chain in &chains {
+            let mut data = Vec::with_capacity((padded_row * mh * layer_count) as usize);
+            for chain in chains {
                 let mip = &chain[level];
                 for y in 0..mh {
                     let src = &mip.data[(y * mw * 4) as usize..((y + 1) * mw * 4) as usize];
@@ -7196,10 +7842,10 @@ impl GpuArrayTexture {
                 wgpu::Extent3d {
                     width: mw,
                     height: mh,
-                    depth_or_array_layers: layers.len().max(1) as u32,
+                    depth_or_array_layers: layer_count,
                 },
             );
-            bytes += padded_row as u64 * mh as u64 * layers.len().max(1) as u64;
+            bytes += padded_row as u64 * mh as u64 * layer_count as u64;
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -7520,6 +8166,8 @@ struct MaterialTextures {
     splat: GpuArrayTexture,
     /// The map's own per-tile surface (`crate::tile_atlas`), binding 24; a zero texel when off.
     tile_maps: GpuArrayTexture,
+    /// Snow, sand and shoreline wetness coverage, binding 25.
+    cover_maps: GpuArrayTexture,
 }
 
 impl MaterialTextures {
@@ -7584,6 +8232,13 @@ impl MaterialTextures {
                 device,
                 queue,
                 "terrain tile atlas (off)",
+                &[&one_zero],
+                wgpu::TextureFormat::Rgba8Unorm,
+            ),
+            cover_maps: GpuArrayTexture::upload(
+                device,
+                queue,
+                "terrain cover (off)",
                 &[&one_zero],
                 wgpu::TextureFormat::Rgba8Unorm,
             ),
@@ -7712,6 +8367,10 @@ impl MaterialTextures {
                 resource: wgpu::BindingResource::TextureView(&self.tile_maps.view),
             },
         ];
+        entries.push(wgpu::BindGroupEntry {
+            binding: 25,
+            resource: wgpu::BindingResource::TextureView(&self.cover_maps.view),
+        });
         if let Some(height_sampler) = height_filter {
             entries.push(wgpu::BindGroupEntry {
                 binding: 18,
@@ -7741,6 +8400,7 @@ impl MaterialTextures {
             + self.layer_orm.bytes
             + self.splat.bytes
             + self.tile_maps.bytes
+            + self.cover_maps.bytes
     }
 }
 
@@ -7980,7 +8640,10 @@ fn layers_uniform(
             params: [1.0, 0.2, 0.0, 0.0],
             params2: [0.0; 4],
             params3: [0.0; 4],
+            aspect: [-1.0, 0.0, 0.0, 0.0],
+            curvature: [0.0; 4],
         }; MAX_LAYERS],
+        flags: [0.0; 4],
     };
     for (i, layer) in layers.layers.iter().take(MAX_LAYERS).enumerate() {
         let (has_textures, has_orm) = flags[i];
@@ -8006,13 +8669,40 @@ fn layers_uniform(
                 f32::from(has_textures),
             ],
             params3: [f32::from(has_orm), 0.0, 0.0, 0.0],
+            aspect: layer_aspect_lanes(layer),
+            curvature: layer_curvature_lanes(layer),
         };
         let [porosity, snow] = layer_weather_lanes(layer);
         uniform.slots[i].params3[1] = porosity;
         uniform.slots[i].params3[2] = snow;
     }
     uniform.slots[0].params3[3] = stack_weather_flags(layers);
+    uniform.flags[0] = f32::from(layers.layers.iter().any(|l| l.aspect.is_some()));
+    uniform.flags[1] = f32::from(layers.layers.iter().any(|l| l.curvature.is_some()));
     uniform
+}
+
+/// A layer's aspect filter in `aspect.xyzw` (v6): `min_deg`, `max_deg`, `fade_deg`, `invert`.
+/// `min_deg = -1` (never a valid in-range value) marks the filter absent, so a v5 stack's
+/// uniform keeps its bytes.
+fn layer_aspect_lanes(layer: &crate::layers::LayerDesc) -> [f32; 4] {
+    match &layer.aspect {
+        Some(a) => [a.min_deg, a.max_deg, a.fade_deg, f32::from(a.invert)],
+        None => [-1.0, 0.0, 0.0, 0.0],
+    }
+}
+
+/// A layer's curvature filter in `curvature.xyzw` (v6): `radius_m` (signed; a negative sign means
+/// `invert`), `min`, `max`, `fade`. `radius_m = 0` (never valid when present) marks the filter
+/// absent.
+fn layer_curvature_lanes(layer: &crate::layers::LayerDesc) -> [f32; 4] {
+    match &layer.curvature {
+        Some(c) => {
+            let radius = if c.invert { -c.radius_m } else { c.radius_m };
+            [radius, c.min, c.max, c.fade]
+        }
+        None => [0.0, 0.0, 0.0, 0.0],
+    }
 }
 
 /// A layer's weather block in `params3.yz` (spec 99 § 7.3): `porosity + 1` when it names one,
@@ -8202,6 +8892,20 @@ pub fn without_cloud_map(source: &str) -> String {
         "// @cloud-map-begin",
         "// @cloud-map-end",
         "// @cloud-map-off ",
+    )
+}
+
+/// `source` without the far-field canopy density clipmap's bindings and reads (ADR-16450):
+/// every line between `// @canopy-medium-begin` and `-end` removed and each
+/// `// @canopy-medium-off <code>` line enabled. Compiled whenever the canopy medium is off
+/// or on mobile/low-limit devices so off-state cost is zero and pixels stay bit-identical.
+#[must_use]
+pub fn without_canopy_medium(source: &str) -> String {
+    strip_marked(
+        source,
+        "// @canopy-medium-begin",
+        "// @canopy-medium-end",
+        "// @canopy-medium-off ",
     )
 }
 
@@ -8476,13 +9180,14 @@ fn grid_indices(d: &wgpu::Device, label: &str, g: u32, stride: u32) -> (wgpu::Bu
 /// entry point then runs only with `late_depth_fallback`, depth tested after the shader
 /// (`VtDepthTest::Late`, ADR-2122).
 fn device_source(device: &wgpu::Device, source: String) -> String {
-    if device
-        .features()
-        .contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST)
-    {
+    let source = if regia_render::canopy_medium::forward_binding_supported(&device.limits()) {
         source
     } else {
-        source.replace("@early_depth_test(force)", "")
+        without_canopy_medium(&source)
+    };
+    match regia_render::device_wgsl(device.features(), &source) {
+        std::borrow::Cow::Borrowed(_) => source,
+        std::borrow::Cow::Owned(fitted) => fitted,
     }
 }
 
@@ -9454,7 +10159,12 @@ pub(crate) fn contract_rows() -> Vec<regia_render::ContractRow> {
                 fill_dir,
                 fill_color,
                 texture_lod,
-                extra_dir
+                extra_dir,
+                display_waves,
+                display_phase,
+                display_phase_prev,
+                world_head,
+                world_waves
             }
         ),
         contract_row!(
@@ -9472,7 +10182,7 @@ pub(crate) fn contract_rows() -> Vec<regia_render::ContractRow> {
                 depth
             }
         ),
-        contract_row!("", "Layers", LayersUniform { count, slots }),
+        contract_row!("", "Layers", LayersUniform { count, slots, flags }),
         contract_row!(
             "",
             "LayerSlot",
@@ -9481,7 +10191,9 @@ pub(crate) fn contract_rows() -> Vec<regia_render::ContractRow> {
                 slope_alt,
                 params,
                 params2,
-                params3
+                params3,
+                aspect,
+                curvature
             }
         ),
         contract_row!(
@@ -9599,6 +10311,96 @@ pub(crate) fn contract_rows() -> Vec<regia_render::ContractRow> {
                 value
             }
         ),
+        contract_row!(
+            "grass.wgsl",
+            "CanopyMediumUniform",
+            regia_render::CanopyMediumUniform {
+                ctrl,
+                slot0_center_inv,
+                slot0_wrap_half,
+                slot1_center_inv,
+                slot1_wrap_half,
+                origin
+            }
+        ),
+        contract_row!(
+            "impostor.wgsl",
+            "CanopyMediumUniform",
+            regia_render::CanopyMediumUniform {
+                ctrl,
+                slot0_center_inv,
+                slot0_wrap_half,
+                slot1_center_inv,
+                slot1_wrap_half,
+                origin
+            }
+        ),
+        contract_row!(
+            "terrain.wgsl",
+            "CanopyMediumUniform",
+            regia_render::CanopyMediumUniform {
+                ctrl,
+                slot0_center_inv,
+                slot0_wrap_half,
+                slot1_center_inv,
+                slot1_wrap_half,
+                origin
+            }
+        ),
+        contract_row!(
+            "horizon_bake.wgsl",
+            "HorizonUniform",
+            horizon::HorizonUniform {
+                center_radius,
+                elev,
+                ground,
+                grid,
+                counts,
+                counts2,
+                sun_dir,
+                sun_color,
+                sky,
+                ground_ambient,
+                fog_color,
+                fog_params,
+                fog_linear,
+                eye,
+                extent => target,
+                inv
+            }
+        ),
+        contract_row!(
+            "horizon_draw.wgsl",
+            "HorizonUniform",
+            horizon::HorizonUniform {
+                center_radius,
+                elev,
+                ground,
+                grid,
+                counts,
+                counts2,
+                sun_dir,
+                sun_color,
+                sky,
+                ground_ambient,
+                fog_color,
+                fog_params,
+                fog_linear,
+                eye,
+                extent => target,
+                inv
+            }
+        ),
+        contract_row!(
+            "wave_wet.wgsl",
+            "Params",
+            crate::wave_wet::WaveWetGpuParams {
+                dt,
+                rain,
+                weather,
+                soften
+            }
+        ),
     ]
 }
 
@@ -9700,6 +10502,28 @@ mod ktx2_extent_tests {
         assert!(!ktx2_extent_fits(16384, 16384, 8192));
         assert!(!ktx2_extent_fits(4, 8193, 8192));
     }
+
+    /// Layer arrays accept BC2 and explicit RGBA8 chains, with the bytes of one block each.
+    #[test]
+    fn bc2_and_rgba8_layers_map_to_their_block_sizes() {
+        use super::bcn_format;
+        use ktx2::Format as K;
+        use wgpu::TextureFormat as W;
+        assert_eq!(bcn_format(K::BC2_UNORM_BLOCK), Some((W::Bc2RgbaUnorm, 16)));
+        assert_eq!(bcn_format(K::BC2_SRGB_BLOCK), Some((W::Bc2RgbaUnormSrgb, 16)));
+        assert_eq!(bcn_format(K::R8G8B8A8_UNORM), Some((W::Rgba8Unorm, 4)));
+        assert_eq!(bcn_format(K::R8G8B8A8_SRGB), Some((W::Rgba8UnormSrgb, 4)));
+        // Every mapped format's block size agrees with wgpu's.
+        for k in [
+            K::BC2_UNORM_BLOCK,
+            K::R8G8B8A8_SRGB,
+            K::BC7_SRGB_BLOCK,
+            K::BC4_UNORM_BLOCK,
+        ] {
+            let (w, bytes) = bcn_format(k).expect("mapped");
+            assert_eq!(w.block_copy_size(None), Some(bytes), "{k:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9717,6 +10541,25 @@ mod cloud_shadow_tests {
             "@binding({}) var engine_cloud",
             super::ENGINE_CLOUD_BINDING
         )));
+    }
+
+    /// The shared color pass reads the canopy density clipmap with the engine's own lookup
+    /// (ADR-16450): `terrain.wgsl` holds the text of `regia_render::canopy_medium_wgsl()` verbatim,
+    /// and `without_canopy_medium` strips all canopy bindings and reads.
+    #[test]
+    fn terrain_canopy_medium_lookup_matches_the_engine() {
+        let terrain = include_str!("terrain.wgsl");
+        assert!(
+            terrain.contains(regia_render::canopy_medium_wgsl()),
+            "terrain.wgsl's canopy medium lookup differs from regia_render::canopy_medium_wgsl()"
+        );
+        assert!(terrain.contains(&format!(
+            "@binding({}) var<uniform> engine_canopy",
+            super::ENGINE_CANOPY_UNIFORM_BINDING
+        )));
+        let stripped = super::without_canopy_medium(terrain);
+        assert!(!stripped.contains("engine_canopy"));
+        assert!(!stripped.contains("canopy_medium_sample"));
     }
 
     /// `detail_normal_strength` is authored in 0..=2. The shade clamps to that range.
@@ -10749,6 +11592,16 @@ mod material_contract_tests {
     }
 }
 
+/// Arguments for a dirty sub-rectangle painted-weight upload on [`TerrainGpu`].
+pub(crate) struct PaintedWeightPatch<'a> {
+    pub map_width: u32,
+    pub map_height: u32,
+    pub layers: u32,
+    pub dirty: &'a DirtyRect,
+    pub pack0: &'a [[u8; 4]],
+    pub pack1: &'a [[u8; 4]],
+}
+
 /// A box-filtered mip chain whose level sizes match the GPU's (`max(1, size >> level)`), so
 /// odd-sized images such as `2^n + 1` heightfield-aligned weight maps upload without
 /// overrunning a level. Each destination texel averages the source texels its footprint
@@ -10789,6 +11642,125 @@ fn gpu_mip_chain(image: &crate::material::Rgba8Image) -> Vec<crate::material::Rg
         });
     }
     mips
+}
+
+/// Zero-initialized RGBA8 mip chain with the same level dimensions as [`gpu_mip_chain`].
+fn zero_mip_chain(width: u32, height: u32) -> Vec<crate::material::Rgba8Image> {
+    let mut mips = vec![crate::material::Rgba8Image::solid(width, height, [0; 4])];
+    while let Some(last) = mips.last().filter(|m| m.width > 1 && m.height > 1) {
+        let (w, h) = ((last.width / 2).max(1), (last.height / 2).max(1));
+        mips.push(crate::material::Rgba8Image::solid(w, h, [0; 4]));
+    }
+    mips
+}
+
+/// Source texels `first..=last` covered by destination texel `d` of `dst` over `src`
+/// (same footprint rule as [`gpu_mip_chain`]).
+#[inline]
+fn mip_span(d: u32, src: u32, dst: u32) -> (u32, u32) {
+    let first = d * src / dst;
+    let last = ((d + 1) * src).div_ceil(dst) - 1;
+    (first, last.min(src - 1))
+}
+
+/// Destination rectangle on `(dw, dh)` whose [`mip_span`] footprints overlap `rect` on `(sw, sh)`.
+fn dependent_mip_rect(rect: DirtyRect, sw: u32, sh: u32, dw: u32, dh: u32) -> DirtyRect {
+    let axis = |lo: u32, hi: u32, src: u32, dst: u32| -> (u32, u32) {
+        let mut d0 = (lo * dst / src).saturating_sub(1);
+        let mut d1 = ((hi.saturating_sub(1)) * dst / src + 2).min(dst);
+        while d0 < d1 && mip_span(d0, src, dst).1 < lo {
+            d0 += 1;
+        }
+        while d1 > d0 && mip_span(d1 - 1, src, dst).0 >= hi {
+            d1 -= 1;
+        }
+        if d0 >= d1 { (0, dst.min(1)) } else { (d0, d1) }
+    };
+    let (col_start, col_end) = axis(rect.col_start, rect.col_end, sw, dw);
+    let (row_start, row_end) = axis(rect.row_start, rect.row_end, sh, dh);
+    DirtyRect {
+        col_start,
+        col_end,
+        row_start,
+        row_end,
+    }
+}
+
+/// Recomputes `dst` over `rect` from `src` using the exact box filter of [`gpu_mip_chain`].
+fn update_mip_rect(
+    src: &crate::material::Rgba8Image,
+    dst: &mut crate::material::Rgba8Image,
+    rect: DirtyRect,
+) {
+    let (sw, sh, dw, dh) = (src.width, src.height, dst.width, dst.height);
+    for y in rect.row_start..rect.row_end {
+        let (y0, y1) = mip_span(y, sh, dh);
+        for x in rect.col_start..rect.col_end {
+            let (x0, x1) = mip_span(x, sw, dw);
+            let count = (x1 - x0 + 1) * (y1 - y0 + 1);
+            let dst_off = ((y * dw + x) * 4) as usize;
+            for c in 0..4 {
+                let mut sum = 0u32;
+                for yy in y0..=y1 {
+                    for xx in x0..=x1 {
+                        sum += u32::from(src.data[((yy * sw + xx) * 4) as usize + c]);
+                    }
+                }
+                dst.data[dst_off + c] = ((sum + count / 2) / count) as u8;
+            }
+        }
+    }
+}
+
+/// Uploads `rect` of both splat layers into mip `level` of `texture`.
+fn upload_splat_rect(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    level: u32,
+    pack0: &crate::material::Rgba8Image,
+    pack1: &crate::material::Rgba8Image,
+    rect: DirtyRect,
+) {
+    if rect.is_empty() {
+        return;
+    }
+    let w = rect.col_end - rect.col_start;
+    let h = rect.row_end - rect.row_start;
+    let row_bytes = w * 4;
+    let padded_row =
+        row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let mut data = Vec::with_capacity((padded_row * h * 2) as usize);
+    for layer in [pack0, pack1] {
+        let stride = layer.width as usize;
+        for y in rect.row_start..rect.row_end {
+            let start = (y as usize * stride + rect.col_start as usize) * 4;
+            data.extend_from_slice(&layer.data[start..start + row_bytes as usize]);
+            data.resize(data.len() + (padded_row - row_bytes) as usize, 0);
+        }
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: level,
+            origin: wgpu::Origin3d {
+                x: rect.col_start,
+                y: rect.row_start,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded_row),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 2,
+        },
+    );
 }
 
 /// Interleave the existing planar weight map into the two shader packs without
@@ -10893,5 +11865,74 @@ mod painted_weight_tests {
             85,
             "a third of the texels are lit"
         );
+    }
+
+    #[test]
+    fn dirty_rect_mip_update_matches_full_gpu_mip_chain_bit_for_bit() {
+        for (w, h, rect) in [
+            (
+                65u32,
+                65u32,
+                DirtyRect {
+                    col_start: 17,
+                    col_end: 49,
+                    row_start: 11,
+                    row_end: 53,
+                },
+            ),
+            (
+                129,
+                33,
+                DirtyRect {
+                    col_start: 0,
+                    col_end: 19,
+                    row_start: 20,
+                    row_end: 33,
+                },
+            ),
+            (
+                17,
+                17,
+                DirtyRect {
+                    col_start: 15,
+                    col_end: 17,
+                    row_start: 15,
+                    row_end: 17,
+                },
+            ),
+        ] {
+            let mut inc = zero_mip_chain(w, h);
+            let mut full_src = crate::material::Rgba8Image::solid(w, h, [0; 4]);
+            for row in rect.row_start..rect.row_end {
+                for col in rect.col_start..rect.col_end {
+                    let px = [
+                        ((col * 13 + row * 7) % 256) as u8,
+                        ((col * 5 + row * 19) % 256) as u8,
+                        ((col * 23 + row * 3) % 256) as u8,
+                        ((col + row * 11) % 256) as u8,
+                    ];
+                    let off = ((row * w + col) * 4) as usize;
+                    inc[0].data[off..off + 4].copy_from_slice(&px);
+                    full_src.data[off..off + 4].copy_from_slice(&px);
+                }
+            }
+            let mut prev = rect;
+            for level in 1..inc.len() {
+                let (sw, sh) = (inc[level - 1].width, inc[level - 1].height);
+                let (dw, dh) = (inc[level].width, inc[level].height);
+                let next = dependent_mip_rect(prev, sw, sh, dw, dh);
+                let (head, tail) = inc.split_at_mut(level);
+                update_mip_rect(&head[level - 1], &mut tail[0], next);
+                prev = next;
+            }
+            let full = gpu_mip_chain(&full_src);
+            assert_eq!(inc.len(), full.len());
+            for (level, (a, b)) in inc.iter().zip(&full).enumerate() {
+                assert_eq!(
+                    a.data, b.data,
+                    "{w}x{h} level {level} differs between incremental dirty-rect update and full mip chain"
+                );
+            }
+        }
     }
 }

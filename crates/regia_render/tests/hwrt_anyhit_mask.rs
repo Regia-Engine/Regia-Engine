@@ -527,6 +527,7 @@ fn trace_ray_query(device: &RenderDevice, coverage: Option<f32>) -> Vec<u8> {
         index_buffer: None,
         first_index: 0,
         opaque,
+        geometries: &[],
     }];
     let identity = [
         [1.0, 0.0, 0.0, 0.0],

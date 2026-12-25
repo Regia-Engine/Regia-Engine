@@ -487,3 +487,62 @@ fn ff_grass_trample_positive_bend_with_fractional_clock() {
         );
     }
 }
+
+/// Spec 141 § 15 item 2: in the app's real frame (the foliage plugin and the trample plugin
+/// together), the trample pass stamps the probe frame the foliage passes ran in, with stamps.
+#[test]
+fn trample_pass_runs_in_the_probe_frame() {
+    use regia_app::prelude::*;
+    use regia_core::math::Vec3;
+    use regia_render::Camera;
+    use regia_render::foliage_dynamics::contact::{
+        FoliagePusher, FoliagePushers, PusherCapsule, PusherDrive,
+    };
+    use regia_render::foliage_dynamics::{FoliageDynamicsPlugin, FoliagePassProbe};
+    use regia_scene::propagate::propagate_transforms;
+    use regia_scene::{GlobalTransform, Transform};
+    use regia_terrain::grass::trample_run::GrassTramplePlugin;
+
+    let mut app = App::new();
+    app.add_systems(PostUpdate, propagate_transforms);
+    app.add_plugins(FoliageDynamicsPlugin);
+    app.add_plugins(GrassTramplePlugin);
+    regia_app::enable_fixed_step(&mut app, 60.0);
+    app.world_mut().spawn((
+        Transform::default(),
+        GlobalTransform::default(),
+        Camera::default(),
+    ));
+    let mut stamped = 0u32;
+    for frame in 0..10u32 {
+        let x = -1.0 + frame as f32 / 60.0;
+        app.world_mut().resource_mut::<FoliagePushers>().pushers = vec![FoliagePusher {
+            key: 7,
+            drive: PusherDrive::Driven,
+            capsules: vec![PusherCapsule::new(
+                Vec3::new(x, 0.25, 0.0),
+                Vec3::new(x, 1.5, 0.0),
+                0.3,
+            )],
+            velocity: Vec3::new(1.0, 0.0, 0.0),
+            center: Vec3::new(x, 0.9, 0.0),
+            mass_kg: 70.0,
+            strength: 1.0,
+            gameplay: true,
+            ..FoliagePusher::default()
+        }];
+        app.update();
+        let probe = *app.world().resource::<FoliagePassProbe>();
+        assert_eq!(probe.frame, u64::from(frame) + 1, "one probe frame per update");
+        assert!(
+            probe.trample.ran_in(probe.frame),
+            "frame {frame}: the trample pass ran this frame: {probe:?}"
+        );
+        assert!(
+            probe.pushers.ran_in(probe.frame),
+            "frame {frame}: the foliage update ran in the same probe frame: {probe:?}"
+        );
+        stamped += probe.trample.changed;
+    }
+    assert!(stamped > 0, "the walker's stamps reached the trample field");
+}

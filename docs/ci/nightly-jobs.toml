@@ -25,7 +25,7 @@ status = "planned"
 needs = ["gpu-exclusive", "partner-content"]
 results = "<scratch>>/ (sweep.csv, sweep.json, per-scene folders)"
 owner = "the maintainers"
-refs = ["ADR-199", "sprint C29 (work branch nightly-sweep adds the sub-command)", "the cron line in nightly-sweep.sh", ".github/workflows/nightly.yml player-sweep (self-hosted, off until vars.FERRITE_GPU_RUNNER=true), ADR-1379"]
+refs = ["ADR-199", "sprint C29 (work branch nightly-sweep adds the sub-command)", "the cron line in nightly-sweep.sh", ".github/workflows/nightly.yml player-sweep (self-hosted, off until vars.REGIA_GPU_RUNNER=true), ADR-1379"]
 
 [[job]]
 id = "player-sweep-four-gpu"
@@ -344,13 +344,25 @@ id = "binary-size"
 what = "Shipping binary size of the blank and third_person templates by crate against docs/ci/size-budgets.toml, on Linux x86_64 and Android aarch64."
 command = "cargo xtask binary-size --check && cargo xtask binary-size --check --target aarch64-linux-android"
 wrapper = "maintainer-scripts/binary-size.sh"
-host = "the build server (CPU only, two fat-LTO shipping builds per target; Android needs cargo-ndk and the NDK)"
+host = "the build server CPU (Linux; Android needs cargo-ndk and the NDK). Windows is owed (`cargo xtask binary-size --check --target x86_64-pc-windows-gnu` on mini-windows)."
 schedule = "daily 05:00"
-status = "planned"
+status = "manual"
 needs = []
 results = "the exit code and the per-crate lines on stderr; re-record with --update when growth is intended"
 owner = "the maintainers"
 refs = ["ADR-3188", "book/user-guide/binary-size.md"]
+
+[[job]]
+id = "dist-size"
+what = "Editor and engine install-archive size against docs/ci/dist-size.toml. The bar is not enforced until three recordings exist."
+command = "cargo xtask dist-size --check"
+host = "the build server CPU (Linux). Windows is owed (`cargo xtask dist-size --check --target windows` on mini-windows)."
+schedule = "daily 05:00"
+status = "manual"
+needs = []
+results = "archive bytes, unpacked bytes and the 20 largest files; `recorded, not enforced (n/3)` until three recordings"
+owner = "the maintainers"
+refs = ["ADR-16417", "book/user-guide/binary-size.md"]
 
 [[job]]
 id = "toolchain-canary"
@@ -508,3 +520,16 @@ needs = []
 results = "target/editor-soak/<UTC time>/ (summary.md, result.json, soak.log, monkey.log)"
 owner = "the maintainers"
 refs = ["ADR-11339", "book/agents/editor-soak.md"]
+
+[[job]]
+id = "army200-nightly"
+what = "Bench 1 of the many-unit benchmark: army_bench --headless --contract army200 three times, median of the per-run tick means against the 16.7 ms guard, median p95 and each contract window's p95, one JSON line per night. Records only; it does not gate."
+command = "bash scripts/bench/army-nightly.sh"
+wrapper = "none: the build machines nightly gate runs it after its own stages on a quiet host and copies the record"
+host = "the test machine (quiet host; loaded-host numbers are not comparable, docs/perf/army-bench.md)"
+schedule = "daily 05:00"
+status = "planned"
+needs = []
+results = "target/army-nightly/record.jsonl plus target/army-nightly/<UTC time>/ (run-N.json, run-N.log)"
+owner = "the maintainers"
+refs = ["ADR-16087", "docs/perf/army-bench.md", "book/agents/army-bench.md"]

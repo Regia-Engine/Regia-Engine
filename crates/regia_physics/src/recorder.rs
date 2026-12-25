@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use regia_app::prelude::*;
+use regia_core::math::det::quat_rotate;
 use regia_core::math::{Quat, Vec3};
 use tracing::debug_span;
 
@@ -1405,8 +1406,8 @@ pub fn capture_frame(
             };
             let (ta, ra) = from_rapier_pose(a.position());
             let (tb, rb) = from_rapier_pose(b.position());
-            let anchor1 = ta + ra * from_rapier_vec3(joint.data.local_anchor1());
-            let anchor2 = tb + rb * from_rapier_vec3(joint.data.local_anchor2());
+            let anchor1 = ta + quat_rotate(ra, from_rapier_vec3(joint.data.local_anchor1()));
+            let anchor2 = tb + quat_rotate(rb, from_rapier_vec3(joint.data.local_anchor2()));
             // phys_v2 solves the joint in the core and never fills rapier's impulse array, so its
             // world-space impulses come from the backend; rapier reports its own joint-frame rows.
             let (linear_impulse, angular_impulse) =

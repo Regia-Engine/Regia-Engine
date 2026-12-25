@@ -13,9 +13,13 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
+use crate::abuse::{AbusePolicy, AbuseTable};
 use crate::addr_block::{AddrBlock, same_block};
+use crate::build_check::{RefusalReason, VersionExtension};
 use crate::conditioner::{ConditionerConfig, NetConditioner};
-use crate::connection::{Channel, Connection, LinkConfig, LinkFailure, ReassemblyBudget, SendError};
+use crate::connection::{
+    Channel, Connection, LinkConfig, LinkFailure, MAX_RELIABLE_MESSAGE_LIMIT, ReassemblyBudget, SendError,
+};
 use crate::crypto::{
     self, CRYPTO_VERSION, CryptoMode, DEFAULT_HANDSHAKES_PER_S, HandshakeGovernor, KeyInit, KeyReply,
     NOISE_PATTERN, Negotiated, PLAIN_VERSION, PendingHandshake, PendingTable, RekeyPolicy, ResumeEpochs,
@@ -24,6 +28,7 @@ use crate::crypto::{
     accept_handshake,
 };
 use crate::feedback::{InputArrivals, LinkFeedback};
+use crate::flush_budget::{Allowance, FlushBudget, FlushMeter};
 use crate::handshake::{
     Accept, CONNECTED_HEADER_BYTES, Challenge, ChallengeResponse, ConnectRequest, CookieMinter, Deny,
     DenyReason, DisconnectReason, JoinToken, PacketKind, PasswordChallenge, PeerRole, RESUME_TICKET_BYTES,
@@ -34,14 +39,19 @@ use crate::password::PasswordGate;
 use crate::password_backoff::{PasswordBackoff, PasswordBackoffStatus, PasswordBackoffTable};
 use crate::path::{CandidateLimiter, PathState};
 use crate::payload::{NetCodec, NetGame, protocol_id};
+use crate::payload_compress::{
+    COMPRESSED_PAYLOAD_VERSION, PayloadCompression, PayloadCompressionStats, PayloadCompressionStatus,
+    PayloadCompressor,
+};
 use crate::quality::{GradeChange, InputTotals, LinkGrade, PeerQuality, QualityTracker};
 use crate::rate_limit::{ReliableSendGovernor, SourceLimiter};
 use crate::resume_register::{Flight, PendingResume, ResumeRegister, ResumeTarget, ticket_id};
 use crate::retry_tokens::UnconfirmedTokens;
-use crate::session::{HealthPolicy, PeerId, Session};
+use crate::session::{HealthPolicy, PeerId, PeerTimeout, Session, TimeoutPolicy};
 use crate::socket::{DatagramSocket, MAX_DATAGRAM_BYTES};
 use crate::status::{
     CryptoStatus, DiagnosticsOverlay, EndpointReport, EndpointTotals, NetAgentState, NetStatus, PeerRow,
+    ServerTables,
 };
 use crate::tick::{InputBundle, TickDriver, TickInputs, decode_reliable_input};
 use crate::ticket::{JoinTicketCheck, TicketRefused, TicketVerdict};
@@ -74,6 +84,12 @@ pub(crate) const LANE_LINK_FEEDBACK: u8 = 4;
 /// syncs carry one: older peers ignore the trailing stamp and never see the lane (ADR-8889; wire
 /// 6).
 pub(crate) const LANE_CLOCK: u8 = 5;
+/// A compressed game message, server to client on a reliable channel, to clients that accepted the
+/// server's offer only (`crate::payload_compress`, ADR-16964).
+pub(crate) const LANE_GAME_COMPRESSED: u8 = 6;
+/// A client's answer to the offer behind a tick sync: `version u8`, once per connection, reliable
+/// (ADR-16964). Only sent to a server that made the offer.
+pub(crate) const LANE_COMPRESS_ACCEPT: u8 = 7;
 
 /// Datagrams one `receive` call does real work for at most outside connected peers (handshakes,
 /// rebinds, unknown sources), and the share connected peers split per receive (ADR-8181).
@@ -93,6 +109,14 @@ pub const MAX_DATAGRAMS_READ_PER_RECEIVE: usize = 4 * MAX_DATAGRAMS_PER_RECEIVE;
 /// other peers behind a flood of that size are reached in the same receive (KI-NT-020,
 /// ADR-10562).
 pub const MAX_DATAGRAMS_READ_PER_BATCHED_RECEIVE: usize = 2 * MAX_DATAGRAMS_READ_PER_RECEIVE;
+/// Key exchanges (the curve work of a `KeyInit` or a resume) one `receive` call finishes at most.
+/// A join burst arrives faster than one pass should do curve work for: the `KeyInit`s over this
+/// count wait for the next `receive` instead of stretching this one.
+pub const MAX_KEY_EXCHANGES_PER_RECEIVE: usize = 8;
+/// `KeyInit`s waiting for a later `receive`'s key-exchange budget, at most: one second of the
+/// server-wide handshake rate at its default. Past it a `KeyInit` is dropped and the client's
+/// resend comes back.
+pub const MAX_DEFERRED_KEY_INITS: usize = DEFAULT_HANDSHAKES_PER_S as usize;
 /// Datagrams one batched read asks the socket for.
 const RECV_BATCH: usize = 64;
 /// The part of a receive's unattributed work budget (`MAX_DATAGRAMS_PER_RECEIVE`: handshakes,
@@ -129,6 +153,17 @@ pub const MALFORMED_WEIGHT_MISUSE: u32 = 1;
 const MAX_HANDSHAKE_SOURCES: usize = 65_536;
 /// Disconnect notices are sent this many times (they are not acknowledged).
 const DISCONNECT_REPEATS: usize = 3;
+
+/// A ban the abuse policy decided while removing a peer, applied once that removal is reported
+/// (ADR-16173).
+#[derive(Debug, Clone, Copy)]
+struct AbuseBan {
+    addr: SocketAddr,
+    block: AddrBlock,
+    reason: DisconnectReason,
+    ban_s: u64,
+}
+
 /// A new join may replace the sealed peer at its address once that peer has been silent this
 /// long, in milliseconds. Well above the keepalive, and below the client's connect timeout.
 pub const SEALED_PEER_QUIET_MS: u64 = 2_000;
@@ -239,6 +274,29 @@ pub struct ServerConfig {
     /// wait. Relay addresses are exempt, as from the other per-address limits. Every wrong proof
     /// is reported as [`ServerEvent::PasswordRefused`]. Only consulted while a password is set.
     pub password_backoff: PasswordBackoff,
+    /// Repeat-offender escalation (ADR-16173): every removal of a sealed peer for
+    /// [`DisconnectReason::Flood`], [`DisconnectReason::MalformedPacket`] or
+    /// [`DisconnectReason::ProtocolError`] is a strike against its address block (an IPv4
+    /// address, an IPv6 /64, or one platform peer); [`AbusePolicy::strikes_before_ban`] strikes
+    /// within [`AbusePolicy::window_ms`] ban the block for [`AbusePolicy::ban_s`] seconds, doubling
+    /// per further ban, and raise [`ServerEvent::AbuseBanned`]. Relay addresses are never struck.
+    /// [`AbusePolicy::off`] keeps the counting and drops the bans.
+    pub abuse: AbusePolicy,
+    /// Further client build ids admitted besides [`Self::build`] (ADR-16185): hotfix builds that
+    /// change neither the wire nor the replicated schema, so an older client may keep playing. Only
+    /// consulted when `build` is set; a build not listed is refused with `build_mismatch`.
+    #[serde(default)]
+    pub compatible_builds: Vec<String>,
+    /// The most all peers together may send per flush window (ADR-16964), so a large match's
+    /// fan-out does not overrun the kernel's send buffer. Off by default. What does not fit is
+    /// carried over in a fixed order, never dropped ([`FlushBudget`]).
+    #[serde(default)]
+    pub flush_budget: FlushBudget,
+    /// Compression of the large reliable messages the game marks with
+    /// [`NetGame::compress_payload`] (ADR-16964). Off by default: nothing is offered to clients and
+    /// the wire is unchanged.
+    #[serde(default)]
+    pub payload_compression: PayloadCompression,
 }
 
 /// Most of [`ServerConfig::reassembly_budget_bytes`] when it is derived: 64 MiB.
@@ -295,6 +353,10 @@ impl Default for ServerConfig {
             max_spectators: crate::spectator::DEFAULT_MAX_SPECTATORS,
             spectator_delay_ticks: 0,
             password_backoff: PasswordBackoff::default(),
+            abuse: AbusePolicy::default(),
+            compatible_builds: Vec::new(),
+            flush_budget: FlushBudget::default(),
+            payload_compression: PayloadCompression::default(),
         }
     }
 }
@@ -442,6 +504,20 @@ pub enum ServerEvent<G: NetGame> {
         /// How long the block now waits before its next join is checked, milliseconds (`0`:
         /// none).
         retry_after_ms: u64,
+    },
+    /// The abuse policy ([`ServerConfig::abuse`], ADR-16173) banned an address block whose peers
+    /// were removed for abuse too often. [`NetServer::unban_ip`] lifts the ban;
+    /// [`NetServer::abuse_bans`] lists those in force. Any other peer still connected from the
+    /// block is removed with [`DisconnectReason::Banned`]; its `PeerLeft` follows this event.
+    AbuseBanned {
+        /// The address of the peer whose removal earned the ban.
+        addr: SocketAddr,
+        /// The banned block (an IPv4 address, an IPv6 /64, or one platform peer).
+        block: AddrBlock,
+        /// Why that peer was removed.
+        reason: DisconnectReason,
+        /// How long the ban lasts, seconds.
+        ban_s: u64,
     },
 }
 
@@ -617,7 +693,13 @@ struct PeerConn {
     token: u32,
     client_nonce: u64,
     last_sync_ms: Option<u64>,
-    pending_sync: Option<u64>,
+    last_sync_tick: Option<u64>,
+    /// Consecutive tick-sync intervals where the server ticked slower than nominal
+    /// (`CLOCK_RATE_SLOW_THRESHOLD`); once `>= 2`, triggers one early recovery sync when nominal
+    /// ticks resume (ADR-16869).
+    slow_syncs: u8,
+    /// Queued tick sync `(essential_id, sync_tick)` not yet packed.
+    pending_sync: Option<(u64, u64)>,
     inputs_too_far_ahead: u64,
     /// This player's input arrivals for its [`LinkFeedback`] (ADR-8077).
     arrivals: InputArrivals,
@@ -666,6 +748,21 @@ struct PeerConn {
     /// carries an older ticket, so a retry with any of them resumes the same peer instead of
     /// joining as a new one. Bounded in number and time (ADR-8623).
     retry_tickets: UnconfirmedTokens,
+    /// The client accepted the compression offer: it decodes [`LANE_GAME_COMPRESSED`].
+    accepts_compressed: bool,
+    /// What the compression stage did with this peer's messages (`net.peers`).
+    compression: PayloadCompressionStats,
+}
+
+/// A game message as the compression stage left it.
+#[derive(Clone)]
+enum Packed {
+    /// The stage does not apply to it: sent as it is, not counted.
+    Skipped,
+    /// Compressing did not make it smaller: sent as it is.
+    Raw,
+    /// The [`LANE_GAME_COMPRESSED`] frame.
+    Smaller(Vec<u8>),
 }
 
 /// A player whose connection timed out, held for a resume (spec 120 § 10.3).
@@ -704,6 +801,41 @@ pub const REBIND_MIN_INTERVAL_MS: u64 = 1_000;
 /// Join answers the admitted-nonce set remembers at most; past it the oldest row is evicted first.
 const MAX_ADMITTED_NONCES: usize = 4_096;
 
+/// Row counts of a [`NetServer`]'s per-connection tables ([`NetServer::table_sizes`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportTables {
+    /// Connections (live peers).
+    pub conns: usize,
+    /// Session peers, reserved slots of dormant players included.
+    pub session_peers: usize,
+    /// Peers the tick driver buffers input for.
+    pub tick_peers: usize,
+    /// Session token to peer index.
+    pub tokens: usize,
+    /// Handshakes in progress.
+    pub handshakes: usize,
+    /// Peers with inputs held past the input buffer.
+    pub early_inputs: usize,
+    /// Reliable send rate buckets.
+    pub send_governors: usize,
+    /// Dormant players held for a resume.
+    pub dormant: usize,
+    /// Held slots claimed by a join and not confirmed yet.
+    pub hold_claims: usize,
+    /// Per-address slots held for players that left holding a ticket (bounded by their window).
+    pub address_holds: usize,
+    /// One-round-trip resumes answered and not confirmed yet.
+    pub resumes: usize,
+    /// Admitted join answers remembered until their cookie window closes.
+    pub admitted_nonces: usize,
+    /// Address blocks with wrong-password counts.
+    pub password_backoff: usize,
+    /// Transport events not polled yet.
+    pub events: usize,
+    /// Out-of-order reliable fragment bytes stored across every peer.
+    pub reassembly_bytes: usize,
+}
+
 /// Join answers that made a peer, by canonical IP and client nonce, for as long as the cookie they
 /// carried could still verify (two cookie buckets after admission). The cookie and the password
 /// nonce bind the IP but not the port (ADR-7946), so without this a captured plain join answer
@@ -717,6 +849,11 @@ struct AdmittedNonces {
 }
 
 impl AdmittedNonces {
+    /// Rows remembered.
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     /// Forgets rows whose cookie window closed.
     fn expire(&mut self, now_ms: u64) {
         while self.rows.front().is_some_and(|row| row.0 <= now_ms) {
@@ -861,6 +998,12 @@ pub struct NetServer<G: NetGame, S: DatagramSocket> {
     /// Relay IPs (spec 120 § 10.6): every client relayed by one relay shares its IP, each on its
     /// own allocation port, so the per-IP caps count these by address instead.
     relay_ips: Vec<std::net::IpAddr>,
+    /// Key exchanges done in the current `receive` (at most [`MAX_KEY_EXCHANGES_PER_RECEIVE`]
+    /// for `KeyInit`s).
+    key_exchanges_this_receive: usize,
+    /// `KeyInit`s over this receive's key-exchange budget, with their source, handled first in
+    /// the next `receive` (at most [`MAX_DEFERRED_KEY_INITS`], one per source).
+    deferred_key_inits: VecDeque<(Vec<u8>, SocketAddr)>,
     protocol_id: u64,
     /// The run-time content hash clients must match ([`NetServer::set_content_hash`]); `None`
     /// checks no content beyond the protocol id.
@@ -869,10 +1012,17 @@ pub struct NetServer<G: NetGame, S: DatagramSocket> {
     probe: ProbeResponder,
     /// The last join refused for `protocol_mismatch`, from the refused client's side.
     version_mismatch: Option<VersionMismatchReport>,
+    /// The replicated-schema hash clients must match ([`NetServer::set_schema_hash`]); `None`
+    /// compares no schema.
+    schema_hash: Option<u64>,
+    /// The typed reason of the last version or build refusal (ADR-16185).
+    last_refusal: Option<RefusalReason>,
     minter: CookieMinter,
     gate: PasswordGate,
     /// Wrong-password counts and waits per address block (ADR-14597).
     password_failures: PasswordBackoffTable,
+    /// Strikes and automatic bans per address block (ADR-16173).
+    abuse: AbuseTable,
     /// The tick timeline's number (ADR-14597): `None` until the first [`NetServer::skip_ticks`],
     /// then bumped by each. Tick syncs carry it after their clock stamp once it is `Some`, and a
     /// client re-anchors its tick estimate when it sees a newer one.
@@ -928,8 +1078,14 @@ pub struct NetServer<G: NetGame, S: DatagramSocket> {
     /// Storage [`NetServer::send`] encodes into before it copies the message at its exact size
     /// (ADR-10081).
     encode_scratch: Vec<u8>,
+    /// The compression stage's working memory, allocated at its first message.
+    compressor: PayloadCompressor,
+    /// What the compression stage did, over every peer since the server started.
+    compression: PayloadCompressionStats,
     /// The order [`NetServer::flush`] serves its peers in (ADR-10614): reused storage.
     flush_order: Vec<PeerId>,
+    /// What [`ServerConfig::flush_budget`] has spent and who waits for its next window.
+    flush_meter: FlushMeter,
     events: VecDeque<ServerEvent<G>>,
     totals: EndpointTotals,
     token_counter: u64,
@@ -966,6 +1122,10 @@ pub struct NetServer<G: NetGame, S: DatagramSocket> {
     now_unix_s: u64,
     /// True after the first [`Self::set_unix_now_s`]; the injected clock replaces the derivation.
     unix_injected: bool,
+    /// The listen server's in-process player ([`NetServer::enable_local_seat`], ADR-16182).
+    local: Option<local_seat::LocalSeat<G::Message>>,
+    /// The inbox bound a local seat gets ([`NetServer::set_local_inbox_capacity`]).
+    local_inbox_capacity: usize,
     /// Store-ticket hook. `None` leaves admission unchanged.
     ticket_check: Option<Box<dyn JoinTicketCheck>>,
     /// Display-name hook. `None` admits every name `NetGame::validate_join` admits.
@@ -991,7 +1151,8 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
     }
 
     /// A server with a fixed secret (deterministic tests).
-    pub fn with_secret(socket: S, config: ServerConfig, secret: [u8; 32]) -> Self {
+    pub fn with_secret(mut socket: S, config: ServerConfig, secret: [u8; 32]) -> Self {
+        crate::socket::raise_server_send_buffer(&mut socket, config.max_peers);
         let minter = CookieMinter::new(secret);
         let gate = match &config.password {
             Some(pw) => {
@@ -1015,6 +1176,8 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         Self {
             socket,
             relay_ips: Vec::new(),
+            key_exchanges_this_receive: 0,
+            deferred_key_inits: VecDeque::new(),
             protocol_id: protocol_id::<G>(),
             runtime_content: None,
             probe: ProbeResponder::with_secret(
@@ -1023,6 +1186,8 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 blake3::derive_key("regia_net probe limiter v1", &secret),
             ),
             version_mismatch: None,
+            schema_hash: None,
+            last_refusal: None,
             minter,
             gate,
             identity,
@@ -1072,7 +1237,10 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             rx_batch: Vec::new(),
             peer_opens: 0,
             encode_scratch: Vec::new(),
+            compressor: PayloadCompressor::default(),
+            compression: PayloadCompressionStats::default(),
             flush_order: Vec::new(),
+            flush_meter: FlushMeter::default(),
             events: VecDeque::new(),
             totals: EndpointTotals::default(),
             token_counter: 0,
@@ -1087,12 +1255,15 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             spectators: SpectatorTotals::default(),
             spectator_tick: None,
             password_failures: PasswordBackoffTable::new(),
+            abuse: AbuseTable::new(),
             timeline: None,
             resume_refusals: [0; ResumeRefusal::ALL.len()],
             now_ms: 0,
             unix_base_s,
             now_unix_s: unix_base_s,
             unix_injected: false,
+            local: None,
+            local_inbox_capacity: local_seat::LOCAL_SEAT_INBOX_MESSAGES,
             ticket_check: None,
             display_name_check: None,
             closed: false,
@@ -1110,6 +1281,99 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
     /// already admitted stay (ADR-10900: the lobby hub applies its `hub.toml` limit this way).
     pub fn set_max_peers_per_ip(&mut self, cap: usize) {
         self.config.max_peers_per_ip = cap;
+    }
+
+    /// Replaces [`ServerConfig::max_peers`] for joins from now on (ADR-16453). Peers and dormant
+    /// holds already admitted stay: a lower cap refuses new joins with `full` until the count
+    /// falls under it. The handshake table, the resume register and a derived reassembly budget
+    /// ([`ServerConfig::reassembly_budget_bytes`]) are resized to match; spectator slots do not
+    /// change.
+    pub fn set_max_peers(&mut self, max_peers: usize) {
+        self.session.set_max_peers(max_peers);
+        self.config.max_peers = self.session.max_peers();
+        let slots = self.config.max_peers.saturating_add(self.config.max_spectators);
+        self.pending.set_max_peers(slots);
+        self.resumes.set_max_peers(slots);
+        self.reassembly.set_limit(self.config.reassembly_budget_bytes());
+    }
+
+    /// Replaces [`ServerConfig::max_handshakes_per_s`] (server-wide key exchanges per second) and
+    /// [`ServerConfig::handshakes_per_ip_per_s`] (proved handshake packets per address block per
+    /// second, burst twice that); `0` lifts either limit (ADR-16453). What the current second and
+    /// each address's bucket already spent counts against the new rates, so a change neither
+    /// refills nor empties them; links already open are not touched.
+    pub fn set_handshake_rates(&mut self, max_per_s: u32, per_ip_per_s: u32) {
+        self.config.max_handshakes_per_s = max_per_s;
+        self.config.handshakes_per_ip_per_s = per_ip_per_s;
+        self.key_governor.set_per_second(max_per_s);
+        self.joins.set_per_second(per_ip_per_s);
+        self.key_exchanges.set_per_second(per_ip_per_s);
+    }
+
+    /// Replaces the silence timeouts of [`ServerConfig::health`] (ADR-16453), sanitized as
+    /// [`TimeoutPolicy::sanitized`] does: from the next update a peer silent for the new
+    /// `timeout_ms` is removed and one silent for `interrupt_ms` is reported interrupted, peers
+    /// already connected included. The flag thresholds stay. A peer with its own override
+    /// ([`Self::set_peer_timeout`]) keeps that override; the new policy is the base it is applied to.
+    pub fn set_timeouts(&mut self, policy: TimeoutPolicy) {
+        self.config.health = self.config.health.with_timeouts(policy.sanitized());
+        self.session.set_policy(self.config.health);
+    }
+
+    /// Overrides the silence timeout of the live peer `peer`, and the interruption threshold
+    /// that follows from it ([`PeerTimeout::apply`], ADR-16453). Other peers keep the configured
+    /// policy. [`PeerTimeout::Never`] is meant for the in-process player of a listen server only:
+    /// that peer then ends only on a goodbye, a kick, a ban, [`Self::drop_quietly`] or a protocol
+    /// failure, never on silence. The override is forgotten when the peer leaves (a dormant hold
+    /// too), so a later peer under the same id starts at the default. `false` when `peer` is not
+    /// live.
+    pub fn set_peer_timeout(&mut self, peer: PeerId, timeout: PeerTimeout) -> bool {
+        let set = self.session.set_peer_timeout(peer, timeout);
+        if set {
+            tracing::info!(target: "regia_net", %peer, timeout = ?timeout, "peer silence timeout overridden");
+        }
+        set
+    }
+
+    /// The silence override of `peer` ([`Self::set_peer_timeout`]); [`PeerTimeout::Default`] for
+    /// a peer without one or an unknown peer.
+    #[must_use]
+    pub fn peer_timeout(&self, peer: PeerId) -> PeerTimeout {
+        self.session.peer_timeout(peer)
+    }
+
+    /// Limits what the server sends to `peer` to `pacing` (ADR-16453): a token bucket of
+    /// `burst_bytes` refilled at `bytes_per_second`, counted in packet body bytes (the unit of
+    /// [`crate::LinkStats::bytes_sent`]). It applies with the rate controller on or off; with it
+    /// on, the tighter of the two paces the peer. Acknowledgments and loss probes are never held
+    /// but are counted; essential records keep their priority while the bucket is out of debt.
+    /// `None` clears the limit and restores the ordinary policy.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::NotConnected`] for an unknown peer.
+    pub fn set_peer_pacing(
+        &mut self,
+        peer: PeerId,
+        pacing: Option<crate::connection::PeerPacing>,
+    ) -> Result<(), SendError> {
+        let pc = self.conns.get_mut(&peer).ok_or(SendError::NotConnected)?;
+        pc.conn.set_peer_pacing(pacing);
+        Ok(())
+    }
+
+    /// The send limit set on `peer` by [`Self::set_peer_pacing`] (`None` for none, or an unknown
+    /// peer).
+    #[must_use]
+    pub fn peer_pacing(&self, peer: PeerId) -> Option<crate::connection::PeerPacing> {
+        self.conns.get(&peer)?.conn.peer_pacing()
+    }
+
+    /// Replaces [`ServerConfig::reliable_msgs_per_s`] (`0` = unlimited) for every peer, those
+    /// already connected included, from the current one-second window on.
+    pub fn set_reliable_msgs_per_s(&mut self, per_s: u32) {
+        self.config.reliable_msgs_per_s = per_s;
+        self.governor.set_per_second(per_s);
     }
 
     /// Replaces the password gate for subsequent admissions with a fresh salt.
@@ -1190,6 +1454,11 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
     /// Peers and bans.
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// The server's socket (read), e.g. a [`crate::HybridSocket`]'s counters.
+    pub fn socket(&self) -> &S {
+        &self.socket
     }
 
     /// The tick driver (read).
@@ -1278,6 +1547,8 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
     /// relay caps clients per host and per source itself, and the server-wide handshake limits
     /// still apply. At most 16 relay IPs are kept (the oldest is forgotten).
     pub fn add_relay_ip(&mut self, ip: std::net::IpAddr) {
+        // A dual-stack socket reports an IPv4 relay in its IPv4-mapped form.
+        let ip = ip.to_canonical();
         if self.relay_ips.contains(&ip) {
             return;
         }
@@ -1289,7 +1560,15 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
 
     /// Whether `ip` was marked with [`Self::add_relay_ip`].
     pub fn is_relay_ip(&self, ip: std::net::IpAddr) -> bool {
-        self.relay_ips.contains(&ip)
+        self.relay_ips.contains(&ip.to_canonical())
+    }
+
+    /// A source the per-address caps and handshake limits do not bind: a relay's address
+    /// ([`Self::add_relay_ip`]) or the in-process side of the socket
+    /// ([`DatagramSocket::carries_in_process`], ADR-16182), which many local clients share and
+    /// the network cannot reach.
+    fn is_shared_source(&self, ip: std::net::IpAddr) -> bool {
+        self.relay_ips.contains(&ip) || self.socket.carries_in_process(ip)
     }
 
     /// Reads and handles every waiting datagram, then removes silent peers and kicks peers whose
@@ -1314,6 +1593,8 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         if !self.unattributed_by_prefix.is_empty() {
             self.unattributed_by_prefix.clear();
         }
+        self.key_exchanges_this_receive = 0;
+        self.run_deferred_key_inits();
         if self.socket.batches_receive() {
             self.read_batched();
         } else {
@@ -1334,15 +1615,23 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             }
         }
         self.end_inbound_receive();
-        let interrupt_ms = self.config.health.timeouts().sanitized().interrupt_ms;
+        let base = self.config.health.timeouts();
+        let interrupt_ms = base.sanitized().interrupt_ms;
         // Silent for the interrupt time, or the rate controller's circuit breaker tripped: the path
-        // cannot carry even the essential floor (spec 120 § 4.2 item 4).
+        // cannot carry even the essential floor (spec 120 § 4.2 item 4). A peer with a silence
+        // override is judged by its own threshold; a `Never` peer is never interrupted by silence
+        // (ADR-16453).
         let interrupted: Vec<_> = self
             .session
             .peers()
             .filter(|p| {
+                let threshold = match self.session.peer_timeout(p.id) {
+                    PeerTimeout::Default => Some(interrupt_ms),
+                    own => own.apply(base).map(|t| t.interrupt_ms),
+                };
                 !p.interrupted
-                    && (self.now_ms.saturating_sub(p.last_seen_ms) >= interrupt_ms
+                    && !self.session.is_local(p.id)
+                    && (threshold.is_some_and(|ms| self.now_ms.saturating_sub(p.last_seen_ms) >= ms)
                         || self
                             .conns
                             .get(&p.id)
@@ -1381,9 +1670,75 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             self.end_dormancy(peer, DisconnectReason::Timeout);
         }
         self.pending.expire(self.now_ms);
+        // Swept here as well as on the join paths, so the holds of players who left end with
+        // their grace while no join arrives, and `tables().address_holds` counts live holds only.
+        // The admitted join answers likewise leave once their cookie window closes, and idle
+        // answer-share prefixes at the next second.
+        self.address_holds.expire(self.now_ms);
+        self.admitted.expire(self.now_ms);
+        self.answer_governor.roll(self.now_ms);
         self.totals.resume_lapsed += self.resumes.expire(self.now_ms) as u64;
+        // Both are otherwise pruned only by the next join, so an idle server would keep lapsed
+        // holds (with their tickets) and admitted nonces until one came. Each pops from the front
+        // of a deque pushed in expiry order (`now_ms` is monotonic and the grace is fixed), so the
+        // expiry is O(lapsed), never a scan of the whole table per packet.
+        self.address_holds.expire(self.now_ms);
+        self.admitted.expire(self.now_ms);
         // Here, not in `update`: the ECS loop calls `receive` and `flush` only.
         self.apply_ticket_refusals();
+    }
+
+    /// Handles the `KeyInit`s an earlier `receive` deferred, oldest first, up to this receive's
+    /// key-exchange budget; the rest wait again in the same order.
+    fn run_deferred_key_inits(&mut self) {
+        if self.deferred_key_inits.is_empty() {
+            return;
+        }
+        let mut waiting = std::mem::take(&mut self.deferred_key_inits);
+        while self.key_exchanges_this_receive < MAX_KEY_EXCHANGES_PER_RECEIVE {
+            let Some((body, from)) = waiting.pop_front() else {
+                break;
+            };
+            self.on_key_init(&body, from);
+        }
+        // `on_key_init` defers nothing while the budget lasts, so the queue is empty here and the
+        // older entries go back ahead of anything a later pass adds.
+        waiting.append(&mut self.deferred_key_inits);
+        self.deferred_key_inits = waiting;
+    }
+
+    /// Keeps a `KeyInit` over this receive's key-exchange budget for the next receive. A source
+    /// already waiting has its entry replaced by the newer copy (a resend), so each source waits
+    /// once; past [`MAX_DEFERRED_KEY_INITS`] the datagram is dropped and counted as refused.
+    ///
+    /// One address block (a relay's excepted, which speaks for many clients) may have as many
+    /// waiting as [`ServerConfig::handshakes_per_ip_per_s`] admits in a second. That limit is
+    /// charged only when an entry is handled, so without the share one address could fill the queue
+    /// from many ports and every other joiner's `KeyInit` would be dropped.
+    fn defer_key_init(&mut self, body: &[u8], from: SocketAddr) {
+        if let Some(entry) = self.deferred_key_inits.iter_mut().find(|(_, f)| *f == from) {
+            entry.0.clear();
+            entry.0.extend_from_slice(body);
+            return;
+        }
+        let share = match self.config.handshakes_per_ip_per_s {
+            0 => MAX_DEFERRED_KEY_INITS,
+            _ if self.is_relay_ip(from.ip()) => MAX_DEFERRED_KEY_INITS,
+            limit => (limit as usize).min(MAX_DEFERRED_KEY_INITS),
+        };
+        let full = self.deferred_key_inits.len() >= MAX_DEFERRED_KEY_INITS
+            || share < MAX_DEFERRED_KEY_INITS
+                && self
+                    .deferred_key_inits
+                    .iter()
+                    .filter(|(_, f)| same_block(f.ip(), from.ip()))
+                    .count()
+                    >= share;
+        if full {
+            self.totals.handshakes_refused += 1;
+            return;
+        }
+        self.deferred_key_inits.push_back((body.to_vec(), from));
     }
 
     /// Reads up to [`MAX_DATAGRAMS_READ_PER_BATCHED_RECEIVE`] datagrams, `RECV_BATCH` per call
@@ -1540,9 +1895,70 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
 
     /// Queues a game message for one peer.
     /// Returns the first codec error without queuing any bytes when encoding fails.
+    /// With a local seat ([`Self::enable_local_seat`]), a send to the seat's id or to
+    /// [`PeerId::SERVER`] goes to the seat's inbox ([`Self::poll_local_message`]) in process.
     pub fn send(&mut self, peer: PeerId, channel: Channel, message: &G::Message) -> Result<(), SendError> {
         let bytes = self.encode_game_message(message)?;
-        self.send_raw(peer, channel, bytes)
+        if self.local_route(peer).is_some() {
+            return self.deliver_local(channel, bytes.len(), message.clone());
+        }
+        let accepts = self.conns.get(&peer).is_some_and(|pc| pc.accepts_compressed);
+        let packed = if accepts {
+            self.compress_game_message(channel, message, &bytes)
+        } else {
+            Packed::Skipped
+        };
+        self.send_packed(peer, channel, bytes, packed)
+    }
+
+    /// The compression stage (ADR-16964) for `bytes`, `message` on the game lane. A message over
+    /// the link's largest reliable message is left alone, so its send is refused as it is without
+    /// the stage.
+    fn compress_game_message(&mut self, channel: Channel, message: &G::Message, bytes: &[u8]) -> Packed {
+        let config = &self.config.payload_compression;
+        let max = self
+            .config
+            .link
+            .max_reliable_message_bytes
+            .min(MAX_RELIABLE_MESSAGE_LIMIT);
+        let Some((_, body)) = bytes.split_first() else {
+            return Packed::Skipped;
+        };
+        if !config.enabled
+            || !channel.is_reliable()
+            || body.len() < config.min_bytes
+            || bytes.len() > max
+            || !G::compress_payload(message)
+        {
+            return Packed::Skipped;
+        }
+        match self.compressor.pack(LANE_GAME_COMPRESSED, body) {
+            Some(frame) => Packed::Smaller(frame),
+            None => Packed::Raw,
+        }
+    }
+
+    /// Queues the smaller of a message's two forms, and counts it once it is queued.
+    fn send_packed(
+        &mut self,
+        peer: PeerId,
+        channel: Channel,
+        bytes: Vec<u8>,
+        packed: Packed,
+    ) -> Result<(), SendError> {
+        let raw = bytes.len();
+        let bytes = match packed {
+            Packed::Skipped => return self.send_raw(peer, channel, bytes),
+            Packed::Raw => bytes,
+            Packed::Smaller(frame) => frame,
+        };
+        let sent = bytes.len();
+        self.send_raw(peer, channel, bytes)?;
+        self.compression.note(raw, sent);
+        if let Some(pc) = self.conns.get_mut(&peer) {
+            pc.compression.note(raw, sent);
+        }
+        Ok(())
     }
 
     /// `message` on the game lane, encoded into storage the server keeps and copied once at its
@@ -1590,15 +2006,33 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         pc.conn.send_essential(bytes, pc.header_bytes())
     }
 
-    /// Queues a game message for every peer; returns how many peers refused it.
+    /// Queues a game message for every peer, the local seat included ([`Self::enable_local_seat`]);
+    /// returns how many peers refused it.
     /// An encode failure is returned before any peer is sent a frame, and counted once.
     pub fn broadcast(&mut self, channel: Channel, message: &G::Message) -> Result<usize, SendError> {
         let bytes = self.encode_game_message(message)?;
-        let peers: Vec<PeerId> = self.conns.keys().copied().collect();
-        Ok(peers
+        let len = bytes.len();
+        let peers: Vec<(PeerId, bool)> = self
+            .conns
+            .iter()
+            .map(|(peer, pc)| (*peer, pc.accepts_compressed))
+            .collect();
+        // Compressed once for every peer that takes it.
+        let packed = if peers.iter().any(|(_, accepts)| *accepts) {
+            self.compress_game_message(channel, message, &bytes)
+        } else {
+            Packed::Skipped
+        };
+        let refused = peers
             .into_iter()
-            .filter(|peer| self.send_raw(*peer, channel, bytes.clone()).is_err())
-            .count())
+            .filter(|(peer, accepts)| {
+                let packed = if *accepts { packed.clone() } else { Packed::Skipped };
+                self.send_packed(*peer, channel, bytes.clone(), packed).is_err()
+            })
+            .count();
+        let local_refused =
+            self.local.is_some() && self.deliver_local(channel, len, message.clone()).is_err();
+        Ok(refused + usize::from(local_refused))
     }
 
     fn send_raw(&mut self, peer: PeerId, channel: Channel, bytes: Vec<u8>) -> Result<(), SendError> {
@@ -1639,7 +2073,11 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
 
     /// Bans a peer's address block for `seconds` (`0` = permanently) and removes it, with every
     /// other peer of that block: its IPv4 address, or its whole IPv6 /64 (ADR-3283).
+    /// The local seat ([`Self::enable_local_seat`]) has no address to ban: false.
     pub fn ban(&mut self, peer: PeerId, reason: &str, seconds: u64) -> bool {
+        if self.session.is_local(peer) {
+            return false;
+        }
         let Some(ip) = self.session.peer(peer).map(|p| p.addr.ip()) else {
             return false;
         };
@@ -1647,10 +2085,18 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         true
     }
 
-    /// Lifts the ban on `ip`'s block ([`Self::ban`], [`Self::ban_ip`]); any address of a banned
-    /// IPv6 /64 lifts it. True when one existed (ADR-2665 (4)).
+    /// Lifts the bans on `ip`'s block: the host's ([`Self::ban`], [`Self::ban_ip`]) and the abuse
+    /// policy's (ADR-16173), whose strikes are forgotten with it. Any address of a banned IPv6 /64
+    /// lifts it. True when one existed (ADR-2665 (4)).
     pub fn unban_ip(&mut self, ip: IpAddr) -> bool {
-        self.session.unban(ip)
+        let automatic = self.abuse.lift(ip, self.now_ms);
+        self.session.unban(ip) || automatic
+    }
+
+    /// Whether a join from `ip` is refused as banned now: by the host's ban list
+    /// ([`Session::is_banned`]) or by the abuse policy (ADR-16173).
+    pub fn is_ip_banned(&self, ip: IpAddr) -> bool {
+        self.session.is_banned(ip, self.now_unix_s) || self.abuse.is_banned(ip, self.now_ms)
     }
 
     /// Bans `ip`'s block (the IPv4 address, or the whole IPv6 /64, ADR-3283) for `seconds` (`0` =
@@ -1663,6 +2109,11 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             self.now_unix_s.saturating_add(seconds)
         };
         self.session.ban(ip, reason.to_owned(), expires);
+        self.drop_banned_block(ip);
+    }
+
+    /// Removes every peer in `ip`'s block with [`DisconnectReason::Banned`].
+    fn drop_banned_block(&mut self, ip: IpAddr) {
         let on_ip: Vec<PeerId> = self
             .session
             .peers()
@@ -1706,6 +2157,33 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         let mut stamp = self.probe.stamp().clone();
         stamp.content_hash = crate::payload::combined_content_hash(G::content_hash(), content_hash);
         self.probe.set_stamp(stamp);
+    }
+
+    /// Requires a replicated-schema hash (ADR-16185; a `NetLink` app's
+    /// `regia_net::runtime::protocol_hash`): a client whose version extension names another
+    /// schema is refused with `protocol_mismatch` and the typed reason `schema_mismatch` (or
+    /// `old_client` / `new_client` when its version also differs). A client that sends no
+    /// extension, or declares no schema, is not compared here. Call it before clients join.
+    pub fn set_schema_hash(&mut self, schema_hash: u64) {
+        self.schema_hash = Some(schema_hash);
+    }
+
+    /// The replicated-schema hash of [`NetServer::set_schema_hash`] (`None` = not checked).
+    pub fn schema_hash(&self) -> Option<u64> {
+        self.schema_hash
+    }
+
+    /// The version extension this server sends in a refusal: its schema and build hashes.
+    fn version_extension(&self, refusal: Option<RefusalReason>) -> VersionExtension {
+        VersionExtension {
+            refusal,
+            ..VersionExtension::new(self.schema_hash.unwrap_or(0), &self.config.build)
+        }
+    }
+
+    /// The typed reason of the last version or build refusal this server sent (ADR-16185).
+    pub fn last_refusal(&self) -> Option<RefusalReason> {
+        self.last_refusal
     }
 
     /// The run-time content hash of [`NetServer::set_content_hash`] (`None` = not checked).
@@ -1778,6 +2256,10 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         }
         self.reassembly.release(pc.conn.reliable_buffered_bytes());
         let addr = self.session.peer(peer).map(|p| p.addr);
+        let abuse_ban = match addr {
+            Some(addr) if pc.link.is_some() => self.strike_for_abuse(addr, reason),
+            _ => None,
+        };
         let was_player = self
             .session
             .peer(peer)
@@ -1827,6 +2309,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             self.totals.dormant += 1;
             tracing::info!(target: "regia_net", %peer, "peer dormant: held for a resume");
             self.events.push_back(ServerEvent::PeerDormant { peer, reason });
+            self.apply_abuse_ban(abuse_ban);
             return true;
         }
         // Not held as dormant: a held slot it claimed and never confirmed is free again.
@@ -1846,7 +2329,76 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         self.end_store_ticket(pc.store_ticket.as_deref());
         tracing::info!(target: "regia_net", %peer, reason = reason.as_str(), "peer left");
         self.events.push_back(ServerEvent::PeerLeft { peer, reason });
+        self.apply_abuse_ban(abuse_ban);
         true
+    }
+
+    /// Counts a removal for abuse of the sealed peer at `addr` against its address block
+    /// (ADR-16173) and returns the ban it earned, if any. Other reasons, and relay addresses
+    /// (which carry every relayed client), are never struck.
+    fn strike_for_abuse(&mut self, addr: SocketAddr, reason: DisconnectReason) -> Option<AbuseBan> {
+        if !matches!(
+            reason,
+            DisconnectReason::Flood | DisconnectReason::MalformedPacket | DisconnectReason::ProtocolError
+        ) || self.is_relay_ip(addr.ip())
+        {
+            return None;
+        }
+        let strike = self.abuse.strike(&self.config.abuse, addr.ip(), self.now_ms);
+        self.totals.abuse_strikes += 1;
+        tracing::info!(
+            target: "regia_net",
+            %addr,
+            reason = reason.as_str(),
+            strikes = strike.strikes,
+            "abuse strike"
+        );
+        strike.ban_s.map(|ban_s| AbuseBan {
+            addr,
+            block: strike.block,
+            reason,
+            ban_s,
+        })
+    }
+
+    /// Announces the ban a strike earned ([`ServerEvent::AbuseBanned`]) after the struck peer's own
+    /// removal was reported, and removes the block's other peers. The strike table holds the ban.
+    fn apply_abuse_ban(&mut self, ban: Option<AbuseBan>) {
+        let Some(ban) = ban else {
+            return;
+        };
+        self.totals.abuse_bans += 1;
+        tracing::warn!(
+            target: "regia_net",
+            addr = %ban.addr,
+            reason = ban.reason.as_str(),
+            ban_s = ban.ban_s,
+            "address block banned for repeated abuse"
+        );
+        self.events.push_back(ServerEvent::AbuseBanned {
+            addr: ban.addr,
+            block: ban.block,
+            reason: ban.reason,
+            ban_s: ban.ban_s,
+        });
+        self.drop_banned_block(ban.addr.ip());
+    }
+
+    /// Address blocks the abuse policy's strike table holds (ADR-16173), forgotten ones it has not
+    /// needed to drop yet included. `net.status` reports the strikes and bans as
+    /// `totals.abuse_strikes` and `totals.abuse_bans`.
+    pub fn abuse_blocks(&self) -> usize {
+        self.abuse.len()
+    }
+
+    /// The abuse policy's bans in force now (ADR-16173), in address order: each block and the
+    /// seconds its ban still lasts, rounded up. They are not in the host's ban list
+    /// ([`Session::bans`]).
+    pub fn abuse_bans(&self) -> Vec<(AddrBlock, u64)> {
+        self.abuse
+            .banned(self.now_ms)
+            .map(|(block, ms)| (block, ms.div_ceil(1_000)))
+            .collect()
     }
 
     /// Ends a dormant player's hold now (ADR-10088): its id and slot are freed, its ticket
@@ -2032,6 +2584,8 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         // Every peer gets the new timeline on the next flush, not one sync interval later.
         for pc in self.conns.values_mut() {
             pc.last_sync_ms = None;
+            pc.last_sync_tick = None;
+            pc.slow_syncs = 0;
         }
         tracing::info!(target: "regia_net", skipped = n, tick, "server skipped ticks");
         tick
@@ -2082,7 +2636,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
     /// a new one, so only the live count binds it, as before.
     fn per_address_refuses(&self, ip: IpAddr, resume: Option<PeerId>, held: Option<IpAddr>) -> bool {
         let cap = self.config.max_peers_per_ip;
-        if cap == 0 || self.is_relay_ip(ip) {
+        if cap == 0 || self.is_shared_source(ip) {
             return false;
         }
         if held.is_some_and(|h| same_block(h, ip)) {
@@ -2253,15 +2807,33 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         self.deny(addr, client_nonce, reason, detail);
     }
 
-    fn deny_version_mismatch(&mut self, addr: SocketAddr, client_nonce: u64, client: Option<VersionStamp>) {
+    fn deny_version_mismatch(
+        &mut self,
+        addr: SocketAddr,
+        client_nonce: u64,
+        client: Option<VersionStamp>,
+        client_ext: Option<VersionExtension>,
+    ) {
         let stamped = client.is_some();
+        // A client that sent an extension gets the typed reason in the server's (ADR-16185).
+        let refusal = match (&client, &client_ext) {
+            (Some(stamp), Some(ext)) => Some(crate::build_check::classify(
+                stamp,
+                ext,
+                self.probe.stamp(),
+                &self.version_extension(None),
+            )),
+            _ => None,
+        };
         let report = VersionMismatchReport::new(client, Some(self.probe.stamp().clone()));
         self.totals.denied += 1;
+        self.last_refusal = Some(refusal.unwrap_or_else(|| RefusalReason::from_side(report.side)));
         tracing::info!(
             target: "regia_net",
             %addr,
             reason = DenyReason::ProtocolMismatch.as_str(),
             side = report.side.as_str(),
+            refusal = refusal.map_or("", RefusalReason::as_str),
             detail = report.message.as_str(),
             "join denied"
         );
@@ -2270,10 +2842,12 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             reason: DenyReason::ProtocolMismatch,
             detail: report.message.clone(),
         };
-        let bytes = if stamped {
-            deny.to_datagram_with_stamp(self.probe.stamp())
-        } else {
-            deny.to_datagram()
+        let bytes = match (stamped, refusal) {
+            (true, Some(refusal)) => {
+                deny.to_datagram_extended(self.probe.stamp(), &self.version_extension(Some(refusal)))
+            }
+            (true, None) => deny.to_datagram_with_stamp(self.probe.stamp()),
+            (false, _) => deny.to_datagram(),
         };
         self.version_mismatch = Some(report);
         self.emit(bytes, addr);
@@ -2387,7 +2961,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 self.answer_governor.refund_proved(from.ip(), proved, self.now_ms);
             }
         }
-        if self.session.is_banned(from.ip(), self.now_unix_s) {
+        if self.is_ip_banned(from.ip()) {
             // The full handshake says `banned` once its cookie proved the address.
             self.refuse_resume(&init, stamp, from, ResumeRefusal::Unavailable);
             return;
@@ -2455,7 +3029,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         }
         // A distinct flight of the PSK's holder: the handshake budgets are charged now, once,
         // before the curve work (ADR-3283 (1), ADR-8858 A4).
-        let relay = self.is_relay_ip(from.ip());
+        let relay = self.is_shared_source(from.ip());
         if (!relay
             && !(self.key_exchanges.admit(from.ip(), self.now_ms)
                 && self.joins.admit(from.ip(), self.now_ms)))
@@ -2488,6 +3062,9 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 break;
             }
         }
+        // A resume is never deferred (its flight is already charged), but its curve work counts
+        // toward the receive's budget, so `KeyInit`s behind it wait.
+        self.key_exchanges_this_receive += 1;
         let (mut link, noise) = match responder.reply(session_token) {
             Ok(done) => done,
             Err(e) => {
@@ -2575,7 +3152,11 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         hello: &crypto::ResumeHello,
     ) -> Result<(), ResumeRefusal> {
         claims.check_protocol(self.protocol_id, &hello.build)?;
-        if !self.config.build.is_empty() && self.config.build != hello.build {
+        if !crate::build_check::build_admitted(
+            &self.config.build,
+            &self.config.compatible_builds,
+            &hello.build,
+        ) {
             // The full handshake names both builds in its deny.
             return Err(ResumeRefusal::Protocol);
         }
@@ -2645,7 +3226,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         self.totals.resume_fallbacks += 1;
         self.note_resume_refusal(why);
         tracing::debug!(target: "regia_net", %from, reason = why.as_str(), "resume refused: full handshake");
-        self.answer_connect(init.as_connect_request(), stamp, from);
+        self.answer_connect(init.as_connect_request(), stamp, None, from);
     }
 
     /// A flight that gets no answer (ADR-8858 A3, A6): message 1 did not open under the PSK, or
@@ -2742,12 +3323,23 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             self.totals.malformed += 1;
             return;
         };
-        self.answer_connect(req, ConnectRequest::stamp_of(body), from);
+        self.answer_connect(
+            req,
+            ConnectRequest::stamp_of(body),
+            ConnectRequest::extension_of(body),
+            from,
+        );
     }
 
     /// Answers a connect request, or the `ResumeInit` that stood in for one: a `Challenge`, or a
     /// deny.
-    fn answer_connect(&mut self, req: ConnectRequest, stamp: Option<VersionStamp>, from: SocketAddr) {
+    fn answer_connect(
+        &mut self,
+        req: ConnectRequest,
+        stamp: Option<VersionStamp>,
+        ext: Option<VersionExtension>,
+        from: SocketAddr,
+    ) {
         // The global pre-proof shed (ADR-4936): every answer below costs a keyed hash, a ban-list
         // scan and a send, and the source is unproved, so the cap is server-wide rather than
         // per-source (a per-source cap would be spendable by a forger). Over the cap
@@ -2769,15 +3361,26 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             return;
         }
         if req.protocol_id != self.protocol_id {
-            self.deny_version_mismatch(from, req.client_nonce, stamp);
+            self.deny_version_mismatch(from, req.client_nonce, stamp, ext);
             return;
         }
         // The run-time content check (ADR-7985): same protocol, other content in the stamp.
         if self.runtime_content.is_some()
-            && let Some(client) = stamp
+            && let Some(client) = &stamp
             && client.content_hash != self.probe.stamp().content_hash
         {
-            self.deny_version_mismatch(from, req.client_nonce, Some(client));
+            self.deny_version_mismatch(from, req.client_nonce, stamp, ext);
+            return;
+        }
+        // The replicated-schema check (ADR-16185): same protocol and content, another schema.
+        if let Some(ours) = self.schema_hash
+            && let Some(client_ext) = ext
+            && client_ext.schema_differs(&VersionExtension {
+                schema_hash: ours,
+                ..VersionExtension::default()
+            })
+        {
+            self.deny_version_mismatch(from, req.client_nonce, stamp, ext);
             return;
         }
         // No ban check here (ADR-4936): it scans the whole ban list per padded request on a hot
@@ -2863,7 +3466,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             self.deny_after_proof(proved, from, nonce, DenyReason::ShuttingDown, "server is closing");
             return;
         }
-        if self.session.is_banned(from.ip(), self.now_unix_s) {
+        if self.is_ip_banned(from.ip()) {
             self.deny_after_proof(proved, from, nonce, DenyReason::Banned, "banned");
             return;
         }
@@ -2907,13 +3510,20 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         {
             return; // A late copy from an attempt that already joined.
         }
+        // Over this receive's curve-work budget: the `KeyInit` waits for the next receive
+        // before any limit is charged, so a join burst spreads over passes instead of
+        // stretching one.
+        if self.key_exchanges_this_receive >= MAX_KEY_EXCHANGES_PER_RECEIVE {
+            self.defer_key_init(body, from);
+            return;
+        }
         // A block waiting out its password backoff gets no curve work and no answer; the
         // client's resends of this `KeyInit` get through once the wait ends (ADR-14597).
         if self.password_waiting(from.ip()) {
             self.totals.handshakes_refused += 1;
             return;
         }
-        if !self.is_relay_ip(from.ip()) && !self.key_exchanges.admit(from.ip(), self.now_ms) {
+        if !self.is_shared_source(from.ip()) && !self.key_exchanges.admit(from.ip(), self.now_ms) {
             self.totals.handshakes_refused += 1;
             return;
         }
@@ -2934,6 +3544,8 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             &init.cookie,
             password.as_ref(),
         );
+        self.key_exchanges_this_receive += 1;
+        let _span = tracing::trace_span!("regia_net::server_key_exchange").entered();
         match accept_handshake(&identity, &prologue, &init.noise, session_token) {
             Ok((mut link, noise)) => {
                 link.set_rekey_policy(self.config.rekey);
@@ -3348,7 +3960,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         if self.session.peer_by_addr(from).is_some_and(|p| p != peer) {
             return false;
         }
-        !self.session.is_banned(from.ip(), self.now_unix_s)
+        !self.is_ip_banned(from.ip())
     }
 
     /// True when a sealed record's counter is not newer than every record the peer sent (§ 9.3:
@@ -3478,7 +4090,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
     /// True when `ip`'s address block is waiting out its wrong-password backoff (ADR-14597). Open
     /// servers and relay addresses never wait.
     fn password_waiting(&mut self, ip: IpAddr) -> bool {
-        if self.gate.is_open() || self.is_relay_ip(ip) {
+        if self.gate.is_open() || self.is_shared_source(ip) {
             return false;
         }
         self.password_failures
@@ -3488,7 +4100,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
 
     /// Counts one verified wrong password from `from` and reports it (ADR-14597).
     fn note_password_failure(&mut self, from: SocketAddr) {
-        let failure = if self.is_relay_ip(from.ip()) {
+        let failure = if self.is_shared_source(from.ip()) {
             crate::password_backoff::PasswordFailure {
                 attempts: 0,
                 retry_after_ms: 0,
@@ -3625,7 +4237,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         let resuming = matches!(sealed, JoinPath::Resume(_));
         // After the cookie, so a forged source cannot use up a real client's joins. A resume's
         // flight was charged when it was answered (ADR-8858 A4).
-        if !resuming && !self.is_relay_ip(from.ip()) && !self.joins.admit(from.ip(), self.now_ms) {
+        if !resuming && !self.is_shared_source(from.ip()) && !self.joins.admit(from.ip(), self.now_ms) {
             return;
         }
         let existing = self.session.peer_by_addr(from);
@@ -3659,7 +4271,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             self.deny_join(from, nonce, DenyReason::ShuttingDown, "server is closing", sealed);
             return;
         }
-        if self.session.is_banned(from.ip(), self.now_unix_s) {
+        if self.is_ip_banned(from.ip()) {
             self.deny_join(from, nonce, DenyReason::Banned, "banned", sealed);
             return;
         }
@@ -3690,11 +4302,18 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             // The block proved the password: its count starts over. Other blocks keep theirs.
             self.password_failures.forget(from.ip());
         }
-        if !self.config.build.is_empty() && self.config.build != join_token.build {
+        if !crate::build_check::build_admitted(
+            &self.config.build,
+            &self.config.compatible_builds,
+            &join_token.build,
+        ) {
             let detail = format!(
-                "server build {}, client build {}",
-                self.config.build, join_token.build
+                "server build {}, client build {}: {}",
+                self.config.build,
+                join_token.build,
+                RefusalReason::BuildMismatch.advice()
             );
+            self.last_refusal = Some(RefusalReason::BuildMismatch);
             self.deny_join(from, nonce, DenyReason::BuildMismatch, &detail, sealed);
             return;
         }
@@ -3988,6 +4607,8 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 token,
                 client_nonce: nonce,
                 last_sync_ms: None,
+                last_sync_tick: None,
+                slow_syncs: 0,
                 pending_sync: None,
                 inputs_too_far_ahead: 0,
                 arrivals: InputArrivals::default(),
@@ -4011,6 +4632,8 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 store_ticket: accepted_ticket,
                 // Every older ticket stays good for a retry until the client confirms.
                 retry_tickets,
+                accepts_compressed: false,
+                compression: PayloadCompressionStats::default(),
             },
         );
         self.tokens.insert(token, peer);
@@ -4324,6 +4947,25 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                     }
                     Err(e) => Some((RejectKind::MessageMalformed, e)),
                 },
+                // The answer to the compression offer (ADR-16964): an unknown lane on a server that
+                // made none.
+                Ok(LANE_COMPRESS_ACCEPT)
+                    if channel.is_reliable() && self.config.payload_compression.enabled =>
+                {
+                    match r.u8().and_then(|version| r.finish().map(|()| version)) {
+                        Ok(COMPRESSED_PAYLOAD_VERSION) => {
+                            if let Some(pc) = self.conns.get_mut(&peer) {
+                                pc.accepts_compressed = true;
+                            }
+                            None
+                        }
+                        Ok(_) => Some((
+                            RejectKind::MessageMalformed,
+                            WireError::Invalid("compression version"),
+                        )),
+                        Err(e) => Some((RejectKind::MessageMalformed, e)),
+                    }
+                }
                 Ok(_) => Some((RejectKind::UnknownLane, WireError::Invalid("unknown lane"))),
                 Err(e) => Some((RejectKind::UnknownLane, e)),
             };
@@ -4478,75 +5120,20 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 .count()
                 >= crate::cc::UPLINK_CROWD_PEERS;
         flush_order(losing, crowd, &mut order);
-        for peer in &order {
-            let Some(pc) = self.conns.get_mut(peer) else {
-                continue;
-            };
-            let Some((addr, role)) = self.session.peer(*peer).map(|p| (p.addr, p.role)) else {
-                continue;
-            };
-            // A spectator's clock runs on the delayed timeline (wire 7 N-27, ADR-11576).
-            let sync_tick = match role {
-                PeerRole::Player => tick,
-                PeerRole::Spectator => tick.saturating_sub(u64::from(self.config.spectator_delay_ticks)),
-            };
-            let inputs = pc.arrivals.active().then(|| {
-                let (late, missing) = pc.arrivals.totals();
-                InputTotals {
-                    server_tick: tick,
-                    late,
-                    missing,
-                    graded_missing: pc.arrivals.live_missing_total(),
-                    margin_p5: pc.last_feedback.map_or(0, |f| f.margin_p5),
-                }
-            });
-            if let Some(change) = pc.quality.sample(now, &mut pc.conn, inputs, None) {
-                self.events.push_back(quality_event(*peer, change));
+        if let Some(limit) = self.config.flush_budget.limit() {
+            for peer in &order {
+                self.prepare_flush(*peer, now, tick, hold_tick);
             }
-            pc.conn
-                .limit_packet_bytes(self.socket.max_datagram_size(addr), pc.header_bytes());
-            if pc
-                .last_sync_ms
-                .is_none_or(|t| now.saturating_sub(t) >= self.config.tick_sync_interval_ms)
-            {
-                let mut w = WireWriter::with_capacity(14);
-                w.u8(LANE_TICK_SYNC);
-                w.u64(sync_tick);
-                // The server's clock stamp for the client's downstream jitter (ADR-8182).
-                w.u32(now as u32);
-                // The tick timeline after a skip (ADR-14597). Absent until the first one, so a
-                // server that never skips sends the same thirteen bytes as before; clients that
-                // predate it read no further than the stamp.
-                if let Some(timeline) = self.timeline {
-                    w.u8(timeline);
-                }
-                // Cannot exceed the unreliable limit: fourteen bytes.
-                let header_bytes = pc.header_bytes();
-                if let Some(id) = pc.pending_sync.take() {
-                    pc.conn.cancel_essential(id);
-                }
-                pc.pending_sync = pc.conn.queue_unreliable(w.finish(), header_bytes, true).ok();
-                if pc.arrivals.active() {
-                    queue_feedback(pc, tick, now, self.config.input_buffer_ticks);
-                }
-            } else if pc.arrivals.urgent_due(tick) {
-                // A late or missing input: tell the client now, not at the next sync (§ 6.4).
-                queue_feedback(pc, tick, now, self.config.input_buffer_ticks);
+            self.send_within_budget(&order, now, limit);
+            for peer in &order {
+                self.settle_flush(*peer, now);
             }
-            release_held(pc, hold_tick, &mut self.spectators);
-            self.transmit_due(*peer, addr, now);
-            let Some(pc) = self.conns.get_mut(peer) else {
-                continue;
-            };
-            if pc.pending_feedback.is_some_and(|id| pc.conn.was_packed(id)) {
-                pc.pending_feedback = None;
-            }
-            if pc.pending_sync.is_some_and(|id| pc.conn.was_packed(id)) {
-                pc.last_sync_ms = Some(now);
-                pc.pending_sync = None;
-            }
-            if let Some(p) = self.session.peer_mut(*peer) {
-                p.link = pc.conn.stats();
+        } else {
+            for peer in &order {
+                if let Some(addr) = self.prepare_flush(*peer, now, tick, hold_tick) {
+                    self.transmit_due(*peer, addr, now, None);
+                    self.settle_flush(*peer, now);
+                }
             }
         }
         self.flush_order = order;
@@ -4555,9 +5142,186 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         }
     }
 
+    /// The part of a flush before `peer`'s packets are built: grades the link, queues the tick sync
+    /// and the feedback that are due, and moves held spectator messages on. Returns where the peer's
+    /// packets go; `None` for a peer that is gone.
+    fn prepare_flush(&mut self, peer: PeerId, now: u64, tick: u64, hold_tick: u64) -> Option<SocketAddr> {
+        let pc = self.conns.get_mut(&peer)?;
+        let (addr, role) = self.session.peer(peer).map(|p| (p.addr, p.role))?;
+        // A spectator's clock runs on the delayed timeline (wire 7 N-27, ADR-11576).
+        let sync_tick = match role {
+            PeerRole::Player => tick,
+            PeerRole::Spectator => tick.saturating_sub(u64::from(self.config.spectator_delay_ticks)),
+        };
+        let inputs = pc.arrivals.active().then(|| {
+            let (late, missing) = pc.arrivals.totals();
+            InputTotals {
+                server_tick: tick,
+                late,
+                missing,
+                graded_missing: pc.arrivals.live_missing_total(),
+                margin_p5: pc.last_feedback.map_or(0, |f| f.margin_p5),
+            }
+        });
+        if let Some(change) = pc.quality.sample(now, &mut pc.conn, inputs, None) {
+            self.events.push_back(quality_event(peer, change));
+        }
+        pc.conn
+            .limit_packet_bytes(self.socket.max_datagram_size(addr), pc.header_bytes());
+        let tick_ms = 1000.0 / f64::from(self.config.tick_rate_hz.max(1));
+        let recovery_sync_due = pc.slow_syncs >= 2
+            && pc
+                .last_sync_ms
+                .zip(pc.last_sync_tick)
+                .is_some_and(|(t, prev_tick)| {
+                    let dt_ms = now.saturating_sub(t) as f64;
+                    let d_ticks = sync_tick.saturating_sub(prev_tick);
+                    d_ticks >= 3
+                        && dt_ms >= 2.0 * tick_ms
+                        && (d_ticks as f64 * tick_ms) / dt_ms >= 1.0 - crate::feedback::CLOCK_SLEW
+                });
+        if recovery_sync_due
+            || pc
+                .last_sync_ms
+                .is_none_or(|t| now.saturating_sub(t) >= self.config.tick_sync_interval_ms)
+        {
+            let mut w = WireWriter::with_capacity(15);
+            w.u8(LANE_TICK_SYNC);
+            w.u64(sync_tick);
+            // The server's clock stamp for the client's downstream jitter (ADR-8182).
+            w.u32(now as u32);
+            // The tick timeline after a skip (ADR-14597). Absent until the first one, so a
+            // server that never skips sends the same thirteen bytes as before; clients that
+            // predate it read no further than the stamp.
+            let offers = self.config.payload_compression.enabled;
+            if self.timeline.is_some() || offers {
+                w.u8(self.timeline.unwrap_or(0));
+            }
+            // The compression offer (ADR-16964) on every sync, so one lost sync loses nothing. A
+            // client that predates it reads no further than the timeline.
+            if offers {
+                w.u8(COMPRESSED_PAYLOAD_VERSION);
+            }
+            // Cannot exceed the unreliable limit: fifteen bytes.
+            let header_bytes = pc.header_bytes();
+            if let Some((id, _)) = pc.pending_sync.take() {
+                pc.conn.cancel_essential(id);
+            }
+            pc.pending_sync = pc
+                .conn
+                .queue_unreliable(w.finish(), header_bytes, true)
+                .ok()
+                .map(|id| (id, sync_tick));
+            if pc.arrivals.active() {
+                queue_feedback(pc, tick, now, self.config.input_buffer_ticks);
+            }
+        } else if pc.arrivals.urgent_due(tick) {
+            // A late or missing input: tell the client now, not at the next sync (§ 6.4).
+            queue_feedback(pc, tick, now, self.config.input_buffer_ticks);
+        }
+        release_held(pc, hold_tick, &mut self.spectators);
+        Some(addr)
+    }
+
+    /// The part of a flush after `peer`'s packets left: forgets the control messages they carried
+    /// and publishes the link's counters.
+    fn settle_flush(&mut self, peer: PeerId, now: u64) {
+        let Some(pc) = self.conns.get_mut(&peer) else {
+            return;
+        };
+        if pc.pending_feedback.is_some_and(|id| pc.conn.was_packed(id)) {
+            pc.pending_feedback = None;
+        }
+        if let Some((id, sync_tick)) = pc.pending_sync
+            && pc.conn.was_packed(id)
+        {
+            if let (Some(prev_ms), Some(prev_tick)) = (pc.last_sync_ms, pc.last_sync_tick) {
+                let tick_ms = 1000.0 / f64::from(self.config.tick_rate_hz.max(1));
+                let dt_ms = now.saturating_sub(prev_ms) as f64;
+                let d_ticks = sync_tick.saturating_sub(prev_tick);
+                // A stationary tick over a full sync interval is a complete stall.
+                if dt_ms > 0.0 {
+                    let rate = (d_ticks as f64 * tick_ms) / dt_ms;
+                    let rate_upper = ((d_ticks as f64 + 1.0) * tick_ms) / dt_ms;
+                    if rate < crate::feedback::CLOCK_RATE_SLOW_THRESHOLD
+                        && rate_upper < 1.0 - crate::feedback::CLOCK_SLEW
+                    {
+                        pc.slow_syncs = pc.slow_syncs.saturating_add(1);
+                    } else {
+                        pc.slow_syncs = 0;
+                    }
+                } else {
+                    pc.slow_syncs = 0;
+                }
+            }
+            pc.last_sync_ms = Some(now);
+            pc.last_sync_tick = Some(sync_tick);
+            pc.pending_sync = None;
+        }
+        if let Some(p) = self.session.peer_mut(peer) {
+            p.link = pc.conn.stats();
+        }
+    }
+
+    /// Sends what is due to the peers put off before, then to `peers`, within what the flush
+    /// budget's current window has left (`limit` bytes per window). Each peer gets an even part
+    /// of what is left when its turn comes, at least one packet, so a part one peer leaves unused
+    /// goes to those behind it; a second round hands out what remains. The peers that still wait
+    /// lead the next window, those that sent nothing first.
+    fn send_within_budget(&mut self, peers: &[PeerId], now: u64, limit: usize) -> usize {
+        self.flush_meter.roll(now, &self.config.flush_budget);
+        let mut queue = self.flush_meter.take_waiting();
+        let first: std::collections::BTreeSet<PeerId> = queue.iter().copied().collect();
+        queue.extend(peers.iter().copied().filter(|peer| !first.contains(peer)));
+        let mut polled = 0;
+        let mut unserved = Vec::new();
+        let mut partly = Vec::new();
+        for round in 0..2 {
+            let turns = queue.len();
+            for (turn, peer) in queue.drain(..).enumerate() {
+                let Some(addr) = self.session.peer(peer).map(|p| p.addr) else {
+                    continue;
+                };
+                let Some(packet) = self.conns.get(&peer).map(|pc| pc.conn.packet_bytes()) else {
+                    continue;
+                };
+                let left = self.flush_meter.left(limit);
+                if left < packet {
+                    if round == 0 {
+                        unserved.push(peer);
+                    } else {
+                        partly.push(peer);
+                    }
+                    continue;
+                }
+                let share = (left / (turns - turn)).max(packet);
+                let mut allowance = Allowance::new(share);
+                self.transmit_due(peer, addr, now, Some(&mut allowance));
+                self.flush_meter.charge(allowance.sent);
+                polled += usize::from(round == 0);
+                if allowance.deferred {
+                    partly.push(peer);
+                }
+            }
+            if round == 0 {
+                queue = std::mem::take(&mut partly);
+            }
+        }
+        unserved.append(&mut partly);
+        self.flush_meter.put_off(unserved);
+        polled
+    }
+
     /// Polls `peer`'s connection at `now` and sends what it builds to `addr`: sealed when the
-    /// link is, with the mirror copy to a candidate path (ADR-8422).
-    fn transmit_due(&mut self, peer: PeerId, addr: SocketAddr, now: u64) {
+    /// link is, with the mirror copy to a candidate path (ADR-8422). With an `allowance`, a packet
+    /// that does not fit it is put off before it is sealed, so it costs no sealing nonce.
+    fn transmit_due(
+        &mut self,
+        peer: PeerId,
+        addr: SocketAddr,
+        now: u64,
+        mut allowance: Option<&mut Allowance>,
+    ) {
         let Some(pc) = self.conns.get_mut(&peer) else {
             return;
         };
@@ -4570,6 +5334,13 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         };
         let path = &mut pc.path;
         pc.conn.poll_transmit(now, header, |packet| {
+            // The reserved header covers the whole seal, so this is the datagram's size.
+            if let Some(allowance) = allowance.as_deref_mut()
+                && !allowance.covers(packet.len())
+            {
+                allowance.deferred = true;
+                return Err(crate::socket::TxRefused::Deferred);
+            }
             let bytes = if let Some(link) = pc.link.as_mut() {
                 match link.seal(SealedKind::Payload, &packet[SEALED_RESERVED_HEADER_BYTES..]) {
                     Ok(bytes) => {
@@ -4589,6 +5360,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             // The validated path went silent while a candidate sends: a copy goes there too,
             // within three times what it sent (ADR-8422; RFC 9000 §§ 8.1, 9.3).
             let mirror = path.mirror_target(bytes.len()).map(|to| (to, bytes.clone()));
+            let sent = bytes.len();
             crate::socket::transmit_packet(
                 &mut self.socket,
                 &mut self.conditioner,
@@ -4597,7 +5369,15 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 addr,
                 now,
             )?;
+            if let Some(allowance) = allowance.as_deref_mut() {
+                allowance.take(sent);
+            }
+            // A copy the flush budget has no room for is left out: the packet itself has left.
+            let mirror = mirror.filter(|(_, copy)| allowance.as_deref().is_none_or(|a| a.covers(copy.len())));
             if let Some((to, copy)) = mirror {
+                if let Some(allowance) = allowance.as_deref_mut() {
+                    allowance.take(copy.len());
+                }
                 path.mirrored(to, copy.len());
                 self.totals.path_mirrored += 1;
                 // A copy the socket refuses changes nothing on the validated path.
@@ -4616,18 +5396,21 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
 
     /// When the next held tail of a burst of any peer may leave (ADR-12283): a host that set
     /// [`NetServer::set_spread_unreliable`] calls [`NetServer::release_spread`] then, between its
-    /// ticks. `None` when nothing is held.
+    /// ticks. It is also when the peers that [`ServerConfig::flush_budget`] put off may send again,
+    /// whether or not the host spreads bursts. `None` when nothing is held.
     pub fn next_spread_release_ms(&self) -> Option<u64> {
         self.conns
             .values()
             .filter_map(|pc| pc.conn.spread_release_ms())
+            .chain(self.flush_meter.release_ms(&self.config.flush_budget))
             .min()
     }
 
     /// Sends the held tails of bursts that are due at `now_ms` (ADR-12283). Only the connections
     /// whose release has come are polled, so every other peer keeps the once-a-tick rhythm its
-    /// pacer is tuned for (a burst of one tick per flush, spec 120 § 4.2 item 7). Returns the
-    /// number of connections polled.
+    /// pacer is tuned for (a burst of one tick per flush, spec 120 § 4.2 item 7). The peers the
+    /// flush budget put off are polled too once its window has ended. Returns the number of
+    /// connections polled.
     pub fn release_spread(&mut self, now_ms: u64) -> usize {
         let _span = tracing::trace_span!("regia_net::server_release_spread").entered();
         self.now_ms = self.now_ms.max(now_ms);
@@ -4638,12 +5421,31 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             .filter(|(_, pc)| pc.conn.spread_release_ms().is_some_and(|at| at <= now))
             .map(|(peer, _)| *peer)
             .collect();
+        if let Some(limit) = self.config.flush_budget.limit() {
+            let waiting = self
+                .flush_meter
+                .release_ms(&self.config.flush_budget)
+                .is_some_and(|at| at <= now);
+            let mut polled = 0;
+            if waiting || !due.is_empty() {
+                let mut touched = self.flush_meter.waiting().to_vec();
+                touched.extend(&due);
+                polled = self.send_within_budget(&due, now, limit);
+                for peer in touched {
+                    self.settle_flush(peer, now);
+                }
+            }
+            for (bytes, dest) in self.conditioner.release_due(now) {
+                self.write_socket(&bytes, dest);
+            }
+            return polled;
+        }
         let mut polled = 0;
         for peer in due {
             let Some(addr) = self.session.peer(peer).map(|p| p.addr) else {
                 continue;
             };
-            self.transmit_due(peer, addr, now);
+            self.transmit_due(peer, addr, now, None);
             polled += 1;
             if let (Some(pc), Some(p)) = (self.conns.get(&peer), self.session.peer_mut(peer)) {
                 p.link = pc.conn.stats();
@@ -4674,7 +5476,9 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 // relayed peer (and one with no address) is its own /64, named by its id inside
                 // the IANA-reserved 100::/8, which no client address can share.
                 let block = match info.map(|p| p.addr.ip()) {
-                    Some(ip) if !self.relay_ips.contains(&ip) => crate::addr_block::AddrBlock::of(ip),
+                    Some(ip) if !self.relay_ips.contains(&ip.to_canonical()) => {
+                        crate::addr_block::AddrBlock::of(ip)
+                    }
                     _ => crate::addr_block::AddrBlock::of(std::net::IpAddr::V6(std::net::Ipv6Addr::from(
                         (0x0100_u128 << 112) | (u128::from(id.0) << 64),
                     ))),
@@ -4745,6 +5549,27 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         self.conns.get(&peer)?.conn.send_allowance_bytes_per_second()
     }
 
+    /// Transport-layer slow-seat health signals for `peer` to feed into host replication
+    /// (`ServerReplication::update_seat_transport` or `ExternalReplication::update_seat_transport`,
+    /// ADR-17190). `None` for an unknown peer.
+    #[must_use]
+    pub fn seat_transport_sample(
+        &self,
+        peer: PeerId,
+        base_rate_bytes: u32,
+    ) -> Option<crate::slow_seat::SeatTransportSample> {
+        let conn = &self.conns.get(&peer)?.conn;
+        let stats = conn.stats();
+        Some(crate::slow_seat::SeatTransportSample {
+            rtt_ms: stats.rtt_ms,
+            ack_interval_ms: stats.ack_interval_ms,
+            ack_interval_max_ms: stats.ack_interval_max_ms,
+            credit_limited_ms: stats.credit_limited_ms,
+            send_allowance_bps: conn.send_allowance_bytes_per_second(),
+            base_rate_bytes,
+        })
+    }
+
     /// True while `peer`'s sender is still in its first flight (ADR-10156, opt-in; ADR-10200):
     /// the path has not answered yet, and [`Self::send_allowance`] is the essential
     /// floor's rate by design, not a measurement of the path. `false` for an unknown peer.
@@ -4768,11 +5593,13 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
 
     /// When the pacer lets the next waiting packet to any peer leave: the host may call
     /// [`NetServer::flush`] again then instead of waiting for the next tick (spec 120 § 4.2
-    /// item 7). `None` when nothing waits for a pacer.
+    /// item 7), or the flush budget's next window when peers wait for it. `None` when nothing
+    /// waits.
     pub fn next_send_at_ms(&self) -> Option<u64> {
         self.conns
             .values()
             .filter_map(|pc| pc.conn.next_send_at_ms(self.now_ms))
+            .chain(self.flush_meter.release_ms(&self.config.flush_budget))
             .min()
     }
 
@@ -4805,8 +5632,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
     }
 
     // The session adapter supplies gameplay readiness; keepalives and Hello do not end grace.
-    // Only the ECS session driver (`NetSession`) calls it.
-    #[cfg(feature = "ecs")]
+    // The session drivers (`NetSession` and `session::driver`) call it.
     pub(crate) fn set_started(&mut self, peer: PeerId, started: bool) {
         if let Some(p) = self.session.peer_mut(peer) {
             p.started = started;
@@ -4873,6 +5699,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             link: None,
             crypto: self.crypto_status(),
             version_mismatch: self.version_mismatch.clone(),
+            refusal: self.last_refusal,
             input_timing: None,
             reconnect: None,
             streams: Vec::new(),
@@ -4886,6 +5713,43 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             spectators: Some(self.spectator_status()),
             password_backoff: (!self.gate.is_open()).then(|| self.password_backoff_status()),
             tick_timeline: self.timeline,
+            local_seat: self.local_seat_status(),
+            tables: Some(self.tables()),
+            flush_budget: self.flush_meter.status(&self.config.flush_budget),
+            payload_compression: self
+                .config
+                .payload_compression
+                .enabled
+                .then(|| PayloadCompressionStatus {
+                    min_bytes: self.config.payload_compression.min_bytes,
+                    peers: self.conns.values().filter(|pc| pc.accepts_compressed).count(),
+                    stats: self.compression,
+                    ratio: self.compression.ratio(),
+                }),
+        }
+    }
+
+    /// The sizes of this server's per-peer and per-source tables (`net.status` `tables`): for
+    /// checking that a peer that left, cleanly or by silence, leaves no row behind once its holds
+    /// end.
+    pub fn tables(&self) -> ServerTables {
+        ServerTables {
+            connections: self.conns.len(),
+            tokens: self.tokens.len(),
+            session_peers: self.session.len(),
+            session_reserved: self.session.reserved().count(),
+            driver_peers: self.driver.peers().count(),
+            early_inputs: self.early_inputs.len(),
+            send_governor: self.governor.len(),
+            dormant: self.dormant.len(),
+            address_holds: self.address_holds.len(),
+            hold_claims: self.hold_claims.len(),
+            pending_handshakes: self.pending.len(),
+            pending_resumes: self.resumes.len(),
+            admitted_nonces: self.admitted.len(),
+            rejection_rows: self.rejections_by_peer.len(),
+            answer_prefixes: self.answer_governor.prefixes(),
+            deferred_key_inits: self.deferred_key_inits.len(),
         }
     }
 
@@ -4939,6 +5803,29 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         self.conns.get(&peer).map(|pc| pc.quality.quality())
     }
 
+    /// Row counts of the per-connection tables (`net.stats` `tables`): every count follows the
+    /// live and held peers, never the total of joins a long run has seen. A count that keeps
+    /// growing across join and leave churn is a leak.
+    pub fn table_sizes(&self) -> TransportTables {
+        TransportTables {
+            conns: self.conns.len(),
+            session_peers: self.session.len(),
+            tick_peers: self.driver.peers().count(),
+            tokens: self.tokens.len(),
+            handshakes: self.pending.len(),
+            early_inputs: self.early_inputs.len(),
+            send_governors: self.governor.len(),
+            dormant: self.dormant.len(),
+            hold_claims: self.hold_claims.len(),
+            address_holds: self.address_holds.len(),
+            resumes: self.resumes.len(),
+            admitted_nonces: self.admitted.rows.len(),
+            password_backoff: self.password_failures.len(),
+            events: self.events.len(),
+            reassembly_bytes: self.reassembly.used(),
+        }
+    }
+
     /// The `net.peers` rows.
     pub fn peer_rows(&self) -> Vec<PeerRow> {
         self.session
@@ -4949,7 +5836,11 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                     id: p.id.0,
                     name: p.name.clone(),
                     role: p.role.as_str().into(),
-                    addr: p.addr.to_string(),
+                    addr: if self.session.is_local(p.id) {
+                        "local".into()
+                    } else {
+                        p.addr.to_string()
+                    },
                     rtt_ms: p.link.rtt_ms,
                     jitter_ms: p.link.jitter_ms,
                     loss_fraction: p.link.loss_fraction,
@@ -4980,6 +5871,17 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                         .conns
                         .get(&p.id)
                         .map_or_else(Vec::new, |pc| pc.conn.stream_statuses()),
+                    compression: self
+                        .conns
+                        .get(&p.id)
+                        .filter(|pc| pc.accepts_compressed)
+                        .map(|pc| pc.compression),
+                    seat_health: crate::slow_seat::SeatHealth {
+                        ack_interval_ms: p.link.ack_interval_ms,
+                        ack_interval_max_ms: p.link.ack_interval_max_ms,
+                        credit_limited_ms: p.link.credit_limited_ms,
+                        ..crate::slow_seat::SeatHealth::default()
+                    },
                 }
             })
             .collect()
@@ -5007,6 +5909,17 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 peers: self.peer_rows(),
                 rejections: self.rejections_by_peer.rows(),
             },
+        );
+        state.publish_peer_silence(
+            label,
+            self.session
+                .peers()
+                .map(|peer| crate::status::PeerSilence {
+                    peer: peer.id,
+                    timeout: self.peer_timeout(peer.id),
+                    effective: self.session.peer_silence_policy(peer.id),
+                })
+                .collect(),
         );
     }
 }
@@ -5066,9 +5979,16 @@ fn queue_feedback(pc: &mut PeerConn, tick: u64, now: u64, input_buffer_ticks: us
     pc.last_feedback = Some(fb);
 }
 
+mod local_seat;
+pub use local_seat::{LOCAL_SEAT_INBOX_MESSAGES, LocalSeatError};
+
 #[cfg(test)]
 #[path = "server_backoff_tests.rs"]
 mod backoff_tests;
+
+#[cfg(test)]
+#[path = "server_abuse_tests.rs"]
+mod abuse_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5103,6 +6023,92 @@ mod tests {
 
     fn addr(last: u8, port: u16) -> SocketAddr {
         SocketAddr::from(([10, 0, 0, last], port))
+    }
+
+    /// The peer cap, the handshake and reliable rates, and the silence timeouts change on a
+    /// running endpoint: a lower cap refuses the next join and keeps the peers already in, and a
+    /// shorter timeout removes a silent peer already connected.
+    #[test]
+    fn endpoint_bounds_change_without_a_restart() {
+        let net = LoopbackNet::new();
+        let mut server: NetServer<Mini, _> = NetServer::with_secret(
+            net.bind(addr(1, 7000)).expect("bind"),
+            ServerConfig {
+                crypto: CryptoMode::Off,
+                max_peers: 4,
+                ..Default::default()
+            },
+            [9; 32],
+        );
+        let mut now = 0;
+        let (mut ann, _, _) = join_from(
+            &mut server,
+            &net,
+            addr(2, 5000),
+            ConditionerConfig::default(),
+            &mut now,
+        );
+        let (mut bob, bob_peer, _) = join_from(
+            &mut server,
+            &net,
+            addr(3, 5000),
+            ConditionerConfig::default(),
+            &mut now,
+        );
+
+        server.set_max_peers(2);
+        assert_eq!(server.config().max_peers, 2);
+        assert_eq!(server.session().max_peers(), 2);
+        let mut cat = NetClient::<Mini, _>::connect(
+            net.bind(addr(4, 5000)).expect("bind"),
+            addr(1, 7000),
+            ClientConfig {
+                crypto: CryptoMode::Off,
+                ..ClientConfig::default()
+            },
+            &(),
+        )
+        .expect("fits");
+        for _ in 0..500 {
+            now += 1;
+            ann.update(now);
+            bob.update(now);
+            cat.update(now);
+            server.receive(now);
+            server.update(now);
+            server.flush(now);
+        }
+        assert!(!cat.is_connected(), "a join over the lowered cap is refused");
+        assert_eq!(server.session().peers().count(), 2, "the peers already in stay");
+
+        server.set_handshake_rates(7, 3);
+        assert_eq!(server.config().max_handshakes_per_s, 7);
+        assert_eq!(server.config().handshakes_per_ip_per_s, 3);
+        server.set_reliable_msgs_per_s(40);
+        assert_eq!(server.config().reliable_msgs_per_s, 40);
+
+        server.set_timeouts(TimeoutPolicy {
+            interrupt_ms: 200,
+            timeout_ms: 1_000,
+            start_grace_ms: 0,
+        });
+        assert_eq!(server.config().health.timeouts().timeout_ms, 1_000);
+        assert_eq!(server.session().policy().timeouts().timeout_ms, 1_000);
+        // Ann goes silent; bob keeps talking. The new timeout removes ann well before the
+        // default 20 s one would.
+        for _ in 0..2_000 {
+            now += 1;
+            bob.update(now);
+            server.receive(now);
+            server.update(now);
+            server.flush(now);
+        }
+        let left: Vec<PeerId> = server.session().peers().map(|p| p.id).collect();
+        assert_eq!(
+            left,
+            vec![bob_peer],
+            "the silent peer timed out under the new policy"
+        );
     }
 
     #[test]
@@ -5290,6 +6296,23 @@ mod tests {
             token,
             client_addr,
         }
+    }
+
+    #[test]
+    fn stationary_syncs_arm_early_recovery() {
+        let mut r = rig(ServerConfig {
+            tick_rate_hz: 60,
+            tick_sync_interval_ms: 250,
+            ..ServerConfig::default()
+        });
+        for now in [1000, 1250, 1500] {
+            r.server.flush(now);
+        }
+        for _ in 0..3 {
+            r.server.advance_tick(|_, _| {});
+        }
+        r.server.flush(1550);
+        assert_eq!(r.server.conns[&r.peer].last_sync_ms, Some(1550));
     }
 
     // `send_essential_message` is the ECS bridge's (ADR-8032), so this test needs `ecs`.
@@ -5827,6 +6850,62 @@ mod tests {
             second_wave <= 1,
             "one cookie replayed {cap} times funded {second_wave} more challenges after the cap of {cap} was spent"
         );
+    }
+
+    /// A cookie names an address, not a port, so one address can send proved `KeyInit`s from any
+    /// number of ports. It may have one second of its own handshake limit waiting, and the next
+    /// joiner still gets a place; a relay's address, which many clients share, is not limited.
+    #[test]
+    fn one_address_cannot_fill_the_deferred_key_init_queue() {
+        for relayed in [false, true] {
+            let net = LoopbackNet::new();
+            let mut server: NetServer<Mini, _> = NetServer::with_secret(
+                net.bind(addr(1, 7000)).expect("bind"),
+                ServerConfig {
+                    crypto: CryptoMode::Required,
+                    ..ServerConfig::default()
+                },
+                [9; 32],
+            );
+            server.now_ms = 20_000;
+            let share = server.config.handshakes_per_ip_per_s as usize;
+            if relayed {
+                server.add_relay_ip(addr(4, 0).ip());
+            }
+            let key_init = |server: &NetServer<Mini, _>, from: SocketAddr| {
+                KeyInit {
+                    client_nonce: 7,
+                    cookie: server.minter.cookie(from, 7, server.now_ms),
+                    version: CRYPTO_VERSION,
+                    noise: [0; 32],
+                }
+                .to_datagram()
+            };
+            for i in 0..(MAX_KEY_EXCHANGES_PER_RECEIVE + 2 * MAX_DEFERRED_KEY_INITS) as u16 {
+                let from = addr(4, 1_000 + i);
+                let init = key_init(&server, from);
+                server.handle_datagram(&init, from);
+            }
+            assert_eq!(server.key_exchanges_this_receive, MAX_KEY_EXCHANGES_PER_RECEIVE);
+            let waiting = if relayed { MAX_DEFERRED_KEY_INITS } else { share };
+            assert_eq!(server.deferred_key_inits.len(), waiting, "relayed: {relayed}");
+            assert_eq!(
+                server.totals.handshakes_refused,
+                (2 * MAX_DEFERRED_KEY_INITS - waiting) as u64
+            );
+            if relayed {
+                continue;
+            }
+            let joiner = addr(5, 1_000);
+            let init = key_init(&server, joiner);
+            server.handle_datagram(&init, joiner);
+            assert_eq!(server.deferred_key_inits.back().map(|(_, f)| *f), Some(joiner));
+            // Every entry is handled within one pass per budget of entries.
+            for pass in 1..=(share + 1).div_ceil(MAX_KEY_EXCHANGES_PER_RECEIVE) as u64 {
+                server.receive(20_000 + 33 * pass);
+            }
+            assert!(server.deferred_key_inits.is_empty());
+        }
     }
 
     /// On an encrypting server a valid `ChallengeResponse` is refunded and then refused
@@ -7136,3 +8215,7 @@ mod tests {
 
     mod hostile_residuals;
 }
+
+#[cfg(test)]
+#[path = "server_payload_compression_tests.rs"]
+mod payload_compression_tests;

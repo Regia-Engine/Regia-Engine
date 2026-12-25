@@ -32,6 +32,7 @@ impl<'a> CodecContext<'a> {
             may_load: true,
             stats: RefCell::default(),
             asset_misses: RefCell::default(),
+            asked_assets: std::cell::Cell::new(false),
         }
     }
 
@@ -54,7 +55,13 @@ impl<'a> CodecContext<'a> {
 
     /// The asset-server context, when there is one.
     pub fn assets(&self) -> Option<&'a AssetContext> {
+        self.asked_assets.set(true);
         self.assets
+    }
+
+    /// Whether a codec asked for the asset context since this context was made.
+    pub(crate) fn asked_assets(&self) -> bool {
+        self.asked_assets.get()
     }
 
     /// Takes the asset handles that did not resolve while decoding (each decoded unset).
@@ -258,6 +265,7 @@ impl<T: Clone + 'static> ReplicateCodec for regia_asset::Handle<T> {
                 lo | (hi << 64),
             )))
         };
+        cx.asked_assets.set(true);
         let resolved = match cx.assets {
             Some(a) if cx.may_load => a.resolver.resolve(TypeId::of::<T>(), &key).map_err(|e| e.code()),
             Some(a) => a

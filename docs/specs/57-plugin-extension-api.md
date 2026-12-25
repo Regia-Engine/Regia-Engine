@@ -400,8 +400,8 @@ reports `manifest_not_linked` (manifest enabled, crate absent) and `linked_not_e
    resource, its initialization, the warning and the `settings.get` / `settings.set` routing (`<id>`, `<id>.<field>`;
    a `GameSettings` field of the same name wins); persistence to the user settings file (`GameSettings::extensions`,
    the RON text per extension id, applied over the table at the next start; ADR-7237).
-6. **Render pass hook.** The frame graph has named slots (`after_opaque`, `after_transparent`,
-   `before_post`, `after_post`, `overlay`; ADR-1552). A `FramePass` supplies a name, the slot, declared
+6. **Render pass hook.** The frame graph has named slots (`before_blended`, `after_opaque`,
+   `after_transparent`, `before_post`, `after_post`, `overlay`; ADR-1552, ADR-16538). A `FramePass` supplies a name, the slot, declared
    reads and writes and a record function. A malformed name is `render_pass_invalid` at registration; a
    name the graph refuses is dropped with one warning, also `render_pass_invalid`, and the frame continues.
    A pass that fails while recording is skipped for that frame. Shader source must be WGSL shipped inside

@@ -637,6 +637,7 @@ pub fn forward_permutations_for(platform: &str, preset: RenderProfilePreset) -> 
         (vec!["MASK_DECALS", "ALPHA_TEST"], "mask_decals", false),
         (vec!["THIN_FILM", "ALPHA_TEST"], "thin_film", false),
         (vec!["LIGHTMAP", "ALPHA_TEST"], "lightmap", false),
+        (vec!["DETAIL_UV1", "ALPHA_TEST"], "detail_uv1", false),
         (vec!["SUBSURFACE", "ALPHA_TEST"], "subsurface", true),
         (vec!["OIT", "ALPHA_TEST"], "oit", true),
         (vec!["OIT_MOMENTS", "ALPHA_TEST"], "oit_moments", true),

@@ -261,6 +261,12 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["F0003"],
         &[],
     ),
+    c(
+        "agent.steps",
+        r#"{"steps":[{"method":"play.pause"},{"method":"play.step","params":{"frames":5}},{"method":"seeing.screenshot","params":{"format":"jpeg","max_width":512}}]}"#,
+        &["F0003"],
+        &[items("steps", 64)],
+    ),
     c("agent.guide", r#"{ "topic": "testing" }"#, &["F0003"], &[]),
     c("agent.schema", r#"{ "method": "scene.spawn" }"#, &["F0003"], &[]),
     c("agent.changes", r#"{ "since": 0, "limit": 200 }"#, &[], &[]),
@@ -387,7 +393,7 @@ pub const CONTRACTS: &[MethodContract] = &[
             "screenshot_no_view",
             "screenshot_not_a_camera",
         ],
-        &[],
+        &[range("max_width", 64.0, 4096.0)],
     ),
     heavy(
         "seeing.capture_sequence",
@@ -522,6 +528,7 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[items("events", 1024), items("actions", 1024)],
     ),
     c("input.spacemouse_status", r#"{}"#, &["F0013"], &[]),
+    c("input.devices", r#"{}"#, &["F0013"], &[]),
     c(
         "input.rebind_state",
         r#"{}"#,
@@ -1208,6 +1215,32 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["F0003"],
         &[],
     ),
+    c("render.get_underwater", r#"{}"#, &["F0003"], &[]),
+    c(
+        "render.set_underwater",
+        r#"{"preset": "tropical", "tier": "auto"}"#,
+        &["F0003"],
+        &[],
+    ),
+    c("water.underwater_state", r#"{}"#, &["F0003"], &[]),
+    c(
+        "water.underwater_set_preset",
+        r#"{"preset": "tropical", "clarity": 0.85}"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
+        "water.underwater_set_lens",
+        r#"{"enabled": true, "rain_rate": 0.0}"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
+        "water.underwater_set_medium",
+        r#"{"enabled": true, "line_width_px": 12.0}"#,
+        &["F0003"],
+        &[],
+    ),
     c("terrain.tile_atlas", r#"{"at": [10.0, -20.0]}"#, &["F0003"], &[]),
     c("render.get_sun_shadow_range", r#"{}"#, &["F0003"], &[]),
     c(
@@ -1395,6 +1428,22 @@ pub const CONTRACTS: &[MethodContract] = &[
         r#"{ "entity": 4294967310 }"#,
         &["F0003"],
         &[],
+    ),
+    c(
+        "anim.spring_limits_get",
+        r#"{ "entity": 4294967310, "chain": "ponytail", "joint": "tail_0" }"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
+        "anim.spring_limits_set",
+        r#"{ "entity": 4294967310, "chain": "ponytail", "joint": "tail_0", "cone_half_angle": 0.6, "twist_min": -0.25, "twist_max": 0.25 }"#,
+        &["F0003"],
+        &[
+            range("cone_half_angle", 0.0, std::f64::consts::PI),
+            range("twist_min", -std::f64::consts::PI, std::f64::consts::PI),
+            range("twist_max", -std::f64::consts::PI, std::f64::consts::PI),
+        ],
     ),
     c(
         "anim.rig_attach",
@@ -2054,6 +2103,29 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
     ),
     c("nav.det_agents", r#"{}"#, &["F0003"], &[]),
+    c(
+        "nav.det_cell_search",
+        r#"{ "width": 8, "height": 4, "from": [0, 0], "goal": [7, 0], "budget": 64 }"#,
+        &[
+            "det_search_bad_budget",
+            "det_search_bad_cell",
+            "det_search_bad_link",
+            "det_search_bad_resume",
+            "det_search_bad_size",
+        ],
+        &[],
+    ),
+    c(
+        "nav.det_tunnel_layer",
+        r#"{ "width": 12, "height": 8, "triangles": [{ "verts": [[-1500, 0, -500], [-1500, 0, 500], [-500, -400, -500]], "passage": 1 }, { "verts": [[-1500, 0, 500], [-500, -400, 500], [-500, -400, -500]], "passage": 1 }, { "verts": [[-500, -400, -500], [-500, -400, 500], [500, 0, -500]], "passage": 2 }, { "verts": [[-500, -400, 500], [500, 0, 500], [500, 0, -500]], "passage": 2 }] }"#,
+        &[
+            "det_tunnel_bad_config",
+            "det_tunnel_bad_query",
+            "det_tunnel_bad_size",
+            "det_tunnel_bad_triangle",
+        ],
+        &[],
+    ),
     c("nav.area_status", r#"{}"#, &["F0003"], &[]),
     heavy(
         "nav.set_area_cost",
@@ -2344,6 +2416,20 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["F0003"],
         &[],
     ),
+    c("material.detail", r#"{ "entity": 4294967301 }"#, &["F0003"], &[]),
+    c(
+        "material.set_detail",
+        r#"{ "entity": 4294967301, "mode": "world_xz", "origin": [-2.0, -2.0], "fade_start": 10.0, "fade_end": 30.0 }"#,
+        &["F0003"],
+        &[],
+    ),
+    c("terrain.detail", r#"{}"#, &["F0003"], &[]),
+    c(
+        "terrain.set_detail",
+        r#"{ "fade_start": 12.0, "fade_end": 80.0, "triplanar_slope": 0.9 }"#,
+        &["F0003"],
+        &[],
+    ),
     c(
         "material.thin_film",
         r#"{ "entity": 4294967301 }"#,
@@ -2409,6 +2495,12 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
     ),
     c(
+        "render.set_mesh_blend",
+        r#"{ "enabled": false }"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
         "render.set_translucent_shadows",
         r#"{ "cascades": 0, "local": false }"#,
         &["F0003"],
@@ -2458,6 +2550,7 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["F0003"],
         &[],
     ),
+    c("render.view_mode", r#"{"mode":"scatter_lod"}"#, &["F0003"], &[]),
     c("render.lights", r#"{}"#, &["F0003"], &[]),
     c(
         "render.place_local_capture",
@@ -2799,6 +2892,12 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
     ),
     c(
+        "vfx.add_graph",
+        r#"{ "asset": "fx/spark_age_ramp.matgraph.ron", "name": "fx/spark_age_ramp" }"#,
+        &["F0003", "F0016"],
+        &[],
+    ),
+    c(
         "vfx.set_param",
         r#"{ "instance": 3, "param": "intensity", "value": 0.5 }"#,
         &["F0003", "F0016"],
@@ -2809,6 +2908,12 @@ pub const CONTRACTS: &[MethodContract] = &[
         r#"{ "system": "smoke", "seed": 7, "origin": [0.0, 1.0, 0.0], "frames": 2, "max": 64 }"#,
         &["F0003", "F0016"],
         &[range("frames", 1.0, 600.0), range("max", 1.0, 4096.0)],
+    ),
+    c(
+        "vfx.parity",
+        r#"{}"#,
+        &["F0003", "F0016"],
+        &[range("steps", 1.0, 120.0)],
     ),
     c("vfx.fire_lights", r#"{}"#, &["F0016"], &[]),
     c(
@@ -3157,7 +3262,12 @@ pub const CONTRACTS: &[MethodContract] = &[
     c(
         "render.hair_set",
         r#"{ "entity": 4294967297, "alpha": "hashed", "primary_shift": -0.1, "tip_color": [0.3, 0.2, 0.1], "tip_alpha": 0.4 }"#,
-        &["F0003"],
+        &[
+            "F0003",
+            "card_map_dimensions",
+            "card_map_image",
+            "card_map_params",
+        ],
         &[
             range("primary_shift", -1.0, 1.0),
             range("secondary_shift", -1.0, 1.0),
@@ -3385,8 +3495,20 @@ pub const CONTRACTS: &[MethodContract] = &[
     c("render.set_clouds", r#"{}"#, &[], &[]),
     c("render.get_valley_mist", r#"{}"#, &[], &[]),
     c("render.set_valley_mist", r#"{}"#, &[], &[]),
+    c(
+        "render.probe_valley_mist",
+        r#"{ "points": [[0.0, 1.0, 0.0]] }"#,
+        &[],
+        &[items("points", 64)],
+    ),
     c("render.get_weather", r#"{}"#, &[], &[]),
     c("render.set_weather", r#"{}"#, &[], &[]),
+    c(
+        "render.weather_strike",
+        r#"{ "position": [0.0, 0.0, 2000.0], "seed": 7 }"#,
+        &[],
+        &[],
+    ),
     c("render.weather_volumes", r#"{}"#, &[], &[]),
     c("render.scene_wind", r#"{}"#, &[], &[]),
     c(
@@ -3712,6 +3834,13 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["F0003"],
         &[],
     ),
+    c("render.parallel_encode", r#"{}"#, &["F0003"], &[]),
+    c(
+        "render.set_parallel_encode",
+        r#"{ "on": false }"#,
+        &["F0003"],
+        &[],
+    ),
     c("render.get_probe_specular", r#"{}"#, &["F0003"], &[]),
     c(
         "render.set_probe_specular",
@@ -3794,7 +3923,7 @@ pub const CONTRACTS: &[MethodContract] = &[
         "executor.set",
         r#"{ "executor": "single_threaded" }"#,
         &[],
-        &[bytes("executor", 32)],
+        &[bytes("executor", 32), range("threads", 0.0, 256.0)],
     ),
     c("xr.get", r#"{}"#, &[], &[]),
     c("xr.drive", r#"{ "action": "ready" }"#, &[], &[]),
@@ -3927,6 +4056,19 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["F0003"],
         &[range("depth", 0.0, 20.0)],
     ),
+    c("water.swash_enable", r#"{ "enabled": true }"#, &["F0003"], &[]),
+    c(
+        "water.swash_set_strip",
+        r#"{ "strip_size": [256.0, 48.0], "cell_size": 0.25 }"#,
+        &["F0003"],
+        &[
+            range("cell_size", 0.05, 4.0),
+            range("manning", 0.0, 0.5),
+            range("foam_gain", 0.0, 8.0),
+            range("breaking_index", 0.2, 2.0),
+        ],
+    ),
+    c("water.swash_stats", r#"{}"#, &[], &[]),
     c(
         "vfx.crash",
         r#"{ "position": [700.0, 105.7, 5.0], "ground": "snow", "yield_t": 250.0, "wind": [3.0, 0.0, 1.0], "impact_in": 1.0 }"#,
@@ -4004,6 +4146,12 @@ pub const CONTRACTS: &[MethodContract] = &[
     ),
     // Post-volume format v3 (ADR-2323): the LUT switch never needs an entity; gizmos do for one.
     c("render.set_post_volume_luts", r#"{ "enabled": true }"#, &[], &[]),
+    c(
+        "render.get_curve",
+        r#"{ "curve": "master", "x": 0.5 }"#,
+        &[],
+        &[range("x", 0.0, 1.0)],
+    ),
     c("render.post_volume_gizmos", r#"{}"#, &["F0003"], &[]),
     // Runtime lens effects (ADR-1863): F0003 without a camera.
     c("render.lens_effects", r#"{}"#, &["F0003"], &[]),
@@ -5015,6 +5163,13 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["external_bad_params", "external_unknown"],
         &[],
     ),
+    // Published shared base stats (book/agents/net-shared-base.md, ADR-16965).
+    c(
+        "net.shared_base_stats",
+        r#"{ "label": "state" }"#,
+        &["shared_base_bad_params", "shared_base_unknown"],
+        &[],
+    ),
     c(
         "net.quality",
         r#"{ "endpoint": "server", "peer": 1 }"#,
@@ -5840,6 +5995,12 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
         &[],
     ),
+    c(
+        "net.set_input_delay",
+        r#"{ "min_ticks": 0, "max_ticks": 4, "max_predicted_ticks": 6 }"#,
+        &["input_delay_out_of_range", "net_dev_only"],
+        &[],
+    ),
     // Net lag compensation (book/agents/net-lag-compensation.md, ADR-1752): F0002 with
     // data.reason (net_not_running, net_not_server, net_not_client, lagcomp_not_installed,
     // peer_unknown, entity_not_found, entity_not_lag_compensated, tick_out_of_history).
@@ -6358,6 +6519,16 @@ pub const CONTRACTS: &[MethodContract] = &[
         r#"{ "table": "frame_history", "format": "csv" }"#,
         &["F0003"],
         &[range("frames", 1.0, 300.0), range("max_spans", 1.0, 100000.0)],
+    ),
+    c(
+        "profiler.advise",
+        r#"{ "frames": 60, "target_ms": 16.67, "top": 8 }"#,
+        &[
+            "profiler_advise_bad_params",
+            "profiler_no_frames",
+            "profiler_verify_busy",
+        ],
+        &[],
     ),
     c(
         "world.hlod_proxy",
@@ -7244,6 +7415,12 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[range("rumble_scale", 0.0, 1.0)],
     ),
     c(
+        "input.joysticks",
+        r#"{ "raw_for_mapped": true }"#,
+        &["input_joysticks_bad_params", "input_joysticks_no_input"],
+        &[],
+    ),
+    c(
         "audio.mono",
         r#"{ "enabled": true }"#,
         &["audio_mono_bad_params"],
@@ -7667,6 +7844,49 @@ pub const CONTRACTS: &[MethodContract] = &[
         "net.relay_status",
         r#"{}"#,
         &["relay_bad_params", "relay_unknown"],
+        &[],
+    ),
+    // Playtest telemetry recorder and summary (book/agents/net-playtest-telemetry.md, ADR-16174).
+    c(
+        "net.telemetry_start",
+        r#"{"folder":"saved/playtest","label":"soak"}"#,
+        &[
+            "path_outside_project",
+            "telemetry_bad_params",
+            "telemetry_no_recorder",
+        ],
+        &[],
+    ),
+    c(
+        "net.telemetry_stop",
+        r#"{}"#,
+        &["telemetry_bad_params", "telemetry_no_recorder"],
+        &[],
+    ),
+    c(
+        "net.telemetry_flush",
+        r#"{}"#,
+        &[
+            "telemetry_bad_params",
+            "telemetry_no_recorder",
+            "telemetry_not_running",
+        ],
+        &[],
+    ),
+    c(
+        "net.telemetry_status",
+        r#"{}"#,
+        &["telemetry_bad_params", "telemetry_no_recorder"],
+        &[],
+    ),
+    c(
+        "net.telemetry_summary",
+        r#"{"folder":"saved/playtest"}"#,
+        &[
+            "path_outside_project",
+            "telemetry_bad_params",
+            "telemetry_folder_unreadable",
+        ],
         &[],
     ),
     // Port mapping, port-forward self-check and capacity (book/agents/net-host-check.md, ADR-8370).
@@ -9860,8 +10080,26 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
         &[],
     ),
-    // Planar reflection views (ADR-14607).
+    // Planar reflection views (ADR-14607, ADR-15274).
     c("render.planar_reflections", "{}", &[], &[]),
+    c(
+        "render.planar_reflector_add",
+        r#"{ "origin": [0, 0, 0], "normal": [0, 1, 0], "half_extents": [4, 0.05, 4], "resolution_scale": 0.5, "max_distance": 80, "clip_plane_bias": 0.02, "reduced_quality": false, "roughness_blur": 0, "name": "Pond" }"#,
+        &["planar_reflector_bad_params"],
+        &[
+            range("resolution_scale", 0.0625, 1.0),
+            range("max_distance", 0.0, 10_000_000.0),
+            range("clip_plane_bias", 0.0, 100.0),
+            range("roughness_blur", 0.0, 64.0),
+        ],
+    ),
+    c("render.planar_reflectors", "{}", &[], &[]),
+    c(
+        "render.planar_reflection_debug",
+        r#"{ "mode": "texture" }"#,
+        &["planar_reflection_debug_bad_mode"],
+        &[],
+    ),
     // Pipeline manifest replay (ADR-14836): draws every recorded frame on the warm helpers.
     heavy(
         "render.pipeline_manifest_replay",
@@ -9971,6 +10209,12 @@ pub const CONTRACTS: &[MethodContract] = &[
         ],
         &[],
     ),
+    c(
+        "physics.prediction_tiered",
+        r#"{ "enabled": true, "near_radius_m": 30.0, "mid_radius_m": 100.0 }"#,
+        &["prediction_bad_input", "prediction_off", "prediction_refused"],
+        &[],
+    ),
     // Physics v2 ragdolls (book/agents/ragdoll-v2.md, ADR-14307).
     c(
         "ragdoll.spawn_from_skeleton",
@@ -10008,6 +10252,37 @@ pub const CONTRACTS: &[MethodContract] = &[
         r#"{ "kind": "wheeled", "maneuver": "launch", "steps": 60 }"#,
         &[],
         &[items("inputs", 3_600)],
+    ),
+    c(
+        "editor.brush_stroke_state",
+        "{}",
+        &[
+            "brush_stroke_bad_value",
+            "brush_stroke_unknown",
+            "editor_not_running",
+        ],
+        &[],
+    ),
+    c(
+        "editor.brush_stroke_set",
+        r#"{ "brush": "mesh_paint", "stabilizer": 0.5 }"#,
+        &[
+            "brush_stroke_bad_value",
+            "brush_stroke_unknown",
+            "editor_not_running",
+        ],
+        &[],
+    ),
+    heavy(
+        "editor.brush_stroke",
+        r#"{ "brush": "terrain", "points": [[0, 0, 0], [1, 0, 0]] }"#,
+        &[
+            "brush_stroke_bad_value",
+            "brush_stroke_no_target",
+            "brush_stroke_unknown",
+            "editor_not_running",
+        ],
+        &[items("points", 4096), items("pressures", 4096)],
     ),
     // Hover hulls as phys_core seam controllers with real per-part convex hulls (ADR-15574,
     // book/agents/hover-hull-seam.md).
@@ -10183,6 +10458,780 @@ pub const CONTRACTS: &[MethodContract] = &[
         ],
         &[],
     ),
+    // Contact queries and report-only contacts (ADR-16082, book/agents/physics-contact-queries.md).
+    c(
+        "physics.overlap_contacts",
+        r#"{ "shape": { "kind": "sphere", "radius": 0.5 }, "position": [0, 0.4, 0] }"#,
+        &[
+            "F0003",
+            "contact_invalid_input",
+            "contact_invalid_shape",
+            "contact_unsupported",
+        ],
+        &[range("margin", 0.0, 0.02)],
+    ),
+    c(
+        "physics.sweep_contacts",
+        r#"{ "shape": { "kind": "sphere", "radius": 0.5 }, "position": [0, 3, 0], "direction": [0, -1, 0], "max_distance": 10 }"#,
+        &[
+            "F0003",
+            "contact_invalid_input",
+            "contact_invalid_shape",
+            "contact_unsupported",
+        ],
+        &[range("max_distance", 0.0, 1000000.0), range("margin", 0.0, 0.02)],
+    ),
+    c(
+        "physics.signed_distance",
+        r#"{ "shape": { "kind": "sphere", "radius": 0.5 }, "position": [0, 1.5, 0], "max_distance": 10 }"#,
+        &[
+            "F0003",
+            "contact_invalid_input",
+            "contact_invalid_shape",
+            "contact_unsupported",
+        ],
+        &[range("max_distance", 0.0, 1000000.0)],
+    ),
+    c("physics.report_only", r#"{}"#, &["F0003"], &[]),
+    c(
+        "physics.report_only_set",
+        r#"{ "groups": 0, "pairs": [] }"#,
+        &["F0003", "contact_unknown_entity"],
+        &[],
+    ),
+    c("terrain.display_displacement", r#"{}"#, &["F0003"], &[]),
+    c(
+        "terrain.set_display_displacement",
+        r#"{ "waves": [{ "amplitude_m": 0.3, "wavelength_m": 12, "direction_deg": 45, "speed_m_s": 2 }], "time_s": 0 }"#,
+        &["F0003"],
+        &[items("waves", 4), range("time_s", -1.0e9, 1.0e9)],
+    ),
+    c(
+        "terrain.displayed_height",
+        r#"{ "at": [[0, 0], [10, -5]] }"#,
+        &["F0003"],
+        &[items("at", 64), range("time_s", -1.0e9, 1.0e9)],
+    ),
+    c(
+        "world_displacement.set_waves",
+        r#"{ "waves": [{ "center": [0, 0], "start_tick": 0, "speed": 20, "profile": { "kind": "bell", "half_width": 6 }, "max_height": 2, "ramp_up": 0.5, "ramp_down": 3 }] }"#,
+        &["F0003"],
+        &[items("waves", 256), range("cap", 1.0, 32.0)],
+    ),
+    c(
+        "world_displacement.set_tick",
+        r#"{ "tick": 120, "fraction": 0.5 }"#,
+        &["F0003"],
+        &[range("fraction", 0.0, 1.0)],
+    ),
+    c(
+        "world_displacement.status",
+        r#"{ "at": [[0, 0], [10, -5]] }"#,
+        &["F0003"],
+        &[items("at", 64)],
+    ),
+    // Grid hydraulic and anisotropic thermal erosion writing mask maps (ADR-15404).
+    heavy(
+        "terrain.erode_grid",
+        r#"{ "resolution": 65, "iterations": 20, "seed": 1, "platform": "desktop", "out_dir": "terrain/erosion" }"#,
+        &[
+            "erosion_busy",
+            "erosion_failed",
+            "erosion_spawn_failed",
+            "erosion_write_failed",
+            "golden_path_denied",
+            "limit_exceeded",
+            "path_outside_project",
+        ],
+        &[
+            range("resolution", 3.0, 65_535.0),
+            range("iterations", 1.0, 10_000.0),
+        ],
+    ),
+    heavy(
+        "terrain.erode_thermal_aniso",
+        r#"{ "resolution": 65, "iterations": 20, "dip": [1.0, 0.0], "talus_dip": 0.6, "talus_scarp": 1.2 }"#,
+        &[
+            "erosion_busy",
+            "erosion_failed",
+            "erosion_spawn_failed",
+            "erosion_write_failed",
+            "golden_path_denied",
+            "limit_exceeded",
+            "path_outside_project",
+        ],
+        &[
+            range("resolution", 3.0, 65_535.0),
+            range("iterations", 1.0, 10_000.0),
+            items("dip", 2),
+        ],
+    ),
+    // Spline and road-linked cut-and-fill corridors (ADR-16089, ADR-16096).
+    c(
+        "terrain.corridor_preview",
+        r#"{ "points": [[-10.0, 6.0, 0.0], [10.0, 6.0, 0.0]], "profile": { "bed_half_width_left_m": 4.0, "bed_half_width_right_m": 4.0 } }"#,
+        &[
+            "F0003",
+            "corridor_file_too_large",
+            "corridor_invalid_profile",
+            "corridor_invalid_spline",
+            "corridor_parse_error",
+            "corridor_profile_read",
+            "corridor_road_entity_not_found",
+            "corridor_road_invalid_path",
+            "corridor_road_no_project",
+            "corridor_road_not_found",
+            "corridor_road_parse_error",
+            "corridor_road_spline_not_found",
+            "corridor_spline_not_found",
+            "corridor_too_many_stations",
+            "corridor_unsupported_version",
+        ],
+        &[],
+    ),
+    c(
+        "terrain.corridor_apply",
+        r#"{ "points": [[-10.0, 6.0, 0.0], [10.0, 6.0, 0.0]], "layer_name": "road_corridor" }"#,
+        &[
+            "F0003",
+            "corridor_file_too_large",
+            "corridor_invalid_profile",
+            "corridor_invalid_spline",
+            "corridor_mask_io",
+            "corridor_parse_error",
+            "corridor_profile_read",
+            "corridor_road_entity_not_found",
+            "corridor_road_invalid_path",
+            "corridor_road_no_project",
+            "corridor_road_not_found",
+            "corridor_road_parse_error",
+            "corridor_road_spline_not_found",
+            "corridor_spline_not_found",
+            "corridor_too_many_stations",
+            "corridor_unsupported_version",
+            "edit_layer_no_terrain",
+        ],
+        &[],
+    ),
+    c(
+        "terrain.corridor_volumes",
+        r#"{ "points": [[-10.0, 6.0, 0.0], [10.0, 6.0, 0.0]] }"#,
+        &[
+            "F0003",
+            "corridor_file_too_large",
+            "corridor_invalid_profile",
+            "corridor_invalid_spline",
+            "corridor_parse_error",
+            "corridor_profile_read",
+            "corridor_road_entity_not_found",
+            "corridor_road_invalid_path",
+            "corridor_road_no_project",
+            "corridor_road_not_found",
+            "corridor_road_parse_error",
+            "corridor_road_spline_not_found",
+            "corridor_spline_not_found",
+            "corridor_too_many_stations",
+            "corridor_unsupported_version",
+        ],
+        &[],
+    ),
+    // ECS-free replication byte profile (book/agents/net-external-replication.md, ADR-16395).
+    c(
+        "net.external_bandwidth",
+        r#"{ "by": "field" }"#,
+        &[
+            "external_bad_params",
+            "label_unknown",
+            "net_not_server",
+            "peer_unknown",
+            "profile_off",
+            "window_out_of_range",
+        ],
+        &[],
+    ),
+    c(
+        "net.external_byte_profile",
+        r#"{ "label": "sim", "window_ticks": 300 }"#,
+        &[
+            "dev_only",
+            "external_bad_params",
+            "label_unknown",
+            "net_not_server",
+            "window_out_of_range",
+        ],
+        &[],
+    ),
+    heavy(
+        "physics.overlap_contacts_batch",
+        r#"{ "queries": [{ "shape": { "kind": "sphere", "radius": 0.5 }, "position": [0, 0.4, 0] }] }"#,
+        &[
+            "F0003",
+            "contact_invalid_input",
+            "contact_invalid_shape",
+            "contact_unsupported",
+        ],
+        &[range("margin", 0.0, 0.02)],
+    ),
+    c("project.brief", r#"{}"#, &["brief_unreadable"], &[]),
+    // Input route trace (book/agents/ui-input.md, ADR-16405).
+    c(
+        "input.route_trace",
+        r#"{"enable":true}"#,
+        &["input_trace_bad_params", "input_trace_not_installed"],
+        &[],
+    ),
+    c(
+        "input.route_query",
+        "{}",
+        &[
+            "input_trace_bad_params",
+            "input_trace_not_installed",
+            "input_trace_off",
+        ],
+        &[],
+    ),
+    c(
+        "input.route_why",
+        r#"{"action":"Jump"}"#,
+        &[
+            "input_trace_bad_params",
+            "input_trace_not_installed",
+            "input_trace_off",
+            "unknown_action",
+        ],
+        &[],
+    ),
+    c("season.state", r#"{}"#, &["F0016"], &[]),
+    c(
+        "playtest.detect",
+        r#"{"enable":["dead_control"],"params":{"window_frames":30}}"#,
+        &["detect_unknown_kind"],
+        &[items("enable", 16)],
+    ),
+    c("playtest.findings", r#"{"since_seq":0}"#, &[], &[]),
+    heavy(
+        "demo.screenshot_at",
+        r#"{"tick":0,"width":64,"height":64}"#,
+        &[
+            "F0011",
+            "demo_busy",
+            "demo_no_demo",
+            "demo_no_keyframe",
+            "demo_not_installed",
+            "demo_tick_out_of_range",
+        ],
+        &[
+            range("tick", 0.0, 4294967295.0),
+            range("width", 1.0, 4096.0),
+            range("height", 1.0, 4096.0),
+        ],
+    ),
+    // Per-client encode jobs of the last host tick (book/agents/net-encode-jobs.md, ADR-16441).
+    c(
+        "net.encode_jobs",
+        r#"{}"#,
+        &["encode_jobs_bad_params", "encode_jobs_unknown"],
+        &[],
+    ),
+    // Voice-selection counters (ADR-16274, ADR-16443). No parameters and no error codes: a world
+    // with no reconciled audio and no recorded pass returns the counters zeroed and `"ran": false`.
+    // Keys: ran, candidates, scored, playing, stolen, active, culled, selection_only_ns, cap, workers.
+    c("audio.voice_selection", r#"{}"#, &[], &[]),
+    // Keyboard edges and keys held across focus (ADR-14498). F0002 is universal.
+    c(
+        "input.state",
+        r#"{}"#,
+        &["input_not_installed"],
+        &[items("keys", 64)],
+    ),
+    c(
+        "playtest.drive",
+        r#"{"goal":{"position":[0.0,0.0,-4.0]},"timeout_frames":600}"#,
+        &[
+            "F0003",
+            "F0013",
+            "drive_busy",
+            "drive_no_navmesh",
+            "drive_stuck",
+            "drive_timeout",
+        ],
+        &[range("timeout_frames", 1.0, 1000000.0)],
+    ),
+    c("playtest.drive_status", r#"{}"#, &[], &[]),
+    c("playtest.drive_cancel", r#"{}"#, &[], &[]),
+    c("scene.check", r#"{ "scope": "level" }"#, &[], &[]),
+    c("tune.list", "{}", &[], &[]),
+    c(
+        "tune.get",
+        r#"{"id":"weapon.sidearm.speed"}"#,
+        &["tune_bad_params", "tune_unknown_id"],
+        &[],
+    ),
+    c(
+        "tune.set",
+        r#"{"id":"weapon.sidearm.speed","value":400}"#,
+        &[
+            "tune_bad_params",
+            "tune_editing_locked",
+            "tune_kind_mismatch",
+            "tune_out_of_range",
+            "tune_unknown_id",
+        ],
+        &[],
+    ),
+    c(
+        "tune.reset",
+        "{}",
+        &["tune_bad_params", "tune_editing_locked", "tune_unknown_id"],
+        &[],
+    ),
+    c("tune.presets", "{}", &[], &[]),
+    c(
+        "tune.preset_apply",
+        r#"{"name":"Shipped baseline"}"#,
+        &[
+            "tune_bad_params",
+            "tune_editing_locked",
+            "tune_kind_mismatch",
+            "tune_out_of_range",
+            "tune_preset_exists",
+            "tune_preset_unknown",
+            "tune_unknown_id",
+        ],
+        &[],
+    ),
+    c(
+        "tune.preset_save",
+        r#"{"name":"arcade","note":"snappier"}"#,
+        &[
+            "tune_bad_params",
+            "tune_editing_locked",
+            "tune_format",
+            "tune_preset_exists",
+            "tune_preset_reserved",
+        ],
+        &[],
+    ),
+    c("tune.diff", "{}", &[], &[]),
+    c(
+        "tune.save",
+        r#"{"path":"../outside.tune.ron"}"#,
+        &[
+            "tune_bad_params",
+            "tune_editing_locked",
+            "tune_format",
+            "tune_io",
+            "tune_shipped_pinned",
+        ],
+        &[],
+    ),
+    c("tune.journal", "{}", &["tune_bad_params"], &[]),
+    c(
+        "tune.ab_record",
+        r#"{"scenario":"nope","seconds":1}"#,
+        &["tune_ab_feel", "tune_ab_scenario", "tune_bad_params", "tune_io"],
+        &[],
+    ),
+    c("tune.panel_open", "{}", &["tune_bad_params"], &[]),
+    c("tune.panel_close", "{}", &["tune_bad_params"], &[]),
+    c("tune.panel_state", "{}", &["tune_bad_params"], &[]),
+    c(
+        "render.view_model",
+        "{}",
+        &["view_model_fov", "view_model_layers", "view_model_near"],
+        &[],
+    ),
+    // Rain and grit on the lens (ADR-16458): F0003 without a camera.
+    c("render.lens_weather", r#"{}"#, &["F0003"], &[]),
+    c(
+        "render.set_lens_weather",
+        r#"{ "rain": 0.6, "grit": 0.0, "wipe_dir": [0.0, -1.0] }"#,
+        &["F0003"],
+        &[range("rain", 0.0, 1.0), range("grit", 0.0, 1.0)],
+    ),
+    heavy(
+        "scatter.impostor_check",
+        r#"{"tree":"shrub","grid":4,"cell":8,"image":16}"#,
+        &[
+            "impostor_cell",
+            "impostor_grid",
+            "impostor_image",
+            "impostor_tree",
+        ],
+        &[],
+    ),
+    // Runtime impact craters (ADR-15936, book/agents/terrain-crater.md).
+    heavy(
+        "terrain.carve_crater",
+        r#"{ "center": [0.0, 0.0], "diameter_m": 90.0, "dry_run": true }"#,
+        &[
+            "F0003",
+            "crater_bad_center",
+            "crater_bad_depth",
+            "crater_bad_ejecta",
+            "crater_bad_foliage",
+            "crater_bad_grass",
+            "crater_bad_material",
+            "crater_bad_radius",
+            "crater_bad_scorch",
+            "crater_too_many",
+        ],
+        &[items("center", 2)],
+    ),
+    c("terrain.crater_state", "{}", &[], &[]),
+    heavy(
+        "terrain.save_crater_state",
+        r#"{ "path": "aftermath/impact.crater.bin" }"#,
+        &[
+            "F0003",
+            "crater_carve_in_progress",
+            "crater_state_decode",
+            "crater_state_write",
+        ],
+        &[],
+    ),
+    heavy(
+        "terrain.load_crater_state",
+        r#"{ "path": "aftermath/impact.crater.bin", "immediate": true }"#,
+        &[
+            "F0003",
+            "crater_state_decode",
+            "crater_state_mismatch",
+            "crater_state_read",
+            "crater_state_version",
+        ],
+        &[],
+    ),
+    // Transactional runtime terrain deformation (ADR-16495, book/agents/terrain-deform.md).
+    c(
+        "terrain.deform_begin",
+        r#"{ "region": { "kind": "full" } }"#,
+        &["F0003", "deform_bad_region", "deform_tx_open"],
+        &[],
+    ),
+    c(
+        "terrain.deform_submit",
+        r#"{ "op": "dig", "center": [0.0, 0.0], "radius_m": 2.0, "depth_m": 0.5, "falloff": "quadratic" }"#,
+        &[
+            "deform_bad_center",
+            "deform_bad_depth",
+            "deform_bad_iterations",
+            "deform_bad_radius",
+            "deform_bad_strength",
+            "deform_no_tx",
+            "deform_too_many_ops",
+            "deform_tx_mismatch",
+        ],
+        &[items("center", 2), range("iterations", 1.0, 16.0)],
+    ),
+    heavy(
+        "terrain.deform_commit",
+        r#"{ "flush_collider": true }"#,
+        &[
+            "F0003",
+            "deform_journal_full",
+            "deform_map_mismatch",
+            "deform_no_tx",
+            "deform_tx_mismatch",
+        ],
+        &[],
+    ),
+    heavy(
+        "terrain.deform_restore",
+        r#"{ "point": 0, "flush_collider": true }"#,
+        &[
+            "F0003",
+            "deform_bad_restore_point",
+            "deform_map_mismatch",
+            "deform_restore_before_baseline",
+            "deform_tx_open",
+        ],
+        &[],
+    ),
+    c("terrain.deform_state", "{}", &[], &[]),
+    heavy(
+        "terrain.deform_save",
+        r#"{ "path": "deform/session.rgtd", "mode": "journal" }"#,
+        &[
+            "F0003",
+            "deform_blob_decode",
+            "deform_io_write",
+            "path_outside_project",
+        ],
+        &[],
+    ),
+    heavy(
+        "terrain.deform_load",
+        r#"{ "path": "deform/session.rgtd", "flush_collider": true }"#,
+        &[
+            "F0003",
+            "deform_blob_decode",
+            "deform_blob_version",
+            "deform_io_read",
+            "deform_journal_full",
+            "deform_map_mismatch",
+            "deform_tx_open",
+            "path_outside_project",
+        ],
+        &[],
+    ),
+    // Far-field canopy density clipmap (ADR-16450).
+    c(
+        "render.canopy_medium",
+        r#"{}"#,
+        &["canopy_medium_renderer_missing"],
+        &[],
+    ),
+    c(
+        "render.set_canopy_medium",
+        r#"{ "enabled": false, "levels": 2 }"#,
+        &["canopy_medium_bad_params", "canopy_medium_renderer_missing"],
+        &[],
+    ),
+    c("water.hull_floaters", r#"{}"#, &["F0003"], &[]),
+    c(
+        "water.hull_step",
+        r#"{"half":[0.5,0.25,0.2],"density":500,"steps":1,"dt":0.015625,"fluid_density":1025}"#,
+        &["hull_water_bad_mesh", "hull_water_bad_params", "hull_water_steps"],
+        &[],
+    ),
+    c(
+        "physics.tincal_import",
+        r#"{"document":{"format":"tincal-physics/1","bodies":{"shell":{"density":450.0,"hulls":[{"node":"collision_shell","volume":0.001}]}}}}"#,
+        &[
+            "tincal_physics_body",
+            "tincal_physics_density",
+            "tincal_physics_format",
+            "tincal_physics_volume",
+        ],
+        &[],
+    ),
+    // Shoreline sand wetness, rock bands and footprint decals (ADR-16499).
+    c("terrain.sand_wet", "{}", &[], &[]),
+    c(
+        "terrain.sand_wet_step",
+        "{}",
+        &["sand_wet_bad_params", "sand_wet_size"],
+        &[
+            range("time_s", -1.0e6, 1.0e9),
+            range("slope", 0.0, 2.0),
+            range("beach_slope", 0.0, 2.0),
+            range("wave_height_m", 0.0, 20.0),
+            range("period_s", 0.0, 60.0),
+            range("tau_s", 0.001, 1.0e6),
+            range("cell_m", 0.01, 100.0),
+            range("width", 1.0, 1024.0),
+            range("depth", 1.0, 1024.0),
+        ],
+    ),
+    c(
+        "terrain.sand_wet_write",
+        "{}",
+        &["sand_wet_bad_params", "sand_wet_size"],
+        &[range("time_s", -1.0e6, 1.0e9)],
+    ),
+    c("terrain.sand_shade", "{}", &["sand_wet_bad_params"], &[]),
+    c(
+        "terrain.sand_footprint",
+        "{}",
+        &["sand_footprint_no_pool", "sand_wet_bad_params"],
+        &[],
+    ),
+    // Far-field horizon panorama (ADR-16492).
+    c("world.horizon_status", "{}", &[], &[]),
+    c(
+        "world.horizon_rebake",
+        r#"{ "camera": [0, 10, 0] }"#,
+        &["F0003"],
+        &[items("camera", 3)],
+    ),
+    c(
+        "wind.apply_preset",
+        r#"{ "name": "trade" }"#,
+        &["unknown_preset"],
+        &[],
+    ),
+    c(
+        "foliage.leaf_shade",
+        r#"{ "positions": [[0, 0, 0], [1, 0, 0], [0, 1, 0]], "indices": [0, 1, 2] }"#,
+        &["foliage_bad_mesh"],
+        &[
+            items("positions", 4096),
+            items("indices", 12288),
+            range("puff", -4.0, 4.0),
+            range("ao_strength", 0.0, 4.0),
+            range("normal_blend", 0.0, 4.0),
+        ],
+    ),
+    c("render.upload_stats", r#"{}"#, &["F0003"], &[]),
+    c("settings.list_tabs", r#"{}"#, &[], &[]),
+    c(
+        "settings.apply_preset",
+        r#"{ "kind": "mood", "id": "clear_noon" }"#,
+        &[
+            "settings_bad_params",
+            "settings_no_panel",
+            "settings_unknown_preset",
+        ],
+        &[bytes("kind", 16), bytes("id", 64)],
+    ),
+    // Synthesized surf (book/agents/audio-surf.md, ADR-16501).
+    c(
+        "audio.surf_enable",
+        r#"{"enabled":true,"gain":1.0,"voice_limit":32,"steal":"oldest"}"#,
+        &["surf_bad_params", "surf_unavailable"],
+        &[],
+    ),
+    c(
+        "audio.surf_levels",
+        "{}",
+        &["surf_bad_params", "surf_unavailable"],
+        &[],
+    ),
+    c(
+        "audio.surf_voices",
+        "{}",
+        &["surf_bad_params", "surf_unavailable"],
+        &[],
+    ),
+    // Moving-water wetness film (ADR-16544).
+    c(
+        "terrain.wave_wet",
+        "{}",
+        &["wave_wet_bad_params"],
+        &[items("points", 64)],
+    ),
+    c(
+        "terrain.wave_wet_set",
+        "{}",
+        &["wave_wet_bad_params", "wave_wet_size"],
+        &[
+            range("width", 1.0, 1024.0),
+            range("rows", 1.0, 1024.0),
+            range("origin_x", -1.0e6, 1.0e6),
+            range("origin_z", -1.0e6, 1.0e6),
+            range("cell_m", 0.01, 100.0),
+        ],
+    ),
+    c(
+        "terrain.wave_wet_step",
+        "{}",
+        &["wave_wet_bad_params", "wave_wet_size"],
+        &[
+            range("frames", 1.0, 4096.0),
+            range("dt", 0.0, 60.0),
+            range("water_depth", 0.0, 1000.0),
+            items("depths", 65_536),
+            range("runup", 0.0, 1000.0),
+            range("slope_deg", 0.0, 90.0),
+            range("normal_y", 0.0, 1.0),
+            range("rain", 0.0, 1.0),
+            range("occlusion", 0.0, 1.0),
+            range("weather", 0.0, 1.0),
+            range("soften_m", 0.001, 100.0),
+            range("open_water_y", -1.0e4, 1.0e4),
+            range("ground_y", -1.0e4, 1.0e4),
+        ],
+    ),
+    c("beach_lab.load", "{}", &["beach_lab_import"], &[]),
+    heavy(
+        "beach_lab.pebble_cost",
+        r#"{ "count": 100, "steps": 8 }"#,
+        &["beach_lab_bad_count", "beach_lab_bad_steps"],
+        &[],
+    ),
+    heavy("beach_lab.crater_flood", "{}", &["beach_lab_flood"], &[]),
+    c("beach_lab.driftwood", "{}", &["beach_lab_import"], &[]),
+    c(
+        "water.put_ripple",
+        r#"{"pos":[1.0,0.0,2.0],"size":0.8,"strength":0.4}"#,
+        &["water_ripple_bad_params"],
+        &[],
+    ),
+    c("water.ripples", r#"{}"#, &[], &[]),
+    c(
+        "terrain.sand_config",
+        "{}",
+        &[
+            "sand_bad_angle",
+            "sand_bad_iterations",
+            "sand_bad_moisture",
+            "sand_bad_rate",
+        ],
+        &[
+            range("dry_repose_tan", 0.0, 63.0),
+            range("wet_repose_tan", 0.0, 63.0),
+            range("soaked_repose_tan", 0.0, 63.0),
+            range("moisture", 0.0, 1.0),
+            range("wet_at", 0.0, 1.0),
+            range("soaked_at", 0.0, 1.0),
+            range("iterations", 1.0, 64.0),
+            range("rate", 0.0, 1.0),
+        ],
+    ),
+    heavy(
+        "terrain.sand_relax",
+        r#"{ "center": [0.0, 0.0], "radius_m": 2.0 }"#,
+        &[
+            "F0003",
+            "deform_journal_full",
+            "deform_map_mismatch",
+            "deform_tx_open",
+            "sand_bad_angle",
+            "sand_bad_iterations",
+            "sand_bad_moisture",
+            "sand_bad_rate",
+            "sand_bad_region",
+        ],
+        &[
+            items("center", 2),
+            range("dry_repose_tan", 0.0, 63.0),
+            range("wet_repose_tan", 0.0, 63.0),
+            range("soaked_repose_tan", 0.0, 63.0),
+            range("moisture", 0.0, 1.0),
+            range("wet_at", 0.0, 1.0),
+            range("soaked_at", 0.0, 1.0),
+            range("iterations", 1.0, 64.0),
+            range("rate", 0.0, 1.0),
+        ],
+    ),
+    c("terrain.sand_state", "{}", &[], &[]),
+    heavy(
+        "terrain.sand_wetness",
+        r#"{ "moisture": 0.0 }"#,
+        &["F0003", "sand_bad_moisture", "sand_bad_wetness"],
+        &[
+            range("moisture", 0.0, 1.0),
+            range("rect_moisture", 0.0, 1.0),
+            items("moisture_milli", 1024 * 1024),
+        ],
+    ),
+    // Client pushed-prop prediction policy (book/agents/net-bodies.md, ADR-16963).
+    c(
+        "net.set_body_prediction",
+        r#"{ "cap": 16, "depth": 2, "quiet_ticks": 20 }"#,
+        &["net_body_prediction_out_of_range"],
+        &[
+            range("cap", 0.0, 256.0),
+            range("depth", 0.0, 8.0),
+            range("quiet_ticks", 1.0, 600.0),
+        ],
+    ),
+    // Player-felt netcode status and metrics (book/agents/net-play-feel.md, ADR-17195).
+    c("net.play_feel", r#"{}"#, &["play_feel_bad_params"], &[]),
+    // Per-seat client health and slow-seat graceful degradation (book/agents/net-seat-health.md, ADR-17190).
+    c(
+        "net.seat_health",
+        r#"{}"#,
+        &[
+            "seat_health_bad_params",
+            "seat_health_unknown_endpoint",
+            "seat_health_unknown_peer",
+        ],
+        &[range("peer", 0.0, 4294967295.0)],
+    ),
+    // Host-to-client rules transfer status (book/agents/pie-net.md, ADR-17231).
+    c("net.rules_transfer", r#"{}"#, &["rules_transfer_bad_params"], &[]),
 ];
 
 /// Contracts of the built-in extension methods (ADR-1809): the `curves.*`, `chooser.*`,
@@ -10720,6 +11769,48 @@ pub const EXTENSION_CONTRACTS: &[MethodContract] = &[
     ),
     c("update.status", r#"{}"#, &["invalid_value", "unknown_field"], &[]),
     c("update.check", r#"{}"#, &["invalid_value", "unknown_field"], &[]),
+    c(
+        "handoff.serve",
+        r#"{ "path": "bundle.bin", "game_id": "sample.game", "package_id": "org.example.sample", "game_display_name": "Sample", "name": "save.bin", "kind": "save", "kind_version": 1, "rules_id": "rules.sample", "min_game_version": "1" }"#,
+        &[
+            "handoff_bad_params",
+            "handoff_busy",
+            "handoff_io",
+            "invalid_value",
+            "unknown_field",
+        ],
+        &[],
+    ),
+    c(
+        "handoff.status",
+        r#"{}"#,
+        &["handoff_io", "invalid_value", "unknown_field"],
+        &[],
+    ),
+    c(
+        "handoff.cancel",
+        r#"{}"#,
+        &[
+            "handoff_io",
+            "handoff_not_running",
+            "invalid_value",
+            "unknown_field",
+        ],
+        &[],
+    ),
+    c(
+        "handoff.receive",
+        r#"{ "uri": "regia-companion:1?v=1", "dest_dir": "inbox" }"#,
+        &[
+            "handoff_bad_params",
+            "handoff_busy",
+            "handoff_expired",
+            "handoff_io",
+            "invalid_value",
+            "unknown_field",
+        ],
+        &[],
+    ),
 ];
 
 // Host-side editor contracts: data only, with no runtime dependency on the editor.
@@ -10828,6 +11919,8 @@ pub const HOSTED_AGENT_CONTRACT: MethodContract = c(
         "session_not_found",
         "session_owner_only",
         "session_plan_pending",
+        "session_preview_no_viewport",
+        "session_preview_too_large",
         "session_propose_live_unsupported",
         "session_spawn",
         "session_staged_busy",
@@ -10835,6 +11928,8 @@ pub const HOSTED_AGENT_CONTRACT: MethodContract = c(
         "session_staged_full",
         "session_staged_invalid",
         "session_stopped",
+        "session_bad_usage",
+        "session_budget_reached",
     ],
     &[
         Limit::Bytes {
@@ -10880,7 +11975,8 @@ pub const RELEASE_HOST_CONTRACTS: &[MethodContract] = &[
 
 /// Looks a method's contract up by its JSON-RPC name ([`CONTRACTS`], then
 /// [`EXTENSION_CONTRACTS`], then [`WORLD_TOOL_HOST_CONTRACTS`], the editor history, frame debugger and
-/// review host contracts, [`REVIEW_EDITOR_CONTRACTS`], then [`RELEASE_HOST_CONTRACTS`]).
+/// review host contracts, [`REVIEW_EDITOR_CONTRACTS`], [`PROJECT_BRIEF_HOST_CONTRACTS`], then
+/// [`RELEASE_HOST_CONTRACTS`]).
 pub fn contract(method: &str) -> Option<&'static MethodContract> {
     if method == "agent.panel" {
         return Some(&HOSTED_PANEL_CONTRACT);
@@ -10899,6 +11995,7 @@ pub fn contract(method: &str) -> Option<&'static MethodContract> {
         .chain(FRAME_DEBUGGER_CONTRACTS)
         .chain(REVIEW_EDITOR_CONTRACTS)
         .chain(EDITOR_COLLAB_CONTRACTS)
+        .chain(PROJECT_BRIEF_HOST_CONTRACTS)
         .chain(RELEASE_HOST_CONTRACTS)
         .find(|c| c.method == method)
 }
@@ -11289,6 +12386,14 @@ pub const HOSTED_PANEL_CONTRACT: MethodContract = MethodContract {
     method: "agent.panel",
     ..HOSTED_AGENT_CONTRACT
 };
+
+/// `editor.brief_open` lives in the editor. `brief_too_large` is not a runtime `project.brief` error.
+pub const PROJECT_BRIEF_HOST_CONTRACTS: &[MethodContract] = &[c(
+    "editor.brief_open",
+    r#"{}"#,
+    &["brief_too_large", "brief_unreadable"],
+    &[],
+)];
 
 /// Editor-owned source repair's heavy request class and bounded path parameters (ADR-12145).
 /// Its implementation stays in regia_editor; runtime crates have no asset-pipeline dependency.

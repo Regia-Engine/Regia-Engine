@@ -604,7 +604,7 @@ fn message_with_links(
     let mut text_clicked = false;
     let mut at = 0;
     let mut text = |ui: &mut egui::Ui, part: &str| {
-        let label = egui::Label::new(part).sense(egui::Sense::click());
+        let label = egui::Label::new(egui::RichText::new(part).monospace()).sense(egui::Sense::click());
         let label = if wrap { label.wrap() } else { label.truncate() };
         text_clicked |= ui.add(label).clicked();
     };
@@ -618,7 +618,9 @@ fn message_with_links(
                 crate::log_links::LinkTarget::Entity => format!("Select and frame entity {}", link.path()),
                 _ => format!("Open {}", link.path()),
             };
-            let response = ui.link(&message[link.start..link.end]).on_hover_text(hover);
+            let response = ui
+                .link(egui::RichText::new(&message[link.start..link.end]).monospace())
+                .on_hover_text(hover);
             if response.clicked() {
                 clicked = Some(link.clone());
             }
@@ -636,6 +638,27 @@ fn message_with_links(
     (clicked, text_clicked)
 }
 
+/// The icon drawn before a line of `level` and on its filter chip.
+fn level_icon(level: &str) -> crate::icons::Icon {
+    match level {
+        "ERROR" => crate::icons::Icon::Error,
+        "WARN" => crate::icons::Icon::Warn,
+        "INFO" => crate::icons::Icon::Info,
+        "DEBUG" => crate::icons::Icon::Code,
+        _ => crate::icons::Icon::List,
+    }
+}
+
+/// The color of `level`'s name and icon: the theme's log colors, quiet text below INFO.
+fn level_color(level: &str, tokens: &crate::theme::ThemeTokens) -> egui::Color32 {
+    match level {
+        "ERROR" => tokens.accents.log_error,
+        "WARN" => tokens.accents.log_warn,
+        "INFO" => tokens.accents.log_info,
+        _ => tokens.muted,
+    }
+}
+
 /// The first line of `message` (a row shows one line; the expanded row shows all).
 fn first_line(message: &str) -> &str {
     message.split('\n').next().unwrap_or(message)
@@ -650,14 +673,34 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
     // Toggle changes are applied once per frame, after the list (LogToggle).
     let mut toggles: Vec<LogToggle> = Vec::new();
     ui.horizontal_wrapped(|ui| {
-        ui.strong(tr!("ed-log-panel-output-log", "Output Log"));
-        egui::ComboBox::from_id_salt("log-level")
-            .selected_text(state.min_level.clone())
-            .show_ui(ui, |ui| {
-                for level in LEVEL_NAMES {
-                    ui.selectable_value(&mut state.min_level, level.to_string(), level);
+        crate::toolbar_chrome::panel_title(
+            ui,
+            crate::icons::Icon::Terminal,
+            &tr!("ed-log-panel-output-log", "Output Log"),
+        );
+        // One chip per level: the chips of the chosen level and every more severe one are lit,
+        // and a click makes that level the least severe one shown.
+        let tokens = crate::theme::ui_tokens(ui.ctx());
+        let threshold = LEVEL_NAMES
+            .iter()
+            .position(|l| *l == state.min_level)
+            .unwrap_or(LEVEL_NAMES.len() - 1);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = tokens.metrics.spacing_xs;
+            for (index, level) in LEVEL_NAMES.iter().enumerate() {
+                let icon = (level_icon(level), level_color(level, &tokens));
+                if crate::chip::chip(ui, index <= threshold, Some(icon), level)
+                    .on_hover_text(tr!(
+                        "ed-log-panel-level-chip-hint",
+                        "Show { $level } lines and every more severe level",
+                        level = *level
+                    ))
+                    .clicked()
+                {
+                    state.min_level = (*level).to_string();
                 }
-            });
+            }
+        });
         // Hinted and narrow, so the row wraps less in a short dock (ADR-8586).
         ui.add(
             egui::TextEdit::singleline(&mut state.target)
@@ -771,14 +814,9 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
     let mut clicked = None;
     let mut toggled: Option<u64> = None;
     let mut toggled_group: Option<String> = None;
-    let accents = crate::theme::ui_tokens(ui.ctx()).accents;
-    let weak = ui.visuals().weak_text_color();
-    let color_of = |level: &str| match level {
-        "ERROR" => accents.log_error,
-        "WARN" => accents.log_warn,
-        "INFO" => accents.log_info,
-        _ => weak,
-    };
+    let tokens = crate::theme::ui_tokens(ui.ctx());
+    let color_of = |level: &str| level_color(level, &tokens);
+    let icon_size = crate::icons::row_icon_size(ui);
     let row_height = ui.spacing().interact_size.y;
     let expanded = state
         .expanded
@@ -847,7 +885,8 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
                 if state.group_by_source {
                     row_ui.add_space(row_height);
                 }
-                row_ui.label(egui::RichText::new(&level).color(color_of(&level)).strong());
+                crate::icons::icon_tinted(&mut row_ui, level_icon(&level), icon_size, color_of(&level));
+                row_ui.label(egui::RichText::new(&level).monospace().color(color_of(&level)));
                 if row.count > 1 {
                     row_ui
                         .label(egui::RichText::new(format!("×{}", row.count)).strong())
@@ -858,7 +897,7 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
                         ));
                 }
                 if !state.group_by_source {
-                    row_ui.weak(&target);
+                    row_ui.label(egui::RichText::new(&target).monospace().color(tokens.muted));
                 }
                 let links = state.links_of(seq, &message);
                 let (link, text) = message_with_links(&mut row_ui, &message, &links, false);
@@ -895,12 +934,14 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
             .max_height(detail_height)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let color = color_of(&record.level);
+                    crate::icons::icon_tinted(ui, level_icon(&record.level), icon_size, color);
+                    ui.label(egui::RichText::new(&record.level).monospace().color(color));
                     ui.label(
-                        egui::RichText::new(&record.level)
-                            .color(color_of(&record.level))
-                            .strong(),
+                        egui::RichText::new(&record.target)
+                            .monospace()
+                            .color(tokens.muted),
                     );
-                    ui.weak(&record.target);
                     if ui.small_button(tr!("ed-log-panel-close", "Close")).clicked() {
                         state.expanded = None;
                     }

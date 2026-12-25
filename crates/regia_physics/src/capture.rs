@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rapier3d::geometry::{Collider, ColliderHandle};
 use rapier3d::parry::shape::ShapeType;
 use regia_app::{FixedTime, Time};
+use regia_core::math::det::quat_rotate;
 use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::*;
 
@@ -679,8 +680,8 @@ impl StepSource for RapierSource<'_> {
                 (Some(a), Some(b)) => {
                     let (ta, ra) = from_rapier_pose(a.position());
                     let (tb, rb) = from_rapier_pose(b.position());
-                    let anchor_a = ta + ra * from_rapier_vec3(joint.data.local_anchor1());
-                    let anchor_b = tb + rb * from_rapier_vec3(joint.data.local_anchor2());
+                    let anchor_a = ta + quat_rotate(ra, from_rapier_vec3(joint.data.local_anchor1()));
+                    let anchor_b = tb + quat_rotate(rb, from_rapier_vec3(joint.data.local_anchor2()));
                     anchor_a.distance(anchor_b)
                 }
                 _ => 0.0,

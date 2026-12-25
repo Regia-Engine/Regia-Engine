@@ -2,7 +2,8 @@
 
 Everything an agent needs to *see* results: PNG captures of the window or a mesh asset, multi-frame
 strips, orbit contact sheets, and SSIM comparison with a difference image. Every result carries
-`png_base64` (MCP clients get an image block automatically).
+`png_base64` (a screenshot asked for `format: "jpeg"` carries `jpeg_base64`), and MCP clients get an
+image block with the matching MIME type automatically.
 
 ## Screenshot
 
@@ -53,7 +54,7 @@ seeing.screenshot { "target": "window", "timeout_ms": 30000 }
   cylinder / cone rings, convex hull ridge edges plus a world-space hull label, trimesh edges,
   heightfield grid, compound children; solid green, sensors cyan), `"light_radii"` (point-light
   radius circles, spot-light cones; yellow), `"bounds"` (every `MeshRenderer`'s mesh box; orange)
-  and `"grid"` (1 m, ±10 m on Y = 0). The reply adds `overlay_pixels`, the pixels they drew.
+  `"grid"` (1 m, ±10 m on Y = 0) and `"agent_changes"` (wire boxes for entities the editor published on the agent-changes outline; nothing when that outline is empty or off). The reply adds `overlay_pixels`, the pixels they drew.
   `"selection"` and `"labels"` are handled by the runtime marks wrapper (`seeing_marks`,
   ADR-9461; see below); calling the base screenshot path without the wrapper answers `F0013`
   with reason `overlay_needs_editor`. Overlays need a camera view to project through
@@ -67,6 +68,24 @@ seeing.screenshot { "target": "window", "timeout_ms": 30000 }
   show. While the OS refuses the window's surface the app steps at its hidden rate
   (`LoopControl::throttled_fps`), so a capture may take up to one hidden-rate frame longer
   (ADR-7335).
+- `format: "jpeg"` answers a baseline JPEG at a fixed quality of 85 (RGB, 4:2:0, alpha dropped)
+  under `jpeg_base64` with `mime: "image/jpeg"` instead of `png_base64`. A lit frame is several
+  times smaller than its PNG, which matters when a model reads the picture: use JPEG to look,
+  PNG (the default) for goldens, `compare_images` and anything that measures pixels.
+- `max_width` (64 to 4096) caps the width of the returned image. A wider capture is downscaled
+  to it with its aspect kept (an area-average box filter: every output pixel is the mean of the
+  source pixels it covers) and the reply adds `scaled_from: [width, height]`, the captured size.
+  A narrower capture is never upscaled. Overlays and `selection` / `labels` marks are drawn on
+  the full-size capture first, then the result is scaled and encoded. Any `target` takes both.
+
+  ```json
+  seeing.screenshot { "format": "jpeg", "max_width": 1024 }
+  → { "width": 1024, "height": 576, "mime": "image/jpeg", "jpeg_base64": "...", "scaled_from": [1920, 1080] }
+  ```
+
+  An unknown `format` or a `max_width` outside 64..=4096 answers `F0002` before anything is
+  captured. `regia agent call seeing.screenshot '{"format":"jpeg"}' --out shot.jpg` writes the
+  JPEG.
 - Repeated window captures do not grow the app's memory: the readback buffer, the pixels, the PNG
   and the reply text are reused across shots of the same size (ADR-8848). The first capture's
   buffers stay until the app suspends or exits.

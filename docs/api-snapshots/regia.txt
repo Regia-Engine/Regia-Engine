@@ -217,6 +217,7 @@ prelude::ImeEvent	pub use regia_platform::ImeEvent
 prelude::InputTimestamp	pub use regia_platform::InputTimestamp
 prelude::InputTiming	pub use regia_platform::InputTiming
 prelude::KeepScreenOn	pub use regia_platform::KeepScreenOn
+prelude::KeySynthetic	pub use regia_platform::KeySynthetic
 prelude::KeyboardInput	pub use regia_platform::KeyboardInput
 prelude::LifecycleEvent	pub use regia_platform::LifecycleEvent
 prelude::LifecycleState	pub use regia_platform::LifecycleState
@@ -231,6 +232,7 @@ prelude::Profiler	pub use Profiler
 prelude::RunnerSettings	#[cfg(feature = "client")] pub use regia_platform::RunnerSettings
 prelude::SafeArea	pub use regia_platform::SafeArea
 prelude::SystemThemeChanged	pub use regia_platform::SystemThemeChanged
+prelude::TextTyped	pub use regia_platform::TextTyped
 prelude::TouchInput	pub use regia_platform::TouchInput
 prelude::TouchPhase	pub use regia_platform::TouchPhase
 prelude::Vfs	pub use regia_platform::Vfs
@@ -312,6 +314,11 @@ stream_relevance::sync_loaded_cells	#[cfg(feature = "net")] pub fn sync_loaded_c
 telemetry	#[cfg(feature = "client")] pub use regia_telemetry
 two_d	#[cfg(feature = "client")] pub use regia_2d
 ui	#[cfg(feature = "ui")] pub use regia_ui
+underwater_audio	#[cfg(feature = "client")] pub mod underwater_audio
+underwater_audio::UnderwaterAudioPlugin	#[cfg(feature = "client")] pub struct UnderwaterAudioPlugin;
+underwater_audio::UnderwaterAudioPlugin impl Default	#[cfg(feature = "client")] derive(Default)
+underwater_audio::UnderwaterAudioPlugin impl Plugin	#[cfg(feature = "client")] impl Plugin for UnderwaterAudioPlugin
+underwater_audio::switch_underwater_audio	#[cfg(feature = "client")] pub fn switch_underwater_audio(_: Option<Res<WaterCamera>>, _: Option<Res<UnderwaterAudio>>, _: Option<ResMut<Audio>>)
 update	#[cfg(feature = "update")] pub use regia_update
 world	pub use regia_world
 xr	#[cfg(feature = "xr")] pub use regia_xr

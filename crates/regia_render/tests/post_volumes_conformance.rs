@@ -44,7 +44,7 @@ fn scaled(scale: [f32; 3]) -> GlobalTransform {
 fn defaults_match_the_spec_tables() {
     let volume = PostVolume::default();
     assert_eq!(volume.format_version, POST_VOLUME_FORMAT_VERSION);
-    assert_eq!(POST_VOLUME_FORMAT_VERSION, 3, "§ 2.1: format v3 since ADR-2323");
+    assert_eq!(POST_VOLUME_FORMAT_VERSION, 4, "§ 2.1: format v4 since ADR-15276");
     assert!(volume.enabled);
     assert_eq!(
         volume.shape,

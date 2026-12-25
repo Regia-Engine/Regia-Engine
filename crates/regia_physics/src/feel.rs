@@ -57,6 +57,22 @@ pub const CAR_ACCEL_SECONDS: f32 = 12.0;
 /// `car-skidpad`: seconds of the proving skid-pad script.
 pub const CAR_SKIDPAD_SECONDS: f32 = 15.0;
 
+/// How long one built-in scenario runs, in seconds.
+///
+/// `None` when `name` is not in [`SCENARIOS`]. The recording uses this length. A caller that
+/// also passes a wall-clock budget does not slice the run.
+#[must_use]
+pub fn scenario_seconds(name: &str) -> Option<f32> {
+    match name {
+        "hover-accel" => Some(HOVER_ACCEL_SECONDS),
+        "hover-coast" => Some(HOVER_COAST_SECONDS),
+        "hover-turn" => Some(HOVER_TURN_SECONDS + HOVER_RELEASE_SECONDS),
+        "car-accel" | "car-bump-strip" => Some(CAR_ACCEL_SECONDS),
+        "car-skidpad" => Some(CAR_SKIDPAD_SECONDS),
+        _ => None,
+    }
+}
+
 /// km/h in one m/s.
 const KMH_PER_M_S: f64 = 3.6;
 

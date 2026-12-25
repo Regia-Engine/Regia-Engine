@@ -3,9 +3,10 @@
 //! Two-level A*: regions per 40 m cluster for the long haul, then a cell search inside the corridor
 //! of clusters the coarse route crosses.
 //!
-//! Every search finishes inside the call that starts it (no search state carries across ticks), and
-//! its work is bounded: the corridor caps the cell search, and a cap on expansions falls back to the
-//! coarse route. Ties break on `(f, h, index)` so two peers pop the same node.
+//! [`plan`] finishes inside the call that starts it. Its work is bounded: the corridor caps the cell
+//! search, and a cap on expansions falls back to the coarse route. [`SearchJob`] is the resumable
+//! cell search: it stops after a budget of expansions and continues on the next call with the same
+//! cell path as one unbudgeted run. Ties break on `(f, h, index)` so two peers pop the same node.
 //!
 //! With a [`TunnelLayer`] the graph has a second layer: tunnel nodes joined to surface cells at the
 //! portals, a tunnel meter costing a share (`tunnel_pct`) of an open one, and a fixed
@@ -579,6 +580,13 @@ impl Graph<'_> {
                     / (2 * COST_FLAT);
                 out.push((next, step));
             }
+            // A directed link is not a border step. Emit it only when the host added links, so an
+            // empty list leaves this neighbor list unchanged.
+            if !grid.directed_links().is_empty() {
+                for (dest, step) in link_region_hops(grid, profile, self.pi, node) {
+                    out.push((dest, step));
+                }
+            }
             if let Some(layer) = self.layer {
                 for (t, cell) in &layer.portals {
                     if layer.is_closed(*t) {
@@ -612,6 +620,54 @@ impl Graph<'_> {
             }
         }
     }
+}
+
+/// Coarse hops for directed links that leave `node`: destination region and the cheapest link
+/// cost, in ascending region id. A link inside one region is omitted; the cell search takes it.
+fn link_region_hops(grid: &NavGrid, profile: Profile, pi: usize, node: u32) -> Vec<(u32, u32)> {
+    let mut hops: Vec<(u32, u32)> = Vec::new();
+    for link in grid.directed_links() {
+        let Some(src) = region_node(grid, profile, pi, link.from) else {
+            continue;
+        };
+        if src != node {
+            continue;
+        }
+        let Some(dest) = region_node(grid, profile, pi, link.to) else {
+            continue;
+        };
+        if dest == node {
+            continue;
+        }
+        let step = link.cost.max(1);
+        if let Some(slot) = hops.iter_mut().find(|(id, _)| *id == dest) {
+            if step < slot.1 {
+                slot.1 = step;
+            }
+        } else {
+            hops.push((dest, step));
+        }
+    }
+    hops.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    hops
+}
+
+/// Region node of a passable cell, or `None` when the cell is blocked or its label is not a region.
+fn region_node(grid: &NavGrid, profile: Profile, pi: usize, cell: u32) -> Option<u32> {
+    if !grid.passable(profile, cell) {
+        return None;
+    }
+    let labels = grid.labels_ref(pi);
+    let raw = labels.raw(cell as usize);
+    if raw == labels.blocked() {
+        return None;
+    }
+    let cluster = grid.cluster_of(cell);
+    let regions = grid.regions.get(pi)?.get(cluster)?.reps.len();
+    if raw as usize >= regions {
+        return None;
+    }
+    Some((cluster * grid.max_regions() + raw as usize) as u32)
 }
 
 /// Region node of a cell: `cluster * max_regions + raw label` (a blocked cell's raw label is
@@ -711,7 +767,7 @@ pub(crate) fn border_pair(
 /// `c = max(1, (COST_FLAT * pct + 50) / 100)` (terrain is never below `COST_FLAT`), so a diagonal
 /// step costs at least `14 * c / COST_FLAT`. `None` when that equals the flat 14, so grids without
 /// cheap areas keep every plan bit.
-fn area_diag(grid: &NavGrid) -> Option<u32> {
+pub(crate) fn area_diag(grid: &NavGrid) -> Option<u32> {
     let pct = u32::from(grid.settings().min_area_pct());
     let c = ((COST_FLAT * pct + 50) / 100).max(1);
     let diag = 14 * c / COST_FLAT;
@@ -827,33 +883,52 @@ fn mark_corridor(
     let stamp_id = scratch.next_corridor();
     let (cs, cz_n) = (g.grid.clusters_x as i32, g.grid.clusters_z as i32);
     let d = dilate as i32;
-    let mut mark = |c: usize| {
-        let (cx, cz) = ((c % cs as usize) as i32, (c / cs as usize) as i32);
-        for dz in -d..=d {
-            for dx in -d..=d {
-                let (x, z) = (cx + dx, cz + dz);
-                if x >= 0 && z >= 0 && x < cs && z < cz_n {
-                    scratch.corridor[(z * cs + x) as usize] = stamp_id;
-                }
-            }
-        }
-    };
     for id in [start, goal] {
         if id < g.n {
-            mark(g.grid.cluster_of(id));
+            paint_corridor(scratch, cs, cz_n, d, stamp_id, g.grid.cluster_of(id));
         }
     }
     for node in nodes {
         if *node < g.r {
-            mark(g.split(*node).0);
+            paint_corridor(scratch, cs, cz_n, d, stamp_id, g.split(*node).0);
         } else {
             let idx = *node - g.r;
             if let Some(cell) = g.layer.and_then(|l| l.portal_cell(idx)) {
-                mark(g.grid.cluster_of(cell));
+                paint_corridor(scratch, cs, cz_n, d, stamp_id, g.grid.cluster_of(cell));
+            }
+        }
+    }
+    // A directed link can land outside the coarse corridor. Mark those clusters only when the
+    // host has added links, so an empty list leaves the corridor stamp unchanged.
+    if !g.grid.directed_links().is_empty() {
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for link in g.grid.directed_links() {
+                let src = scratch.corridor[g.grid.cluster_of(link.from)];
+                let dest = g.grid.cluster_of(link.to);
+                let dest_stamp = scratch.corridor[dest];
+                if src == stamp_id && dest_stamp != stamp_id {
+                    paint_corridor(scratch, cs, cz_n, d, stamp_id, dest);
+                    grew = true;
+                }
             }
         }
     }
     stamp_id
+}
+
+/// Stamp `cluster` and the `dilate` ring around it.
+fn paint_corridor(scratch: &mut Scratch, cs: i32, cz_n: i32, dilate: i32, stamp_id: u32, cluster: usize) {
+    let (cx, cz) = ((cluster % cs as usize) as i32, (cluster / cs as usize) as i32);
+    for dz in -dilate..=dilate {
+        for dx in -dilate..=dilate {
+            let (x, z) = (cx + dx, cz + dz);
+            if x >= 0 && z >= 0 && x < cs && z < cz_n {
+                scratch.corridor[(z * cs + x) as usize] = stamp_id;
+            }
+        }
+    }
 }
 
 /// A* over cells (inside the corridor) and tunnel nodes. Returns the node path and expansions.
@@ -931,6 +1006,15 @@ fn fine(
                     }
                     let base = if diagonal { 14 } else { 10 };
                     steps.push((next, base * grid.cost(profile, next) / COST_FLAT));
+                }
+                if !grid.directed_links().is_empty() {
+                    for link in grid.links_from(cell) {
+                        // A link is not a grid step: no corner cut, and the landing cell only has
+                        // to be passable. The corridor mark above opens the landing cluster.
+                        if grid.passable(profile, link.to) {
+                            steps.push((link.to, link.cost));
+                        }
+                    }
                 }
                 if let Some(layer) = g.layer {
                     for t in layer.portals_at(cell) {
@@ -1065,5 +1149,8 @@ fn smooth(
     (out, layers)
 }
 
+mod budget;
+pub use budget::{SearchJob, SearchSnapshot, SearchStatus, SnapshotError};
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

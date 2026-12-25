@@ -439,6 +439,7 @@ pub fn run_with(run_id: u32, spec: &JobSpec, mut each_update: impl FnMut(&mut re
             tier: spec.tier,
             contact_ao: spec.contact_ao,
             foliage_wind: false,
+            foliage_dynamics: false,
             ambience: false,
             ambient_life: false,
         },

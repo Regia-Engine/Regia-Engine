@@ -20,6 +20,13 @@ thread_local! {
     /// neighbour that produces no line (non-finite, or exactly co-located) is not counted. The
     /// agent step test uses this to prove the neighbour cap; per thread so tests running in
     /// parallel never count each other's agents (ADR-5517).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static LINES_BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

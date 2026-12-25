@@ -32,6 +32,7 @@ code is built and nothing in the engine changes.
 | `ScriptValue` | A plain value crossing the boundary: `Nil`, `Bool`, `Number(f64)`, `String`, `Vec3`, `Entity(u64)`, `List`, `Map(BTreeMap)`; caps: depth 16, 4,096 items, 64 KiB per string. Serde-serializable (agent JSON). |
 | `LuaErrorCode` | The lowercase protocol codes (§ 4). |
 | `LuaModsPlugin` | Adds `LuaMods`, runs `on_update` in `Update`, `on_tick` in `FixedUpdate`, delivers queued events after the tick, registers the agent methods and the save section. `with_watch(frames)` turns the file watch on. |
+| `LuaModsSet` | System sets for ordering (ADR-16098): `Tick` holds `lua_mods_tick` in `FixedUpdate`, `Update` holds `lua_mods_update` in `Update`, `DrainEmitted` is ordered after `Tick` in `FixedUpdate` and holds the systems that drain `LuaMods::drain_emitted` (the plugin puts none there; the umbrella crate's `route_lua_events` is one). |
 | `StateTree`, `ModState`, `LuaStateFile` | The plain-data tree of `regia.state` and the `luastate` format (§ 11). |
 | `LUA_LICENSE_NOTICE` | The Lua 5.1.5 copyright and MIT text for a game's credits. |
 
@@ -42,12 +43,14 @@ code is built and nothing in the engine changes.
 | `function on_start()`, `on_update(dt)`, `on_tick(dt)` | Optional globals the host calls (once after load; every frame; every fixed step). |
 | `regia.on(name, fn)` | Subscribe `fn(value)` to game event `name`. |
 | `regia.emit(name, value, target?)` | Queue an event for the game (`LuaMods::drain_emitted`). `target` is an entity handle the mod holds; it is recorded in `EmittedEvent::target` (spec 102 § 4.4 amendment, ADR-7268), and the umbrella crate's logic bridge routes the event into that entity's logic-graph inbox (no target: entities marked `LogicModHost` for the mod). |
+| `regia.emit_vec3(name, x, y, z, target?)` | `regia.emit(name, regia.vec3(x, y, z), target)` without building the vec3 userdata (ADR-16193): the same `ScriptValue::Vec3` event under the same caps, and no garbage per call. |
 | `regia.log(...)`, `print(...)` | Mod log ring and `tracing` `info`. |
 | `regia.find(name)` | Entity handle of the first entity with that `Name`, or `nil`. Two results for one entity are the same userdata. |
 | `regia.spawn(name, pos)` | Spawn a named entity at `pos` (a `vec3`); the mod owns it. |
 | `e:alive()`, `e:name()`, `e:position()`, `e:set_position(v)`, `e:despawn()`, `e:id()` | Stale-safe handle methods: a dead or reused entity answers `false`/`nil`. `e:id()` is `"{index}v{generation}"` (low 32 bits, `v`, high 32 bits); the agent `entity` field stays the decimal bits. `despawn` works only on the mod's own entities. |
 | `regia.vec3(x, y, z)` | Vector value: `.x .y .z`, `+ - * /` (scalar on either side for `*`), unary `-`, `==`, `:length()`, `:dot(v)`, `:cross(v)`, `:normalized()`. |
 | `regia.random([m [, n]])`, `math.random`, `math.randomseed(s)` | Deterministic PCG32 per state (§ 6). |
+| `regia.positions(entities [, out])`, `regia.set_positions(entities, xyz)`, `regia.get_props(entities, component, key [, out])`, `regia.set_props(entities, component, key, values)` | Batch calls: one call for up to 4,096 entities (§ 16). `regia.positions` is deprecated in favor of `regia.shared_index()` (§ 17, ADR-16193). |
 | `require(name)` | A module from the mod's own files. |
 | `regia.state` | The mod's plain-data state: a table that goes into save games and across hot reloads (§ 11). |
 | `regia.state_version` | The version of that table's shape; a whole number from 1, absent means 1. |
@@ -61,7 +64,7 @@ A mod is a directory (or an in-memory map) with `luamod.ron` and `.lua` files:
 
 ```ron
 (
-    format_version: 1,
+    format_version: 2,
     id: "example.lights",       // [a-z0-9_.-], 1..64 chars; mods run in id order
     name: "Blinking lights",
     version: "1.0.0",
@@ -69,18 +72,20 @@ A mod is a directory (or an in-memory map) with `luamod.ron` and `.lua` files:
     api_version: 1,             // the `regia` table version the mod was written for
     instruction_budget: None,   // optional; clamped to the host's LuaLimits
     memory_limit_bytes: None,   // optional; clamped
+    parallel_tick: false,       // optional; `on_tick` may run at the same time as other mods' (§ 16)
 )
 ```
 
-- Format name `luamod`, `format_version` 1, `deny_unknown_fields`. A file with a newer version (or version 0), an
+- Format name `luamod`, `format_version` 2, `deny_unknown_fields`. A file with a newer version (or version 0), an
   unknown `api_version`, a bad id, an entry outside the mod or not ending in `.lua`, or a `name` or `version` over
   256 bytes is refused with `lua_manifest`. Ids starting with `agent.` are reserved (`lua.run`'s throwaway state
   owns its entities as `agent.scratch`) and refused.
 - The mod manager (`ModsVfs`, § 13) reads only `version` from the `luamod.ron` at a mod's root, as the mod's version text in
   a multiplayer session's content manifest (spec 77 § 4.1, ADR-7259); a mod without one has empty version text.
-- **Migration note.** v1 is the first version: there is no migrator. The format is registered with
-  `cargo xtask check-formats` (`luamod_schema_fingerprint`, `LUAMOD_FORMAT_VERSION`, `luamod_migration_sources`);
-  a v2 bumps the version, adds a v1 → v2 step in the crate and its `regia upgrade-project` registration.
+- **Migration note.** v2 (ADR-16075) adds `parallel_tick`, absent meaning off. A v1 file loads as a v2 one with the
+  switch off; a v1 file that names the field is refused. `migrate_luamod_ron` rewrites the version number and keeps the
+  rest of the text, and `regia upgrade-project` calls it for every `luamod.ron`. The format is registered with
+  `cargo xtask check-formats` (`luamod_schema_fingerprint`, `LUAMOD_FORMAT_VERSION`, `luamod_migration_sources`).
 - `.lua` files are text. Precompiled chunks are refused (`lua_syntax`).
 
 ## 4. Agent-protocol surface (`book/agents/lua-mods.md`)
@@ -89,7 +94,7 @@ Registered on the `AgentExtension` by `LuaModsPlugin`; capability marker `lua_mo
 
 | Method | Perm | Params | Result |
 |---|---|---|---|
-| `lua.list` | Read | — | `{ plugin, seed, limits, watch_every_frames, emitted_held, emitted_dropped, last_save?, last_restore?, kept_state, mods: [{ id, name, version, status, code?, message?, calls, last_instructions, peak_instructions, memory_bytes, peak_memory_bytes, instruction_budget, memory_limit_bytes, subscriptions, reloads, failed_reloads, entity_cap, entity_cap_refused, last_reload? }] }` |
+| `lua.list` | Read | — | `{ plugin, seed, limits, watch_every_frames, emitted_held, emitted_dropped, last_save?, last_restore?, kept_state, parallel: { enabled, workers, last_tick }, mods: [{ id, name, version, status, parallel_tick, tick_ms, code?, message?, calls, last_instructions, peak_instructions, memory_bytes, peak_memory_bytes, instruction_budget, memory_limit_bytes, subscriptions, reloads, failed_reloads, entity_cap, entity_cap_refused, last_reload? }] }` |
 | `lua.run` | EditScene, mutating | `chunk` (string), `mod`? | `{ ok, results?, error?: { code, message }, instructions, memory_bytes, log }`. Without `mod`, a fresh sandbox state with the host limits, dropped after the call — its spawns go with it, so nothing a sandbox call leaves persists in the world. With `mod`, inside that mod's state (it must be active; a budget error disables it like any other call; a call refused because the mod is disabled never ran and reports 0 instructions and 0 bytes). |
 | `lua.globals` | Read | `mod`, `path`? (dotted path of a table, e.g. `config`; every segment, the last included, must name a table, else `lua_bad_value`) | `{ mod, path, entries: [{ key, type, value? }] }` sorted by key; scalars carry `value`, tables carry `len`. An error result still carries `mod`, `path` and `entries`. |
 | `lua.errors` | Read | `mod`? | `{ errors: [{ mod, code, message, call }] }` |
@@ -147,7 +152,8 @@ one warning; `lua.list` reports `emitted_held` and `emitted_dropped`.
   `math.randomseed(s)` reseeds from `s` (integer part) with the same stream. Same seed, same mods, same events →
   same results on every platform.
 - Mods load in id order; per frame each active mod's `on_update` runs in id order; per fixed step `on_tick` then the
-  queued events, each event to every subscribed mod in id order and subscription order.
+  queued events, each event to every subscribed mod in id order and subscription order. Mods that tick in parallel (§ 16)
+  have their writes applied in id order.
 - No clock, no `os`. The instruction budget counts VM instructions and charged host work (matcher steps, world
   operations, entities a `regia.find` walked), not time. The one exception is the watchdog (§ 5), which only ever ends
   a call that has run for a second. `regia.find` of a shared name answers the lowest entity index, whatever the
@@ -169,7 +175,7 @@ Unit and integration tests in the crate (no GPU, no goldens):
    different mod id gives a different stream.
 5. Host API: stale entity handles answer `nil`/`false` after despawn and after slot reuse; a mod cannot despawn a
    game entity; `vec3` arithmetic; `ScriptValue` caps.
-6. Manifest: v1 loads; v2, unknown fields, bad ids and escaping entries are refused.
+6. Manifest: v1 and v2 load; a newer version, unknown fields, bad ids and escaping entries are refused.
 7. ECS: the plugin calls `on_tick`/`on_update` in an `App`, events round-trip, agent methods answer.
 8. Fuzz-style: generated chunks and value trees through the binding layer never panic.
 9. Saves (`tests/saves.rs`, `tests/ecs.rs`, `state.rs`): state crosses into a new host; a loaded game goes on exactly
@@ -183,6 +189,11 @@ Unit and integration tests in the crate (no GPU, no goldens):
     never runs the old `on_save`, and a failing `on_save` does not stop the reload; a despawn waits for the commit and
     `regia.find` sees past it; a disabled mod returns; a fixed-frame watch reloads once, reports a bad save once and
     recovers.
+
+11. Parallel ticks (`tests/parallel.rs`): the same world, events, counters and errors as a serial tick at 1, 2, 4, 8 and
+    14 workers; the same world at every worker count for mods that share entities; serial mods around a group; own
+    pending writes; handles of entities spawned in the tick; budget, memory and runtime errors inside a group; a world
+    without a view; batch calls in both modes.
 
 Acceptance: the tests pass on Linux; `cargo ndk -t arm64-v8a check -p regia_script_lua` and
 `cargo ndk -t arm64-v8a check -p regia --features lua` build; the Windows check is the lead's
@@ -211,6 +222,21 @@ own VFS reads until `mods://` (master plan A3) exists.
   comparison: 10,000 items take 428,000 instructions and about 9 ms, and about 20,000 fit in the default budget.
   `tracing` spans: `lua_mods.save`, `lua_mods.restore`, `lua_mods.reload`, `lua_mods.watch`, and `lua_mods.events`
   for an event delivery pass.
+- Many units (ADR-16075): `cargo bench -p regia_script_lua --bench mods_tick` runs 14 mods of 15 to 30 units (309 in
+  all), each unit reading its own and 8 neighbours' positions, steering and writing its position back, through handle
+  calls (`units`) or batch calls (`units, batch calls`). Measured on the build server under a shared load (load average 98 to 160
+  on 128 threads), the release profile, medians of 400 ticks, median of 7 runs, not a CI check:
+
+  | Case | Serial | 2 workers | 4 workers | 8 workers | 14 workers |
+  |---|---|---|---|---|---|
+  | handle calls, before ADR-16075 (one run) | 26.4 ms | | | | |
+  | handle calls | 22.6 ms | 14.8 ms | 9.9 ms | 11.9 ms | 12.0 ms |
+  | batch calls | 4.06 ms | 2.63 ms | 2.09 ms | 2.36 ms | 2.49 ms |
+
+  The parallel cases depend on how many free cores the box has: in the runs at load 98 to 117, handle calls took 3.5 to
+  5.7 ms at 14 workers and batch calls 0.9 to 1.0 ms at 8. One world call costs 0.3 to 0.55 µs (`e:alive()`,
+  `e:set_position(v)`), down from 1.0 to 1.5 µs; a call that returns a new `vec3` adds its userdata, about 0.6 to 1 µs,
+  which is now most of what a handle-call mod pays.
 
 ## 10. Out of scope (later rungs)
 
@@ -479,3 +505,84 @@ This mount identity is machine/path-specific. The v1 *save key* remains the mani
 - **Agent.** `lua.authority` (read): side, names, caps, waiting commands (up to 64, not drained), per-mod refusals and
   snapshot builds (`book/agents/lua-mods.md`).
 - **Tests.** `crates/regia_script_lua/tests/authority.rs`; `agent::tests::the_authority_method_reports_the_queue_without_draining_it`.
+
+## 16. Parallel ticks and batch calls (ADR-16075)
+
+- **Opt-in.** `parallel_tick: true` in `luamod.ron` (v2). Only `on_tick` runs in parallel; every other hook stays serial.
+- **Groups.** Mods run in id order. A maximal run of active mods with the switch forms a group (a disabled mod does not
+  split it). A group runs where its first mod would: after every serial mod before it, before every one after it. A group
+  of one takes the same path, so a mod behaves the same whichever other mods are installed.
+- **Reads.** A grouped mod reads `&dyn ModWorldView` (`ModWorld::view`): the world at the start of its group. Its own
+  writes of the tick are laid over that view, so it reads them back; another member's are never visible.
+- **Writes** go to a per-mod buffer (`BufferedWorld`), replayed on the real world in mod id order, then call order, after
+  every member is done. A write whose target an earlier mod despawned does nothing. A failed call keeps the writes it made
+  before the error, as a serial call does.
+- **Spawns** answer a placeholder handle. The replay makes the real entity; the handles the script kept, and entities in
+  emitted events, host commands and component values, are then rebound. `e:id()` of a placeholder is `lua_runtime`.
+- **Limits** are per state and unchanged: budget, memory cap, watchdog, entity cap, `math.random` stream.
+- **Determinism.** The outcome depends on neither the worker count nor the order jobs finish in. It equals a serial tick
+  when no member reads what another member wrote in the same tick.
+- **Fallback.** `set_parallel_ticks(false)`, or a world whose `view` is `None`, runs every mod serially.
+- **Host API.** `LuaMods::{set_parallel_ticks, parallel_ticks, set_tick_workers, tick_workers, tick_times}`,
+  `LuaMod::{parallel_tick, last_tick_ms}`, `LuaModsPlugin::{with_parallel_ticks, with_tick_workers}`, `TickTimes`.
+- **Batch calls.** Vectors cross as plain numbers in one array, so a unit costs a few table slots instead of a host call
+  and a vector object. Cost: 16 instructions plus 4 per entity, charged before the work. Values are all checked before any
+  is written. `nil` marks an entity that is gone or lacks the value.
+- **Agent.** `lua.list`: `parallel: { enabled, workers, last_tick }`, and `parallel_tick`, `tick_ms` per mod.
+
+## 17. Batched spatial queries (ADR-16097)
+
+- **Index.** `regia.spatial_index({cell})` makes a `DetSpatial` grid as userdata. `index:build(count, xyz[, masks[,
+  radius]])` reads `regia.positions`' flat layout; a `nil` x is a row without a position. At most `MAX_INDEX_ROWS`
+  (65,536) rows. A refused build leaves the index empty, and queries against it are refused until a build succeeds.
+  The buffers are kept between builds.
+- **Batch.** `regia.query_batch(index, spec[, out])` asks up to `MAX_BATCH_ENTITIES` queries of one kind: `nearest`,
+  `within`, `sector` or `line`. Queries come `from` index rows (a row never finds itself) or `at` flat `x, z` points. The
+  call returns `out` and `total`. Answers come in query order; `within` and `sector` list rows in ascending order per
+  query in `rows`. `measures` holds squared distances, or the path fraction for `line`. Slots past the answer are cleared.
+- **Determinism.** Queries run as a `SpatialBatch` on the compute pool in fixed chunks of 16, joined in input order.
+  Distances are measured on the ground plane (x, z) in `f32`. Answers do not depend on the worker count or the cell size.
+- **Allocation.** A warm call (the index rebuilt at the same size, every table reused) allocates nothing on the calling
+  thread. Answers are stored with the memory cap lifted, and the cap is checked again before the call returns; a call
+  over the cap fails as `lua_memory`. One call lists at most `MAX_LISTED_HITS` (65,536) hits in `rows` and `measures`,
+  and a larger answer is refused before anything is stored. `regia.positions` stores the same way.
+- **Cost.** `index:build`: 16 instructions plus 2 per row. `query_batch`: 16 plus 4 per query plus 1 per hit.
+- **Host API.** `LuaMods::{set_query_workers, query_workers}`, `LuaMod::query_counters`, `QueryCounters`,
+  `MAX_INDEX_ROWS`, `MAX_LISTED_HITS`.
+- **Agent.** `lua.query_stats {mod?, workers?}`: the worker cap and per-mod counters (builds, rows, calls, queries, hits,
+  workers, host ms).
+- **Tests.** `tests/query_batch.rs` checks that batch answers equal per-call answers, that 1, 2, 4 and 8 workers give the
+  serial answers, and that bad specs and oversized answers are refused. `tests/query_batch_alloc.rs` checks that a warm
+  tick allocates nothing.
+- **Shared index (ADR-16193).** `LuaMods::set_shared_rows(Option<SharedRows>)` publishes rows (entity bits, a group
+  mask per row, a row radius, a cell). At the start of each fixed tick, before any mod runs, the host reads every row's
+  position once and builds one index plus per-mask-bit position sums (`f64`, row order); every mod, serial or parallel,
+  reads that snapshot through `regia.shared_index()` (`count`, `generation`, `position(row)`, `group_sum(bit)`, and
+  `regia.query_batch(index, spec[, out])` with the answers of a script-built index over the same rows). A row whose
+  entity is gone or has no finite position is not placed. Host stats: `LuaMods::shared_stats`, `shared` in
+  `lua.query_stats`. `tests/shared_index.rs` checks equal answers and that 1, 2, 4 and 8 workers read what serial reads.
+- **Deprecated (ADR-16193).** `regia.positions` and `index:build` keep their answers and log one deprecation line per
+  mod on first use; they may be removed no earlier than 90 days after the weekly release that ships the shared index.
+
+## 18. Game-owned hosts without the ECS (ADR-16218)
+
+- **Feature.** `regia_script_lua`'s `ecs` feature (default on) holds the ECS adapter: `EcsModWorld`, `LuaModsPlugin`
+  with its `lua.*` agent methods, save sections and `fuzz` module, `ModFiles::from_mods_vfs`, and the
+  `Component`/`Reflect`/`Resource` derives on `LuaComponent`, `LuaValue` and `LuaMods`. With
+  `default-features = false` the crate links no ECS crate (`regia_ecs`, `regia_app`, `regia_framework`, `regia_scene`,
+  `regia_asset`, `regia_agent`, `bevy_ecs`); everything else, `parallel_tick` and batch calls included, is unchanged.
+- **The seam.** A game that owns its simulation implements `ModWorld` and, for parallel ticks, `ModWorldView`
+  (returned by `ModWorld::view`), and drives `LuaMods::{load, publish_snapshot, call_tick}` itself. Writes from a
+  parallel group reach the world only through `ModWorld`, on the calling thread, in mod id order.
+- **Entity handles** are the world's own `u64`s. Handles with the high 32 bits all ones (placeholders for entities
+  spawned in a running parallel tick) and `u64::MAX` (none) are reserved; a world never issues them.
+- **Check.** `cargo xtask check-lua-core`: the normal + build tree of `-p regia_script_lua --no-default-features` reaches
+  none of `LUA_CORE_FORBIDDEN` (`check-layers` asserts it too), then the library and the `game_owned_world` example
+  build, and the unit, `game_owned_world` and `parallel` tests run, without the feature. The `lua-core` feature-matrix
+  row compiles and lints all targets that way. The dev-dependencies link the ECS into test binaries but do not turn
+  the `ecs` feature on; tests that need it declare `required-features = ["ecs"]` or `cfg(feature = "ecs")`.
+- **Tests.** `tests/game_owned_world.rs`: a `Vec`-backed world (`examples/support/match_world.rs`) of 200 vehicles,
+  8 parallel player mods and a serial referee that spawns and despawns about 100 shells. The world hash is the same
+  serial and at 1, 2, 4 and 8 workers when no player reads another's same-tick write, the same at every worker count
+  when they do, and a player reads another player's write of the tick only on the next tick.
+- **Bench.** `cargo bench -p regia_script_lua --bench mods_tick -- match` (with or without the feature).

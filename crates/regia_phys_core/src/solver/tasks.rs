@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Erin Catto
 // Ported from Box3D (https://github.com/erincatto/box3d, commit c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3),
-// src/parallel_for.c and src/scheduler.c (mapped onto bevy_tasks scoped tasks), MIT licence.
+// src/parallel_for.c and src/scheduler.c (mapped onto a host-supplied scoped task executor), MIT licence.
 //! Scoped parallel task execution for [`crate::Mode::Fast`] steps.
 //!
 //! [`crate::Mode::Strict`] never calls a [`TaskExecutor`] and runs with no task pool at all.
 //! [`crate::Mode::Fast`] uses a [`TaskExecutor`] only when `worker_count > 1`; every stage merges
 //! per-worker outputs in ascending index order so results never depend on thread count.
 //!
-//! When the optional `parallel` feature is enabled, `BevyTaskExecutor` executes scoped tasks on
-//! an existing `bevy_tasks::TaskPool` without creating any extra thread pool.
+//! This crate never creates threads. With the optional `parallel` feature, the host registers its
+//! own pool-backed executor once with [`set_default_executor`] and [`crate::World::step`] uses it;
+//! [`crate::World::step_with`] takes one per call.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -23,8 +24,7 @@ pub const MAX_WORKERS: usize = 64;
 /// progress concurrently without deadlocking (even when workers synchronize at a stage barrier).
 ///
 /// The solver's stage session needs one ordering rule on top: worker `0` must never wait for
-/// another worker to return before it starts (running it on the calling thread, as
-/// `BevyTaskExecutor` does, satisfies this). Workers `1..` may start late, be descheduled at any
+/// another worker to return before it starts (running it on the calling thread satisfies this). Workers `1..` may start late, be descheduled at any
 /// point, or run only after worker `0` has returned: worker `0` claims every block no other worker
 /// took, and a worker that starts after the session ends returns at once. An executor that runs a
 /// worker `k > 0` to completion before starting worker `0` never terminates.
@@ -122,119 +122,48 @@ impl TaskExecutor for SerialExecutor {
     }
 }
 
-/// Scoped task executor backed by an existing `bevy_tasks::TaskPool` (no new thread pool).
+/// The executor [`crate::World::step`] uses for a [`crate::Mode::Fast`] stage that asks for more
+/// than one worker; empty until a host calls [`set_default_executor`].
+#[cfg(feature = "parallel")]
+static DEFAULT_EXECUTOR: std::sync::OnceLock<&'static dyn TaskExecutor> = std::sync::OnceLock::new();
+
+/// Registers the executor that [`crate::World::step`] (and the other entry points without an
+/// explicit executor) uses for [`crate::Mode::Fast`] stages with `worker_count > 1`.
 ///
-/// Worker `0` runs on the calling thread while workers `1..actual` run as scoped tasks on the
-/// pool; all tasks finish before `run_workers` returns.
-#[cfg(feature = "parallel")]
-#[derive(Clone, Copy)]
-pub struct BevyTaskExecutor<'a> {
-    pool: &'a bevy_tasks::TaskPool,
-}
-
-#[cfg(feature = "parallel")]
-impl<'a> BevyTaskExecutor<'a> {
-    /// Wrap `pool` as a [`TaskExecutor`].
-    #[must_use]
-    pub const fn new(pool: &'a bevy_tasks::TaskPool) -> Self {
-        Self { pool }
+/// The host owns the thread pool: this crate never creates threads, so a lockstep build links no
+/// task runtime. The first registration wins for the life of the process; returns `false` when an
+/// executor was already registered (the earlier one stays). Without the `parallel` feature the
+/// executor is never used and `Fast` steps run on the calling thread. The state hash is the same
+/// bits for every executor and worker count.
+#[must_use = "returns false when another executor was already registered"]
+pub fn set_default_executor(executor: &'static dyn TaskExecutor) -> bool {
+    #[cfg(feature = "parallel")]
+    {
+        DEFAULT_EXECUTOR.set(executor).is_ok()
     }
-}
-
-#[cfg(feature = "parallel")]
-impl TaskExecutor for BevyTaskExecutor<'_> {
-    #[inline]
-    fn max_concurrency(&self) -> usize {
-        // det-scan: allow(arch_cfg): bevy_tasks runs single-threaded on wasm32
-        #[cfg(target_arch = "wasm32")]
-        {
-            1
-        }
-        // det-scan: allow(arch_cfg): bevy_tasks runs multi-threaded on native targets
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            // Calling thread (worker 0) plus `pool.thread_num()` pool workers.
-            self.pool.thread_num().saturating_add(1).clamp(1, MAX_WORKERS)
-        }
-    }
-
-    fn run_workers(&self, worker_count: usize, f: &(dyn Fn(usize) + Sync)) {
-        let actual = worker_count.clamp(1, self.max_concurrency());
-        if actual <= 1 {
-            f(0);
-            return;
-        }
-        // det-scan: allow(arch_cfg): bevy_tasks multi-threaded scope is native-only
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.pool.scope(|scope| {
-                for worker_index in 1..actual {
-                    scope.spawn(async move {
-                        f(worker_index);
-                    });
-                }
-                f(0);
-            });
-        }
-        // det-scan: allow(arch_cfg): wasm32 fallback runs single-threaded
-        #[cfg(target_arch = "wasm32")]
-        {
-            f(0);
-        }
-    }
-}
-
-/// Resolves the global pool only when a stage asks for concurrent work.
-#[cfg(feature = "parallel")]
-struct DefaultPool;
-
-#[cfg(feature = "parallel")]
-impl DefaultPool {
-    fn executor() -> BevyTaskExecutor<'static> {
-        let pool = bevy_tasks::ComputeTaskPool::get_or_init(|| {
-            let threads = std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .clamp(1, MAX_WORKERS);
-            bevy_tasks::TaskPoolBuilder::new()
-                .num_threads(threads)
-                .thread_name("regia-phys-compute".to_owned())
-                .build()
-        });
-        BevyTaskExecutor::new(pool)
-    }
-}
-
-#[cfg(feature = "parallel")]
-impl TaskExecutor for DefaultPool {
-    fn max_concurrency(&self) -> usize {
-        Self::executor().max_concurrency()
-    }
-
-    fn run_workers(&self, worker_count: usize, f: &(dyn Fn(usize) + Sync)) {
-        Self::executor().run_workers(worker_count, f);
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = executor;
+        false
     }
 }
 
 /// Run `f` with the default executor for `Mode::Fast` when the caller called [`crate::World::step`]
 /// without an explicit executor.
 ///
-/// When `worker_count <= 1` or the `parallel` feature is off, this uses [`SerialExecutor`] without
-/// touching or initializing any task pool. When `parallel` is enabled and `worker_count > 1`, it
-/// resolves `bevy_tasks::ComputeTaskPool` on the first parallel stage, initializing it once with
-/// the hardware thread count if the engine has not initialized it yet.
+/// When `worker_count <= 1`, the `parallel` feature is off or no host registered an executor with
+/// [`set_default_executor`], this uses [`SerialExecutor`]. The registered executor is only handed
+/// to `f`; a stage calls it only when it has enough work to split across workers.
 #[inline]
 pub(crate) fn with_fast_executor<R>(worker_count: usize, f: impl FnOnce(&dyn TaskExecutor) -> R) -> R {
     if worker_count <= 1 {
         return f(&SerialExecutor);
     }
     #[cfg(feature = "parallel")]
-    {
-        f(&DefaultPool)
+    if let Some(executor) = DEFAULT_EXECUTOR.get() {
+        return f(*executor);
     }
-    #[cfg(not(feature = "parallel"))]
-    {
-        f(&SerialExecutor)
-    }
+    f(&SerialExecutor)
 }
 
 #[cfg(test)]
@@ -265,11 +194,28 @@ mod tests {
         assert_eq!(sum.load(Ordering::Relaxed), 4950);
     }
 
-    #[cfg(feature = "parallel")]
+    /// Runs worker `0` on the calling thread and workers `1..` on scoped threads.
+    struct ScopedThreads(usize);
+
+    impl TaskExecutor for ScopedThreads {
+        fn max_concurrency(&self) -> usize {
+            self.0
+        }
+
+        fn run_workers(&self, worker_count: usize, f: &(dyn Fn(usize) + Sync)) {
+            let actual = worker_count.clamp(1, self.0);
+            std::thread::scope(|scope| {
+                for worker in 1..actual {
+                    scope.spawn(move || f(worker));
+                }
+                f(0);
+            });
+        }
+    }
+
     #[test]
-    fn bevy_task_executor_covers_range_at_every_worker_count() {
-        let pool = bevy_tasks::TaskPoolBuilder::new().num_threads(8).build();
-        let exec = BevyTaskExecutor::new(&pool);
+    fn threaded_executor_covers_range_at_every_worker_count() {
+        let exec = ScopedThreads(8);
         for workers in [1, 2, 4, 8, 16] {
             let sum = AtomicUsize::new(0);
             let max_worker = AtomicUsize::new(0);

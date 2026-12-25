@@ -12,6 +12,7 @@ pub mod asset_graph;
 mod astc_compress;
 pub mod astc_encode;
 pub mod bc7_encode;
+pub mod bc7_rdo;
 /// ASTC encode and reference decode (the Android cook's codec, astcenc).
 pub mod astc {
     pub use crate::astc_compress::{
@@ -153,6 +154,8 @@ pub use db::{MetaRepair, MetaRepairReport, OrphanMeta, RepairRule};
 pub mod generators;
 // Motion-matching databases (`.motiondb.ron`, spec 52 § 4) and the cooked-clip NaN scan (ADR-2409).
 pub mod motiondb_cook;
+// Spring-bone setups (`.spring.ron` v1/v2, ADR-15980): validation and cook path.
+pub mod spring_cook;
 // Sparse-brick voxel far proxies cooked beside the cluster hierarchy (ADR-2445).
 pub mod fluid_cook;
 pub mod voxel_far_cook;
@@ -1142,3 +1145,5 @@ pub mod web_cook;
 // The project content key that seals a build profile's pak: environment, key file or per-user file,
 // never inside the project (ADR-13430).
 pub mod content_key;
+
+pub mod card_maps;

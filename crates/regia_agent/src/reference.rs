@@ -289,8 +289,11 @@ mod enabled {
                 Some("off") => Ok(None),
                 Some("droplet") => Ok(Some(regia_pt::PtCloudPhase::DROPLET)),
                 Some("raster") => Ok(Some(regia_pt::PtCloudPhase::RASTER_DUAL_LOBE)),
+                Some("mie") => Ok(Some(regia_pt::PtCloudPhase::mie(
+                    regia_render::CLOUD_DROPLET_DIAMETER_UM,
+                ))),
                 _ => Err(invalid(format!(
-                    "`clouds` must be off, droplet or raster, not {v}"
+                    "`clouds` must be off, droplet, raster or mie, not {v}"
                 ))),
             },
         }

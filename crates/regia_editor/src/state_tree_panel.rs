@@ -652,7 +652,7 @@ fn state_line(ui: &mut egui::Ui, state: &StateRow) -> Option<(String, DebugSwitc
     let mut change = None;
     ui.horizontal(|ui| {
         ui.add_space(state.depth as f32 * 14.0);
-        let mut name = egui::RichText::new(&state.name).monospace();
+        let mut name = egui::RichText::new(&state.name);
         if state.active {
             name = name.strong().color(egui::Color32::from_rgb(120, 220, 120));
         }

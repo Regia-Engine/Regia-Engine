@@ -150,6 +150,19 @@ pub fn report_json(label: &str, r: &HubReport) -> Value {
             })
         })
         .collect();
+    // The report's refusal copies carry no address (`HubReport::recent_refusals`); none is
+    // read here either.
+    let recent: Vec<Value> = r
+        .recent_refusals
+        .iter()
+        .map(|f| {
+            json!({
+                "code": f.code,
+                "member": f.member.map(|m| m.0.to_string()),
+                "at_ms": f.at_ms,
+            })
+        })
+        .collect();
     json!({
         "label": label,
         "sessions": r.sessions,
@@ -168,9 +181,16 @@ pub fn report_json(label: &str, r: &HubReport) -> Value {
         },
         "expired": r.expired,
         "refused": r.refused,
+        "refusals": {
+            "recent": recent,
+            "dropped": r.refusals_dropped,
+        },
         "relay_allocations": r.relay_allocations,
         "servers_online": r.servers_online,
         "draining": r.draining,
+        "notice": r.notice,
+        "session_cap": r.session_cap,
+        "lobby_cap": r.lobby_cap,
         "players": players,
         "games": games,
     })

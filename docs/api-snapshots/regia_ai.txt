@@ -895,6 +895,7 @@ Perception impl Debug	derive(Debug)
 Perception impl Default	impl Default for Perception
 Perception impl PartialEq	derive(PartialEq)
 Perception impl Reflect	derive(Reflect)
+Perception impl Tunable	impl Tunable for Perception
 PerceptionGained	pub struct PerceptionGained { pub agent: Entity, pub source: Entity, pub sense: Sense, pub position: Vec3, pub strength: f32 }
 PerceptionGained impl Clone	derive(Clone)
 PerceptionGained impl Debug	derive(Debug)
@@ -928,6 +929,7 @@ PerceptionSettings impl Default	impl Default for PerceptionSettings
 PerceptionSettings impl PartialEq	derive(PartialEq)
 PerceptionSettings impl Reflect	derive(Reflect)
 PerceptionSettings impl Resource	derive(Resource)
+PerceptionSettings impl Tunable	impl Tunable for PerceptionSettings
 PerceptionStats	pub struct PerceptionStats { pub tick: u64, pub sight_checks_last_tick: u32, pub sight_rays_last_tick: u32, pub sight_checks_total: u64, pub sweeps_completed: u64, pub hearing_events: u64, pub damage_events: u64, pub messages_dropped: u64, pub sight_pose_reads_last_tick: u32, pub hearing_tests_last_tick: u32 }
 PerceptionStats impl Clone	derive(Clone)
 PerceptionStats impl Debug	derive(Debug)
@@ -1328,6 +1330,7 @@ StateTreeDef::declared_format_version	pub fn declared_format_version(_: &str) ->
 StateTreeDef::expand_includes	pub fn expand_includes(&self, _: &dyn Fn(&str) -> Option<String>) -> Result<Self, StateTreeError>
 StateTreeDef::from_ron	pub fn from_ron(_: &str) -> Result<Self, StateTreeError>
 StateTreeDef::has_includes	pub fn has_includes(&self) -> bool
+StateTreeDef::minimum_format_version	pub fn minimum_format_version(&self) -> u32
 StateTreeDef::new	pub fn new(_: impl Into<String>) -> Self
 StateTreeDef::to_ron	pub fn to_ron(&self) -> Result<String, StateTreeError>
 StateTreeInbox	pub struct StateTreeInbox { pub events: Vec<String>, pub dropped: u64 }
@@ -1589,6 +1592,12 @@ debug_gizmos::STATE_COLOR	pub const STATE_COLOR: Color
 debug_gizmos::active_leaf_name	pub use active_leaf_name
 debug_gizmos::label_anchor	pub fn label_anchor(_: Vec3, _: u32) -> Vec3
 det	pub use regia_detsim::ai
+dials	pub mod dials
+dials::AiDialCopy	pub struct AiDialCopy { .. }
+dials::AiDialCopy impl Resource	derive(Resource)
+dials::apply_ai_dials	pub fn apply_ai_dials(_: Option<Res<SharedTune>>, _: Option<ResMut<AiDialCopy>>, _: Query<&mut Perception>, _: Option<ResMut<PerceptionSettings>>)
+dials::install	pub fn install(_: &mut World)
+dials::seed	pub fn seed(_: &mut TuneSet) -> Result<(), TuneError>
 draw_formation_gizmos	#[cfg(feature = "debug_draw")] pub fn draw_formation_gizmos(_: Query<&AiFormation>, _: Query<&regia_scene::GlobalTransform>, _: Option<Res<regia_nav::NavCrowd>>, _: regia_render::gizmos::Gizmos<regia_render::gizmos::FormationGizmos>)
 draw_memory_point	#[cfg(feature = "debug_draw")] pub fn draw_memory_point<G: GizmoConfigGroup>(_: &mut GizmoBuffer<G>, _: Vec3, _: f32)
 draw_meter_bar	#[cfg(feature = "debug_draw")] pub fn draw_meter_bar<G: GizmoConfigGroup>(_: &mut GizmoBuffer<G>, _: Vec3, _: f32)

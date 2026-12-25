@@ -1320,11 +1320,32 @@ enum Op {
 
 thread_local! {
     /// The calls of one operation that fail, as an inclusive range counted per operation.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static FAIL_AT: Cell<Option<(Op, usize, usize)>> = const { Cell::new(None) };
     /// Calls of each operation since the last [`reset_faults`], in the order of [`Op`].
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CALLS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
     /// A file and the number of its read that answers changed bytes: a save by another process
     /// between two reads of the transaction.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CHANGE_AT_READ: RefCell<Option<(PathBuf, usize)>> = const { RefCell::new(None) };
 }
 

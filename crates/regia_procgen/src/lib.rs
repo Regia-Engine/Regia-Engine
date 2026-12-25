@@ -78,6 +78,7 @@
 //! ```
 
 pub mod biome;
+pub mod botanic;
 pub mod cook;
 pub mod data;
 pub mod debug_view;
@@ -95,6 +96,7 @@ pub mod prefab_overrides;
 pub mod probe;
 pub mod profile;
 pub mod road;
+pub mod road_corridor;
 pub mod rot;
 pub mod seeds;
 pub mod terrain_edits;

@@ -56,6 +56,7 @@ mod error;
 mod geom_sound;
 mod ground;
 pub mod hrtf;
+mod id_hash;
 mod instance;
 mod limiter;
 mod loopgen;
@@ -100,6 +101,8 @@ pub mod granular;
 mod patch_binding;
 // The live program-loudness meter on the master output (audio-loudness § 6, ADR-7227).
 pub mod program_loudness;
+// Parallel voice selection/culling for many emitters near one listener (ADR-16274).
+pub mod voice_selection;
 
 #[cfg(test)]
 mod tests;
@@ -133,11 +136,15 @@ pub use audio::{PatchInfo, PatchLayerInfo, PatchParamInfo};
 pub use audio::{DEFAULT_PAUSE_EXEMPT_BUSES, GAME_PAUSE_FADE, GamePauseSource};
 // The voice list for tools (`Audio::voice_list`).
 pub use audio::{VoiceInfo, voice_kind_name};
+// The per-cue start limit (`Audio::set_cue_starts_per_tick`).
+pub use audio::DEFAULT_CUE_STARTS_PER_TICK;
 pub use audio_zone::{
     ArmedZone, AudioRockField, AudioZonePortals, FieldRoute, FnRockField, PlacedZone, PortalRoute, RockField,
     RockTuning, ZoneField, ZoneHearing, ZonePortal, rock_thickness, scaled_range,
 };
-pub use backend::{MixLoad, OfflineBackend, OfflineSettings, PlayedOneShot, SampleClock};
+pub use backend::{
+    MixLoad, OfflineBackend, OfflineSettings, PlayedOneShot, SampleClock, live_output_streams,
+};
 pub use bus::SendTap;
 pub use bus::{
     AUDIO_BUSES_FORMAT_VERSION, BUS_EFFECT_KINDS, audio_buses_migration_sources,
@@ -262,7 +269,8 @@ pub use voice::{
     AudioCapture, VadSettings, VoiceActivity, VoiceCaptureSettings, VoiceChunk, VoiceStreamAnchor,
     VoiceStreamData, VoiceStreamHandle, VoiceStreamSnapshot, VoiceStreamStats, stream_placement,
 };
-pub use voices::{SoundInstanceId, VoiceEntry, VoiceKind, VoiceManager, voice_priority};
+pub use voices::VoiceStats;
+pub use voices::{SoundInstanceId, VoiceEntry, VoiceFrameCounts, VoiceKind, VoiceManager, voice_priority};
 
 // Pure patch evaluation for hosts that inspect the same laws as playback (ADR-8052).
 pub use patch::{LayerOutputs, layer_outputs};
@@ -328,3 +336,10 @@ pub use web_unlock::{
     ActivationKind, ActivationRefusal, AudioUnlock, AudioUnlockStatus, OneShotHold, OneShotHoldBounds,
     UnlockAction, UnlockPhase,
 };
+
+// Sim-driven surf: shore and bore events in, synthesized wind and grains out (ADR-16501).
+pub mod surf;
+
+// The underwater mix switched on the under-water camera flag (ADR-14838).
+mod underwater;
+pub use underwater::{UNDERWATER_SNAPSHOT, UnderwaterAudio, apply_underwater};

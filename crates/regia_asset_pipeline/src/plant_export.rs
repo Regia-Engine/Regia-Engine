@@ -342,9 +342,9 @@ pub fn glb_bytes(job: &ExportJob) -> Result<(Vec<u8>, Vec<usize>), ExportError> 
         let mut primitives = Vec::new();
         let mut tris = 0usize;
         for slot in &mesh.slots {
-            let indices = match slot.kind {
-                SlotKind::Bark => simplify_bark(slot, ratio),
-                SlotKind::Leaf => thin_leaves(slot, ratio),
+            let (indices, groups) = match slot.kind {
+                SlotKind::Bark => (simplify_bark(slot, ratio), Vec::new()),
+                SlotKind::Leaf => thin_leaves_kept(slot, ratio),
             };
             if indices.is_empty() {
                 continue;
@@ -354,7 +354,7 @@ pub fn glb_bytes(job: &ExportJob) -> Result<(Vec<u8>, Vec<usize>), ExportError> 
             } else {
                 1.0
             };
-            let prim = compact(slot, &indices, leaf_scale, material_of(&slot.material));
+            let prim = compact(slot, &indices, &groups, leaf_scale, material_of(&slot.material));
             tris += prim.indices.len() / 3;
             primitives.push(prim);
         }
@@ -434,6 +434,9 @@ fn simplify_bark(slot: &PlantMeshSlot, ratio: f32) -> Vec<u32> {
 /// even spread (`ceil((j + 1) r) > ceil(j r)`: leaf 0 is always kept for
 /// `ratio > 0`, so a single card or a tiny ratio never thins to nothing).
 fn thin_leaves(slot: &PlantMeshSlot, ratio: f32) -> Vec<u32> {
+    if !slot.leaf_groups.is_empty() {
+        return thin_leaves_kept(slot, ratio).0;
+    }
     if ratio >= 1.0 {
         return slot.indices.clone();
     }
@@ -448,9 +451,48 @@ fn thin_leaves(slot: &PlantMeshSlot, ratio: f32) -> Vec<u32> {
     out
 }
 
+/// `thin_leaves` plus the index spans of the cards it kept.
+///
+/// An empty `leaf_groups` list returns an empty span list and the same indices as `thin_leaves`.
+/// A filled list walks those spans with the same ceil keep-rule, so a card that is not six
+/// indices stays one card.
+fn thin_leaves_kept(slot: &PlantMeshSlot, ratio: f32) -> (Vec<u32>, Vec<u32>) {
+    if slot.leaf_groups.is_empty() {
+        return (thin_leaves(slot, ratio), Vec::new());
+    }
+    if ratio >= 1.0 {
+        return (slot.indices.clone(), slot.leaf_groups.clone());
+    }
+    let r = f64::from(ratio);
+    let mut out = Vec::new();
+    let mut kept = Vec::new();
+    let mut cursor = 0usize;
+    for (j, &span) in slot.leaf_groups.iter().enumerate() {
+        let span = span as usize;
+        if span == 0 || cursor >= slot.indices.len() {
+            continue;
+        }
+        let end = (cursor + span).min(slot.indices.len());
+        let j = j as f64;
+        if ((j + 1.0) * r).ceil() > (j * r).ceil() {
+            out.extend_from_slice(&slot.indices[cursor..end]);
+            kept.push((end - cursor) as u32);
+        }
+        cursor = end;
+    }
+    (out, kept)
+}
+
 /// A primitive with only the vertices `indices` use (in first-use order); leaves scaled by
 /// `leaf_scale` about each leaf's centroid (thinned LODs keep their coverage).
-fn compact(slot: &PlantMeshSlot, indices: &[u32], leaf_scale: f32, material: Option<usize>) -> GlbPrimitive {
+fn compact(
+    slot: &PlantMeshSlot,
+    indices: &[u32],
+    groups: &[u32],
+    leaf_scale: f32,
+    material: Option<usize>,
+) -> GlbPrimitive {
+    let copy_colors = slot.colors.len() == slot.positions.len();
     let mut remap = vec![u32::MAX; slot.positions.len()];
     let mut prim = GlbPrimitive {
         material,
@@ -459,8 +501,24 @@ fn compact(slot: &PlantMeshSlot, indices: &[u32], leaf_scale: f32, material: Opt
     };
     let mut wind = Vec::new();
     let mut pivot = Vec::new();
-    for group in indices.chunks(6) {
-        let centroid = if leaf_scale != 1.0 {
+    let spans: Vec<&[u32]> = if groups.is_empty() {
+        indices.chunks(6).collect()
+    } else {
+        let mut spans = Vec::new();
+        let mut cursor = 0usize;
+        for &span in groups {
+            let span = span as usize;
+            if span == 0 || cursor >= indices.len() {
+                continue;
+            }
+            let end = (cursor + span).min(indices.len());
+            spans.push(&indices[cursor..end]);
+            cursor = end;
+        }
+        spans
+    };
+    for group in spans {
+        let centroid = if leaf_scale != 1.0 && !group.is_empty() {
             let mut c = [0.0f32; 3];
             for &i in group {
                 let p = slot.positions[i as usize];
@@ -483,6 +541,9 @@ fn compact(slot: &PlantMeshSlot, indices: &[u32], leaf_scale: f32, material: Opt
                 prim.normals
                     .push(slot.normals.get(iu).copied().unwrap_or([0.0, 1.0, 0.0]));
                 prim.uvs[0].push(slot.uvs.get(iu).copied().unwrap_or([0.0, 0.0]));
+                if copy_colors {
+                    prim.colors.push(slot.colors[iu]);
+                }
                 wind.push(slot.wind.get(iu).copied().unwrap_or([0.0; 4]));
                 pivot.push(slot.wind_pivot.get(iu).copied().unwrap_or([0.0; 3]));
             }
@@ -808,6 +869,37 @@ mod tests {
         assert_eq!(kept.len() / 6, 6);
         let cards: Vec<u32> = kept.chunks(6).map(|card| card[0] / 6).collect();
         assert_eq!(cards, vec![0, 19, 39, 59, 79, 99]);
+    }
+
+    /// A shaped card is one span. Thinning keeps or drops that span whole.
+    #[test]
+    fn thin_leaves_keeps_a_shaped_card_as_one_span() {
+        let mut slot = PlantMeshSlot::new("leaf", SlotKind::Leaf);
+        slot.indices = (0..24).collect();
+        slot.leaf_groups = vec![6, 6, 12];
+        let (full, groups) = thin_leaves_kept(&slot, 1.0);
+        assert_eq!(full.len(), 24);
+        assert_eq!(groups, vec![6, 6, 12]);
+        let (kept, groups) = thin_leaves_kept(&slot, 0.5);
+        assert_eq!(groups, vec![6, 12]);
+        assert_eq!(kept.len(), 18);
+        assert!(groups.contains(&12));
+    }
+
+    #[test]
+    fn compact_copies_vertex_colors_when_they_match_the_positions() {
+        let mut slot = PlantMeshSlot::new("leaf", SlotKind::Leaf);
+        slot.positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        slot.normals = vec![[0.0, 0.0, 1.0]; 3];
+        slot.uvs = vec![[0.0, 0.0]; 3];
+        slot.indices = vec![0, 1, 2];
+        slot.colors = vec![[0.2, 0.4, 0.1, 0.5]; 3];
+        let prim = compact(&slot, &slot.indices, &[], 1.0, None);
+        assert_eq!(prim.colors.len(), 3);
+        assert!((prim.colors[0][3] - 0.5).abs() < 1.0e-6);
+        slot.colors.clear();
+        let bare = compact(&slot, &slot.indices, &[], 1.0, None);
+        assert!(bare.colors.is_empty());
     }
 
     /// A bark tube of `rings` rings × 8 sides plus `leaves` leaf cards.

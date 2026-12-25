@@ -39,3 +39,18 @@ Entries in `docs/decisions.md`: ADR-8830, ADR-8784.
    WebAudio output, retaining the existing SendWrapper's creating-thread checks. Lets Regia invoke the actual
    cpal context's activation/lifecycle promises; does not create a separate mixer or change native output.
    The original addition uses the fork's MIT OR Apache-2.0 license (used under MIT).
+
+8. Stream thread stop (ADR-16176): `StreamManagerController::stop` (`desktop/stream_manager.rs`) unparks the
+   stream-manager thread and waits up to 2 s for it to end, so the OS stream and the renderer are dropped before
+   `CpalBackend`'s drop returns. Upstream only set a flag that the thread read after its 500 ms sleep, so fast
+   suspend/resume cycles kept one dead stream and mixer alive per cycle. The thread now parks until its next
+   check deadline instead of sleeping. `live_stream_threads()` (re-exported as
+   `kira::backend::cpal::live_stream_threads`) counts the stream threads that have not ended yet.
+
+9. Streaming decode prefill and a larger ring buffer (ADR-16334): `DecodeScheduler::start` prefills the frame
+   ring buffer synchronously (decoding up to the buffer's worth of frames) before it spawns the decode thread,
+   and the buffer is sized to 1.5 s of audio at the decoder's sample rate (capped at 96 000 frames) instead of a
+   fixed 16 384 frames. A stream that starts right before or during a load hitch (which starves the decode
+   thread while the machine is saturated) already holds buffered audio, so the mixer does not underrun.
+   Upstream kept the buffer at 16 384 frames (about 0.34 s at 48 kHz) and seeded it with a single zero frame.
+   The original MIT/Apache-2.0 licensing is retained; this is an independent Regia adaptation.

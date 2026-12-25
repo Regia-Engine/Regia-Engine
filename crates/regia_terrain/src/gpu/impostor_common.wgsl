@@ -50,7 +50,12 @@ struct ImpProto {
     // x = tint variants, y = the card a leafless instance draws (negative: none).
     extra: vec4<f32>,
     // rgb = the class season's tint on the leaf card, a = its density (all 1 without a season).
+    // Colour ignores rgb when remap_axis.w > 0.5; a still selects which instances keep leaves.
     season: vec4<f32>,
+    // xyz = season-map delta (c' - s), w = brightness. Zero with mode 0 keeps the multiply.
+    remap_delta: vec4<f32>,
+    // xyz = axis u = s / |s|^2, w = mode (above 0.5 runs the map on the sampled colour).
+    remap_axis: vec4<f32>,
 }
 
 struct ImpParams {

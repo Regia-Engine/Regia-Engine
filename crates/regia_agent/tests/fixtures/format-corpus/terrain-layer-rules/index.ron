@@ -1,0 +1,9 @@
+(
+    format: "terrain-layer-rules",
+    entries: [(
+        version: 1,
+        file: "v1.layerrules.ron",
+        origin: "handwritten from spec 26 section 10",
+        exercises: "normalized material masks, snow input and baked-layer scatter",
+    )],
+)

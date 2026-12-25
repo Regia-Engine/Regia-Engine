@@ -61,9 +61,14 @@ pub fn draw2d_snapshot(world: &World) -> Result<Value, String> {
         "bytes_uploaded": stats.gpu.bytes_uploaded,
         "instance_capacity": stats.gpu.instance_capacity,
         "layer_frames": stats.gpu.frames,
+        "draws": stats.gpu.draws,
         "pipelines": stats.gpu.pipelines,
         "buffers": stats.gpu.buffers,
         "textures": stats.gpu.textures,
+        "blend_space": world
+            .get_resource::<regia_quick::draw2d::Draw2dSettings>()
+            .map_or("linear", |s| s.blend_space.as_str()),
+        "display_fallback": stats.gpu.display_fallback,
         "tiles": {
             "dirty_regions": world
                 .get_resource::<regia_quick::draw2d::Draw2dSettings>()

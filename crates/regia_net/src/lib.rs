@@ -22,11 +22,12 @@
 //! | [`relay`] / [`join_code`] / [`port_map`] / [`upnp`] / [`discovery`] | Rendezvous and forwarding, join codes, PCP / NAT-PMP / UPnP IGD, LAN announce |
 //! | [`status`] | `net.status` / `net.peers` data, the diagnostics overlay and the agent bridge resource |
 //! | [`socket`] | Real UDP (buffer read-back and DSCP EF, ADR-7998) and an in-memory loopback network |
-//! | `server_host` | The dedicated-server host of spec 76: `server.toml`, pacing, console, health, signals. `join`, `relay_path` and `TestClock` also build without `ecs` (ADR-10376) |
+//! | `server_host` | The dedicated-server host of spec 76: `server.toml`, pacing, console, health, signals. `join`, `relay_path`, `host_relay` and `TestClock` also build without `ecs` (ADR-10376, ADR-16167) |
 //! | [`lobby`] | Lobbies, matchmaking and the lobby-to-session launch of spec 89 (`Lobbies`, `LobbyPlugin`) |
 //! | `recorder` | The network recorder of spec 103: a virtual connection, `.netdemo` files, a memory ring |
 //! | `voice` | Feature `voice`: voice chat relay and client transport (specs/59, ADR-1911) |
 //! | [`rollback`] | Game-owned snapshots, replay from a corrected tick, and a tick-counted visual offset (spec 120 § 9.5) |
+//! | [`predict_driver`] | ECS-free client prediction: input and state ring, reconcile, re-run, smoothed correction offset (ADR-16136) |
 //!
 //! Everything game-specific enters through [`NetGame`]: the game's message set, its per-tick
 //! input and its join data are the game's own types implementing [`NetCodec`]. The engine never
@@ -109,6 +110,8 @@ pub mod predict;
 #[cfg(feature = "ecs")]
 pub mod profile;
 pub mod rate_limit;
+// Keyed byte-range snapshots and their deltas, batched per recipient on the compute pool (ADR-16100).
+pub mod range_delta;
 #[cfg(feature = "ecs")]
 pub mod recorder;
 pub mod relay;
@@ -136,7 +139,7 @@ pub mod session;
 pub mod settings;
 pub mod snapshot_delta;
 pub mod socket;
-#[cfg(feature = "ecs")]
+// The ECS-free prediction driver decays its offset with it too (ADR-16136).
 mod stable_math;
 pub mod status;
 pub mod testing;
@@ -220,20 +223,23 @@ pub use inbound::InboundRateConfig;
 pub use link::{LinkClock, LinkEvent, LinkInterpolationPlugin, LinkOptions, NetLink, NetLinkPlugin};
 pub use payload::{NetCodec, NetGame, REGIA_NET_WIRE_VERSION, protocol_id};
 pub use rollback::{RollbackCounters, RollbackError, RollbackLog, VisualOffset};
-pub use server::{AdoptError, DisplayNameCheck, NetServer, RejectKind, ServerConfig, ServerEvent};
+pub use server::{
+    AdoptError, DisplayNameCheck, NetServer, RejectKind, ServerConfig, ServerEvent, TransportTables,
+};
 pub use session::{HealthPolicy, PeerId};
 pub use snapshot_delta::{
     DecodedSnapshot, EncodeReport, EntitySnapshot, FieldDef, FieldKind, FieldValue, RecordSelection, Seq,
-    SnapshotDecoder, SnapshotEncoder, SnapshotError, SnapshotSchema, WorldSnapshot,
+    SiblingPlan, SnapshotDecoder, SnapshotEncoder, SnapshotError, SnapshotSchema, WorldSnapshot,
 };
 pub use socket::{
     DEFAULT_RECV_BUFFER_BYTES, DEFAULT_SEND_BUFFER_BYTES, DSCP_EF_TOS, MAX_SOCKET_BUFFER_BYTES,
-    SocketBufferReport, SocketBufferSettings,
+    SERVER_SEND_BUFFER_MAX_BYTES, SERVER_SEND_BUFFER_MIN_BYTES, SERVER_SEND_BUFFER_PER_PEER_BYTES,
+    SocketBufferReport, SocketBufferSettings, server_send_buffer_bytes,
 };
 pub use socket::{DatagramSocket, LoopbackNet, LoopbackSocket, UdpTransport};
 pub use status::{
     DiagnosticsOverlay, EndpointReport, MAX_REJECTION_PEERS, NetAgentState, NetStatus, PeerRejections,
-    PeerRow, RejectionsByPeer,
+    PeerRow, RejectionsByPeer, ServerTables,
 };
 pub use tick::{BUNDLE_HEADER_BYTES, MAX_INPUT_BUNDLES_PER_SEND, MAX_RELIABLE_INPUT_BYTES};
 pub use tick::{TickClock, TickDriver, TickInputs};
@@ -248,16 +254,18 @@ pub use interp::{
 };
 #[cfg(feature = "ecs")]
 pub use lagcomp::{
-    ClaimInvalid, ClaimVerdict, HitAttach, HitClaim, HitClaimPolicy, HitFilter, HitShape, HitShapeKind,
-    HitShapes, LagCompEcho, LagCompEchoLog, LagCompEchoPlugin, LagCompError, LagCompHistory,
-    LagCompJointSource, LagCompOcclusion, LagCompPlugin, LagCompProjectile, LagCompWindows, LagCompensated,
-    LagCompensation, LagHit, NoLagCompensation, PoseSource, RewoundView, ShooterWindow, set_shooter_rtt,
+    BitTest, ClaimInvalid, ClaimVerdict, HitAttach, HitClaim, HitClaimPolicy, HitFilter, HitShape,
+    HitShapeKind, HitShapes, LagCompBits, LagCompEcho, LagCompEchoLog, LagCompEchoPlugin, LagCompError,
+    LagCompHistory, LagCompJointSource, LagCompOcclusion, LagCompPlugin, LagCompProjectile, LagCompWindows,
+    LagCompensated, LagCompensation, LagHit, NoLagCompensation, PoseSource, RewoundPredicate, RewoundView,
+    ShooterWindow, set_shooter_rtt,
 };
 #[cfg(feature = "ecs")]
 pub use lobby::{Lobbies, LobbyPlugin};
 pub use lobby::{LobbyBackend, LocalLobbyHub, Matchmaker};
 // The message wire trait is core (ADR-8501); the App extension, the sender and the delivery
 // resource are `ecs`.
+pub use connection::PeerPacing;
 pub use message::{
     BroadcastMessage, Direction, NetMessage, NetSendError, PausedDelivery, ToOwnerMessage, ToServerMessage,
     ValidateContext, Verdict,
@@ -278,9 +286,10 @@ pub use plugin::{NetPlugin, NetSet};
 pub use predict::{
     EntityTolerance, InputCommand, MotionMode, NetClock, NetInput, NetInputAppExt, NetPredictedSpawnRejected,
     NetPredictionKey, NetResimulating, NetVisualChild, NetVisualOffset, PredictAppExt, Predicted,
-    PredictedScheduleExt, PredictedUpdate, PredictedValues, PredictionCx, PredictionKey, TickDrivenMotion,
-    Tolerance, add_net_input, add_predicted_systems, net_predict, predict, predict_entity_tolerance,
-    predict_local_writes,
+    PredictedScheduleExt, PredictedUpdate, PredictedValues, PredictionCx, PredictionKey,
+    PredictionStatusChanged, TickDrivenMotion, Tolerance, add_net_input, add_predicted_systems,
+    clear_rules_hashes, net_predict, predict, predict_entity_tolerance, predict_local_writes,
+    prediction_status, report_rules_hashes,
 };
 #[cfg(feature = "ecs")]
 pub use profile::{
@@ -303,14 +312,19 @@ pub use replication::{
 };
 #[cfg(feature = "ecs")]
 pub use resume::{GraceHook, GraceVerdict, NetGraceHook, NetResumeState};
-pub use session::TimeoutPolicy;
 #[cfg(feature = "ecs")]
 pub use session::net_session::{NetSessionEvents, NetSessionPlugin, SessionAppExt};
+pub use session::{
+    DEFAULT_RULES_TRANSFER_MAX_BYTES, MAX_RULES_CHUNK_BYTES, MAX_RULES_TRANSFER_CAP_BYTES, PeerTimeout,
+    PendingRulesActivation, RULES_TRANSFER_WIRE_VERSION, RulesApplyResult, RulesMismatchEvent, RulesPayload,
+    RulesSyncState, RulesTransferError, RulesTransferStatus, TimeoutPolicy, rules_bytes_hash,
+    rules_payload_digest,
+};
 #[cfg(feature = "ecs")]
 pub use session::{NetSession, SessionRules};
 pub use settings::{
     LagCompSettings, MIN_NET_PROTOCOL_VERSION, NET_PROTOCOL_VERSION, NetSettings, PredictionSettings,
-    StateChannel,
+    StateChannel, TieredPredictionSettings,
 };
 
 /// The common imports for a game using `regia_net`.
@@ -336,7 +350,7 @@ pub mod quic;
 // Path validation of address changes, both endpoints (ADR-8299; RFC 9000 §§ 8-9).
 pub mod path;
 
-pub use feedback::{InputTiming, LinkFeedback};
+pub use feedback::{ClockRateState, InputTiming, LinkFeedback};
 #[cfg(feature = "net-quic")]
 pub use quic::{QuicDatagramSocket, QuicListener, QuicSocketControl};
 pub use quic::{QuicStatus, quic_enabled, quic_error_code, quic_status};
@@ -381,6 +395,9 @@ mod address_hold;
 mod resume_register;
 // Published external replication stats for agents: `net.external_stats` (KI-NT-012, ADR-8892).
 pub use external_replication::NetExternalStats;
+// One shared predicted base for every seat, with each seat's differences as data (ADR-16965).
+pub mod shared_base;
+pub use shared_base::NetSharedBaseStats;
 // Per-peer connection quality, grade and operator stats rows (spec 120 § 13; ADR-8182).
 pub mod quality;
 pub mod stats;
@@ -404,3 +421,68 @@ pub use spectator::SpectatorStatus;
 // Per-source backoff after wrong host passwords (ADR-14597).
 pub mod password_backoff;
 pub use password_backoff::{PasswordBackoff, PasswordBackoffStatus};
+// The ECS-free client prediction driver: a fixed ring of inputs and predicted states, reconcile,
+// re-run and the rendered correction offset over a game-supplied step (spec 120 § 9.5,
+// ADR-16136).
+pub mod predict_driver;
+pub use predict_driver::{
+    BodyPredictionCandidate, BodyPredictionPolicy, BodyPredictionPolicyError, BodyPredictionRefusal,
+    BodySetMember, BodySetSelection, DEFAULT_BODY_PREDICTION_CAP, DEFAULT_BODY_PREDICTION_DEPTH,
+    DEFAULT_BODY_PREDICTION_QUIET_TICKS, DriverSettings, DriverStats, MAX_BODY_PREDICTION_CAP,
+    MAX_BODY_PREDICTION_DEPTH, MAX_BODY_PREDICTION_QUIET_TICKS, PoseOffset, PredictedSim, PredictionDriver,
+    Reconcile as DriverReconcile, select_body_prediction_set,
+};
+
+// Shared short-arc rotation and wrapped-angle blends for every interpolator and the rewound hit
+// poses (ADR-16168).
+pub mod orient;
+
+// A listen server's in-process player and the hybrid in-process + remote socket (ADR-16182).
+pub use server::{LOCAL_SEAT_INBOX_MESSAGES, LocalSeatError};
+pub use session::LOCAL_SEAT_ADDR;
+pub use socket::{
+    HYBRID_LOCAL_PREFIX, HYBRID_LOCAL_QUEUE_DATAGRAMS, HybridCounters, HybridSocket, is_hybrid_local,
+};
+pub use status::LocalSeatStatus;
+
+// Opt-in playtest telemetry recorders, the `.rgnt` file ring and the summarizer (ADR-16174).
+pub mod playtest;
+
+// Repeat-offender escalation: strikes per address block for removals over abuse, then timed bans
+// (ADR-16173).
+pub mod abuse;
+pub use abuse::AbusePolicy;
+// Build and schema checks at the handshake, the compatible-build list and the typed refusal
+// (ADR-16185).
+pub mod build_check;
+pub use build_check::{RefusalReason, VersionExtension};
+// Ordered per-client encode jobs, their time budget and the agent report (ADR-16441).
+pub mod encode_jobs;
+pub use encode_jobs::{EncodeJobReport, EncodeJobSample, EncodeJobsEntry, NetEncodeJobs};
+// Per-connection client-server input delay policy and controller (spec 120 addendum A1,
+// ADR-16447).
+pub mod input_delay;
+pub use input_delay::{
+    INPUT_DELAY_CALM_MS, InputDelayController, InputDelayError, InputDelayPolicy, MAX_INPUT_DELAY_TICKS,
+};
+// Player-felt netcode state, non-silent rules-mismatch prediction status and play-feel metrics
+// (ADR-17195).
+pub mod play_feel;
+pub use play_feel::{PlayFeelMetrics, PredictionRunState, PredictionStatus, RulesHashState};
+// A server-wide cap on what one flush hands the socket, carried over in a fixed order (ADR-16964).
+pub mod flush_budget;
+pub use flush_budget::{FlushBudget, FlushBudgetStatus};
+// Opt-in compression of large server-authored messages, bounded on decode (ADR-16964).
+pub mod payload_compress;
+pub use payload_compress::{
+    COMPRESSED_PAYLOAD_LAYOUT, COMPRESSED_PAYLOAD_VERSION, PayloadCompression, PayloadCompressionStats,
+    PayloadCompressionStatus, PayloadDecompressError, compress_payload, decompress_payload,
+};
+// Frame-independent network I/O pump and host-side slow-seat health and degradation (ADR-17190).
+pub mod io_pump;
+pub use io_pump::{
+    ClientIoHandle, DEFAULT_IO_PUMP_INTERVAL_MS, IoPumpConfig, IoPumpStats, MAX_PUMP_ACK_AHEAD_TICKS,
+    MAX_STALL_INPUT_RESENDS,
+};
+pub mod slow_seat;
+pub use slow_seat::{SeatHealth, SeatTransportSample, SlowSeatDecision, SlowSeatPolicy, SlowSeatState};

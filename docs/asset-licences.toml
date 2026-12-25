@@ -267,6 +267,20 @@ source = "byte-identical copies of the editor's icon files (.ico, .icns) that `r
 licence = "LicenseRef-PiercingXX-owner"
 ships = true
 
+[[asset]]
+path = "crates/regia_editor/assets/icons/house/*.svg"
+origin = "authored"
+source = "the owner's interface icon set, copied unmodified from the owner's piercingxx-branding ui/icons/svg at commit 14acecd14ac31077be9b9e78e32b69be4c79ee43 (sha256 of every file in crates/regia_editor/assets/icons/README.md); compiled into the editor only (ADR-16115)"
+licence = "LicenseRef-PiercingXX-owner"
+ships = true
+
+[[asset]]
+path = "crates/regia_editor/assets/icons/editor/*.svg"
+origin = "authored"
+source = "line icons drawn for the Regia Editor in the house set's style, no other icon set used as a source (sha256 of every file in crates/regia_editor/assets/icons/README.md); compiled into the editor only (ADR-16115)"
+licence = "LicenseRef-Regia-Engine"
+ships = true
+
 # ---- Notices (ADR-8888) ----------------------------------------------------------------------
 #
 # Every tracked file whose row above is `origin = "third_party"` and `ships = true` must be covered

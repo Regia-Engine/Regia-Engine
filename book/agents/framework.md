@@ -309,3 +309,10 @@ sim.host_hold {"held": true}
 sim.host_restore
 sim.host_step {"ticks": 60}
 ```
+
+## Settings panel paths
+
+`settings.get` and `settings.set` also read and write the in-game settings panel when `path` is
+`panel` or `panel.<field>` (ADR-16502). An extension whose id is `panel` still wins. Tabs, moods
+and presets are `settings.list_tabs` and `settings.apply_preset`. See
+[Settings panel](settings-panel.md).

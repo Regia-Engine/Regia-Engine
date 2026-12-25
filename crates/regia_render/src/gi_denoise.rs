@@ -52,6 +52,13 @@
 //! means and their standard error instead of re-shaded gradient samples). Written from the
 //! papers; the parameter values are the papers' defaults except where ADR-864 records a
 //! measured change.
+//!
+//! The per-pixel short-average change detector ([`GiDenoiseSettings::fast_frames`]) compares a
+//! fast exponential average of the input luminance against the long history's mean, as in an
+//! exponentially-weighted moving-average control chart: Yang, Greenfield and Blake, "Fast
+//! bilateral filtering for natural images" (and its temporal extension), 2009, and the Shewhart
+//! / EWMA control-chart detection rules. Written from those public sources; the parameter values
+//! are the defaults of the `GiDenoiseSettings` `fast_*` fields.
 
 pub(crate) mod gpu;
 pub mod metrics;
@@ -130,6 +137,27 @@ pub struct GiDenoiseSettings {
     pub antilag_sigma: f32,
     /// Side of the anti-lag squares, pixels (2..=[`MAX_ANTILAG_BLOCK`]).
     pub antilag_block: u32,
+    /// Short-average change detector (rule (a)): a fast exponential average of the input
+    /// luminance over this many frames, kept per pixel beside the long history. Where the short
+    /// mean and the reprojected history's luminance mean differ by more than `fast_band` standard
+    /// errors of the short mean plus `fast_floor` of the value, the pixel's light has changed and
+    /// its history is cut to `fast_restart` frames, so the new sample takes over in three or four
+    /// frames. Per-pixel where [`Self::antilag_sigma`] acts per square, so it follows a thin
+    /// moving shadow edge a block average misses. The short average must be shorter than the long
+    /// history (`1 / alpha_moments` frames: 5 at the defaults), or it trails instead of leading the
+    /// change. 0 turns it off. (Yang et al. 2009: two exponential averages compared, as in an EWMA
+    /// control chart.)
+    pub fast_frames: f32,
+    /// The change threshold in standard errors of the short mean (default 3, the usual limit of
+    /// an EWMA control chart). At 1 the threshold sits inside the noise and still pixels trip about
+    /// one frame in ten, which raises the still-area error; at 3 the moving-shadow scenario keeps
+    /// the still error at or below the detector-off value while the trail still falls.
+    pub fast_band: f32,
+    /// The change threshold's floor, as a fraction of the value, so a steady light never trips on
+    /// noise.
+    pub fast_floor: f32,
+    /// The history length a detected change cuts to, frames (at least 1).
+    pub fast_restart: f32,
 }
 
 impl Default for GiDenoiseSettings {
@@ -150,6 +178,10 @@ impl Default for GiDenoiseSettings {
             history_from_first_pass: false,
             antilag_sigma: 5.0,
             antilag_block: 8,
+            fast_frames: 0.0,
+            fast_band: 3.0,
+            fast_floor: 0.05,
+            fast_restart: 1.0,
         }
     }
 }
@@ -225,6 +257,33 @@ impl GiDenoiseSettings {
             return Err(GiDenoiseError::invalid(
                 "antilag_block",
                 format!("{} is not in 2..={MAX_ANTILAG_BLOCK}", self.antilag_block),
+            ));
+        }
+        if !(self.fast_frames.is_finite() && self.fast_frames >= 0.0) {
+            return Err(GiDenoiseError::invalid(
+                "fast_frames",
+                format!(
+                    "{} is not a finite count of frames of at least 0",
+                    self.fast_frames
+                ),
+            ));
+        }
+        if !(self.fast_band.is_finite() && self.fast_band > 0.0) {
+            return Err(GiDenoiseError::invalid(
+                "fast_band",
+                format!("{} is not a finite value above 0", self.fast_band),
+            ));
+        }
+        if !(self.fast_floor.is_finite() && self.fast_floor >= 0.0) {
+            return Err(GiDenoiseError::invalid(
+                "fast_floor",
+                format!("{} is not a finite value of at least 0", self.fast_floor),
+            ));
+        }
+        if !(self.fast_restart.is_finite() && self.fast_restart >= 1.0) {
+            return Err(GiDenoiseError::invalid(
+                "fast_restart",
+                format!("{} is below 1 frame", self.fast_restart),
             ));
         }
         Ok(())
@@ -372,6 +431,9 @@ struct History {
     moments: Vec<[f32; 2]>,
     len: Vec<f32>,
     guide: Vec<[f32; 4]>,
+    /// The short-average change detector's state: `[short mean, short mean square]` of the input
+    /// luminance (a fast exponential average beside the long [`Self::moments`]).
+    short: Vec<[f32; 2]>,
 }
 
 /// The CPU reference denoiser: holds the history of one view.
@@ -470,6 +532,7 @@ impl GiDenoiser {
             moments: temporal.moments,
             len: temporal.len,
             guide: input.guide.to_vec(),
+            short: temporal.short,
         });
         self.frames += 1;
         Ok(GiDenoiseOutput {
@@ -534,6 +597,7 @@ struct Temporal {
     color: Vec<[f32; 3]>,
     moments: Vec<[f32; 2]>,
     len: Vec<f32>,
+    short: Vec<[f32; 2]>,
 }
 
 /// Rec. 709 luminance of linear RGB.
@@ -605,6 +669,7 @@ struct Reprojected {
     color: [f32; 3],
     moments: [f32; 2],
     len: f32,
+    short: [f32; 2],
     valid: bool,
 }
 
@@ -632,6 +697,7 @@ fn reproject(s: &GiDenoiseSettings, f: &Frame<'_>, hist: &History, x: usize, y: 
     ];
     let mut hc = [0.0f32; 3];
     let mut hm = [0.0f32; 2];
+    let mut hs = [0.0f32; 2];
     let mut hl = 0.0f32;
     let mut ws = 0.0f32;
     for (ox, oy, wt) in taps {
@@ -655,6 +721,8 @@ fn reproject(s: &GiDenoiseSettings, f: &Frame<'_>, hist: &History, x: usize, y: 
         }
         hm[0] += wt * hist.moments[j][0];
         hm[1] += wt * hist.moments[j][1];
+        hs[0] += wt * hist.short[j][0];
+        hs[1] += wt * hist.short[j][1];
         hl += wt * hist.len[j];
         ws += wt;
     }
@@ -666,6 +734,7 @@ fn reproject(s: &GiDenoiseSettings, f: &Frame<'_>, hist: &History, x: usize, y: 
         color: hc.map(|v| v * inv),
         moments: hm.map(|v| v * inv),
         len: hl * inv,
+        short: hs.map(|v| v * inv),
         valid: true,
     }
 }
@@ -724,6 +793,7 @@ fn temporal_pass(s: &GiDenoiseSettings, f: &Frame<'_>, history: Option<&History>
         color: vec![[0.0; 3]; n],
         moments: vec![[0.0; 2]; n],
         len: vec![0.0; n],
+        short: vec![[0.0; 2]; n],
     };
     let mut reprojected = vec![Reprojected::default(); n];
     if let Some(hist) = history {
@@ -739,6 +809,8 @@ fn temporal_pass(s: &GiDenoiseSettings, f: &Frame<'_>, history: Option<&History>
     let lambdas = antilag_weights(s, f, &reprojected);
     let b = s.antilag_block as usize;
     let bw = f.w.div_ceil(b);
+    let fast_on = s.fast_frames > 0.0;
+    let fast_alpha = 1.0 / s.fast_frames.max(1.0);
     for y in 0..f.h {
         for x in 0..f.w {
             let i = y * f.w + x;
@@ -748,11 +820,43 @@ fn temporal_pass(s: &GiDenoiseSettings, f: &Frame<'_>, history: Option<&History>
             let c = f.noisy[i];
             let l = luminance(c);
             let r = reprojected[i];
+            // The short average: a fast exponential average of the input luminance beside the
+            // long history. A pixel with no history starts it at this frame's value.
+            let short = if fast_on && r.valid {
+                let s0 = r.short[0];
+                let s1 = r.short[1];
+                [s0 + (l - s0) * fast_alpha, s1 + (l * l - s1) * fast_alpha]
+            } else {
+                [l, l * l]
+            };
+            out.short[i] = short;
             if r.valid {
                 let lambda = lambdas[(y / b) * bw + x / b];
                 let mut len = (r.len + 1.0).min(s.max_history);
                 if lambda > 0.0 {
                     len = len.min((1.0 / lambda).max(1.0));
+                }
+                // Rule (a): the long history's luminance mean against the short mean. Where they
+                // are apart by more than `fast_band` standard errors of the short mean — the long
+                // history's steady-state standard deviation scaled by the short average's own
+                // averaging (`sqrt(alpha / (2 - alpha))`, an EWMA control chart) — plus
+                // `fast_floor` of the value, the light changed and the history is cut.
+                //
+                // A history no longer than the short window is not tested: its long moments are
+                // as young as the short mean, so the variance behind the band is too poor to
+                // trust (one sample has none, which leaves only the floor), and it cannot hold
+                // light older than the short average anyway. A cut also restarts the short
+                // average at this frame's value; otherwise the old short mean is compared next
+                // frame against a one-sample long mean and the cut repeats in still light.
+                if fast_on && r.len >= s.fast_frames {
+                    let long_var = (r.moments[1] - r.moments[0] * r.moments[0]).max(0.0);
+                    let short_se = long_var.sqrt() * (fast_alpha / (2.0 - fast_alpha)).sqrt();
+                    let scale = short[0].abs().max(r.moments[0].abs());
+                    let threshold = s.fast_band * short_se + s.fast_floor * scale;
+                    if (short[0] - r.moments[0]).abs() > threshold {
+                        len = len.min(s.fast_restart);
+                        out.short[i] = [l, l * l];
+                    }
                 }
                 let a = (1.0 / len).max(s.alpha_color).max(lambda);
                 let am = (1.0 / len).max(s.alpha_moments).max(lambda);

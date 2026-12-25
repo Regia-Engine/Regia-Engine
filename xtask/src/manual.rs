@@ -108,7 +108,19 @@ pub fn run(root: &Path, options: ManualOptions) -> Result<ExitCode> {
             .arg(&book)
             .status()
         {
-            Ok(status) if status.success() => println!("manual: mdBook site in book/build/"),
+            Ok(status) if status.success() => {
+                println!("manual: mdBook site in book/build/");
+                let code = crate::book_md::run(
+                    root,
+                    &crate::book_md::Args {
+                        book: PathBuf::from(crate::book::BOOK_DIR),
+                        out: None,
+                    },
+                )?;
+                if code != ExitCode::SUCCESS {
+                    return Ok(code);
+                }
+            }
             Ok(status) => {
                 eprintln!("error: `mdbook build book` failed ({status})");
                 return Ok(ExitCode::FAILURE);
@@ -607,6 +619,11 @@ fn format_facts(name: &str) -> (&'static str, &'static str, &'static str) {
             "regia_framework",
             "`docs/formats/test-presets-ron.md`, [Functional tests](../agents/functional-tests.md)",
         ),
+        "corridor" => (
+            "`<name>.corridor.ron`",
+            "regia_terrain",
+            "`docs/formats/corridor-ron.md`, [Terrain corridors](../agents/terrain-corridor.md)",
+        ),
         "biome" => (
             "`.biome.ron`",
             "regia_procgen",
@@ -774,6 +791,11 @@ fn format_facts(name: &str) -> (&'static str, &'static str, &'static str) {
             "`editor_window_state.ron` (user config)",
             "regia_editor",
             "`docs/formats/editor-window-state-ron.md`",
+        ),
+        "history-markers" => (
+            "`.regia/history/markers.ron`",
+            "regia_editor",
+            "`docs/formats/history-markers-ron.md`",
         ),
         "inspector-pins" => (
             "`inspector_pins.ron` (user config)",

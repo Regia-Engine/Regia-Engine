@@ -2070,10 +2070,17 @@ fn package_ios_app(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
     )?;
 
     let agent = resolved.allow_agent() || args.profile == Profile::Dev;
-    let local_network = match ios.local_network()? {
+    let handoff = package_ios::handoff_enabled(project_dir, ios.handoff) || ios.camera_usage.is_some();
+    let agent_local_network = match ios.local_network()? {
         crate::manifest::IosLocalNetwork::Always => true,
         crate::manifest::IosLocalNetwork::Dev => agent,
         crate::manifest::IosLocalNetwork::Never => false,
+    };
+    let local_network = agent_local_network || handoff;
+    let default_local_network_usage = if handoff {
+        package_ios::DEFAULT_HANDOFF_LOCAL_NETWORK_USAGE
+    } else {
+        package_ios::DEFAULT_LOCAL_NETWORK_USAGE
     };
     let mut extra = serde_json::Map::new();
     extra.insert("ios_min".into(), package_ios::MIN_IOS.into());
@@ -2114,10 +2121,20 @@ fn package_ios_app(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
                 .as_deref()
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
-                .unwrap_or(package_ios::DEFAULT_LOCAL_NETWORK_USAGE)
+                .unwrap_or(default_local_network_usage)
                 .to_owned()
         }),
         microphone_usage: package_macos::microphone_usage(project_dir, ios.microphone_usage.as_deref()),
+        camera_usage: handoff.then(|| {
+            ios.camera_usage
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or(package_ios::DEFAULT_CAMERA_USAGE)
+                .to_owned()
+        }),
+        handoff_bonjour: handoff,
+        agent_bonjour: agent_local_network,
     })?;
     let icon = ios_icon(project_dir, manifest)?;
     let icons = package_ios::icon_pngs(&icon, devices)?;

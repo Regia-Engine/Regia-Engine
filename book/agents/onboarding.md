@@ -100,9 +100,25 @@ windowless editor when none answers and stops it when the server ends ([Headless
 `--http` it serves Streamable HTTP on a loopback port with a bearer token ([MCP over HTTP](mcp-http.md)).
 
 For Claude Code, write `<project>/.mcp.json` in the shape of the template `dist/mcp/regia.mcp.json.example` (the
-absolute path of `regia`, the absolute project path), keeping any other servers in that file. For any other client,
-give the user the same command line for its MCP settings. Write nothing into the assistant's own user-wide settings.
-A client reads the project's MCP file when a session starts in that folder: ask the user to start a new session
+absolute path of `regia`, the absolute project path), keeping any other servers in that file. Codex, Gemini CLI and
+VS Code / Copilot use the shapes from each client's public docs as of 2026-12-19. `regia setup connect` writes the
+project file by default. It writes a user file only when the user asks for `--scope user`. The command is the bare
+name `regia` with args `agent` and `--stdio` (`regia agent --stdio` is the stdio server, and it does not pass
+`--headless`). The client resolves `regia` on `PATH`; the user can edit `command` to an absolute path.
+
+| Client | Project file (default) | User file (`--scope user`) | Notes |
+|---|---|---|---|
+| Claude Code | `<project>/.mcp.json`, key `mcpServers.regia`, absolute `regia`, args `mcp --project` | not written | approve the project server when the client asks |
+| Codex CLI | `<project>/.codex/config.toml`, table `[mcp_servers.regia]` | `~/.codex/config.toml` (`%USERPROFILE%` on Windows) | project file is read for a trusted project only. Alternative: `codex mcp add regia -- regia agent --stdio` |
+| Gemini CLI | `<project>/.gemini/settings.json`, object `mcpServers` | `~/.gemini/settings.json` | the docs warn against underscores in server names; this server is `regia`. Alternative: `gemini mcp add regia` `regia agent --stdio` |
+| VS Code / Copilot | `<project>/.mcp.json`, object `mcpServers`, entry `type` `stdio` | `$COPILOT_HOME/mcp-config.json`, or `~/.copilot/mcp-config.json` when that variable is unset | the workspace file is read only when `chat.mcp.workspaceRootConfig.enabled` is on. Claude Code and this client share `.mcp.json` and the key `regia`; writing one replaces that entry |
+| VS Code, older file | `<project>/.vscode/mcp.json`, object `servers`, only with `--vscode-legacy` | not written | deprecated; the vendor announced removal for 2027-02 |
+| Cursor | configure by hand per the client's docs | configure by hand per the client's docs | this command does not write a Cursor file |
+| review | not written by this command | not written by this command | no documented shape is wired |
+
+`generic-stdio` and `generic-http` still print a snippet and write no client file. `--dry-run` prints a diff and
+writes nothing. An overwrite copies the current file to `<name>.bak` first. `--remove` deletes only the `regia`
+entry. A client reads its project file when a session starts in that folder: ask the user to start a new session
 there and approve the `regia` server, then call `agent.hello` and take a screenshot. What the protocol may change is
 set by the permission profiles in the project's `.regia/agent.toml`.
 

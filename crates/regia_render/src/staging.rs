@@ -28,6 +28,11 @@
 //! (ADR-358). The spill is never mapped (no BAR heap) and is not counted by [`StagingBelt::reserve`],
 //! [`StagingBelt::has_room`] or [`StagingBelt::chunk_counts`].
 //!
+//! **Growth.** A frame whose writes add up to more than one ring chunk uses several per frame, so the
+//! frame after it finds them all in flight and goes to the spill and to transient chunks, every
+//! frame. When frames keep doing that, [`StagingBelt::grow_ring`] makes the ring's chunks large
+//! enough for a whole frame, one chunk per frame, and the smaller ones leave.
+//!
 //! **Warm-up.** A renderer that reserved instances makes the ring and the spill with
 //! [`StagingBelt::warm_ring`] on its warm-up, whether or not a warm-up frame found a chunk in flight
 //! (ADR-3189).
@@ -45,6 +50,14 @@ const MIN_CHUNK: u64 = 1024 * 1024;
 
 /// Chunks the mapped ring keeps (one the GPU reads, one the frame writes); more are transient.
 pub(crate) const RING_CHUNKS: usize = 2;
+
+/// Most bytes of one chunk [`StagingBelt::grow_ring`] makes. A frame that writes more keeps to the
+/// spill and transient chunks.
+const GROWN_CHUNK_CAP: u64 = 32 * 1024 * 1024;
+
+/// [`StagingBelt::overflow`] at which the ring grows: four frames in a row past one chunk, or more
+/// frames when smaller ones (a texture view of the same renderer) come between them.
+const GROW_AT: u32 = 8;
 
 /// Environment variable: `0`/`off` makes the belt's chunks CPU `Vec`s uploaded with
 /// `queue.write_buffer` (the belt before the mapped ring).
@@ -258,6 +271,15 @@ enum Pending {
 pub(crate) struct StagingBelt {
     chunks: Vec<Chunk>,
     pending: Vec<Pending>,
+    /// Bytes written since [`Self::begin_frame`], over every chunk.
+    written: u64,
+    /// Rises by two on a frame that wrote more than the largest ring chunk holds, falls by one on
+    /// any other frame.
+    overflow: u32,
+    /// The most bytes a frame wrote while `overflow` was above zero.
+    overflow_bytes: u64,
+    /// Capacity [`Self::grow_ring`] brings the ring's chunks to; zero while the ring is large enough.
+    grow_to: u64,
 }
 
 impl StagingBelt {
@@ -267,14 +289,7 @@ impl StagingBelt {
     /// to `bytes` could not hold it. Chunks already in the ring stay, so raising a reservation in
     /// steps keeps at most about twice the last one.
     pub(crate) fn reserve(&mut self, device: &wgpu::Device, bytes: u64) {
-        let have = self
-            .chunks
-            .iter()
-            .filter(|c| c.in_ring())
-            .map(|c| c.capacity)
-            .max()
-            .unwrap_or(0);
-        if have >= bytes {
+        if self.largest_ring_chunk() >= bytes {
             return;
         }
         self.chunks
@@ -299,6 +314,49 @@ impl StagingBelt {
         self.spill_once_full(device);
     }
 
+    /// Capacity of the ring's largest chunk; zero for an empty ring.
+    fn largest_ring_chunk(&self) -> u64 {
+        self.chunks
+            .iter()
+            .filter(|c| c.in_ring())
+            .map(|c| c.capacity)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Makes at most one larger ring chunk when the frames before this one kept writing more than
+    /// one chunk holds (see the module docs). Once [`RING_CHUNKS`] chunks hold a whole frame, the
+    /// smaller ones are transient: each is dropped when it is free. Call it after
+    /// [`Self::begin_frame`].
+    pub(crate) fn grow_ring(&mut self, device: &wgpu::Device) {
+        if self.overflow >= GROW_AT {
+            // A quarter more than the frame, so a scene that grows slowly does not outgrow it again.
+            let want = (self.overflow_bytes + self.overflow_bytes / 4).next_power_of_two();
+            if want <= GROWN_CHUNK_CAP {
+                self.grow_to = self.grow_to.max(want);
+            }
+            self.overflow = 0;
+            self.overflow_bytes = 0;
+        }
+        if self.grow_to == 0 || !upload_ring_enabled() {
+            return;
+        }
+        let grow_to = self.grow_to;
+        let large = |c: &&Chunk| c.in_ring() && c.capacity >= grow_to;
+        if self.chunks.iter().filter(large).count() < RING_CHUNKS {
+            self.chunks.push(Chunk::new(device, grow_to));
+        }
+        if self.chunks.iter().filter(large).count() >= RING_CHUNKS {
+            for chunk in &mut self.chunks {
+                if chunk.in_ring() && chunk.capacity < grow_to {
+                    chunk.transient = true;
+                }
+            }
+            self.grow_to = 0;
+        }
+        self.spill_once_full(device);
+    }
+
     /// Whether `bytes` more fit in the chunks free to write now (a write of that size would not
     /// create a chunk). A ring chunk the GPU still reads (unmapped, remap pending) has no room:
     /// a write would land in a new chunk instead. The spill chunk does not count: it is kept for
@@ -317,6 +375,16 @@ impl StagingBelt {
     /// reads the chunk would fail that submit's validation).
     pub(crate) fn begin_frame(&mut self) {
         self.pending.clear();
+        let written = std::mem::take(&mut self.written);
+        if written > self.largest_ring_chunk() {
+            self.overflow += 2;
+            self.overflow_bytes = self.overflow_bytes.max(written);
+        } else {
+            self.overflow = self.overflow.saturating_sub(1);
+            if self.overflow == 0 {
+                self.overflow_bytes = 0;
+            }
+        }
         for chunk in &mut self.chunks {
             match &mut chunk.backing {
                 Backing::Cpu(cpu) => {
@@ -606,6 +674,7 @@ impl StagingBelt {
     fn alloc(&mut self, device: &wgpu::Device, data: &[u8], align: u64) -> (usize, u64, u64) {
         let size = align_up(data.len() as u64, BUFFER_ALIGN);
         let align = align.max(BUFFER_ALIGN);
+        self.written += size;
         // Ring (and transient) chunks first, the spill only when none of them has room.
         for spill in [false, true] {
             for (index, chunk) in self.chunks.iter_mut().enumerate() {
@@ -882,25 +951,51 @@ pub(crate) fn sink_write_changed(
     range.len()
 }
 
-/// [`write_changed`] through [`StagingBelt::defer`] (before the frame encoder exists).
-pub(crate) fn defer_changed(
+/// [`write_changed`] for a list the caller rebuilds each frame: `held` is the last list written.
+/// Where the lists are as long as each other the two trade places instead of a copy, so `fresh`
+/// is scratch afterwards (its contents are unspecified).
+pub(crate) fn write_changed_list<T: bytemuck::Pod>(
+    belt: &mut StagingBelt,
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    buffer: &wgpu::Buffer,
+    fresh: &mut Vec<T>,
+    held: &mut Vec<T>,
+) -> usize {
+    let bytes: &[u8] = bytemuck::cast_slice(fresh);
+    let Some(range) = changed_range(bytemuck::cast_slice(held), bytes) else {
+        return 0;
+    };
+    belt.write(device, encoder, buffer, range.start as u64, &bytes[range.clone()]);
+    hold(fresh, held);
+    range.len()
+}
+
+/// [`write_changed_list`] through [`StagingBelt::defer`] (before the frame encoder exists).
+pub(crate) fn defer_changed_list<T: bytemuck::Pod>(
     belt: &mut StagingBelt,
     device: &wgpu::Device,
     buffer: &wgpu::Buffer,
-    bytes: &[u8],
-    cache: &mut Vec<u8>,
+    fresh: &mut Vec<T>,
+    held: &mut Vec<T>,
 ) -> usize {
-    let Some(range) = changed_range(cache, bytes) else {
+    let bytes: &[u8] = bytemuck::cast_slice(fresh);
+    let Some(range) = changed_range(bytemuck::cast_slice(held), bytes) else {
         return 0;
     };
     belt.defer(device, buffer, range.start as u64, &bytes[range.clone()]);
-    if cache.len() == bytes.len() {
-        cache[range.clone()].copy_from_slice(&bytes[range.clone()]);
-    } else {
-        cache.clear();
-        cache.extend_from_slice(bytes);
-    }
+    hold(fresh, held);
     range.len()
+}
+
+/// Makes `held` the list `fresh` is. A list of another length is copied, so `fresh` keeps the room
+/// it grew to.
+fn hold<T: Copy>(fresh: &mut Vec<T>, held: &mut Vec<T>) {
+    if held.len() == fresh.len() {
+        std::mem::swap(fresh, held);
+    } else {
+        held.clone_from(fresh);
+    }
 }
 
 /// `size_of` helper kept so a padding change fails a unit test rather than a GPU one.
@@ -958,6 +1053,39 @@ mod tests {
         let range = changed_range(&a, &b).expect("differs");
         c[range.clone()].copy_from_slice(&b[range]);
         assert_eq!(c, b);
+    }
+
+    /// The held list is the last one written whatever the lengths do, and lists of one length
+    /// trade places.
+    #[test]
+    fn a_held_list_is_the_last_one_written() {
+        let device = crate::test_device();
+        let mut belt = StagingBelt::default();
+        let buffer = device.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("held list"),
+            size: 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut held: Vec<u32> = Vec::new();
+        for (list, written) in [
+            (vec![1, 2, 3, 4], 16),
+            (vec![1, 2, 3, 4], 0),
+            (vec![1, 2, 9, 4], 4),
+            (vec![1, 2, 9], 12),
+            (vec![7, 2, 9], 4),
+            (Vec::new(), 0),
+        ] {
+            let mut fresh = list.clone();
+            let fresh_at = fresh.as_ptr();
+            let same_len = held.len() == list.len();
+            let wrote = defer_changed_list(&mut belt, &device.device, &buffer, &mut fresh, &mut held);
+            assert_eq!(wrote, written, "{list:?}");
+            if wrote > 0 {
+                assert_eq!(held, list);
+                assert_eq!(held.as_ptr() == fresh_at, same_len, "{list:?}");
+            }
+        }
     }
 
     #[test]
@@ -1122,6 +1250,79 @@ mod tests {
             read_back(&device, &dst, size).iter().all(|&b| b == 4),
             "the last frame's bytes"
         );
+    }
+
+    /// Frames that each write more than one ring chunk holds: the ring grows to two chunks that
+    /// hold a whole frame, the smaller ones leave, nothing is created after that, and every
+    /// frame's bytes arrive. One such frame alone grows nothing.
+    #[test]
+    fn a_ring_the_frames_keep_outgrowing_grows_to_hold_one() {
+        if !upload_ring_enabled() {
+            return;
+        }
+        const WRITES: usize = 5;
+        const SIZE: usize = 600 * 1024;
+        let (_turn, device) = crate::isolated_test_device();
+        let targets: Vec<wgpu::Buffer> = (0..WRITES)
+            .map(|_| {
+                device.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("dst"),
+                    size: SIZE as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        let queue = crate::device::TrackedQueue::observe(&device.queue);
+        let mut belt = StagingBelt::default();
+        belt.warm_ring(&device.device, 1024);
+        let frame = |belt: &mut StagingBelt, writes: usize, tag: u8| {
+            belt.begin_frame();
+            belt.grow_ring(&device.device);
+            let mut encoder = device
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+            for (i, dst) in targets.iter().take(writes).enumerate() {
+                let bytes = vec![tag + i as u8; SIZE];
+                belt.write(&device.device, &mut encoder, dst, 0, &bytes);
+            }
+            belt.upload(&queue);
+            device.queue.submit([encoder.finish()]);
+            belt.after_submit();
+            settle(&device, belt);
+        };
+        let ring = |belt: &StagingBelt| -> Vec<u64> {
+            belt.chunks
+                .iter()
+                .filter(|c| c.in_ring())
+                .map(|c| c.capacity)
+                .collect()
+        };
+        frame(&mut belt, WRITES, 10);
+        for _ in 0..4 {
+            frame(&mut belt, 1, 20);
+        }
+        assert_eq!(
+            ring(&belt),
+            [MIN_CHUNK; RING_CHUNKS],
+            "one large frame is a burst"
+        );
+        for tag in 0..8 {
+            frame(&mut belt, WRITES, 30 + tag);
+        }
+        // 3 000 KiB a frame, with a quarter more: 4 MiB.
+        let grown = [4 * MIN_CHUNK; RING_CHUNKS];
+        assert_eq!(ring(&belt), grown);
+        for tag in 0..4 {
+            frame(&mut belt, WRITES, 50 + tag);
+            assert_eq!(ring(&belt), grown);
+            assert_eq!(belt.chunk_counts().0, RING_CHUNKS, "the smaller chunks left");
+            assert_eq!(belt.spill_used(), Some(0), "the ring held frame {tag}");
+        }
+        for (i, dst) in targets.iter().enumerate() {
+            let got = read_back(&device, dst, SIZE as u64);
+            assert!(got.iter().all(|&b| b == 53 + i as u8), "write {i}");
+        }
     }
 
     /// A dense frame with the frame before it still in flight: the second ring chunk takes its

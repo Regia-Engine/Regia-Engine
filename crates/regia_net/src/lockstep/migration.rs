@@ -13,6 +13,8 @@
 //! next tick; the winner waits for every survivor or [`MigrationConfig::hello_wait_ms`] and
 //! resumes the match at the **highest** next tick, so nobody steps back. If the winner does not
 //! answer within [`MigrationConfig::next_candidate_after_ms`], seats move to the next ranked.
+//! There is no minimum seat count (ADR-16110): a lone survivor is elected and resumes the match on
+//! its own.
 //!
 //! The module is sans-IO like the rest of lockstep: a [`HostMigration`] per seat takes the seat,
 //! the time and the messages that arrived, and hands out [`MigrationAction`]s (listen, connect,
@@ -276,8 +278,12 @@ impl RttMatrix {
         for _ in 0..n {
             let seat = SeatId(r.u16()?);
             let ms = r.u16()?;
+            // A seat listed twice reads as its last entry in both maps, so a matrix read from a
+            // hostile list encodes again to the same matrix.
             if ms == RTT_SILENT {
                 silent.insert(seat);
+            } else {
+                silent.remove(&seat);
             }
             host_rtt_ms.insert(seat, (ms <= RTT_MAX_MS).then_some(ms));
         }
@@ -645,7 +651,10 @@ pub enum MigrationEvent {
         /// The first frame it builds.
         tick: u64,
     },
-    /// No seat is left to elect: every survivor was tried. The match cannot continue.
+    /// No seat is left to elect: this seat is not one the round-trip matrix and the roster list
+    /// (no matrix arrived yet, or it is not a member), so it cannot lead and has no one to
+    /// follow. A member seat never sees it: when every other survivor was tried it resumes the
+    /// match alone (ADR-16110).
     NoCandidate,
 }
 
@@ -680,6 +689,9 @@ enum Phase {
     Leading {
         since_ms: u64,
         listening: Option<u16>,
+        /// No re-host listener and none wanted: no other survivor is left to connect, so this
+        /// seat resumes the match alone without one.
+        alone: bool,
         /// The survivors that have to say hello.
         expected: BTreeSet<SeatId>,
         hellos: BTreeMap<SeatId, u64>,
@@ -916,21 +928,17 @@ impl HostMigration {
             Phase::Leading {
                 since_ms,
                 listening,
+                alone,
                 expected,
                 hellos,
                 ..
             } => {
+                // Survivors that never said hello are left behind when the wait is over, all of
+                // them included: a lone survivor resumes the match on its own (ADR-16110).
                 let all = expected.iter().all(|s| hellos.contains_key(s));
                 let over = now_ms.saturating_sub(*since_ms) >= self.config.hello_wait_ms;
-                let nobody = hellos.is_empty() && !expected.is_empty();
-                let listening = listening.is_some();
-                if over && nobody {
-                    // Nobody came: this seat alone lost the host (or every other survivor died).
-                    // It never runs the match on its own while others may still be in it.
-                    self.actions.push_back(MigrationAction::StopListening);
-                    self.phase = Phase::Watching;
-                    self.events.push_back(MigrationEvent::NoCandidate);
-                } else if listening && (all || over) {
+                let ready = listening.is_some() || *alone;
+                if ready && (all || over) {
                     self.finish(seat, now_ms);
                 }
             }
@@ -957,6 +965,25 @@ impl HostMigration {
         self.ranking = rank_survivors(&self.matrix, &survivors);
         let rank = self.tried.len();
         let Some(&winner) = self.ranking.first() else {
+            if self.tried.contains(&self.seat) {
+                // This seat gave up leading only because it could not listen, and every other
+                // survivor was given up on since: nobody is left to connect, so it resumes the
+                // match alone, without a listener.
+                self.events.push_back(MigrationEvent::Electing {
+                    winner: self.seat,
+                    rank,
+                });
+                self.phase = Phase::Leading {
+                    since_ms: now_ms,
+                    listening: None,
+                    alone: true,
+                    expected: BTreeSet::new(),
+                    hellos: BTreeMap::new(),
+                    claimed: BTreeSet::new(),
+                    frames: BTreeMap::new(),
+                };
+                return;
+            }
             self.phase = Phase::Watching;
             self.events.push_back(MigrationEvent::NoCandidate);
             return;
@@ -970,6 +997,7 @@ impl HostMigration {
             self.phase = Phase::Leading {
                 since_ms: now_ms,
                 listening: None,
+                alone: false,
                 expected,
                 hellos: BTreeMap::new(),
                 claimed: BTreeSet::new(),
@@ -1014,12 +1042,19 @@ impl HostMigration {
     }
 
     /// None of the 16 ports was free: this seat gives up leading; the others move on to the next
-    /// ranked when it does not answer, and so does this seat.
+    /// ranked when it does not answer, and so does this seat. A leader that waits for no other
+    /// survivor needs no listener and resumes the match alone; so does one whose every other
+    /// survivor is given up on later.
     pub fn listen_failed<G: NetGame>(&mut self, seat: &LockstepSeat<G>, now_ms: u64) {
-        if matches!(self.phase, Phase::Leading { .. }) {
-            self.tried.insert(self.seat);
-            self.elect(seat, now_ms);
+        let Phase::Leading { expected, alone, .. } = &mut self.phase else {
+            return;
+        };
+        if expected.is_empty() {
+            *alone = true;
+            return;
         }
+        self.tried.insert(self.seat);
+        self.elect(seat, now_ms);
     }
 
     /// The connection to the winner `to` is up (its static key verified): this seat claims its
@@ -1379,3 +1414,152 @@ pub(crate) const TEST_KIND_ELECT: u8 = KIND_ELECT;
 pub(crate) const TEST_KIND_HELLO: u8 = KIND_HELLO;
 #[cfg(test)]
 pub(crate) const TEST_KIND_RESUME: u8 = KIND_RESUME;
+
+/// `open` against what a seat of the match can send. Every seat holds the migration secret (the
+/// roster shares it), so the MAC keeps out other processes but not a hostile seat: whatever
+/// follows a valid MAC reaches the body decoders.
+#[cfg(test)]
+mod open_props {
+    use regia_core::fuzz::{FuzzRng, mutate_bytes};
+
+    use super::*;
+
+    /// The longest hello-frame body these properties accept (the config default input cap times
+    /// the frame's seat cap, as `HostMigration::receive` computes it).
+    const MAX_BODY: usize = 1_024 * MAX_SEATS;
+
+    fn roster() -> MigrationRoster {
+        MigrationRoster {
+            match_id: 0x0FE1_0D00,
+            secret: [9; 32],
+            port: 40_200,
+            host_seat: None,
+            seats: (0..4)
+                .map(|s| RosterSeat {
+                    seat: SeatId(s),
+                    key: ServerKey([s as u8; 32]),
+                    ip: None,
+                    generation: 0,
+                })
+                .collect(),
+        }
+    }
+
+    /// `signed` with the MAC a seat holding the roster's secret computes.
+    fn with_mac(roster: &MigrationRoster, signed: &[u8]) -> Vec<u8> {
+        let mut out = signed.to_vec();
+        out.extend_from_slice(blake3::keyed_hash(&roster.mac_key(), signed).as_bytes());
+        out
+    }
+
+    /// A count in `0..=16` most of the time and up to `limit` one time in four.
+    fn up_to(rng: &mut FuzzRng, limit: usize) -> usize {
+        if rng.chance(4) {
+            rng.below(limit + 1)
+        } else {
+            rng.below(17)
+        }
+    }
+
+    /// A matrix as a host shares it: silent seats carry no round trip, pairs are keyed low seat
+    /// first.
+    fn matrix(rng: &mut FuzzRng) -> RttMatrix {
+        let mut m = RttMatrix {
+            version: rng.next_u64() as u32,
+            ..RttMatrix::default()
+        };
+        for _ in 0..up_to(rng, MAX_SEATS) {
+            let seat = SeatId(rng.next_u64() as u16);
+            if rng.chance(5) {
+                m.silent.insert(seat);
+                m.host_rtt_ms.insert(seat, None);
+            } else {
+                m.silent.remove(&seat);
+                let ms = (!rng.chance(4)).then(|| rng.below(usize::from(RTT_MAX_MS) + 1) as u16);
+                m.host_rtt_ms.insert(seat, ms);
+            }
+        }
+        for _ in 0..up_to(rng, MAX_SEATS) {
+            let (a, b) = (rng.next_u64() as u16, rng.next_u64() as u16);
+            m.pair_rtt_ms
+                .insert((SeatId(a.min(b)), SeatId(a.max(b))), rng.next_u64() as u16);
+        }
+        m
+    }
+
+    fn body(rng: &mut FuzzRng) -> Body {
+        match rng.below(5) {
+            0 => Body::Claim { matrix: matrix(rng) },
+            1 => Body::Elect {
+                next: rng.next_u64(),
+                matrix: matrix(rng),
+            },
+            2 => Body::HelloFrames {
+                base_tick: rng.next_u64(),
+                bodies: (0..up_to(rng, MAX_FRAMES_PER_PAYLOAD))
+                    .map(|_| (0..rng.below(300)).map(|_| rng.byte()).collect())
+                    .collect(),
+            },
+            3 => Body::Hello { next: rng.next_u64() },
+            _ => Body::Resume {
+                tick: rng.next_u64(),
+                in_ticks: rng.next_u64() as u32,
+            },
+        }
+    }
+
+    /// A sealed body opens to itself; a mutation sealed again by a seat never panics `open`, and
+    /// a body it accepts survives a re-seal unchanged (a winner that passes on a matrix it read
+    /// passes on the same matrix).
+    #[test]
+    fn sealed_mutations_open_without_panic_and_reseal_stably() {
+        let roster = roster();
+        for seed in 0..192u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x316A);
+            let from = SeatId(rng.below(4) as u16);
+            let value = body(&mut rng);
+            let sealed = seal(&roster, 3, from, &value);
+            let msg = open(&roster, &sealed, MAX_BODY).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            assert_eq!((msg.epoch, msg.from, &msg.body), (3, from, &value), "seed {seed}");
+            let signed = &sealed[..sealed.len() - MAC_BYTES];
+            for _ in 0..24 {
+                let bytes = with_mac(&roster, &mutate_bytes(signed, &mut rng));
+                let Ok(got) = open(&roster, &bytes, MAX_BODY) else {
+                    continue;
+                };
+                let again = seal(&roster, got.epoch, got.from, &got.body);
+                let back = open(&roster, &again, MAX_BODY)
+                    .unwrap_or_else(|e| panic!("seed {seed}: re-sealed message: {e}"));
+                assert_eq!(back.body, got.body, "seed {seed}: re-sealed body");
+            }
+        }
+    }
+
+    /// A matrix that lists one seat twice, silent and then measured, reads as the last entry
+    /// says, so encoding it again gives the same matrix.
+    #[test]
+    fn a_seat_listed_twice_reads_as_its_last_entry() {
+        let roster = roster();
+        let mut w = WireWriter::with_capacity(64);
+        w.u8(KIND_CLAIM);
+        w.u64(roster.match_id);
+        w.u32(0);
+        w.u16(1);
+        w.u32(7);
+        w.u16(2);
+        w.u16(2);
+        w.u16(RTT_SILENT);
+        w.u16(2);
+        w.u16(40);
+        w.u16(0);
+        let msg = open(&roster, &with_mac(&roster, &w.finish()), MAX_BODY).expect("opens");
+        let Body::Claim { matrix } = &msg.body else {
+            panic!("not a claim: {:?}", msg.body);
+        };
+        assert_eq!(matrix.host_rtt_ms.get(&SeatId(2)), Some(&Some(40)));
+        assert!(!matrix.silent.contains(&SeatId(2)), "{matrix:?}");
+        let again = seal(&roster, msg.epoch, msg.from, &msg.body);
+        let back = open(&roster, &again, MAX_BODY).expect("re-sealed opens");
+        assert_eq!(back.body, msg.body);
+    }
+}

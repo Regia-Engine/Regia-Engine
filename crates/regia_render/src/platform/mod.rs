@@ -120,3 +120,12 @@ pub(crate) use web::{
     at_exit, browser_backends, device_allocated_bytes, keeps_vulkan_drivers_loaded,
     lower_current_thread_priority, macos_system_version_plist, process_age,
 };
+
+#[cfg(all(target_os = "linux", regia_acquire_poll))]
+pub(crate) use linux::arm_acquire_poll;
+
+/// Backends without a bounded acquire keep the last presented image while backgrounded.
+#[cfg(not(all(target_os = "linux", regia_acquire_poll)))]
+pub(crate) fn arm_acquire_poll(_: &wgpu::Surface<'_>) -> bool {
+    false
+}

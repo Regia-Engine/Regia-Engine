@@ -1,10 +1,12 @@
 # BRDF energy model
 
 A surface should never reflect more light than it receives. The shipped BRDF breaks that rule
-at grazing angles. A white dielectric seen nearly edge-on reflects up to 1.12 times the incident
-energy with the material's `multi_scatter` flag, and 1.68 times without it. The look-measure
-audit found it, and `regia_pt`'s `cpu_brdf.rs` tests pin those bounds. The rims of light-coloured
-plastic, paint and stone come out too bright, most in an even, bright environment.
+at grazing angles. A white dielectric seen nearly edge-on reflects 1.68 times the incident
+energy without the material's `multi_scatter` flag. With the flag it reached 1.12 times until the
+DFG table integrated the same lobe as the direct light (ADR-16237); it now stays within 1.004. The
+look-measure audit found the excess, and `regia_pt`'s `cpu_brdf.rs` tests pin those bounds. Without
+`multi_scatter`, the rims of light-coloured plastic, paint and stone come out too bright, most in
+an even, bright environment.
 
 ADR-2632 adds an energy-conserving model next to the shipped one:
 
@@ -15,7 +17,7 @@ ADR-2632 adds an energy-conserving model next to the shipped one:
 
 Under `compensated`, a white furnace returns at most 1 + 0.01 at every view angle (n·v 0.05 to
 0.95), roughness (0.05 to 1) and metallic value, with and without `multi_scatter`. The 0.01 is
-the 8-bit, 32 × 32 DFG table. The model is reciprocal: f(v, l) = f(l, v). White materials with
+the 32 × 32 DFG table's bilinear lookup. The model is reciprocal: f(v, l) = f(l, v). White materials with
 `multi_scatter` stay at 0.95 or more, so the excess is not traded for a deficit. The CPU sweep and
 the path tracer's furnace on lavapipe check all of this. See `docs/evidence/brdf-energy/` for the
 before and after plates.

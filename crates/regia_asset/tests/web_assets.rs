@@ -900,6 +900,18 @@ fn web_texture_formats_preserve_semantics_inspects_basis_and_precooked_variants(
         (bc7.encoding, bc7.srgb, bc7.levels),
         (WebTextureEncoding::Bc(BcnKind::Bc7), true, 4)
     );
+    let bc2 = inspect_ktx2(&ktx2_blob(
+        Some(ktx2::Format::BC2_SRGB_BLOCK),
+        None,
+        8,
+        8,
+        &[64, 16],
+    ))
+    .expect("the test step succeeds");
+    assert_eq!(
+        (bc2.encoding, bc2.srgb, bc2.levels),
+        (WebTextureEncoding::Bc(BcnKind::Bc2), true, 2)
+    );
     let bc5 = inspect_ktx2(&ktx2_blob(Some(ktx2::Format::BC5_UNORM_BLOCK), None, 4, 4, &[16]))
         .expect("the test step succeeds");
     assert_eq!(

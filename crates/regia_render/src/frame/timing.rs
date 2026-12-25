@@ -142,6 +142,8 @@ pub struct FrameExtent {
     pub internal: (u32, u32),
     /// `"native"`, `"TAAU"`, `"TSR"`, `"FSR 3"`, `"SGSR"` or `"bilinear"`.
     pub upscaler: &'static str,
+    /// Why the internal size was chosen: `native`, `profile`, `user`, `agent` or `backing_scale`.
+    pub resolution_reason: &'static str,
 }
 
 /// Named GPU pass timings of the last frame (milliseconds), when the device
@@ -232,6 +234,12 @@ pub struct GpuTimings {
     /// after the refraction copy and before [`Self::forward_glass_ms`], inside
     /// [`Self::forward_ms`]; 0 on a frame without it; ADR-7986).
     pub glass_front_layer_ms: f32,
+    /// Far-field canopy density clipmap fill pass (`canopy_medium.fill`, ADR-16450; 0 when off
+    /// or no slabs were filled).
+    pub canopy_medium_fill_ms: f32,
+    /// Far-field canopy density clipmap derive and column pass (`canopy_medium.derive`,
+    /// ADR-16450; 0 when off or no slabs were derived).
+    pub canopy_medium_derive_ms: f32,
     /// Which frame-graph node's record site wrote each stamp of this sample, and the nodes the
     /// frame recorded (ADR-5386): read through [`Self::node_passes`] and [`Self::stamps`].
     pub stamp_nodes: GpuStampNodes,
@@ -308,9 +316,10 @@ pub struct GpuStamp {
 
 /// The node whose interval each stamp bounds, by ranges of queries (ADR-5386). The frame's first
 /// stamp (0) and [`END_QUERY`] are not listed: they bound the frame.
-const STAMP_OWNERS: [(u32, u32, BuiltinNode); 25] = [
+const STAMP_OWNERS: [(u32, u32, BuiltinNode); 26] = [
     (1, 1, BuiltinNode::Shadows),
     (SHADOW_KIND_QUERY_BASE, 5, BuiltinNode::Shadows),
+    (CANOPY_QUERY_BASE, 3, BuiltinNode::Shadows),
     (2, 1, BuiltinNode::ClusterLights),
     (DDGI_QUERY_BASE, 2, BuiltinNode::GiProbes),
     (DDGI_STAGE_QUERY_BASE, 8, BuiltinNode::GiProbes),
@@ -520,23 +529,27 @@ impl GpuTimings {
 /// Timestamp queries per frame: ten pass boundaries (ADR-027), three outdoor
 /// begin/end pairs (atmosphere, clouds, fog), one stamp after the outdoor
 /// composite that starts the upscale interval, and one at the end of the encoder; the
-/// sub-stage stamps follow (temporal split at 49..51, ADR-10792; water pass HDR/LDR pairs
-/// at 51..55, ADR-11579).
-pub(super) const TIMESTAMP_QUERIES: u32 = 55;
+/// sub-stage stamps follow (canopy medium fill/derive stamps at 49..52, ADR-16450;
+/// temporal split at 52..54, ADR-10792; water pass HDR/LDR pairs at 54..58, ADR-11579).
+pub(super) const TIMESTAMP_QUERIES: u32 = 58;
 
 /// Stamps around the dedicated water render pass inside `translucent_hdr` (`[before, after]`,
 /// ADR-11579). Written only when an active water layer draws in the HDR pass.
-pub(super) const WATER_HDR_QUERY_BASE: u32 = 51;
+pub(super) const WATER_HDR_QUERY_BASE: u32 = 54;
 
 /// Stamps around the dedicated water render pass inside `translucent_layers` (`[before, after]`,
 /// ADR-11579). Written only when an active water layer draws in the display pass.
-pub(super) const WATER_LDR_QUERY_BASE: u32 = 53;
+pub(super) const WATER_LDR_QUERY_BASE: u32 = 56;
 
 /// Stamps inside the upscale interval (16 to 9, ADR-10792): `[the temporal step's first command,
 /// after the velocity pass (or right after the first when the step draws no velocity)]`. Written
 /// on every timed frame that reaches the temporal step; an unwritten pair reads 0 in
 /// [`GpuTimings::temporal_stages_ms`].
-pub(super) const TEMPORAL_QUERY_BASE: u32 = 49;
+pub(super) const TEMPORAL_QUERY_BASE: u32 = 52;
+
+/// Stamps around the far-field canopy density clipmap compute passes (`[before fill, between
+/// fill and derive, after derive]`, ADR-16450). Written inside `FrameSite::Shadows`.
+pub(super) const CANOPY_QUERY_BASE: u32 = 49;
 
 /// Stamps around the refraction copy and the glass front-layer pass, between the forward pass's
 /// opaque part and its translucent section: `[before copy, after copy, before front layer, after
@@ -1074,12 +1087,16 @@ impl FrameRenderer {
                     // Written only on frames that refract: an unwritten pair reads 0.
                     refraction_copy_ms: written_ms(GLASS_SPLIT_QUERY_BASE, GLASS_SPLIT_QUERY_BASE + 1),
                     glass_front_layer_ms: written_ms(GLASS_SPLIT_QUERY_BASE + 2, GLASS_SPLIT_QUERY_BASE + 3),
+                    canopy_medium_fill_ms: written_ms(CANOPY_QUERY_BASE, CANOPY_QUERY_BASE + 1),
+                    canopy_medium_derive_ms: written_ms(CANOPY_QUERY_BASE + 1, CANOPY_QUERY_BASE + 2),
                     stamp_nodes: slot.nodes,
                 });
             }
             newest
         };
         if let Some(timings) = newest {
+            self.canopy_medium
+                .note_gpu_timings(timings.canopy_medium_fill_ms, timings.canopy_medium_derive_ms);
             self.last_timings = timings;
         }
     }

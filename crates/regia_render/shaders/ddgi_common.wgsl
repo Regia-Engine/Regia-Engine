@@ -81,6 +81,8 @@ struct DdgiUniform {
     fill: vec4<f32>,
     // The frame's extra directional lights (ADR-7254): per slot the direction toward the light
     // (w > 0 when on), then illuminance × colour (lux). Unshadowed, as the forward shades them.
+    // The colour rows' w carry the moving-caster hold (ADR-16364): [1].w the region's first word
+    // over 4 (0: off), [3].w the hold in frames, [5].w the held hysteresis.
     extra_dir: array<vec4<f32>, 6>,
 }
 

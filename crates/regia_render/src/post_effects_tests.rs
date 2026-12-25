@@ -838,3 +838,115 @@ fn an_infinite_far_plane_keeps_the_focus() {
         );
     }
 }
+
+/// The EV100 whose exposure multiplier is exactly 1 (`exposure_from_ev100`: `1 / (1.2 · 2^ev)`):
+/// a texel's linear value reaches the tone curve unchanged.
+fn unit_exposure_ev100() -> f32 {
+    -(1.2f32).log2()
+}
+
+/// Runs the post stack on a flat `color` frame with `settings` into a float output (the deep
+/// display image, no 8-bit quantization) and returns its centre texel before the output transfer:
+/// the display value decoded by the inverse of `encode_srgb` (`v^2.2`).
+fn gpu_tonemap_linear(device: &crate::RenderDevice, settings: &PostSettings, color: [f32; 3]) -> [f32; 3] {
+    let d = &device.device;
+    let (w, h) = (8u32, 8u32);
+    let texels = vec![[color[0], color[1], color[2], 1.0]; (w * h) as usize];
+    let hdr = rgba16f_texture(device, w, h, &texels);
+    let hdr_view = hdr.create_view(&wgpu::TextureViewDescriptor::default());
+    let out = d.create_texture(&wgpu::TextureDescriptor {
+        label: Some("tonemap test output"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let out_view = out.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut chain = PostChain::default();
+    let mut belt = crate::staging::StagingBelt::default();
+    belt.begin_frame();
+    let mut encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    chain
+        .record(
+            d,
+            &mut belt,
+            &mut encoder,
+            &hdr_view,
+            w,
+            h,
+            settings,
+            &out_view,
+            wgpu::TextureFormat::Rgba16Float,
+            [0.0; 4],
+            None,
+            PostAa::default(),
+        )
+        .expect("post stack");
+    belt.upload(&device.tracked_queue());
+    device.queue.submit([encoder.finish()]);
+    chain.map_after_submit();
+    let state = chain.state.as_ref().expect("post state");
+    let deep = state
+        .tonemapped_deep
+        .as_ref()
+        .expect("a float output keeps a deep display image");
+    let px = read_rgba(device, deep.view.texture(), w, h)[(h / 2 * w + w / 2) as usize];
+    [px[0], px[1], px[2]].map(|v| v.max(0.0).powf(2.2))
+}
+
+/// `TonemapOperator::None` is the identity tone curve: at an exposure multiplier of 1 (0 EV of
+/// exposure) linear 0.5 prints as 0.5 before the output transfer, a colored texel keeps its
+/// channels (no default-look contrast or saturation), values above 1 clamp to 1, and the exposure
+/// still applies (+1 EV of compensation prints 0.25 as 0.5).
+#[test]
+fn the_identity_tone_curve_keeps_linear_values_after_the_exposure() {
+    let device = gpu();
+    let none = PostSettings {
+        exposure_ev: unit_exposure_ev100(),
+        tonemap: crate::post::TonemapOperator::None,
+        ..PostSettings::golden_deterministic()
+    };
+    assert!((none.exposure_scale() - 1.0).abs() < 1e-6);
+    let close = |got: [f32; 3], want: [f32; 3], what: &str| {
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 2e-3, "{what}: got {got:?}, want {want:?}");
+        }
+    };
+    close(
+        gpu_tonemap_linear(&device, &none, [0.5; 3]),
+        [0.5; 3],
+        "linear 0.5",
+    );
+    close(
+        gpu_tonemap_linear(&device, &none, [0.5, 0.25, 0.1]),
+        [0.5, 0.25, 0.1],
+        "a colored texel",
+    );
+    close(
+        gpu_tonemap_linear(&device, &none, [2.0, 0.5, 4.0]),
+        [1.0, 0.5, 1.0],
+        "over-range channels",
+    );
+    let brighter = PostSettings {
+        exposure_compensation: 1.0,
+        ..none.clone()
+    };
+    close(
+        gpu_tonemap_linear(&device, &brighter, [0.25; 3]),
+        [0.5; 3],
+        "+1 EV of compensation",
+    );
+    let agx = PostSettings {
+        tonemap: crate::post::TonemapOperator::AgX,
+        ..none
+    };
+    let shifted = gpu_tonemap_linear(&device, &agx, [0.5; 3]);
+    assert!((shifted[0] - 0.5).abs() > 0.02, "AgX left 0.5 at {shifted:?}");
+}

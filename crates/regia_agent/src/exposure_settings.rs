@@ -45,23 +45,14 @@ pub(crate) const METER_FIELDS: &[&str] = &[
 ];
 
 /// The tonemap operator names `tonemap` accepts.
-pub(crate) const TONEMAPS: &[&str] = &["agx", "aces_fitted", "neutral"];
+pub(crate) const TONEMAPS: &[&str] = &["agx", "aces_fitted", "neutral", "none"];
 
 fn tonemap_name(op: TonemapOperator) -> &'static str {
-    match op {
-        TonemapOperator::AgX => "agx",
-        TonemapOperator::AcesFitted => "aces_fitted",
-        TonemapOperator::Neutral => "neutral",
-    }
+    op.name()
 }
 
 fn parse_tonemap(name: &str) -> Option<TonemapOperator> {
-    match name.to_ascii_lowercase().replace('-', "_").as_str() {
-        "agx" => Some(TonemapOperator::AgX),
-        "aces_fitted" | "aces" => Some(TonemapOperator::AcesFitted),
-        "neutral" => Some(TonemapOperator::Neutral),
-        _ => None,
-    }
+    TonemapOperator::from_name(name)
 }
 
 fn no_renderer() -> RpcError {
@@ -396,7 +387,8 @@ mod tests {
             lens_effects: _,   // render.set_lens_effects and PostVolume overrides (ADR-1863)
             // set_exposure band_bounds_final_exposure (ADR-7969)
             band_bounds_final_exposure: _,
-            clear_color: _, // the camera's ClearMode::Color (ADR-14510)
+            clear_color: _,  // the camera's ClearMode::Color (ADR-14510)
+            lens_weather: _, // render.set_lens_weather (ADR-16458)
         } = PostSettings::default();
     }
 
@@ -445,7 +437,8 @@ mod tests {
         // The dispatcher stamps authored changes with the frame number (`agent.changes`).
         world.init_resource::<regia_app::Time>();
         let call = |world: &mut World, method: &str, params: Value| {
-            crate::dispatch::call_in_process(world, method, params).expect("synchronous method") // invariant: test-only (cfg(test))
+            crate::dispatch::call_in_process(world, method, params).expect("synchronous method")
+            // invariant: test-only (cfg(test))
         };
         let got = call(&mut world, "render.get_exposure_settings", json!({})).expect("get through protocol"); // invariant: test-only (cfg(test))
         assert_eq!(got["band_bounds_final_exposure"], false, "off by default");

@@ -1,0 +1,11 @@
+(
+    format: "playtest-telemetry",
+    entries: [
+        (
+            version: 1,
+            file: "v1.bin",
+            origin: "built by crates/regia_net/tests/format_corpus.rs `rgnt_example()`: every record and event kind of format_version 1",
+            exercises: "the current version: what the loader writes today must stay readable",
+        ),
+    ],
+)

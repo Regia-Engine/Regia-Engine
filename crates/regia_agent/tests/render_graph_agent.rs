@@ -137,6 +137,24 @@ fn graph_after_frame(
     label: &str,
 ) -> (Vec<String>, Vec<String>, Vec<String>, u64) {
     let got = call(client, "render.graph", json!({}));
+    let slots: Vec<_> = got["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .filter(|step| step["kind"] == "slot")
+        .map(|step| step["name"].as_str().expect("slot name"))
+        .collect();
+    assert_eq!(
+        slots,
+        [
+            "before_blended",
+            "after_opaque",
+            "after_transparent",
+            "before_post",
+            "after_post",
+            "overlay"
+        ]
+    );
     let dispatch = &got["dispatch"];
     let frames = dispatch["frames"].as_u64().unwrap_or(0);
     assert!(
@@ -240,6 +258,22 @@ fn scenario(device: TestDevice) {
         ),
     ));
 
+    let dome = app
+        .world_mut()
+        .spawn((
+            Transform::default(),
+            GlobalTransform::default(),
+            MeshRenderer::new(
+                square(5.0),
+                Arc::new(CpuMaterial {
+                    unlit: true,
+                    ..Default::default()
+                }),
+            ),
+            regia_render::SkyMesh,
+        ))
+        .id();
+
     let script_ok = Arc::new(AtomicBool::new(false));
     let flag = script_ok.clone();
     let agent_dir = endpoint::agent_dir(&project);
@@ -260,6 +294,12 @@ fn scenario(device: TestDevice) {
             let Some(mut client) = client else {
                 panic!("no endpoint at {}", agent_dir.display());
             };
+            let sky = call(
+                &mut client,
+                "material.shading",
+                json!({ "entity": dome.to_bits() }),
+            );
+            assert_eq!(sky["sky_mesh"], true, "{sky}");
             let _ = call(&mut client, "play.pause", json!({}));
             let _ = call(&mut client, "play.step", json!({ "frames": 2 }));
 

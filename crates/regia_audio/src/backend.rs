@@ -209,12 +209,22 @@ impl OfflineBackend {
     /// `frames / sample_rate` seconds. An unstarted backend renders silence.
     pub fn render(&mut self, frames: usize) -> Vec<f32> {
         let mut out = vec![0.0; frames * 2];
+        self.render_into(&mut out);
+        out
+    }
+
+    /// [`Self::render`] into a caller-owned buffer: `out.len() / 2` stereo frames (interleaved
+    /// left, right; a trailing odd sample is left as it is). An unstarted backend writes silence.
+    pub fn render_into(&mut self, out: &mut [f32]) {
+        let frames = out.len() / 2;
+        let out = &mut out[..frames * 2];
         let Some(renderer) = self.renderer.as_mut() else {
-            return out;
+            out.fill(0.0);
+            return;
         };
         renderer.on_start_processing();
         let start = regia_core::clock::Instant::now();
-        renderer.process(&mut out, 2);
+        renderer.process(out, 2);
         // A zero-frame block (command processing only) plays for no time: not a measurement.
         if frames > 0 {
             let allotted = frames as f64 / f64::from(self.sample_rate.max(1));
@@ -222,7 +232,6 @@ impl OfflineBackend {
             let blocks = self.load.map_or(0, |l| l.blocks) + 1;
             self.load = Some(MixLoad { fraction, blocks });
         }
-        out
     }
 
     /// The last rendered block's [`MixLoad`]; `None` before the first block with frames.
@@ -253,13 +262,85 @@ pub(crate) struct OutputBackend {
     device_load: DeviceLoad,
     /// The requesting world's flame context for audio callback attribution (ADR-10212 § 2, ADR-13707).
     flame: Arc<regia_core::profiling::AtomicFlameContext>,
+    /// The engine mixes the output itself each tick ([`Self::mix_unattended`]): the offline
+    /// renderer stands in for a device that did not open, and no device callback would ever
+    /// advance it, so its sounds would never finish and their voices never free. False for a
+    /// headless output, which its caller drives through `render_offline`.
+    self_mixed: bool,
+    /// Frames owed to a self-mixed output below one whole frame, carried to the next tick.
+    unattended_carry: f64,
+    /// Reused sample buffer of [`Self::mix_unattended`] (its samples are discarded).
+    unattended_scratch: Vec<f32>,
+    /// [`AudioSettings::output_sample_rate`]: the rate asked of a device when the output opens
+    /// and when it re-opens after a suspend. `None` keeps the device's default configuration.
+    requested_rate: Option<u32>,
 }
+
+/// The most mixing one [`OutputBackend::mix_unattended`] call renders, in seconds: after a long
+/// stall sounds finish up to the excess late rather than one frame rendering seconds of audio.
+const MAX_UNATTENDED_STEP_SECS: f64 = 0.25;
+
+/// Block size of [`OutputBackend::mix_unattended`] in stereo frames, which bounds its scratch
+/// buffer.
+const UNATTENDED_BLOCK_FRAMES: usize = 1024;
 
 #[cfg(test)]
 thread_local! {
     /// Test fixture: a non-headless open on this thread runs an offline mixer at this rate in
     /// place of the default device, modelling a device whose own rate differs from the settings.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     pub(crate) static TEST_DEVICE_RATE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// Test fixture: a non-headless open on this thread finds no output device and takes the
+    /// offline fallback, as on a machine without sound hardware or an audio server.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
+    pub(crate) static TEST_NO_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Rates the test device stand-in supports: stereo, 8 kHz through 192 kHz.
+#[cfg(test)]
+const TEST_DEVICE_RANGE: (u16, u32, u32) = (2, 8_000, 192_000);
+
+/// The rate a device output opens at.
+///
+/// `requested` wins when a supported range whose channel count equals `default_channels`
+/// contains it. No request, a rate outside every matching range, or no range for this
+/// channel count keeps `default_rate`. An empty `ranges` list is "the device advertised
+/// nothing", so the request is asked for and the open may still fail over to `default_rate`.
+pub(crate) fn device_rate(
+    requested: Option<u32>,
+    default_rate: u32,
+    default_channels: u16,
+    ranges: &[(u16, u32, u32)],
+) -> u32 {
+    let Some(rate) = requested else {
+        return default_rate;
+    };
+    if ranges.is_empty() {
+        return rate;
+    }
+    // An empty filtered list is "no span for this channel count", not "the device
+    // advertised nothing". `accepted_output_rate` treats a truly empty list as ask.
+    let spans: Vec<(u32, u32)> = ranges
+        .iter()
+        .filter(|&&(channels, _, _)| channels == default_channels)
+        .map(|&(_, min, max)| (min, max))
+        .collect();
+    if spans.is_empty() {
+        return default_rate;
+    }
+    crate::settings::accepted_output_rate(rate, &spans).unwrap_or(default_rate)
 }
 
 /// The output itself.
@@ -306,13 +387,25 @@ impl OutputBackend {
             .flatten();
         #[cfg(not(test))]
         let device_stand_in: Option<u32> = None;
+        #[cfg(test)]
+        let no_device = TEST_NO_DEVICE.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let no_device = false;
+        let mut self_mixed = false;
+        let requested_rate = settings.output_sample_rate;
         let output = if settings.headless {
             tracing::debug!(target: "regia_audio", "headless: using the offline audio backend");
             Output::offline(settings.sample_rate, &limiter, &clock, &echo_tap, &flame)
-        } else if let Some(rate) = device_stand_in {
+        } else if let Some(default_rate) = device_stand_in {
+            let rate = stand_in_opened_rate(requested_rate, default_rate);
             Output::offline(rate, &limiter, &clock, &echo_tap, &flame)
         } else {
-            match Output::device(&limiter, &clock, &echo_tap, &flame) {
+            let device = if no_device {
+                None
+            } else {
+                Output::device(requested_rate, &limiter, &clock, &echo_tap, &flame)
+            };
+            match device {
                 Some(manager) => {
                     tracing::info!(target: "regia_audio", "audio output device opened through kira");
                     Output::Device(Box::new(Mutex::new(Some(manager))))
@@ -322,6 +415,7 @@ impl OutputBackend {
                         target: "regia_audio",
                         "no audio output device available; using the offline backend"
                     );
+                    self_mixed = true;
                     Output::offline(settings.sample_rate, &limiter, &clock, &echo_tap, &flame)
                 }
             }
@@ -336,7 +430,50 @@ impl OutputBackend {
             #[cfg(not(target_arch = "wasm32"))]
             device_load: DeviceLoad::default(),
             flame,
+            self_mixed,
+            unattended_carry: 0.0,
+            unattended_scratch: Vec::new(),
+            requested_rate,
         }
+    }
+
+    /// True when the engine must mix this output itself: the offline fallback for a device that
+    /// did not open, outside a render-out mixdown (the take's own mixer is driven by the take).
+    pub(crate) fn self_mixed(&self) -> bool {
+        self.self_mixed && self.stashed.is_none()
+    }
+
+    /// Mixes `secs` of audio on a self-mixed output and discards the samples, so its sounds
+    /// advance, finish and retire as they would on a device. Renders at most
+    /// [`MAX_UNATTENDED_STEP_SECS`], in blocks of [`UNATTENDED_BLOCK_FRAMES`]; fractions of a
+    /// frame carry over. Returns the frames rendered (0 when the output is not self-mixed).
+    pub(crate) fn mix_unattended(&mut self, secs: f64) -> usize {
+        if !self.self_mixed() || !secs.is_finite() || secs <= 0.0 {
+            return 0;
+        }
+        let Output::Offline(manager) = &mut self.output else {
+            return 0;
+        };
+        let mut guard = lock(manager);
+        let backend = guard.backend_mut();
+        let rate = f64::from(backend.sample_rate.max(1));
+        self.unattended_carry += secs.min(MAX_UNATTENDED_STEP_SECS) * rate;
+        // A negative carry is a credit from frames a caller rendered by hand (`render_offline`).
+        if self.unattended_carry < 1.0 {
+            return 0;
+        }
+        let whole = self.unattended_carry.floor();
+        self.unattended_carry -= whole;
+        // At most a quarter second at the rate plus a carried fraction: far inside usize.
+        let frames = whole as usize;
+        let mut left = frames;
+        while left > 0 {
+            let block = left.min(UNATTENDED_BLOCK_FRAMES);
+            self.unattended_scratch.resize(block * 2, 0.0);
+            backend.render_into(&mut self.unattended_scratch[..block * 2]);
+            left -= block;
+        }
+        frames
     }
 
     /// Publishes the requesting world's flame context to the audio callback thread (lock-free).
@@ -514,7 +651,13 @@ impl OutputBackend {
             Output::Device(manager) => {
                 let mut guard = lock(manager);
                 if guard.is_none() {
-                    *guard = Output::device(&self.limiter, &self.clock, &self.echo_tap, &self.flame);
+                    *guard = Output::device(
+                        self.requested_rate,
+                        &self.limiter,
+                        &self.clock,
+                        &self.echo_tap,
+                        &self.flame,
+                    );
                 }
                 guard.is_some()
             }
@@ -605,7 +748,17 @@ impl OutputBackend {
         match &mut self.output {
             Output::Offline(manager) => {
                 let mut guard = lock(manager);
-                Ok(guard.backend_mut().render(frames))
+                let backend = guard.backend_mut();
+                if self.self_mixed && self.stashed.is_none() {
+                    // A caller that also renders the self-mixed fallback by hand (a host that drains
+                    // it every frame) has advanced the mixer already: credit those frames against
+                    // the tick's own mix, so the voices advance by the larger of the two and not
+                    // by their sum. The credit stops at one step, so a long manual render does not
+                    // silence the tick for long after.
+                    let floor = -MAX_UNATTENDED_STEP_SECS * f64::from(backend.sample_rate.max(1));
+                    self.unattended_carry = (self.unattended_carry - frames as f64).max(floor);
+                }
+                Ok(backend.render(frames))
             }
             Output::Device(_) => Err(AudioError::NeedsOffline),
         }
@@ -655,29 +808,97 @@ impl Output {
         Self::Offline(Box::new(Mutex::new(manager)))
     }
 
+    /// The default device's manager, asking for `requested` Hz when set. A stream that will not
+    /// open at the requested rate is opened again on the device's default config.
     fn device(
+        requested: Option<u32>,
         limiter: &Arc<LimiterShared>,
         clock: &Arc<OutputClock>,
         echo_tap: &Arc<EchoTapShared>,
         flame: &Arc<regia_core::profiling::AtomicFlameContext>,
     ) -> Option<AudioManager<CpalBackend>> {
-        AudioManager::<CpalBackend>::new(AudioManagerSettings {
-            backend_settings: device_settings(),
-            main_track_builder: main_track(limiter, Some(clock), Some(echo_tap), flame),
-            ..AudioManagerSettings::default()
-        })
-        .ok()
+        let open = |backend_settings| {
+            AudioManager::<CpalBackend>::new(AudioManagerSettings {
+                backend_settings,
+                main_track_builder: main_track(limiter, Some(clock), Some(echo_tap), flame),
+                ..AudioManagerSettings::default()
+            })
+        };
+        if let Some(rate) = requested {
+            match open(device_settings(Some(rate))) {
+                Ok(manager) => return Some(manager),
+                Err(err) => tracing::warn!(
+                    target: "regia_audio",
+                    "the output stream did not open at the requested {rate} Hz ({err}); using the device's default rate"
+                ),
+            }
+        }
+        open(device_settings(None)).ok()
+    }
+}
+
+/// The stand-in device's opened rate: the request when it sits in [`TEST_DEVICE_RANGE`], the
+/// stand-in's own rate otherwise. Non-test builds never take this branch.
+fn stand_in_opened_rate(requested: Option<u32>, default_rate: u32) -> u32 {
+    #[cfg(test)]
+    {
+        device_rate(requested, default_rate, 2, &[TEST_DEVICE_RANGE])
+    }
+    #[cfg(not(test))]
+    {
+        let _ = requested;
+        default_rate
     }
 }
 
 /// The device backend settings: cpal's default config everywhere except the browser, with the
 /// platform stream-thread init hook where present.
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-fn device_settings() -> CpalBackendSettings {
-    CpalBackendSettings {
+fn device_settings(requested: Option<u32>) -> CpalBackendSettings {
+    let defaults = CpalBackendSettings {
         stream_thread_init: crate::platform::stream_thread_init(),
         ..CpalBackendSettings::default()
+    };
+    let Some(rate) = requested else {
+        return defaults;
+    };
+    match device_config_at(rate) {
+        Some((device, config)) => CpalBackendSettings {
+            device: Some(device),
+            config: Some(config),
+            ..defaults
+        },
+        None => {
+            tracing::warn!(
+                target: "regia_audio",
+                "the default output device does not list {rate} Hz; using its default rate"
+            );
+            defaults
+        }
     }
+}
+
+/// The default output device and its default stream config moved to `rate`, when the device
+/// supports `rate` (see [`device_rate`]).
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+fn device_config_at(rate: u32) -> Option<(cpal::Device, cpal::StreamConfig)> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let device = cpal::default_host().default_output_device()?;
+    let default = device.default_output_config().ok()?;
+    let ranges: Vec<(u16, u32, u32)> = device.supported_output_configs().ok()?.map(hz_range).collect();
+    let default_rate = default.sample_rate();
+    if device_rate(Some(rate), default_rate, default.channels(), &ranges) != rate {
+        return None;
+    }
+    let mut config = default.config();
+    config.sample_rate = rate;
+    Some((device, config))
+}
+
+/// `(channels, min_hz, max_hz)` of one cpal output range.
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+fn hz_range(range: cpal::SupportedStreamConfigRange) -> (u16, u32, u32) {
+    (range.channels(), range.min_sample_rate(), range.max_sample_rate())
 }
 
 /// The browser output at the browser's own sample rate (spec 141 § 6, ADR-11330). cpal's
@@ -686,17 +907,23 @@ fn device_settings() -> CpalBackendSettings {
 /// the browser's rate; cpal's default config keeps its channel count and buffer size. Any
 /// failure falls back to cpal's default config.
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-fn device_settings() -> CpalBackendSettings {
+fn device_settings(requested: Option<u32>) -> CpalBackendSettings {
     use cpal::traits::{DeviceTrait, HostTrait};
-    let Some(rate) = browser_sample_rate() else {
-        return CpalBackendSettings::default();
-    };
     let Some(device) = cpal::default_host().default_output_device() else {
         return CpalBackendSettings::default();
     };
     let Ok(default) = device.default_output_config() else {
         return CpalBackendSettings::default();
     };
+    let Some(browser_rate) = browser_sample_rate().or_else(|| {
+        // No probe: keep cpal's default config, which is what an unconfigured backend asks for.
+        requested.is_none().then(|| default.sample_rate())
+    }) else {
+        return CpalBackendSettings::default();
+    };
+    // cpal's webaudio accepts 3 kHz to 768 kHz. A request inside that span replaces the browser rate.
+    let channels = default.channels();
+    let rate = device_rate(requested, browser_rate, channels, &[(channels, 3_000, 768_000)]);
     let mut config = default.config();
     config.sample_rate = rate;
     CpalBackendSettings {
@@ -754,6 +981,25 @@ impl<B: kira::backend::Backend> TrackHost for AudioManager<B> {
     }
 }
 
+/// Number of device output streams that are still alive in this process, including streams whose
+/// owner was already dropped and that are still being torn down.
+///
+/// Every suspend closes the output stream and every resume opens a new one, so after a
+/// suspend/resume cycle this returns to the value it had before the cycle. A higher value means
+/// closed streams (and their OS audio units and mixer buffers) outlive their owner. Always 0 on
+/// the web, where the browser owns the stream.
+#[must_use]
+pub fn live_output_streams() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        kira::backend::cpal::live_stream_threads()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
 /// Locks an output-manager mutex, recovering from poisoning: a panic on another thread leaves the
 /// mixer safe to use (all state is behind atomics or owned by the audio thread).
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -777,6 +1023,10 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             device_load: DeviceLoad::default(),
             flame: Arc::default(),
+            self_mixed: false,
+            unattended_carry: 0.0,
+            unattended_scratch: Vec::new(),
+            requested_rate: None,
         };
         assert_eq!(backend.render_offline(1), Err(AudioError::NeedsOffline));
     }
@@ -848,6 +1098,10 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             device_load: DeviceLoad::default(),
             flame: Arc::default(),
+            self_mixed: false,
+            unattended_carry: 0.0,
+            unattended_scratch: Vec::new(),
+            requested_rate: None,
         };
         assert_eq!(backend.sample_clock(), None);
     }
@@ -881,6 +1135,10 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             device_load: DeviceLoad::default(),
             flame: Arc::default(),
+            self_mixed: false,
+            unattended_carry: 0.0,
+            unattended_scratch: Vec::new(),
+            requested_rate: None,
         };
         assert_eq!(suspended.mix_load(), None);
     }
@@ -905,6 +1163,10 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             device_load: DeviceLoad::default(),
             flame: Arc::default(),
+            self_mixed: false,
+            unattended_carry: 0.0,
+            unattended_scratch: Vec::new(),
+            requested_rate: None,
         };
         assert!(!backend.end_mixdown(), "nothing to end");
         assert!(backend.begin_mixdown(44_100, 20));
@@ -917,5 +1179,20 @@ mod tests {
             "the device is back"
         );
         assert_eq!(backend.render_offline(1), Err(AudioError::NeedsOffline));
+    }
+
+    #[test]
+    fn device_rate_keeps_a_supported_request_and_falls_back() {
+        let stereo = [(2u16, 8_000u32, 192_000u32)];
+        assert_eq!(device_rate(None, 48_000, 2, &stereo), 48_000);
+        assert_eq!(device_rate(Some(44_100), 48_000, 2, &stereo), 44_100);
+        assert_eq!(device_rate(Some(4_000), 48_000, 2, &stereo), 48_000);
+        assert_eq!(device_rate(Some(0), 48_000, 2, &stereo), 48_000);
+        assert_eq!(device_rate(Some(44_100), 48_000, 2, &[]), 44_100);
+        assert_eq!(
+            device_rate(Some(44_100), 48_000, 1, &stereo),
+            48_000,
+            "no span for this channel count"
+        );
     }
 }

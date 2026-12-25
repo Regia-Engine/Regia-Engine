@@ -3,6 +3,10 @@
 ## 1. Model
 - The `Audio` resource owns kira's `AudioManager` (cpal backend). If no output device exists
   (CI, headless), it falls back to the offline (null) backend and logs one warning (ADR-5614).
+  That fallback is mixed by `Audio::tick` (the tick's step of frames, at most 0.25 s, output discarded), so voices end
+  and the per-track sound capacity drains as they would on a device; a `headless` output stays caller-driven
+  (`render_offline`). A one-shot the backend refuses logs one warning per refusal streak and counts in
+  `Audio::rejected_count` (ADR-16098).
 - **Buses** (kira tracks) defined in `config/audio.ron`: tree rooted at `Master`; defaults
   `Master → {Music, Sfx → {World, Ui}, Voice, Ambience}`. Each bus: volume (dB), mute, effects chain,
   sends (e.g. `World` → `Reverb` send bus). User settings expose chosen buses as sliders.

@@ -35,7 +35,7 @@ pub struct RigidBodyHandle {
 pub type BodyMarker = RigidBodyHandle;
 
 /// Wraps a rapier `ColliderHandle` as a component. Internal-only; never saved.
-#[derive(Component, Debug, Clone, Copy)]
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ColliderHandle {
     /// Index of the rapier handle.
     pub raw: u32,

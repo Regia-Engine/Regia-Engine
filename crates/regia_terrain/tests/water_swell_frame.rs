@@ -108,7 +108,7 @@ fn ring_vertices_match_the_cpu_surface_on_the_gpu() {
             origin: probe.origin,
         };
         for ((_, local), gpu) in points.iter().zip(&probe.positions) {
-            let cpu = ring_vertex_snapped(&sea, None, &ring, seconds, 32, *local).expect("swell");
+            let cpu = ring_vertex_snapped(&sea, None, &ring, seconds, 32, *local, false).expect("swell");
             for (c, g) in cpu.iter().zip(gpu) {
                 worst_mirror = worst_mirror.max((c - g).abs());
             }

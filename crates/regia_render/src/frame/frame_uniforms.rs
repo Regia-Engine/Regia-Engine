@@ -90,6 +90,7 @@ impl FrameRenderer {
     /// Creates the GPU state the frame needs once (pipelines, IBL or BRDF LUT, frame buffers,
     /// LTC table, probe atlas), refreshes the atmosphere IBL and plans the cloud transmittance
     /// map.
+    #[tracing::instrument(skip_all)]
     pub(super) fn ensure_gpu_state(
         &mut self,
         device: &RenderDevice,
@@ -120,8 +121,7 @@ impl FrameRenderer {
             self.ibl_generation += 1;
         }
         if !scene.ibl && self.brdf_lut.is_none() {
-            let lut = crate::ibl::build_brdf_lut();
-            self.brdf_lut = Some(upload_rgba(d, q, lut.width, lut.height, &lut.rgba).1);
+            self.brdf_lut = Some(upload_brdf_lut(d, q, &crate::ibl::build_brdf_lut()));
         }
         // A texture view lights with the IBL the main view baked.
         if scene.ibl && !view_pass {
@@ -198,6 +198,7 @@ impl FrameRenderer {
 
     /// Builds the frame uniform and defers this frame's buffer writes (frame, GI grid and
     /// probes, sun, lights, shadow tiles) to the staging belt.
+    #[tracing::instrument(skip_all)]
     pub(super) fn write_frame_uniforms(&mut self, d: &crate::TrackedDevice, inputs: FrameUniformInputs<'_>) {
         let FrameUniformInputs {
             scene,
@@ -227,6 +228,8 @@ impl FrameRenderer {
             bent_on,
             planet_ldr,
         } = inputs;
+        let card_temporal =
+            crate::hair::cards::temporal_frame(taau_on, scene.post, scene.quality.shadow_debug);
         let material_bias = texture_lod_bias + self.material_anisotropy_lod_offset();
         let ibl_lod = if scene.ibl {
             self.ibl.as_ref().map_or(0.0, |ibl| ibl.prefilter_mips)
@@ -342,7 +345,7 @@ impl FrameRenderer {
                 // Per-frame noise offset for the rotated shadow kernels: varies only
                 // under TAA (which averages it), so a non-temporal frame is stable.
                 // The interior flag lives in `camera_pos.w`; this channel is the noise.
-                temporal_noise_index(taau_on, temporal_index),
+                temporal_noise_index(card_temporal, temporal_index),
             ],
             prev_view_proj: prev_vp,
             unjittered_view_proj: unjittered_vp.to_cols_array_2d(),
@@ -396,7 +399,8 @@ impl FrameRenderer {
                         | (u8::from(clock_live) << 7),
                 );
                 let [x, y, z] = interior_box.map_or([0.0; 3], |v| v.half_extent);
-                [x, y, z, flags]
+                // Bit 8 enables hashed hair alpha on TAA without changing other masked materials.
+                [x, y, z, flags + if card_temporal { 256.0 } else { 0.0 }]
             },
             fill_dir: fill_light.map_or([0.0; 4], |[d, _]| [d[0], d[1], d[2], 1.0]),
             // `specular_aa.w` = 1 when the IBL is a reference studio's environment
@@ -439,6 +443,7 @@ impl FrameRenderer {
             interior_boxes,
             env_yaw: self.studio.env_yaw_uniform(&view),
         };
+        self.submitted_frame = Some(frame);
 
         // ---- Per-frame buffer writes (skipped when the bytes already match) ----
         // Deferred until the frame encoder exists, then uploaded as one chunk.

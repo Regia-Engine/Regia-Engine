@@ -219,7 +219,7 @@ from being thrown away:
 | `.ui.ron` (v2 since v0.1.29: menu widgets, built-in v1 migrator, ADR-1381; v4: text effects, built-in v3 step, ADR-2045; v5: `backdrop_blur`, built-in v4 step, ADR-2129; v6: `repeat`, `converter`, built-in v5 step, ADR-2489; v7: `group_opacity`, `clip_shape`, `mask`, built-in v6 step, ADR-2866; v8: components `component`, `use`, `params`, `bind_root`, `slots`, `slot`, built-in v7 step, ADR-3147; v9: `image`/`mask` named by `asset` or `icon`, `nine_slice`, built-in v8 step, ADR-3148), `UiTheme`, `.ftl` localization | Regia Engine | M7 |
 | `.theme.ron` (UI themes: tokens, `extends` chain, widget types and variations; v0 = the pre-v1 `UiTheme` shape, migrated; [`docs/formats/theme-ron.md`](../formats/theme-ron.md), ADR-274, ADR-277, ADR-290) | Regia Engine | v0.1.24; v1 frozen with work item D6 (ADR-290) |
 | `.uisettings.ron` (the project's UI settings at `assets/ui/project.uisettings.ron`: DPI curve, layer budget; [`docs/formats/uisettings-ron.md`](../formats/uisettings-ron.md), ADR-2866) | Regia Engine | v0.1.28 |
-| `.audiopatch.ron`, `SoundCue`, music stem metadata (`.cue.ron` v2 since v0.1.24: `version` field, migrator from the versionless v1, ADR-272; v3 since integ/v028 adds the sound `caption`, v1 and v2 migrate, ADR-1697; `.music.ron` v2 adds `version`, `segment_bars`, `stingers` and `transitions`, the versionless v1 migrates, ADR-2517, [`docs/formats/music-ron.md`](../formats/music-ron.md)) | Regia Engine | M8 |
+| `.audiopatch.ron`, `SoundCue`, music stem metadata (`.cue.ron` v2 since v0.1.24: `version` field, migrator from the versionless v1, ADR-272; v3 since integ/v028 adds the sound `caption`, v1 and v2 migrate, ADR-1697; v4 adds the steal policy `Random`, v1 to v3 migrate, ADR-16443; `.music.ron` v2 adds `version`, `segment_bars`, `stingers` and `transitions`, the versionless v1 migrates, ADR-2517, [`docs/formats/music-ron.md`](../formats/music-ron.md)) | Regia Engine | M8 |
 | `.animgraph.ron` (v2 inertialized transitions, ADR-203; v3 montage `Slot`, ADR-1870; v4 `ChainIK`, `BodyAim`, `StrideWarp`, `OrientationWarp`, ADR-8475, ADR-8540; v5 `FullBodyIk` and `HandGrip`, format batch 3, the 4 → 5 migrator only bumps the version, ADR-10498; corpus `animgraph/v5.animgraph.ron`) | Regia Engine | M12 |
 | terrain layer/scatter rules | Regia Engine | M13 |
 | `.vfx.ron` | Regia Engine | M14 |
@@ -228,7 +228,7 @@ from being thrown away:
 | cooked mesh (`regia_asset::CookedMesh`; v2 skin, `COLOR_0` and sparse morph blocks, ADR-226; v3 `skin_influences` byte, 4 default or 8 opt-in, migrator v1/v2 → v3, ADR-1622; [`docs/formats/cooked-mesh.md`](../formats/cooked-mesh.md)) | Regia Engine (cooked) | batch v020 |
 | cooked model (`regia_asset::CookedModel`, the glTF `model` sub-asset: parts with mesh, material and node name; v2 adds the node table (local and world matrices, parent) and each part's `node_index`, vertices still baked, migrator v1 → v2 with the table empty, ADR-13214; [`docs/formats/cooked-model.md`](../formats/cooked-model.md)) | Regia Engine (cooked) | v0.8.2 (v2 frozen on merge) |
 | lightmap (`.flmap`, `regia_asset::lightmap`; v5: RGB9E5, BC6H or ASTC 4×4 HDR atlas, coverage, per-entry UV2 unwrap, optional RGBA8 directions, entry keys and seam figures, optional per-entry clusters, denoise record; v1 to v4 migrate, ADR-860, ADR-1556, ADR-2024, ADR-2107, ADR-2314, [`docs/formats/lightmap.md`](../formats/lightmap.md)) | Regia Engine (baked) | v0.3.0 (versioned and migrated from v1 on) |
-| post volume (the reflected `PostVolume` component inside `.level.ron` / `.prefab.ron`; v3 since ADR-2323 (convex-hull shape and optional `lut`; v2 and v1 read unchanged), v2 ADR-1863 (optional lens overrides), v1 ADR-1464, [`docs/formats/post-volume-v3.md`](../formats/post-volume-v3.md)) | Regia Engine | v0.1.28 |
+| post volume (the reflected `PostVolume` component inside `.level.ron` / `.prefab.ron`; v4 since ADR-15276 (optional photographic overrides; the tone curve `None` is folded into the same version, ADR-16927; corpus `post-volume/v4.ron` and `v4-tonemap-none.ron`), v3 ADR-2323 (convex-hull shape and optional `lut`), v2 ADR-1863 (optional lens overrides), v1 ADR-1464; older versions read unchanged, [`docs/formats/post-volume-v4.md`](../formats/post-volume-v4.md)) | Regia Engine | v0.1.28 |
 | `.render_job.ron` (a sequence-driven render-out request: takes by frames, seconds, markers or shots, path tokens, cuts, output settings, a pre-roll cap, a sequence binding table, encoder settings and a product to draw; `regia_agent::render_job`, v4, older versions migrate, ADR-1616, ADR-1880, ADR-3369, ADR-2757, [`docs/formats/render-job-ron.md`](../formats/render-job-ron.md)) | Regia Engine | v0.3.x |
 | `.shot.ron` (a list of look-review shots for `seeing.capture_plate`: camera pose or named camera, time of day, profile, size, warm-up, AOVs; `regia_agent::shot_list`, v1, ADR-2463, [`docs/formats/shot-ron.md`](../formats/shot-ron.md)) | Regia Engine | v0.1.28 |
 | `.destructible.ron` (destruction level 2 chunk asset: chunks, bonds, material; v1, ADR-1597; v2 adds optional structural load and falling sections with a v1 migrator, ADR-2734, [`docs/formats/destructible.md`](../formats/destructible.md)) | Regia Engine | v0.1.28 (v1 frozen on merge; v2 frozen on merge) |
@@ -244,7 +244,7 @@ from being thrown away:
 | `.slots.ron` (skeleton slot table: montage slot names and masks; v1, ADR-1644, [`docs/formats/slots-ron.md`](../formats/slots-ron.md)) | Regia Engine | v0.1.28 (v1 frozen on merge) |
 | `.montagevar.ron` (montage variant: per-segment clip overrides of a parent montage; v1, ADR-1644, [`docs/formats/montage-variant-ron.md`](../formats/montage-variant-ron.md)) | Regia Engine | v0.1.28 (v1 frozen on merge) |
 | `.camera.ron` (data-driven gameplay camera: parameters, input slots, rigs, transitions, director; v1, ADR-1637, [`docs/formats/camera-ron.md`](../formats/camera-ron.md)) | Regia Engine | v0.1.28 (v1 frozen on merge) |
-| `config/weather.ron` (the project's weather: effects, presets, model numbers; v1, ADR-1847, [`docs/formats/weather-ron.md`](../formats/weather-ron.md)) | Regia Engine | v0.2.x (v1 frozen on merge) |
+| `config/weather.ron` (the project's weather: effects, presets, model numbers; v2, v1 migrates by rewriting `format_version`, ADR-1847, ADR-16458, [`docs/formats/weather-ron.md`](../formats/weather-ron.md)) | Regia Engine | v0.2.x (v1 frozen on merge) |
 | `config/voice_chat.ron` (voice chat project settings: quality, mode, jitter, processing, VAD, channels; v1, ADR-1647, [`docs/formats/voice-chat-ron.md`](../formats/voice-chat-ron.md)) | Regia Engine | v0.1.28 (v1 frozen on merge) |
 | `.pgraph.ron`, `.pgvar.ron`, `.pgout` (procedural graphs, graph variants and baked outputs; the `ProcGenerator`, `InstancedMeshSet` and `PaintedPoints` components inside `.level.ron`; v1 each, ADR-1640, specs 62, 63, 67; the agent page [`book/agents/procgen.md`](../../book/agents/procgen.md)); `.pgout` and `ProcGenerator` are v2 since integ/v028 (spec 66 tiles: cell table with tier and cell hash, `ProcGenerator::tiles`; v1 migrates, ADR-1875); `.pgout` is v3 since ADR-2003 (generated meshes, terrain edits, road decals; v1 and v2 migrate) | Regia Engine | v0.1.28 (v1 frozen on merge) |
 | content manifest and chunk map (spec 40, v1 each, ADR-1667, [`docs/formats/content-manifest.md`](../formats/content-manifest.md)), install record `content-state.ron` (`content-state` v1, its own check-formats row since ADR-7236, [`docs/formats/content-state.md`](../formats/content-state.md)); `.level.d/` per-entity level directories and `.layers.ron` layer definitions (spec 37, v1 each, ADR-1667, [`docs/formats/level-dir.md`](../formats/level-dir.md), [`docs/formats/layers-ron.md`](../formats/layers-ron.md)) | Regia Engine | v0.1.28 (v1 frozen on merge) |
@@ -271,7 +271,7 @@ from being thrown away:
 | `.texpack.ron` (channel-pack recipe: up to four source images, each output channel a source channel or a constant; v1, ADR-3090, [`docs/formats/texpack-ron.md`](../formats/texpack-ron.md)) | Regia Engine | v0.1.28 (v1 frozen on merge) |
 | `config/net.ron` (`net-settings`: network settings, spec 70-77 and 89; v1; registered by ADR-2316, [`docs/formats/net-ron.md`](../formats/net-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
 | `.netprofile.ron` (`netprofile`: replication profiles, spec 75; v1; registered by ADR-2316; v2 adds the optional `extrapolation_gate_m`, v1 migrates with the gate off, ADR-8522, [`docs/formats/netprofile-ron.md`](../formats/netprofile-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
-| `server.toml` (`server-toml`: dedicated server configuration, spec 76; hashed from `SERVER_TOML_KEYS`; v1 when registered, v4 since v0.6.0 (the v4 row below); registered by ADR-2316, [`docs/formats/server-toml.md`](../formats/server-toml.md)) | Regia Engine | v0.2.x (frozen on merge) |
+| `server.toml` (`server-toml`: dedicated server configuration, spec 76; hashed from `SERVER_TOML_KEYS`; v1 when registered, v4 since v0.6.0 (the v4 row below), v5 adds the optional `[net] port_mapping` (ADR-15967; v1 to v4 load through the migrator; corpus `server-toml/v5.ron`); registered by ADR-2316, [`docs/formats/server-toml.md`](../formats/server-toml.md)) | Regia Engine | v0.2.x (frozen on merge) |
 | `bans.ron` (`bans`: the server ban list, spec 77 § 7.3; v1; registered by ADR-2316, [`docs/formats/bans-ron.md`](../formats/bans-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
 | `net-manifest.ron` (`net-manifest`: the connect-time content manifest, spec 77; v1; registered by ADR-2316, [`docs/formats/net-manifest-ron.md`](../formats/net-manifest-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
 | `server.key` (`server-key`: a dedicated server's key pair, machine-local; v1; registered by ADR-2316, [`docs/formats/server-key.md`](../formats/server-key.md)) | Regia Engine | v0.2.x (frozen on merge) |
@@ -282,7 +282,7 @@ from being thrown away:
 | `*.xrsim.ron` (`xrsim`: XR simulator scripts, spec 58; v1; registered by ADR-2316, [`docs/formats/xrsim-ron.md`](../formats/xrsim-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
 | `regia-engine.release.ron` (`engine-release`: the packaged engine release manifest, spec 94 § 4.1; v1; registered by ADR-2316, [`docs/formats/engine-release-ron.md`](../formats/engine-release-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
 | `.session.ron` (`session`: the session harness file, spec 41 § 2.8; v2, v1 migrates by a version rewrite, ADR-2137; registered by ADR-2316, [`docs/formats/session-ron.md`](../formats/session-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
-| `config/validation.ron` (`validation`: asset validation rules, spec 32 § 4.4; v1; registered by ADR-2316, [`docs/formats/validation-ron.md`](../formats/validation-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
+| `config/validation.ron` (`validation`: asset validation rules, spec 32 §§ 4.4 and 14; v2 adds optional `write_check`, v1 migrates by rewriting the version, ADR-16449; v1 registered by ADR-2316, [`docs/formats/validation-ron.md`](../formats/validation-ron.md)) | Regia Engine | v0.2.x (v1 frozen on merge; v2 in v0.9) |
 | `.uianim.ron` (`uianim`: UI animation libraries, ADR-1842; v1, a file without `format_version` reads as v1; registered by ADR-2316, [`docs/formats/uianim-ron.md`](../formats/uianim-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
 | `.table.ron` (`data-table`: data-table sources, ADR-1466; v1, v0 bare lists migrate; the cooked form is `data-table-cooked`; registered by ADR-2316, [`docs/formats/data-table-ron.md`](../formats/data-table-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
 | `config/asset_tags.ron` (`asset-tags`: asset tag rules, ADR-1466; v1; registered by ADR-2316, [`docs/formats/asset-tags-ron.md`](../formats/asset-tags-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
@@ -290,7 +290,7 @@ from being thrown away:
 | `config/asset_collections.ron` and the personal `.regia/asset_collections.ron` (`asset-collections`: Content Browser collections, favorite folders, folder colors and browser settings, ADR-7759; v2 adds nested, colored collections and v1 migrates by a version rewrite, ADR-14936; [`docs/formats/asset-collections-ron.md`](../formats/asset-collections-ron.md)) | Regia Engine | v0.6.x (frozen on merge) |
 | `config/import_presets.ron` (`import-presets`: named importer settings presets per importer kind, ADR-7904; v1; [`docs/formats/import-presets-ron.md`](../formats/import-presets-ron.md)) | Regia Engine | v0.6.x (frozen on merge) |
 | `asset_registry.bin`, `<pak>.registry.bin` (`asset-registry`: the cooked asset registry, a cook output; v1; registered by ADR-2316, [`docs/formats/asset-tags-ron.md`](../formats/asset-tags-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
-| `input_overrides.ron` and `input_profiles/<name>.ron` (`input-overrides`: rebound bindings; v2, v1 reads as a subset; registered by ADR-2316, [`docs/formats/input-overrides-ron.md`](../formats/input-overrides-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
+| `input_overrides.ron` and `input_profiles/<name>.ron` (`input-overrides`: rebound bindings; v4, v1–v3 read as subsets; registered by ADR-2316, [`docs/formats/input-overrides-ron.md`](../formats/input-overrides-ron.md)) | Regia Engine | v0.2.x (frozen on merge) |
 | `permutations.json` (`permutations`: the cooked shader-permutation list, ADR-2026, a cook output; v1; registered by ADR-2316, [`docs/formats/permutations.md`](../formats/permutations.md)) | Regia Engine | v0.2.x (frozen on merge) |
 | `<id>.convc` (`convc`: cooked conversations, spec 56 § 4.3, a cook output; v1; registered by ADR-2316, [`docs/formats/convc.md`](../formats/convc.md)) | Regia Engine | v0.2.x (frozen on merge) |
 | `.fcap` (`fcap`: a level's local reflection capture bake, binary with a CRC, named by `LevelLook::captures`; v1, ADR-2860, [`docs/formats/fcap.md`](../formats/fcap.md)) | Regia Engine (baked) | v0.1.28 (v1 frozen on merge) |
@@ -371,6 +371,8 @@ from being thrown away:
 | Fracture pieces bytes (`fracture-pieces`: offline-cut fracture pieces for deterministic rigid debris, each with convex hull vertex clouds, local pose in the parent, mass or density, and friction/restitution; binary, little endian, magic `RGFRAC01` whose last two digits are the version, v1; written by `FracturePieces::encode` and read by `FracturePieces::decode` in `regia_phys_core::debris`, bounded by the input length; not a project file, so no `regia upgrade-project` row; fuzz target `fracture_pieces`, corpus `fracture-pieces/v1.bin`, ADR-14320, [`docs/formats/fracture-pieces.md`](../formats/fracture-pieces.md)) | Regia Engine | v0.9 (v1 in format batch 4, new family) |
 | `.ragdoll_v2.ron` (`ragdoll-v2`: physics v2 skeleton-to-part asset; v1, ADR-14403, [format reference](../formats/ragdoll-v2-ron.md)) | Regia Engine authored source | v1 frozen on merge; schema registered, integration records the generated hash |
 | `.physrec` (`physrec`: one physics capture another machine can open with no project: magic `RGPR`, u32 LE version, id, source, channel byte, byte cap and one frame per recorded step; v1, a short file, a wrong magic, a wrong version and a broken record are distinct errors; a session file, not planned by `regia upgrade-project`; fuzz target `physrec`, corpus `physrec/v1.physrec`, ADR-15324, [`docs/formats/physrec.md`](../formats/physrec.md)) | Regia Engine | v0.9 (v1, new family) |
+| `.rgnt` (`playtest-telemetry`: one playtest recorder file from a server, relay or client: magic `RGNT`, u16 LE version, u16 header length, a postcard header (role, run id, sequence, start time, label), then length-prefixed postcard records (one row a second plus timed events); client addresses only as keyed hashes; v1, a file cut by a crash reads as `truncated`, a wrong magic, a newer version and a broken record are distinct errors; run output in a bounded ring, not planned by `regia upgrade-project`; corpus `playtest-telemetry/v1.bin` checked by `regia_net`'s `format_corpus` test, ADR-16174, [`docs/formats/playtest-telemetry.md`](../formats/playtest-telemetry.md)) | Regia Engine | v0.9 (v1, new family) |
+| `.regia/history/markers.ron` (`history-markers`: editor-local project history markers linking `marker` versions of open levels and open or dirty asset documents with `format_version` (`version` alias accepted on read), `id`, `name`, `note`, `utc_unix_ms`, `undo_entry`, `author` and `versions`; RON, v1, unknown version rejected by strict parse and skipped with a warning on editor load without overwriting; registered via `regia_core::editor_formats`, fuzz target `editor.history_markers`, corpus `history-markers/v1.ron`, spec 146 § 2.6, ADR-16448, [`docs/formats/history-markers-ron.md`](../formats/history-markers-ron.md)) | Regia Engine (editor-local) | v0.9 (v1, new family) |
 
 **Old-bytes corpus (ADR-2743).** "The loader keeps reading every older layout" is checked with old bytes:
 `crates/regia_agent/tests/fixtures/format-corpus/<format>/v<N>.<ext>` holds a fixture for every version of every
@@ -397,11 +399,15 @@ on — node naming for authored LODs, sockets and collision meshes, texture chan
 published as `docs/formats/gltf-conventions.md` at the start of M3 and are frozen with the other M4
 formats.
 
-**Current release baseline and v0.9 rules (ADR-11358, ADR-10625).** The current default baseline for
-`cargo xtask check-formats` is `docs/formats/format-hashes-v0.8.0.ron` (`xtask/src/check_formats.rs`
-`RELEASE_BASELINE`, committed with the v0.8.0 release under ADR-11358; `--since-tag` names another baseline). Under the
-one-step-per-release rule (ADR-7724), the v0.9 line may move each format at most one version step past v0.8.0
-(`docs/releases/v0.8.0.md` lines 299–300). Under ADR-10625 point 1:
+**Current release baseline and v0.9 rules (ADR-16090, ADR-11358, ADR-10625).** The current default baseline for
+`cargo xtask check-formats` is `docs/formats/format-hashes-v0.9.1.ron` (`xtask/src/check_formats.rs`
+`RELEASE_BASELINE`, the v0.9.1 tag's table, ADR-16090; `--since-tag` names another baseline). Under the
+one-step-per-release rule (ADR-7724), the next release may move each format at most one version step past v0.9.1. Each
+release records its table (`docs/formats/format-hashes-<tag>.ron`) in the commit that moves the workspace version past
+the tag, and the plain check fails while the newest release tag merged into `HEAD` shipped a table the baseline does
+not hold (book/changing-a-content-format.md). The v0.9 line's earlier baselines were
+`docs/formats/format-hashes-v0.8.0.ron` (ADR-11358), `format-hashes-v0.8.1.ron` and, recorded late,
+`format-hashes-v0.9.0.ron`. Under ADR-10625 point 1:
 
 - **Format batch 3 (v0.8; rows due Wed 2026-12-16, v0.8 freeze Sat 2026-12-19):** format batch 3 is the last batch
   that may change an existing frozen format (shape change, version bump, migrator); rows are due Wed 2026-12-16 and the
@@ -694,10 +700,26 @@ is the last batch that may change an existing frozen format.
 | `shots` (`.shots.ron`) | 3 → 4 (batch 3, SEQ-09, SEQ-12 / PO-235): scalar and rotation tail control keys allowed past `shot.duration`; optional `Shot::{takes, active_take}` (`ShotTake`) | `v3 → v4`, sources `[1, 2, 3]` | yes (`migrate_shots`) | built (ADR-14432); corpus `shots/v4.shots.ron` |
 | `sequence` (`.seq.ron`) | additive fold into unreleased v7 (batch 3, SEQ-06, SEQ-07, ANI-02): optional `Sequence::folders` (`TrackFolder`), `Track::{folder, pre_extrap, post_extrap}` (`CurveExtrap`), `Channel::Effect(Vec<EffectSection>)` | v1..v6 → v7 unchanged (`sequence_migration_sources` `[1..=6]`) | yes (`migrate_sequence`) | built (ADR-14432); corpus `sequence/v7-folders-effect-extrap.seq.ron` beside frozen `v7.seq.ron` |
 | `vfx` (`.vfx.ron`) | 8 → 9 (batch 3, FX-01): optional `SystemModule::{parameters, param_bindings}` (`VfxParamDef`, `VfxParamValue`, `VfxParamBinding`) | `v8 → v9`, sources `[1..=8]` | yes (`migrate_vfx`) | built (ADR-14432); corpus `vfx/v9.vfx.ron` |
+| `vfx` (`.vfx.ron`) | 9 → 10 (ADR-7724, ADR-16090): host art (`RenderModule::{texture, uv_rects, material}`, `Premultiplied`, ADR-16083), `RenderModule::graph` (ADR-16099), additive `ShapeDef::Ring { radius }` and optional `UpdateModule::ground_follow` (`GroundFollowDef { reach, height }`, ADR-16077) | `v9 → v10`, sources `[1..=9]`; a v9 file that uses any of them is refused | yes (`migrate_vfx`) | built (ADR-16077, ADR-16083, ADR-16099) |
 | `scene` (`.level.ron`, `.prefab.ron`) | folded into unreleased v16 (ADR-15125): optional `LevelEffectInputs` resource and `EffectInputOverrides` component; v15 and a v16 file without them load with no overrides | `migrate_v15_to_v16` stays number-only plus the settings respell; it does not insert the record | yes (`scene-level`, `scene-prefab`; resave does not invent overrides) | built (ADR-15125); corpus `scene/v16-effect-inputs.ron` beside frozen `scene/v16.ron`; fuzz target `scene.effect_inputs` |
 
 **Saved Tests-panel presets (`config/test_presets.ron`, format `test-presets` v1, ADR-15233).** A project file the Tests panel writes and `regia test --preset` reads. Version 1 is the first version: there is no migrator, and `regia upgrade-project` does not rewrite the file (an unreadable file is left unchanged). Format doc [`docs/formats/test-presets-ron.md`](../formats/test-presets-ron.md). Hashed as `test-presets`.
 | `render-queue` (`.render_queue.ron`, [`docs/formats/render-queue-ron.md`](../formats/render-queue-ron.md)) | new v1 (batch 4, SEQ-10): ordered batch render queue (`RenderQueue`, `RenderQueueEntry`, `RenderQueueOverrides`) | none (first version) | yes (`render-queue`, listed) | built (ADR-14896); corpus `render-queue/v1.render_queue.ron`, fuzz target `render-queue` |
+| `corridor` (`.corridor.ron`, [`docs/formats/corridor-ron.md`](../formats/corridor-ron.md)) | new v1 (batch 4 additive, Terrain R3): spline cut-and-fill corridor profile (`CorridorProfile`, `Superelevation`, `CorridorDitch`, `CutBench`, `VerticalProfile`, `VerticalProfileMode`) | none (first version) | yes (`corridor`, listed, unmigrated v1) | built (ADR-16089); corpus `corridor/v1.ron`, fuzz target `corridor`; `.road.ron` v1 unchanged |
+
+**Format batch 3 data-shape steps (v0.8.1 → next; ADR-15797; one step per format under ADR-7724).**
+
+| Format | Change | Migrator | `upgrade-project` | State |
+|---|---|---|---|---|
+| `material` (`.material.ron`, [`docs/formats/material.ron.schema.json`](../formats/material.ron.schema.json), [`docs/formats/material-v9.example.ron`](../formats/material-v9.example.ron)) | 8 → 9 (`COOKED_MATERIAL_VERSION` 9 → 10): optional `real_size_mm: Option<[f32; 2]>` (finite positive mm per UV tile) and optional `card_maps: Option<CardMapSlots>` (`strand_map` T2 linear RGBA, `flow_map` T3 linear tangent-space XY; T0 color+alpha reuses `base.base_color_map` and T1 normal XY reuses `base.normal_map`), data shape only (ADR-15797); optional `mesh_blend_px: Option<u32>` (0 to 16 pixels, 0 or absent does not blend; ADR-16524). v8 is `specular` and `sheen` (ADR-14859) | `migrate_material_v8_to_v9`, one step for all three fields; sources `[1, 2, 3, 4, 5, 6, 7, 8]`. A v8 file carrying a v9 field is refused as mislabelled. `CookedStandardMaterial::from_postcard` pads v4..v9 with trailing `None` bytes | yes (`migrate_material`, unchanged: calls `migrate_material_ron_bytes`) | built (ADR-15797, ADR-16524); corpus `material/v9.ron` + `FROZEN.txt`, fuzz fixture `material-v9.example.ron`, `format-hashes.ron` updated |
+| `spring` (`.spring.ron`, [`docs/formats/spring-ron.md`](../formats/spring-ron.md)) | 1 → 2: optional per-joint angle limits `SpringChain::joint_limits: Vec<SpringJointLimit>` (`joint`, `cone_half_angle: Option<f32>` in `0..=π`, `twist_min`/`twist_max: Option<f32>` in `-π..=π` with `twist_min <= twist_max`, all radians; default empty). Data shape only (ADR-15797) | `migrate_spring`; sources `[1]`. v1 loads with empty `joint_limits`; mislabelled v1 carrying `joint_limits` is refused; version 3 is refused | yes (`migrate_spring` replaces `unmigrated`) | built (ADR-15797); corpus `spring/v2.ron` + `FROZEN.txt`, fuzz fixture `spring-ron.ron` at v2, `format-hashes.ron` updated |
+| `motiondb` (`.motiondb.ron`, [`docs/formats/motiondb-ron.md`](../formats/motiondb-ron.md)) | 2 → 3: optional per-clip named custom feature channels `EntrySource::custom_features: Vec<CustomFeatureChannel>` (`name`, `value: Scalar(f32) \| Vector(Vec<f32>)`, `weight` default `1.0` in `0..=1000`, consistent shape per name across entries). `motiondb-cooked` stays v4 (ADR-13933 already moved it 3 → 4 since v0.8.1). Data shape only (ADR-15797) | `migrate_motiondb`; sources `[1, 2]`. v1 and v2 load with empty `custom_features`; mislabelled v1/v2 carrying them is refused; version 4 is refused | yes (`migrate_motiondb`, unchanged) | built (ADR-15797); corpus `motiondb/v3.ron` + `FROZEN.txt`, fuzz fixture `motiondb.ron` at v3, `format-hashes.ron` updated |
+
+**Terrain layer aspect and curvature (ADR-16307, ADR-16314).** `.terrain.layers.ron` moves 5 → 6. One step past the v0.8.1 baseline.
+
+| Format | Change | Migrator | `upgrade-project` | State |
+|---|---|---|---|---|
+| `terrain-layers` (`.terrain.layers.ron`) | 5 → 6: optional per-layer `aspect` (`AspectFilter`) and `curvature` (`CurvatureFilter`), both default `None`, so a v5 file renders the same | `builtin_migrations` step 5 → 6 sets both to `None` on every layer | yes (`migrate_terrain_layers`: load and re-save) | built (ADR-16307, ADR-16314); the photoreal splat (`layer_weight`) and the reference albedo bake (`weights_full`) evaluate the same filters; corpus `terrain-layers/v6.ron`; fuzz target `terrain-layers` |
 
 ## 5. Pak files
 
@@ -858,14 +880,18 @@ Pre-cooked KTX2 can also be shrunk without sources by dropping top mip levels (b
 **Runtime.** A device uploads every block format it can sample as it is (ASTC on phones, BC on desktop). A map on a
 device that cannot sample its format is decoded to RGBA8 on the CPU, every cooked level (at least 4× the block chain,
 about 9× for ASTC 6×6, 16× for ASTC 8×8 and 36× for ASTC 12×12; BC and ETC2 4×4 stay in 4–8×; slow loads),
-when a decoder exists: BC1, BC3, BC4 unorm, BC5 unorm and BC7 through `regia_asset::bcn_decode`, ASTC LDR through
+when a decoder exists: BC1, BC2, BC3, BC4 unorm, BC5 unorm and BC7 through `regia_asset::bcn_decode`, ASTC LDR through
 `regia_asset::astc_decode`, and unsigned ETC2 / EAC (RGB8, RGB8A1, RGBA8, EAC R11, EAC RG11) through
 `regia_asset::etc2_decode` (ADR-2063; original decoders from the Khronos Data Format Specification, the ASTC one
-bit-exact with astcenc); terrain arrays take the same fallback. Formats without a decoder stay unbound: BC2, signed
+bit-exact with astcenc); terrain arrays take the same fallback. Formats without a decoder stay unbound: signed
 BC4, signed BC5, BC6H, HDR ASTC and signed EAC. Either case is a content pack cooked for the wrong platform: it
 warns once per format and raises the `render.problems` code `textures_cooked_for_other_platform` (also a
 host-checklist difference and `assets.texture_memory.wrong_platform`). `render.get_capabilities` `texture_paths`
 says per family (`bc`, `astc`, `etc2`) whether the device takes it `native`, by `cpu_decode` or leaves it `unbound`.
+The cook does not write BC2. A host KTX2 file of `BC2_UNORM_BLOCK` or `BC2_SRGB_BLOCK` loads through
+`CompressedTexture::from_ktx2` and decodes on the CPU when the device has no BC support (ADR-16490). An
+`R8G8B8A8_UNORM` or `R8G8B8A8_SRGB` KTX2 file, or `CompressedTexture::from_rgba8_levels`, is an uncompressed chain
+whose explicit levels are uploaded as its mips on every device (ADR-16490).
 
 **ETC2 / EAC (ADR-1379).** For Android GPUs without ASTC the pipeline also writes ETC2 / EAC:
 `cook_texture_rgba8_android(.., AndroidTextureFormat::Etc2)` cooks ETC2 RGB8 (RGBA8 when the base level has alpha)
@@ -1114,3 +1140,29 @@ chunk's LOD 0 and writes the open mouths' bands/collars as cooked meshes alongsi
 description. The registered `bake` version remains 3, with the existing v0–v2 migration
 and corpus. One-sun export text remains the v1 subset; extra suns still use v3. No
 format-hashes row changes and no new migrator, corpus file or fuzz target are required.
+
+### Additive terrain rule recipe (ADR-16093)
+
+`.layerrules.ron` (`terrain-layer-rules`, v1) stores input ranges, normalized-sum layer
+contributions and minimum-spacing scatter recipes. Existing layer/scatter files cannot
+express these input constraints. Outputs remain the existing LayerWeightMap and scatter
+instance data. `regia upgrade-project` checks v1 and preserves bytes; no older version
+exists. Format contract: [terrain-layer-rules](../formats/terrain-layer-rules.md). Fuzz target
+and v1 corpus use the same name; older tables and RELEASE_BASELINE remain unchanged.
+
+### Handoff route subformat (ADR-16153)
+
+`handoff-route` version 2 registers the optional route tail of live handoff announcements
+and rosters. Version 1 payloads migrate in memory to direct routes, preserving bytes;
+`migrate_handoff_route_payload` also migrates captured payloads. It is not a project
+file and has no upgrade-project suffix, like the net wire exception in § 4a.
+Corpus: `crates/regia_agent/tests/fixtures/format-corpus/handoff-route/` (both versions,
+announcement and roster), loaded by `regia_net`'s handoff and format-corpus tests.
+The maintainers record the schema hash with `cargo xtask check-formats --update`.
+
+### Single-file bundle container (ADR-16560)
+
+`regiabundle` version 1 registers the `.regiabundle` transfer container of spec 146 § 9 (a new format family of
+batch 4). It is a file a player shares between devices, not project content, so it has no `upgrade-project` entry.
+Format contract: [regiabundle](../formats/regiabundle.md). Corpus `regiabundle/v1.bin`, loaded and mutated by
+`regia_handoff`'s tests.

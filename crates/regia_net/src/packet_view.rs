@@ -40,6 +40,7 @@ const TAG_STATE: u8 = 7;
 const TAG_STATE_ENTROPY: u8 = crate::entropy::TAG_STATE_ENTROPY;
 const TAG_RUMSG: u8 = 9;
 const TAG_PAUSE: u8 = crate::pause_wire::TAG_PAUSE;
+const TAG_TICK_RUNS: u8 = crate::runtime::TAG_TICK_RUNS;
 
 /// What one node of a frame's tree is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -193,6 +194,7 @@ pub const fn frame_kind(tag: u8) -> &'static str {
         TAG_STATE_ENTROPY => "state_entropy",
         TAG_RUMSG => "unordered_messages",
         TAG_PAUSE => "pause",
+        TAG_TICK_RUNS => "tick_runs",
         _ => "unknown",
     }
 }
@@ -555,12 +557,12 @@ impl<'a> Describer<'a> {
 
     fn body(&mut self, tag: u8, out: &mut Vec<PacketNode>) -> Result<(), DecodeError> {
         match tag {
-            TAG_UMSG | TAG_RUMSG | TAG_CMSG | TAG_TICK => {
+            TAG_UMSG | TAG_RUMSG | TAG_CMSG | TAG_TICK | TAG_TICK_RUNS => {
                 let tick = self.varint(PacketField::Tick)?.0;
                 self.push(out, tick);
-                if tag == TAG_TICK {
+                if let Some(form) = crate::runtime::tick_removal_form(tag) {
                     let start = self.r.bit_pos();
-                    crate::replication::validate_state_section(&mut self.r)?;
+                    crate::replication::validate_state_section_as(&mut self.r, form)?;
                     let node = PacketNode::leaf(PacketField::Section, self.r.bit_pos() - start, None);
                     self.push(out, node);
                 }

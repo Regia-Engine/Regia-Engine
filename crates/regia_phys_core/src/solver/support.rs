@@ -77,7 +77,9 @@ const REST_TOL: f64 = 5.0e-5;
 const REST_THRESH: f64 = 5.0e-5;
 
 /// Fewest bodies of a stack: smaller islands always use the exact tolerances.
-const STACK_MIN_BODIES: usize = 4;
+pub(crate) const STACK_MIN_BODIES: usize = 4;
+/// Islands with at least this many contacts use intra-island parallel gather stages.
+pub(crate) const GIANT_ISLAND_CONTACTS: usize = 2048;
 /// Squared speed (m²/s²), spin included at the body's extent, above which an island is not held.
 const HOLD_SPEED_SQ: f32 = 2.5e-5;
 /// Ceiling (m/s) on the per-body speed at which a statically balanced stack island is captured to
@@ -138,10 +140,10 @@ fn motion(linear: Vec3, angular: Vec3) -> Motion {
 }
 
 #[derive(Clone, Copy)]
-struct ManifoldBlock {
+pub(crate) struct ManifoldBlock {
     contact_id: u32,
     manifold_index: u8,
-    row_start: u16,
+    row_start: u32,
     row_count: u8,
     idx_a: u32,
     idx_b: u32,
@@ -151,7 +153,7 @@ struct ManifoldBlock {
 }
 
 #[derive(Clone, Copy)]
-struct PointRow {
+pub(crate) struct PointRow {
     point_index: u8,
     ra_n: V3,
     rb_n: V3,
@@ -159,7 +161,7 @@ struct PointRow {
     resp_b_ang: V3,
     rhs: f64,
     diagonal: f64,
-    /// Reciprocal of the shifted diagonal, set by [`Scratch::run_matrix_free_pgs`].
+    /// Reciprocal of the shifted diagonal, set by [`IslandScratch::run_matrix_free_pgs`].
     inv_diagonal: f64,
     compliance: f64,
     impulse: f64,
@@ -184,7 +186,7 @@ struct HeldBody {
     angular: V3,
 }
 
-/// One manifold of a held island; its rows follow in `Scratch::held_rows`.
+/// One manifold of a held island; its rows follow in `IslandScratch::held_rows`.
 #[derive(Clone, Copy)]
 struct HeldBlock {
     normal: V3,
@@ -203,8 +205,77 @@ struct HeldRow {
     loaded: bool,
 }
 
+/// Per-block gathered rows for an intra-island parallel giant-island support solve.
 #[derive(Default)]
-pub(crate) struct Scratch {
+pub(crate) struct GiantRowChunk {
+    blocks: Vec<ManifoldBlock>,
+    rows: Vec<PointRow>,
+    has_bouncing_or_speculative: bool,
+}
+
+/// Access to per-island contacts and per-body support outputs, abstracting serial vs parallel runs.
+pub(crate) trait SupportTarget {
+    fn contact(&self, id: usize) -> &Contact;
+    fn contact_mut(&mut self, id: usize) -> &mut Contact;
+    fn set_external(&mut self, local_index: usize, value: (Vec3, Vec3));
+    fn set_initial_velocity(&mut self, local_index: usize, value: (Vec3, Vec3));
+    fn set_correction(&mut self, local_index: usize, value: (Vec3, Vec3));
+}
+
+struct SerialTarget<'a> {
+    contacts: &'a mut [Contact],
+    external: &'a mut [Option<(Vec3, Vec3)>],
+    initial_velocity: &'a mut Vec<Option<(Vec3, Vec3)>>,
+    corrections: &'a mut Vec<(Vec3, Vec3)>,
+    has_initial: &'a mut bool,
+    has_corrections: &'a mut bool,
+    initial_dirty: &'a mut bool,
+    corrections_dirty: &'a mut bool,
+}
+
+impl SupportTarget for SerialTarget<'_> {
+    #[inline(always)]
+    fn contact(&self, id: usize) -> &Contact {
+        &self.contacts[id]
+    }
+
+    #[inline(always)]
+    fn contact_mut(&mut self, id: usize) -> &mut Contact {
+        &mut self.contacts[id]
+    }
+
+    #[inline(always)]
+    fn set_external(&mut self, local_index: usize, value: (Vec3, Vec3)) {
+        self.external[local_index] = Some(value);
+    }
+
+    #[inline(always)]
+    fn set_initial_velocity(&mut self, local_index: usize, value: (Vec3, Vec3)) {
+        if !*self.has_initial {
+            self.initial_velocity.clear();
+            self.initial_velocity.resize(self.external.len(), None);
+            *self.has_initial = true;
+            *self.initial_dirty = true;
+        }
+        self.initial_velocity[local_index] = Some(value);
+    }
+
+    #[inline(always)]
+    fn set_correction(&mut self, local_index: usize, value: (Vec3, Vec3)) {
+        if !*self.has_corrections {
+            self.corrections.clear();
+            self.corrections
+                .resize(self.external.len(), (Vec3::ZERO, Vec3::ZERO));
+            *self.has_corrections = true;
+            *self.corrections_dirty = true;
+        }
+        self.corrections[local_index] = value;
+    }
+}
+
+/// Per-worker reusable scratch for solving one island's compressive support problem.
+#[derive(Default)]
+pub(crate) struct IslandScratch {
     held_bodies: Vec<HeldBody>,
     held_blocks: Vec<HeldBlock>,
     held_rows: Vec<HeldRow>,
@@ -212,17 +283,12 @@ pub(crate) struct Scratch {
     rows: Vec<PointRow>,
     vel_lin: Vec<V3>,
     vel_ang: Vec<V3>,
-    free: Vec<Motion>,
-    /// Motion without friction and extent of each body of a stack, for [`Scratch::balanced`].
-    gravity: Vec<(Motion, f64)>,
+    pub(crate) free: Vec<Motion>,
+    /// Motion without friction and extent of each body of a stack, for [`IslandScratch::balanced`].
+    pub(crate) gravity: Vec<(Motion, f64)>,
     mag_lin: Vec<V3>,
     mag_ang: Vec<V3>,
     joint_states: Vec<BodyState>,
-    initial_velocity: Vec<Option<(Vec3, Vec3)>>,
-    corrections: Vec<(Vec3, Vec3)>,
-    pub(super) external: Vec<Option<(Vec3, Vec3)>>,
-    has_initial: bool,
-    has_corrections: bool,
     // PCG fallback scratch (used when rows > DENSE_ROWS or a pivot fails)
     pcg_residual: Vec<f64>,
     pcg_direction: Vec<f64>,
@@ -245,13 +311,11 @@ pub(crate) struct Scratch {
     factor_proximal: bool,
     had_singular_pivot: bool,
     /// The island is a stack at rest under gravity alone: see [`STACK_MIN_BODIES`].
-    stack: bool,
-    /// Whether the current island was captured to rest in [`Scratch::apply_support`].
-    captured: bool,
+    pub(crate) stack: bool,
+    /// Whether the current island was captured to rest in [`IslandScratch::apply_support`].
+    pub(crate) captured: bool,
     /// Whether any contact point of the current island was bouncing or TOI-speculative this step.
     has_bouncing_or_speculative: bool,
-    /// Non-state counter of islands served by [`Scratch::try_hold_support`] in the last step.
-    pub(super) held_islands: usize,
     shift: f64,
     iterate: Vec<f64>,
     correction: Vec<f64>,
@@ -260,11 +324,47 @@ pub(crate) struct Scratch {
     next_free: Vec<bool>,
 }
 
+/// World-level reusable support solver scratch and per-body outputs across steps.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    pub(crate) island: IslandScratch,
+    pub(crate) worker_scratches: Vec<IslandScratch>,
+    pub(crate) small_islands: Vec<i32>,
+    pub(crate) giant_islands: Vec<i32>,
+    pub(crate) giant_free_chunks: Vec<Vec<(u32, Motion)>>,
+    pub(crate) giant_row_chunks: Vec<GiantRowChunk>,
+    pub(crate) initial_velocity: Vec<Option<(Vec3, Vec3)>>,
+    pub(crate) corrections: Vec<(Vec3, Vec3)>,
+    pub(crate) external: Vec<Option<(Vec3, Vec3)>>,
+    pub(crate) has_initial: bool,
+    pub(crate) has_corrections: bool,
+    pub(crate) initial_dirty: bool,
+    pub(crate) corrections_dirty: bool,
+    /// Non-state counter of islands served by [`IslandScratch::try_hold_support`] in the last step.
+    pub(crate) held_islands: usize,
+}
+
 impl Scratch {
-    pub(super) fn body_state(&self, body: &Body) -> BodyState {
+    pub(crate) fn body_state(&self, body: &Body) -> BodyState {
+        Self::body_state_from(
+            self.has_initial,
+            &self.initial_velocity,
+            self.has_corrections,
+            &self.corrections,
+            body,
+        )
+    }
+
+    pub(crate) fn body_state_from(
+        has_initial: bool,
+        initial_velocity: &[Option<(Vec3, Vec3)>],
+        has_corrections: bool,
+        corrections: &[(Vec3, Vec3)],
+        body: &Body,
+    ) -> BodyState {
         let i = body.local_index as usize;
-        let (v, w) = if self.has_initial {
-            self.initial_velocity
+        let (v, w) = if has_initial {
+            initial_velocity
                 .get(i)
                 .copied()
                 .flatten()
@@ -272,11 +372,8 @@ impl Scratch {
         } else {
             (body.linear_velocity, body.angular_velocity)
         };
-        let (dp, rotation) = if self.has_corrections {
-            self.corrections
-                .get(i)
-                .copied()
-                .unwrap_or((Vec3::ZERO, Vec3::ZERO))
+        let (dp, rotation) = if has_corrections {
+            corrections.get(i).copied().unwrap_or((Vec3::ZERO, Vec3::ZERO))
         } else {
             (Vec3::ZERO, Vec3::ZERO)
         };
@@ -294,7 +391,9 @@ impl Scratch {
             pad1: 0.0,
         }
     }
+}
 
+impl IslandScratch {
     fn multiply_impulses_to_vel(&mut self) {
         self.vel_lin.fill([0.0; 3]);
         self.vel_ang.fill([0.0; 3]);
@@ -1433,7 +1532,7 @@ impl Scratch {
         &mut self,
         island: &Island,
         bodies: &[Body],
-        contacts: &mut [Contact],
+        target: &mut impl SupportTarget,
         ctx: &StepContext,
     ) -> bool {
         self.held_bodies.clear();
@@ -1475,7 +1574,7 @@ impl Scratch {
             let ia = (a.island_index + 1) as usize;
             let ib = (b.island_index + 1) as usize;
             let dv = b.linear_velocity - a.linear_velocity;
-            let sim = &contacts[link.contact_id as usize].sim;
+            let sim = &target.contact(link.contact_id as usize).sim;
             for m in sim.manifolds() {
                 let n = m.normal;
                 let vn_lin = dv.dot(n);
@@ -1632,7 +1731,7 @@ impl Scratch {
             if balanced {
                 let l = body.drag.map(|f| -(body.inv_mass * f));
                 let w = mul3(&body.inertia, body.drag_torque).map(|t| -t);
-                self.external[bodies[id as usize].local_index as usize] = Some((to_vec3(l), to_vec3(w)));
+                target.set_external(bodies[id as usize].local_index as usize, (to_vec3(l), to_vec3(w)));
                 continue;
             }
             let spin = mul3(&body.inertia, body.torque);
@@ -1645,14 +1744,17 @@ impl Scratch {
                 )
             };
             let angular = |k: usize| cancel(0.0, spin[k], spin_mag[k]);
-            self.external[bodies[id as usize].local_index as usize] = Some((
-                Vec3::new(linear(0), linear(1), linear(2)),
-                Vec3::new(angular(0), angular(1), angular(2)),
-            ));
+            target.set_external(
+                bodies[id as usize].local_index as usize,
+                (
+                    Vec3::new(linear(0), linear(1), linear(2)),
+                    Vec3::new(angular(0), angular(1), angular(2)),
+                ),
+            );
         }
         if raise_total {
             for link in &island.contacts {
-                for m in contacts[link.contact_id as usize].sim.manifolds_mut() {
+                for m in target.contact_mut(link.contact_id as usize).sim.manifolds_mut() {
                     for p in &mut m.points[..m.point_count] {
                         p.normal_impulse = det_max(p.normal_impulse, p.support_impulse);
                     }
@@ -1666,7 +1768,7 @@ impl Scratch {
         &mut self,
         island: &Island,
         bodies: &[Body],
-        contacts: &[Contact],
+        target: &impl SupportTarget,
         ctx: &StepContext,
     ) {
         self.blocks.clear();
@@ -1693,52 +1795,12 @@ impl Scratch {
             );
         }
         for link in &island.contacts {
-            let contact = &contacts[link.contact_id as usize];
-            let a = &bodies[link.body_a as usize];
-            let b = &bodies[link.body_b as usize];
-            for m in contact.sim.manifolds() {
-                if m.friction_impulse == Vec3::ZERO
-                    && m.twist_impulse == 0.0
-                    && m.rolling_impulse == Vec3::ZERO
-                {
-                    continue;
+            let contact = target.contact(link.contact_id as usize);
+            gather_contact_free_deltas(link, bodies, contact, |idx, delta| {
+                for (u, du) in self.free[idx as usize].iter_mut().zip(delta) {
+                    *u += du;
                 }
-                let t1 = m.normal.perp();
-                let t2 = m.normal.cross(t1);
-                let tangent = Vec3::blend2(m.friction_impulse.dot(t1), t1, m.friction_impulse.dot(t2), t2);
-                let mut spin = m.normal.scale(m.twist_impulse);
-                if contact.sim.rolling_resistance > 0.0 {
-                    spin += m.rolling_impulse;
-                }
-                let mut ra = Vec3::ZERO;
-                let mut rb = Vec3::ZERO;
-                let mut total = 0.0;
-                for p in m.points() {
-                    let weight = friction_weight(p.separation);
-                    ra = crate::linalg::mul_add(ra, weight, p.anchor_a);
-                    rb = crate::linalg::mul_add(rb, weight, p.anchor_b);
-                    total += weight;
-                }
-                if total > 0.0 {
-                    let inv = 1.0 / total;
-                    ra = ra.scale(inv);
-                    rb = rb.scale(inv);
-                }
-                for (body, other, arm, sign) in [(a, b, ra, -1.0), (b, a, rb, 1.0)] {
-                    if body.island_index == NULL {
-                        continue;
-                    }
-                    let (mass, inertia) =
-                        super::contact::contact_inverse_mass(body, other, body.set_index == AWAKE_SET);
-                    let delta = motion(
-                        body.motion_locks.mask_linear(tangent.scale(sign * mass)),
-                        inertia.mul_v((arm.cross(tangent) + spin).scale(sign)),
-                    );
-                    for (u, du) in self.free[body.island_index as usize + 1].iter_mut().zip(delta) {
-                        *u += du;
-                    }
-                }
-            }
+            });
         }
     }
 
@@ -1801,164 +1863,22 @@ impl Scratch {
         &mut self,
         island: &Island,
         bodies: &[Body],
-        contacts: &mut [Contact],
+        target: &mut impl SupportTarget,
         ctx: &StepContext,
     ) {
         self.has_bouncing_or_speculative = false;
-        let gap_rate = if self.stack { 0.0 } else { ctx.inv_h };
-        let speed_limit = LINEAR_SLOP * ctx.inv_dt;
-        let inv_speed_limit_sq = 1.0 / (speed_limit * speed_limit);
+        let params = ContactRowParams::new(bodies, &self.free, self.stack, ctx);
         for link in &island.contacts {
             let cid = link.contact_id as usize;
-            let a = &bodies[link.body_a as usize];
-            let b = &bodies[link.body_b as usize];
-            let awake_a = a.set_index == AWAKE_SET;
-            let awake_b = b.set_index == AWAKE_SET;
-            let (mass_a, inertia_a) = super::contact::contact_inverse_mass(a, b, awake_a);
-            let (mass_b, inertia_b) = super::contact::contact_inverse_mass(b, a, awake_b);
-            let idx_a = if mass_a == 0.0 || a.island_index == NULL {
-                0
-            } else {
-                (a.island_index + 1) as u32
-            };
-            let idx_b = if mass_b == 0.0 || b.island_index == NULL {
-                0
-            } else {
-                (b.island_index + 1) as u32
-            };
-            let free_a = self.free[(a.island_index + 1) as usize];
-            let free_b = self.free[(b.island_index + 1) as usize];
-            let dfree_lin = [
-                free_b[0] - free_a[0],
-                free_b[1] - free_a[1],
-                free_b[2] - free_a[2],
-            ];
-            let free_a_ang = [free_a[3], free_a[4], free_a[5]];
-            let free_b_ang = [free_b[3], free_b[4], free_b[5]];
-            let w_diff_sq = (b.angular_velocity - a.angular_velocity).length_squared();
-            let had_toi = (awake_a && a.had_time_of_impact) || (awake_b && b.had_time_of_impact);
-            let contact = &mut contacts[cid];
-            let restitution = contact.sim.restitution;
-            let locks_a = !a.motion_locks.is_empty();
-            let locks_b = !b.motion_locks.is_empty();
-            for mi in 0..contact.sim.manifold_count {
-                let m = contact.sim.manifold_mut(mi);
-                let n = m.normal;
-                let n64 = v3(n);
-                let n_abs = n.abs();
-                let resp_a_lin = if idx_a == 0 {
-                    [0.0; 3]
-                } else {
-                    let s = n.scale(mass_a);
-                    v3(if locks_a { a.motion_locks.mask_linear(s) } else { s })
-                };
-                let resp_b_lin = if idx_b == 0 {
-                    [0.0; 3]
-                } else {
-                    let s = n.scale(mass_b);
-                    v3(if locks_b { b.motion_locks.mask_linear(s) } else { s })
-                };
-                let k_lin = dot3(n64, resp_a_lin) + dot3(n64, resp_b_lin);
-                let rhs_lin = -dot3(n64, dfree_lin);
-                let row_start = self.rows.len() as u16;
-                for (pi, p) in m.points[..m.point_count].iter_mut().enumerate() {
-                    let va = a.linear_velocity + a.angular_velocity.cross(p.anchor_a);
-                    let vb = b.linear_velocity + b.angular_velocity.cross(p.anchor_b);
-                    let relative = vb - va;
-                    let lever_sq = det_min(p.anchor_a.length_squared(), p.anchor_b.length_squared());
-                    let speed_sq = relative.length_squared() + w_diff_sq * lever_sq;
-                    let transition = det_min(1.0, speed_sq * inv_speed_limit_sq);
-                    let vn_rel = relative.dot(n);
-                    let bouncing = restitution > 0.0 && vn_rel < -ctx.restitution_threshold;
-                    let separation = rest_separation(p.separation, p.triangle_index);
-                    let gap_mix = if separation <= 0.0 {
-                        0.0
-                    } else {
-                        let rounding = gap_rounding(a, b, p, n_abs);
-                        let uncertainty = if p.normal_impulse > 0.0 || p.support_impulse > 0.0 {
-                            det_max(rounding, loaded_gap_floor(speed_sq))
-                        } else {
-                            rounding
-                        };
-                        if uncertainty > 0.0 {
-                            det_min(1.0, det_max(0.0, 2.0 * separation / uncertainty - 1.0))
-                        } else {
-                            1.0
-                        }
-                    };
-                    let speculative = had_toi && p.separation > TOI_RIGID_SEPARATION_LIMIT;
-                    self.has_bouncing_or_speculative |= bouncing || speculative;
-                    let weight = if speculative || bouncing {
-                        0.0
-                    } else if gap_mix == 0.0 && transition == 0.0 {
-                        1.0
-                    } else {
-                        (1.0 - gap_mix * gap_mix * (3.0 - 2.0 * gap_mix))
-                            * (1.0 - transition * transition * (3.0 - 2.0 * transition))
-                    };
-                    if weight <= 0.0 {
-                        p.normal_impulse = det_max(0.0, p.normal_impulse - p.support_impulse);
-                        p.support_impulse = 0.0;
-                        continue;
-                    }
-                    let ra_n_f = p.anchor_a.cross(n);
-                    let rb_n_f = p.anchor_b.cross(n);
-                    let ra_n = v3(ra_n_f);
-                    let rb_n = v3(rb_n_f);
-                    let resp_a_ang = if idx_a == 0 {
-                        [0.0; 3]
-                    } else {
-                        v3(inertia_a.mul_v(ra_n_f))
-                    };
-                    let resp_b_ang = if idx_b == 0 {
-                        [0.0; 3]
-                    } else {
-                        v3(inertia_b.mul_v(rb_n_f))
-                    };
-                    let d = k_lin + dot3(ra_n, resp_a_ang) + dot3(rb_n, resp_b_ang);
-                    if d <= 0.0 {
-                        p.normal_impulse = det_max(0.0, p.normal_impulse - p.support_impulse);
-                        p.support_impulse = 0.0;
-                        continue;
-                    }
-                    let compliance = if weight == 1.0 {
-                        d * 1.0e-12
-                    } else {
-                        d * (1.0 / f64::from(weight) - 1.0 + 1.0e-12)
-                    };
-                    let rhs = rhs_lin + dot3(ra_n, free_a_ang)
-                        - dot3(rb_n, free_b_ang)
-                        - f64::from(det_max(0.0, vn_rel + gap_rate * det_max(0.0, separation)));
-                    self.rows.push(PointRow {
-                        point_index: pi as u8,
-                        ra_n,
-                        rb_n,
-                        resp_a_ang,
-                        resp_b_ang,
-                        rhs,
-                        diagonal: d + compliance,
-                        inv_diagonal: 0.0,
-                        compliance,
-                        impulse: f64::from(p.support_impulse),
-                        sustained: 0.0,
-                        incoming: f64::from(det_min(0.0, vn_rel)),
-                    });
-                }
-                let row_count = (self.rows.len() - row_start as usize) as u8;
-                if row_count > 0 {
-                    self.blocks.push(ManifoldBlock {
-                        contact_id: cid as u32,
-                        manifold_index: mi as u8,
-                        row_start,
-                        row_count,
-                        idx_a,
-                        idx_b,
-                        normal: n64,
-                        resp_a_lin,
-                        resp_b_lin,
-                    });
-                }
-            }
+            let contact = target.contact_mut(cid);
+            gather_one_contact_rows(
+                link,
+                &params,
+                contact,
+                &mut self.blocks,
+                &mut self.rows,
+                &mut self.has_bouncing_or_speculative,
+            );
         }
     }
 
@@ -1973,7 +1893,7 @@ impl Scratch {
         &mut self,
         island: &Island,
         bodies: &[Body],
-        contacts: &[Contact],
+        target: &mut impl SupportTarget,
         ctx: &StepContext,
     ) -> bool {
         if self.has_bouncing_or_speculative {
@@ -1981,7 +1901,7 @@ impl Scratch {
         }
         let mut has_grounded_reaction = false;
         for blk in &self.blocks {
-            let contact = &contacts[blk.contact_id as usize];
+            let contact = target.contact(blk.contact_id as usize);
             let a = &bodies[contact.body_a() as usize];
             let b = &bodies[contact.body_b() as usize];
             if !a.is_dynamic() || !b.is_dynamic() {
@@ -1998,7 +1918,7 @@ impl Scratch {
         }
         let mut mu_min = f32::INFINITY;
         for link in &island.contacts {
-            let contact = &contacts[link.contact_id as usize];
+            let contact = target.contact(link.contact_id as usize);
             if contact.sim.manifold_count == 0 {
                 continue;
             }
@@ -2040,14 +1960,9 @@ impl Scratch {
         if !all_slow {
             return false;
         }
-        if !self.has_initial {
-            self.initial_velocity.clear();
-            self.initial_velocity.resize(self.external.len(), None);
-            self.has_initial = true;
-        }
         for &id in &island.bodies {
             let b = &bodies[id as usize];
-            self.initial_velocity[b.local_index as usize] = Some((Vec3::ZERO, Vec3::ZERO));
+            target.set_initial_velocity(b.local_index as usize, (Vec3::ZERO, Vec3::ZERO));
         }
         true
     }
@@ -2056,7 +1971,7 @@ impl Scratch {
         &mut self,
         island: &Island,
         bodies: &[Body],
-        contacts: &mut [Contact],
+        target: &mut impl SupportTarget,
         ctx: &StepContext,
     ) {
         self.captured = false;
@@ -2076,7 +1991,7 @@ impl Scratch {
             let mi = blk.manifold_index as usize;
             let ia = blk.idx_a as usize;
             let ib = blk.idx_b as usize;
-            let m = contacts[cid].sim.manifold_mut(mi);
+            let m = target.contact_mut(cid).sim.manifold_mut(mi);
             let start = blk.row_start as usize;
             let end = start + blk.row_count as usize;
             for r in &self.rows[start..end] {
@@ -2113,7 +2028,7 @@ impl Scratch {
         }
         let balanced = self.stack && self.balanced();
         if balanced {
-            self.captured = self.try_capture_rest(island, bodies, contacts, ctx);
+            self.captured = self.try_capture_rest(island, bodies, target, ctx);
         }
         for &id in &island.bodies {
             let body = &bodies[id as usize];
@@ -2125,27 +2040,33 @@ impl Scratch {
             }
             if balanced {
                 let (g, f) = (self.gravity[idx - 1].0, self.free[idx]);
-                self.external[body.local_index as usize] = Some((
-                    to_vec3([g[0] - f[0], g[1] - f[1], g[2] - f[2]]),
-                    to_vec3([g[3] - f[3], g[4] - f[4], g[5] - f[5]]),
-                ));
+                target.set_external(
+                    body.local_index as usize,
+                    (
+                        to_vec3([g[0] - f[0], g[1] - f[1], g[2] - f[2]]),
+                        to_vec3([g[3] - f[3], g[4] - f[4], g[5] - f[5]]),
+                    ),
+                );
                 continue;
             }
             let free = free_motion(body, ctx);
             let sl = self.vel_lin[idx];
             let sa = self.vel_ang[idx];
-            self.external[body.local_index as usize] = Some((
-                Vec3::new(
-                    cancel(free[0], sl[0], ml[0]),
-                    cancel(free[1], sl[1], ml[1]),
-                    cancel(free[2], sl[2], ml[2]),
+            target.set_external(
+                body.local_index as usize,
+                (
+                    Vec3::new(
+                        cancel(free[0], sl[0], ml[0]),
+                        cancel(free[1], sl[1], ml[1]),
+                        cancel(free[2], sl[2], ml[2]),
+                    ),
+                    Vec3::new(
+                        cancel(free[3], sa[0], ma[0]),
+                        cancel(free[4], sa[1], ma[1]),
+                        cancel(free[5], sa[2], ma[2]),
+                    ),
                 ),
-                Vec3::new(
-                    cancel(free[3], sa[0], ma[0]),
-                    cancel(free[4], sa[1], ma[1]),
-                    cancel(free[5], sa[2], ma[2]),
-                ),
-            ));
+            );
         }
     }
 
@@ -2153,7 +2074,7 @@ impl Scratch {
         &mut self,
         island: &Island,
         bodies: &[Body],
-        contacts: &mut [Contact],
+        target: &mut impl SupportTarget,
         ctx: &StepContext,
     ) {
         if self.rows.is_empty() {
@@ -2184,7 +2105,7 @@ impl Scratch {
                 let mi = blk.manifold_index as usize;
                 let ia = blk.idx_a as usize;
                 let ib = blk.idx_b as usize;
-                let m = contacts[cid].sim.manifold_mut(mi);
+                let m = target.contact_mut(cid).sim.manifold_mut(mi);
                 let start = blk.row_start as usize;
                 let end = start + blk.row_count as usize;
                 let mut sum_delta = 0.0;
@@ -2236,15 +2157,13 @@ impl Scratch {
                     || va[1] != 0.0
                     || va[2] != 0.0
                 {
-                    if !self.has_initial {
-                        self.initial_velocity.clear();
-                        self.initial_velocity.resize(self.external.len(), None);
-                        self.has_initial = true;
-                    }
-                    self.initial_velocity[body.local_index as usize] = Some((
-                        body.linear_velocity + Vec3::new(vl[0] as f32, vl[1] as f32, vl[2] as f32),
-                        body.angular_velocity + Vec3::new(va[0] as f32, va[1] as f32, va[2] as f32),
-                    ));
+                    target.set_initial_velocity(
+                        body.local_index as usize,
+                        (
+                            body.linear_velocity + Vec3::new(vl[0] as f32, vl[1] as f32, vl[2] as f32),
+                            body.angular_velocity + Vec3::new(va[0] as f32, va[1] as f32, va[2] as f32),
+                        ),
+                    );
                 }
             }
         }
@@ -2254,7 +2173,7 @@ impl Scratch {
         &mut self,
         island: &Island,
         bodies: &[Body],
-        contacts: &[Contact],
+        target: &mut impl SupportTarget,
         ctx: &StepContext,
     ) {
         if self.rows.is_empty() {
@@ -2264,7 +2183,7 @@ impl Scratch {
         let max_step = ctx.dt * ctx.contact_speed;
         let margin = 0.5 * TOI_RIGID_SEPARATION;
         for blk in &self.blocks {
-            let m = &contacts[blk.contact_id as usize].sim.manifolds()[blk.manifold_index as usize];
+            let m = &target.contact(blk.contact_id as usize).sim.manifolds()[blk.manifold_index as usize];
             let start = blk.row_start as usize;
             let end = start + blk.row_count as usize;
             for r in &mut self.rows[start..end] {
@@ -2299,22 +2218,438 @@ impl Scratch {
                 self.project(REST_SHIFT, tol_rest, true, true);
             }
             self.multiply_impulses_to_vel();
-            if !self.has_corrections {
-                self.corrections.clear();
-                self.corrections
-                    .resize(self.external.len(), (Vec3::ZERO, Vec3::ZERO));
-                self.has_corrections = true;
-            }
             for &id in &island.bodies {
                 let body = &bodies[id as usize];
                 let idx = body.island_index as usize + 1;
                 let vl = self.vel_lin[idx];
                 let va = self.vel_ang[idx];
-                self.corrections[body.local_index as usize] = (
-                    Vec3::new(vl[0] as f32, vl[1] as f32, vl[2] as f32),
-                    Vec3::new(va[0] as f32, va[1] as f32, va[2] as f32),
+                target.set_correction(
+                    body.local_index as usize,
+                    (
+                        Vec3::new(vl[0] as f32, vl[1] as f32, vl[2] as f32),
+                        Vec3::new(va[0] as f32, va[1] as f32, va[2] as f32),
+                    ),
                 );
             }
+        }
+    }
+
+    /// Solve one complete awake island's support reactions; returns `true` when served by hold.
+    pub(crate) fn solve_island(
+        &mut self,
+        island: &Island,
+        bodies: &[Body],
+        joints: &JointSet,
+        target: &mut impl SupportTarget,
+        ctx: &StepContext,
+        math: &dyn DetMath,
+    ) -> bool {
+        self.stack = island_is_stack(island, bodies);
+        if self.stack && self.try_hold_support(island, bodies, target, ctx) {
+            return true;
+        }
+        self.gather_free_motion(island, bodies, target, ctx);
+        self.gather_joint_motion(island, bodies, joints, ctx, math);
+        self.gather_contact_rows(island, bodies, target, ctx);
+        self.apply_support(island, bodies, target, ctx);
+        if !self.captured {
+            self.project_incoming_motion(island, bodies, target, ctx);
+        }
+        self.project_rest_positions(island, bodies, target, ctx);
+        false
+    }
+
+    /// Check hold path for a giant island before launching intra-island parallel gather stages.
+    pub(crate) fn try_hold_giant(
+        &mut self,
+        island: &Island,
+        bodies: &[Body],
+        target: &mut impl SupportTarget,
+        ctx: &StepContext,
+    ) -> bool {
+        self.stack = island_is_stack(island, bodies);
+        self.stack && self.try_hold_support(island, bodies, target, ctx)
+    }
+
+    /// Prepare scratch buffers for parallel `gather_free_motion` on a giant island.
+    pub(crate) fn begin_giant_free(&mut self, island: &Island) {
+        self.blocks.clear();
+        self.rows.clear();
+        self.dense_ready = false;
+        self.factor_ready = false;
+        let nb = island.bodies.len() + 1;
+        self.vel_lin.resize(nb, [0.0; 3]);
+        self.vel_ang.resize(nb, [0.0; 3]);
+        self.free.resize(nb, [0.0; 6]);
+        self.free[0] = [0.0; 6];
+        if self.stack {
+            self.gravity.resize(island.bodies.len(), ([0.0; 6], 0.0));
+        } else {
+            self.gravity.clear();
+        }
+    }
+
+    /// Parallel slice kernel: fill `free[1 + start..1 + end]` (and `gravity[start..end]` if stack).
+    pub(crate) fn giant_free_bodies_range(
+        island: &Island,
+        bodies: &[Body],
+        ctx: &StepContext,
+        stack: bool,
+        start: usize,
+        free_out: &mut [Motion],
+        gravity_out: &mut [(Motion, f64)],
+    ) {
+        let end = start + free_out.len();
+        for (k, &id) in island.bodies[start..end].iter().enumerate() {
+            let b = &bodies[id as usize];
+            let fm = free_motion(b, ctx);
+            free_out[k] = fm;
+            if stack {
+                gravity_out[k] = (fm, largest_extent(b));
+            }
+        }
+    }
+
+    /// Parallel slice kernel: collect stored-friction free-motion deltas for `island.contacts[start..end]`.
+    pub(crate) fn giant_free_contacts_range(
+        island: &Island,
+        bodies: &[Body],
+        contacts: &[Contact],
+        start: usize,
+        end: usize,
+        out: &mut Vec<(u32, Motion)>,
+    ) {
+        out.clear();
+        for link in &island.contacts[start..end] {
+            let contact = &contacts[link.contact_id as usize];
+            gather_contact_free_deltas(link, bodies, contact, |idx, delta| {
+                out.push((idx, delta));
+            });
+        }
+    }
+
+    /// Deterministically fold per-block contact deltas in ascending order and add joint warm-start motion.
+    pub(crate) fn finish_giant_free(
+        &mut self,
+        chunks: &[Vec<(u32, Motion)>],
+        island: &Island,
+        bodies: &[Body],
+        joints: &JointSet,
+        ctx: &StepContext,
+        math: &dyn DetMath,
+    ) {
+        for chunk in chunks {
+            for &(idx, delta) in chunk {
+                for (u, du) in self.free[idx as usize].iter_mut().zip(delta) {
+                    *u += du;
+                }
+            }
+        }
+        self.gather_joint_motion(island, bodies, joints, ctx, math);
+    }
+
+    /// Parallel slice kernel: gather contact rows for `island.contacts[start..end]` into a block chunk.
+    pub(crate) fn giant_contact_rows_range(
+        island: &Island,
+        params: &ContactRowParams<'_>,
+        range: core::ops::Range<usize>,
+        target: &mut impl SupportTarget,
+        out: &mut GiantRowChunk,
+    ) {
+        out.blocks.clear();
+        out.rows.clear();
+        out.has_bouncing_or_speculative = false;
+        for link in &island.contacts[range] {
+            let contact = target.contact_mut(link.contact_id as usize);
+            gather_one_contact_rows(
+                link,
+                params,
+                contact,
+                &mut out.blocks,
+                &mut out.rows,
+                &mut out.has_bouncing_or_speculative,
+            );
+        }
+    }
+
+    /// Merge block row chunks in ascending order and solve support/incoming/rest projections.
+    pub(crate) fn finish_giant_rows_and_solve(
+        &mut self,
+        chunks: &[GiantRowChunk],
+        island: &Island,
+        bodies: &[Body],
+        target: &mut impl SupportTarget,
+        ctx: &StepContext,
+    ) {
+        self.blocks.clear();
+        self.rows.clear();
+        self.has_bouncing_or_speculative = false;
+        let total_blocks: usize = chunks.iter().map(|c| c.blocks.len()).sum();
+        let total_rows: usize = chunks.iter().map(|c| c.rows.len()).sum();
+        self.blocks.reserve(total_blocks);
+        self.rows.reserve(total_rows);
+        for chunk in chunks {
+            self.has_bouncing_or_speculative |= chunk.has_bouncing_or_speculative;
+            let row_offset = self.rows.len() as u32;
+            self.rows.extend_from_slice(&chunk.rows);
+            for &blk in &chunk.blocks {
+                self.blocks.push(ManifoldBlock {
+                    row_start: blk.row_start + row_offset,
+                    ..blk
+                });
+            }
+        }
+        self.apply_support(island, bodies, target, ctx);
+        if !self.captured {
+            self.project_incoming_motion(island, bodies, target, ctx);
+        }
+        self.project_rest_positions(island, bodies, target, ctx);
+    }
+}
+
+#[inline]
+fn island_is_stack(island: &Island, bodies: &[Body]) -> bool {
+    island.bodies.len() >= STACK_MIN_BODIES
+        && island.joints.is_empty()
+        && island.bodies.iter().all(|&id| {
+            let b = &bodies[id as usize];
+            b.force == Vec3::ZERO && b.torque == Vec3::ZERO
+        })
+}
+
+#[inline]
+fn gather_contact_free_deltas(
+    link: &crate::island::ContactLink,
+    bodies: &[Body],
+    contact: &Contact,
+    mut emit: impl FnMut(u32, Motion),
+) {
+    let a = &bodies[link.body_a as usize];
+    let b = &bodies[link.body_b as usize];
+    for m in contact.sim.manifolds() {
+        if m.friction_impulse == Vec3::ZERO && m.twist_impulse == 0.0 && m.rolling_impulse == Vec3::ZERO {
+            continue;
+        }
+        let t1 = m.normal.perp();
+        let t2 = m.normal.cross(t1);
+        let tangent = Vec3::blend2(m.friction_impulse.dot(t1), t1, m.friction_impulse.dot(t2), t2);
+        let mut spin = m.normal.scale(m.twist_impulse);
+        if contact.sim.rolling_resistance > 0.0 {
+            spin += m.rolling_impulse;
+        }
+        let mut ra = Vec3::ZERO;
+        let mut rb = Vec3::ZERO;
+        let mut total = 0.0;
+        for p in m.points() {
+            let weight = friction_weight(p.separation);
+            ra = crate::linalg::mul_add(ra, weight, p.anchor_a);
+            rb = crate::linalg::mul_add(rb, weight, p.anchor_b);
+            total += weight;
+        }
+        if total > 0.0 {
+            let inv = 1.0 / total;
+            ra = ra.scale(inv);
+            rb = rb.scale(inv);
+        }
+        for (body, other, arm, sign) in [(a, b, ra, -1.0), (b, a, rb, 1.0)] {
+            if body.island_index == NULL {
+                continue;
+            }
+            let (mass, inertia) =
+                super::contact::contact_inverse_mass(body, other, body.set_index == AWAKE_SET);
+            let delta = motion(
+                body.motion_locks.mask_linear(tangent.scale(sign * mass)),
+                inertia.mul_v((arm.cross(tangent) + spin).scale(sign)),
+            );
+            emit((body.island_index + 1) as u32, delta);
+        }
+    }
+}
+
+/// Shared read-only parameters for gathering support contact rows.
+pub(crate) struct ContactRowParams<'a> {
+    bodies: &'a [Body],
+    free: &'a [Motion],
+    gap_rate: f32,
+    inv_speed_limit_sq: f32,
+    ctx: &'a StepContext,
+}
+
+impl<'a> ContactRowParams<'a> {
+    pub(crate) fn new(bodies: &'a [Body], free: &'a [Motion], stack: bool, ctx: &'a StepContext) -> Self {
+        let gap_rate = if stack { 0.0 } else { ctx.inv_h };
+        let speed_limit = LINEAR_SLOP * ctx.inv_dt;
+        Self {
+            bodies,
+            free,
+            gap_rate,
+            inv_speed_limit_sq: 1.0 / (speed_limit * speed_limit),
+            ctx,
+        }
+    }
+}
+
+#[inline]
+fn gather_one_contact_rows(
+    link: &crate::island::ContactLink,
+    params: &ContactRowParams<'_>,
+    contact: &mut Contact,
+    blocks: &mut Vec<ManifoldBlock>,
+    rows: &mut Vec<PointRow>,
+    has_bouncing_or_speculative: &mut bool,
+) {
+    let bodies = params.bodies;
+    let free = params.free;
+    let gap_rate = params.gap_rate;
+    let inv_speed_limit_sq = params.inv_speed_limit_sq;
+    let ctx = params.ctx;
+    let cid = link.contact_id as usize;
+    let a = &bodies[link.body_a as usize];
+    let b = &bodies[link.body_b as usize];
+    let awake_a = a.set_index == AWAKE_SET;
+    let awake_b = b.set_index == AWAKE_SET;
+    let (mass_a, inertia_a) = super::contact::contact_inverse_mass(a, b, awake_a);
+    let (mass_b, inertia_b) = super::contact::contact_inverse_mass(b, a, awake_b);
+    let idx_a = if mass_a == 0.0 || a.island_index == NULL {
+        0
+    } else {
+        (a.island_index + 1) as u32
+    };
+    let idx_b = if mass_b == 0.0 || b.island_index == NULL {
+        0
+    } else {
+        (b.island_index + 1) as u32
+    };
+    let free_a = free[(a.island_index + 1) as usize];
+    let free_b = free[(b.island_index + 1) as usize];
+    let dfree_lin = [
+        free_b[0] - free_a[0],
+        free_b[1] - free_a[1],
+        free_b[2] - free_a[2],
+    ];
+    let free_a_ang = [free_a[3], free_a[4], free_a[5]];
+    let free_b_ang = [free_b[3], free_b[4], free_b[5]];
+    let w_diff_sq = (b.angular_velocity - a.angular_velocity).length_squared();
+    let had_toi = (awake_a && a.had_time_of_impact) || (awake_b && b.had_time_of_impact);
+    let restitution = contact.sim.restitution;
+    let locks_a = !a.motion_locks.is_empty();
+    let locks_b = !b.motion_locks.is_empty();
+    for mi in 0..contact.sim.manifold_count {
+        let m = contact.sim.manifold_mut(mi);
+        let n = m.normal;
+        let n64 = v3(n);
+        let n_abs = n.abs();
+        let resp_a_lin = if idx_a == 0 {
+            [0.0; 3]
+        } else {
+            let s = n.scale(mass_a);
+            v3(if locks_a { a.motion_locks.mask_linear(s) } else { s })
+        };
+        let resp_b_lin = if idx_b == 0 {
+            [0.0; 3]
+        } else {
+            let s = n.scale(mass_b);
+            v3(if locks_b { b.motion_locks.mask_linear(s) } else { s })
+        };
+        let k_lin = dot3(n64, resp_a_lin) + dot3(n64, resp_b_lin);
+        let rhs_lin = -dot3(n64, dfree_lin);
+        let row_start = rows.len() as u32;
+        for (pi, p) in m.points[..m.point_count].iter_mut().enumerate() {
+            let va = a.linear_velocity + a.angular_velocity.cross(p.anchor_a);
+            let vb = b.linear_velocity + b.angular_velocity.cross(p.anchor_b);
+            let relative = vb - va;
+            let lever_sq = det_min(p.anchor_a.length_squared(), p.anchor_b.length_squared());
+            let speed_sq = relative.length_squared() + w_diff_sq * lever_sq;
+            let transition = det_min(1.0, speed_sq * inv_speed_limit_sq);
+            let vn_rel = relative.dot(n);
+            let bouncing = restitution > 0.0 && vn_rel < -ctx.restitution_threshold;
+            let separation = rest_separation(p.separation, p.triangle_index);
+            let gap_mix = if separation <= 0.0 {
+                0.0
+            } else {
+                let rounding = gap_rounding(a, b, p, n_abs);
+                let uncertainty = if p.normal_impulse > 0.0 || p.support_impulse > 0.0 {
+                    det_max(rounding, loaded_gap_floor(speed_sq))
+                } else {
+                    rounding
+                };
+                if uncertainty > 0.0 {
+                    det_min(1.0, det_max(0.0, 2.0 * separation / uncertainty - 1.0))
+                } else {
+                    1.0
+                }
+            };
+            let speculative = had_toi && p.separation > TOI_RIGID_SEPARATION_LIMIT;
+            *has_bouncing_or_speculative |= bouncing || speculative;
+            let weight = if speculative || bouncing {
+                0.0
+            } else if gap_mix == 0.0 && transition == 0.0 {
+                1.0
+            } else {
+                (1.0 - gap_mix * gap_mix * (3.0 - 2.0 * gap_mix))
+                    * (1.0 - transition * transition * (3.0 - 2.0 * transition))
+            };
+            if weight <= 0.0 {
+                p.normal_impulse = det_max(0.0, p.normal_impulse - p.support_impulse);
+                p.support_impulse = 0.0;
+                continue;
+            }
+            let ra_n_f = p.anchor_a.cross(n);
+            let rb_n_f = p.anchor_b.cross(n);
+            let ra_n = v3(ra_n_f);
+            let rb_n = v3(rb_n_f);
+            let resp_a_ang = if idx_a == 0 {
+                [0.0; 3]
+            } else {
+                v3(inertia_a.mul_v(ra_n_f))
+            };
+            let resp_b_ang = if idx_b == 0 {
+                [0.0; 3]
+            } else {
+                v3(inertia_b.mul_v(rb_n_f))
+            };
+            let d = k_lin + dot3(ra_n, resp_a_ang) + dot3(rb_n, resp_b_ang);
+            if d <= 0.0 {
+                p.normal_impulse = det_max(0.0, p.normal_impulse - p.support_impulse);
+                p.support_impulse = 0.0;
+                continue;
+            }
+            let compliance = if weight == 1.0 {
+                d * 1.0e-12
+            } else {
+                d * (1.0 / f64::from(weight) - 1.0 + 1.0e-12)
+            };
+            let rhs = rhs_lin + dot3(ra_n, free_a_ang)
+                - dot3(rb_n, free_b_ang)
+                - f64::from(det_max(0.0, vn_rel + gap_rate * det_max(0.0, separation)));
+            rows.push(PointRow {
+                point_index: pi as u8,
+                ra_n,
+                rb_n,
+                resp_a_ang,
+                resp_b_ang,
+                rhs,
+                diagonal: d + compliance,
+                inv_diagonal: 0.0,
+                compliance,
+                impulse: f64::from(p.support_impulse),
+                sustained: 0.0,
+                incoming: f64::from(det_min(0.0, vn_rel)),
+            });
+        }
+        let row_count = (rows.len() - row_start as usize) as u8;
+        if row_count > 0 {
+            blocks.push(ManifoldBlock {
+                contact_id: cid as u32,
+                manifold_index: mi as u8,
+                row_start,
+                row_count,
+                idx_a,
+                idx_b,
+                normal: n64,
+                resp_a_lin,
+                resp_b_lin,
+            });
         }
     }
 }
@@ -2409,11 +2744,17 @@ pub(super) fn resolved_gap(separation: f32, impulse: f32, inverse_mass: f32, h: 
     }
 }
 
-pub(super) fn prepare(world: &mut World, ctx: &StepContext, math: &dyn DetMath, hooked: bool) {
+pub(crate) fn prepare(
+    world: &mut World,
+    ctx: &StepContext,
+    math: &dyn DetMath,
+    hooked: bool,
+    active_filter: Option<&[bool]>,
+) {
     world.solver_scratch.support.external.clear();
     world.solver_scratch.support.has_initial = false;
     world.solver_scratch.support.has_corrections = false;
-    world.solver_scratch.support.captured = false;
+    world.solver_scratch.support.island.captured = false;
     world.solver_scratch.support.held_islands = 0;
     if ctx.contact_softness.bias_rate == 0.0 || !ctx.enable_warm_starting {
         return;
@@ -2432,6 +2773,14 @@ pub(super) fn prepare(world: &mut World, ctx: &StepContext, math: &dyn DetMath, 
         if island.contacts.is_empty() {
             continue;
         }
+        if let Some(mask) = active_filter
+            && !island.bodies.iter().all(|&b| {
+                world.bodies[b as usize].body_type != crate::body::BodyType::Dynamic
+                    || mask.get(b as usize).copied().unwrap_or(false)
+            })
+        {
+            continue;
+        }
         let ctx = if world.schedule.is_default() || hooked {
             *ctx
         } else {
@@ -2443,24 +2792,22 @@ pub(super) fn prepare(world: &mut World, ctx: &StepContext, math: &dyn DetMath, 
                 ctx.bullet_speed,
             )
         };
-        scratch.stack = island.bodies.len() >= STACK_MIN_BODIES
-            && island.joints.is_empty()
-            && island.bodies.iter().all(|&id| {
-                let b = &world.bodies[id as usize];
-                b.force == Vec3::ZERO && b.torque == Vec3::ZERO
-            });
-        if scratch.stack && scratch.try_hold_support(island, &world.bodies, &mut world.contacts, &ctx) {
+        let mut target = SerialTarget {
+            contacts: &mut world.contacts,
+            external: &mut scratch.external,
+            initial_velocity: &mut scratch.initial_velocity,
+            corrections: &mut scratch.corrections,
+            has_initial: &mut scratch.has_initial,
+            has_corrections: &mut scratch.has_corrections,
+            initial_dirty: &mut scratch.initial_dirty,
+            corrections_dirty: &mut scratch.corrections_dirty,
+        };
+        if scratch
+            .island
+            .solve_island(island, &world.bodies, &world.joints, &mut target, &ctx, math)
+        {
             scratch.held_islands += 1;
-            continue;
         }
-        scratch.gather_free_motion(island, &world.bodies, &world.contacts, &ctx);
-        scratch.gather_joint_motion(island, &world.bodies, &world.joints, &ctx, math);
-        scratch.gather_contact_rows(island, &world.bodies, &mut world.contacts, &ctx);
-        scratch.apply_support(island, &world.bodies, &mut world.contacts, &ctx);
-        if !scratch.captured {
-            scratch.project_incoming_motion(island, &world.bodies, &mut world.contacts, &ctx);
-        }
-        scratch.project_rest_positions(island, &world.bodies, &world.contacts, &ctx);
     }
     world.schedule_scratch.island_multipliers = multipliers;
     world.solver_scratch.support = scratch;
@@ -2569,7 +2916,7 @@ mod tests {
         let pitch = 1.5f32;
         let half_x = NX as f32 * pitch * 0.5;
         let half_z = NZ as f32 * pitch * 0.5;
-        let plate_half = super::det_max(half_x, half_z) + 20.0;
+        let plate_half = crate::float::det_max(half_x, half_z) + 20.0;
 
         let mut world = World::new(WorldDef {
             mode: Mode::Strict,
@@ -2832,7 +3179,7 @@ mod tests {
             let ke_before = island_ke(&world);
             world.step(1.0 / 60.0);
             let ke_after = island_ke(&world);
-            if world.solver_scratch.support.captured {
+            if world.solver_scratch.support.island.captured {
                 saw_capture_step = true;
                 assert!(
                     ke_after <= ke_before + 1.0e-12,
@@ -2953,11 +3300,11 @@ mod tests {
         world.set_linear_velocity(top, Vec3::new(0.025, 0.0, 0.0));
         world.step(1.0 / 60.0);
         assert!(
-            world.solver_scratch.support.has_bouncing_or_speculative,
+            world.solver_scratch.support.island.has_bouncing_or_speculative,
             "expected bouncy wall contact to set has_bouncing_or_speculative"
         );
         assert!(
-            !world.solver_scratch.support.captured,
+            !world.solver_scratch.support.island.captured,
             "bouncing contact must block rest capture"
         );
     }

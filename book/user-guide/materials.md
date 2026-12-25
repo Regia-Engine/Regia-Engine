@@ -293,6 +293,46 @@ roughness does not set it. `docs/formats/material-v7.example.ron` is a frosted p
 
 [Rough transmission](../agents/rough-transmission.md) has the details and what it does not combine with.
 
+## Physical tile size, baked card maps and mesh blend (format version 9)
+
+Version 8 added the optional `specular` and `sheen` blocks. Version 9 adds three optional fields
+(ADR-15797, ADR-16524):
+
+- `real_size_mm`: optional `[width_mm, height_mm]` physical dimensions of one UV tile in millimeters
+  (both values finite and strictly positive). Absent on v8 files.
+- `card_maps`: optional baked card-map texture slots for hair, grass, fur and feather cards. The
+  four-texture card export contract maps onto the material as:
+  - **T0** (color + alpha, sRGB RGB / linear A): existing `base.base_color_map`
+  - **T1** (normal XY, linear): existing `base.normal_map`
+  - **T2** (card strand, linear RGBA: R root-to-tip, G optical depth, B strand ID, A roughness): `card_maps.strand_map`
+  - **T3** (tangent-space flow XY, linear, `encoded = direction * 0.5 + 0.5`): `card_maps.flow_map`
+- `mesh_blend_px`: optional width in pixels, 0 to 16, of the [screen-space mesh blend](../agents/mesh-blend.md).
+  0 or absent does not blend.
+
+A v8 file loads as v9 with all three fields `None`. `docs/formats/material-v9.example.ron` sets all
+four slots, a physical size and a blend width:
+
+```ron,material
+(
+    format_version: 9,
+    name: "M_GrassCard",
+    shader: Standard,
+    base: (
+        base_color: (1.0, 1.0, 1.0, 1.0),
+        roughness: 0.55,
+        base_color_map: "textures/grass_t0_albedo.png",
+        normal_map: "textures/grass_t1_normal.png",
+    ),
+    render_state: (alpha_mode: mask, cull_mode: none, alpha_cutoff: 0.5),
+    real_size_mm: (180.0, 240.0),
+    card_maps: (
+        strand_map: "textures/grass_t2_strand.png",
+        flow_map: "textures/grass_t3_flow.png",
+    ),
+    mesh_blend_px: 8,
+)
+```
+
 ## Hair cards
 
 A runtime `LabMaterial` can switch on strand shading for cards of hair, brows, lashes or fur

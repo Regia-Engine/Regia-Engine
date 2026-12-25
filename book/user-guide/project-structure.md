@@ -112,15 +112,18 @@ it lists; API changes in your own code are yours to make. The policy and every s
 
 ## Root patch table
 
-The engine builds its own copies of two graphics crates, `wgpu-hal` and `naga` (`vendor/` in the engine). They carry
-the DX12 shader disk cache, Metal and Vulkan backend fixes, the pipeline observer that packaging capture uses and a
-naga SPIR-V fix. Cargo applies `[patch.crates-io]` only from the root `Cargo.toml` of a build, so the engine's own
+The engine builds its own copies of five crates, `wgpu-hal`, `naga`, `winit`, `egui` and `egui-wgpu` (`vendor/` in the
+engine). They carry the DX12 shader disk cache, Metal and Vulkan backend fixes, the pipeline observer that packaging
+capture uses, a naga SPIR-V fix, windowing fixes and egui robustness fixes. Cargo applies `[patch.crates-io]` only from the root `Cargo.toml` of a build, so the engine's own
 table never reaches your game: your root `Cargo.toml` needs the same table. Every `regia new` template writes it:
 
 ```toml
 [patch.crates-io]
+egui = { path = "../regia-engine-0.8.3/vendor/egui" }
+egui-wgpu = { path = "../regia-engine-0.8.3/vendor/egui-wgpu" }
 naga = { path = "../regia-engine-0.8.3/vendor/naga" }
 wgpu-hal = { path = "../regia-engine-0.8.3/vendor/wgpu-hal" }
+winit = { path = "../regia-engine-0.8.3/vendor/winit" }
 ```
 
 With the engine as a git dependency, each line names the same repository and the same tag or rev as your `regia`
@@ -128,8 +131,11 @@ dependency:
 
 ```toml
 [patch.crates-io]
+egui = { git = "<engine repository URL>", tag = "v0.8.3" }
+egui-wgpu = { git = "<engine repository URL>", tag = "v0.8.3" }
 naga = { git = "<engine repository URL>", tag = "v0.8.3" }
 wgpu-hal = { git = "<engine repository URL>", tag = "v0.8.3" }
+winit = { git = "<engine repository URL>", tag = "v0.8.3" }
 ```
 
 A project without the table does not build for desktop or mobile targets: `regia_render`'s build script stops with

@@ -493,6 +493,27 @@ pub fn significance_caps(tier: regia_render::QualityTier) -> crate::significance
     }
 }
 
+/// The caps that protect a crowded scene by default
+/// ([`crate::significance::VfxSignificance::set_crowd_caps`]), sized to the particle pool of
+/// `profile`. They engage past `full_instances` active effects: that many of the most significant
+/// keep their authored rate, twice as many spawn at all, and one update spawns at most about a
+/// twelfth of the pool. Off-screen effects keep playing, so an effect that comes into view looks as it
+/// would have without the caps. Design values, not measurements.
+#[must_use]
+pub fn crowd_caps(profile: &crate::gpu::VfxProfile) -> crate::significance::SignificanceCaps {
+    let (full, spawns) = match profile.particle_capacity {
+        50_000.. => (128, 8_192),
+        20_000.. => (64, 2_048),
+        _ => (24, 1_024),
+    };
+    crate::significance::SignificanceCaps {
+        max_instances: Some(full * 2),
+        full_instances: Some(full),
+        max_spawns_per_frame: Some(spawns),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
 

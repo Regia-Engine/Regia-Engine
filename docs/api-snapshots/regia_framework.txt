@@ -1254,7 +1254,10 @@ buoyancy	#[cfg(feature = "client")] pub mod buoyancy
 buoyancy::BuoyancyPlugin	#[cfg(feature = "client")] pub struct BuoyancyPlugin;
 buoyancy::BuoyancyPlugin impl Default	#[cfg(feature = "client")] derive(Default)
 buoyancy::BuoyancyPlugin impl Plugin	#[cfg(feature = "client")] impl Plugin for BuoyancyPlugin
-buoyancy::apply_buoyancy	#[cfg(feature = "client")] pub fn apply_buoyancy(_: Commands, _: Res<PhysicsWorld>, _: Option<Res<regia_physics::Gravity>>, _: WaterQuery, _: FloaterQuery)
+buoyancy::apply_buoyancy	#[cfg(feature = "client")] pub fn apply_buoyancy(_: Commands, _: Res<PhysicsWorld>, _: Option<Res<regia_physics::Gravity>>, _: WaterQuery, _: ResMut<WakeField>, _: Option<Res<regia_terrain::WaterSettings>>, _: FloaterQuery)
+buoyancy::apply_hull_buoyancy	#[cfg(feature = "client")] pub fn apply_hull_buoyancy(_: Commands, _: Res<PhysicsWorld>, _: Option<Res<regia_physics::Gravity>>, _: WaterQuery, _: Option<Res<WakeField>>, _: Option<ResMut<ContactRippleField>>, _: HullFloaterQuery)
+buoyancy::emit_splash_ripples	#[cfg(feature = "client")] pub fn emit_splash_ripples(_: ResMut<ContactRippleField>, _: Res<PhysicsWorld>, _: WaterQuery, _: Option<Res<WakeField>>, _: Query<(Entity, &WaterSplash, &RigidBody, &RigidBodyHandle)>)
+buoyancy::emit_wading_ripples	#[cfg(feature = "client")] pub fn emit_wading_ripples(_: ResMut<ContactRippleField>, _: Res<PhysicsWorld>, _: WaterQuery, _: Option<Res<WakeField>>, _: Query<(Entity, &Wading, &RigidBody, &RigidBodyHandle)>)
 calibration_screen	#[cfg(feature = "client")] pub mod calibration_screen
 calibration_screen::CalibrationControl	#[cfg(feature = "client")] pub enum CalibrationControl { BlackLevel, Gamma, MinNits, PaperWhite, Peak }
 calibration_screen::CalibrationControl impl Clone	#[cfg(feature = "client")] derive(Clone)
@@ -1282,6 +1285,8 @@ camera::CameraDirector impl Clone	#[cfg(feature = "client")] derive(Clone)
 camera::CameraDirector impl Debug	#[cfg(feature = "client")] derive(Debug)
 camera::CameraDirector impl Default	#[cfg(feature = "client")] derive(Default)
 camera::CameraDirector impl Resource	#[cfg(feature = "client")] derive(Resource)
+camera::CameraDirector impl Tunable	#[cfg(feature = "client")] impl Tunable for CameraDirector
+camera::CameraDirector::apply_shake_dials	#[cfg(feature = "client")] pub fn apply_shake_dials(&mut self, _: &regia_tune::TuneSet)
 camera::CameraDirector::blend_pose	#[cfg(feature = "client")] pub fn blend_pose(&mut self, _: CameraPose, _: f32) -> Option<CameraPose>
 camera::CameraDirector::blend_pose_towards	#[cfg(feature = "client")] pub fn blend_pose_towards(&mut self, _: CameraPose, _: CameraPose, _: f32) -> Option<CameraPose>
 camera::CameraDirector::blend_progress	#[cfg(feature = "client")] pub fn blend_progress(&self) -> Option<f32>
@@ -1328,6 +1333,7 @@ camera::CameraRig impl Debug	#[cfg(feature = "client")] derive(Debug)
 camera::CameraRig impl Default	#[cfg(feature = "client")] impl Default for CameraRig
 camera::CameraRig impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 camera::CameraRig impl Reflect	#[cfg(feature = "client")] derive(Reflect)
+camera::CameraRig impl Tunable	#[cfg(feature = "client")] impl Tunable for CameraRig
 camera::CameraRig::switch_to	#[cfg(feature = "client")] pub fn switch_to(&mut self, _: CameraMode)
 camera::CameraRuntime	#[cfg(feature = "client")] pub struct CameraRuntime { pub prev_yaw: f32, pub lean: f32, pub velocity: Vec3, pub boom: f32, pub shake_offset: Vec3, pub shake_roll: f32, pub shake_tilt: Vec2 }
 camera::CameraRuntime impl Clone	#[cfg(feature = "client")] derive(Clone)
@@ -5420,6 +5426,10 @@ dialogue::play_line	#[cfg(feature = "client")] pub fn play_line(_: &mut World, _
 dialogue::resolve_line	#[cfg(feature = "client")] pub fn resolve_line(_: &DialogueLibrary, _: Option<&Localization>, _: &DialogueRequest) -> Result<ResolvedLine, DialogueError>
 dialogue::stop_line	#[cfg(feature = "client")] pub fn stop_line(_: &mut World, _: Option<DialogueHandle>, _: u32) -> Result<usize, DialogueError>
 dialogue::validate_dialogues	#[cfg(feature = "client")] pub fn validate_dialogues(_: &DialogueLibrary, _: &DialogueValidateEnv<'_>) -> Vec<DialogueIssue>
+dials	pub mod dials
+dials::apply_framework_dials	pub fn apply_framework_dials(_: &mut World)
+dials::install	pub fn install(_: &mut World)
+dials::seed	pub fn seed(_: &mut TuneSet) -> Result<(), TuneError>
 effect_input_drive	pub mod effect_input_drive
 effect_input_drive::EffectInputDrive	#[cfg(feature = "client")] pub struct EffectInputDrive { pub state: regia_vfx::inputs::EffectInputState }
 effect_input_drive::EffectInputDrive impl Clone	#[cfg(feature = "client")] derive(Clone)
@@ -7561,6 +7571,12 @@ ground_shock::WaveKind impl Debug	derive(Debug)
 ground_shock::WaveKind impl Eq	derive(Eq)
 ground_shock::WaveKind impl PartialEq	derive(PartialEq)
 ground_shock::angle_to_pixels	pub fn angle_to_pixels(_: f32, _: f32, _: f32) -> f32
+impact_dials	pub mod impact_dials
+impact_dials::ImpactDialCopy	pub struct ImpactDialCopy { .. }
+impact_dials::ImpactDialCopy impl Resource	derive(Resource)
+impact_dials::apply_impact_dials	pub fn apply_impact_dials(_: Option<Res<SharedTune>>, _: Option<ResMut<ImpactDialCopy>>, _: Query<&mut VehicleFeedback>)
+impact_dials::install	pub fn install(_: &mut World)
+impact_dials::seed	pub fn seed(_: &mut TuneSet) -> Result<(), TuneError>
 input_recording	pub mod input_recording
 input_recording::FREC_EXTENSION	pub const FREC_EXTENSION: &str
 input_recording::FREC_FORMAT_VERSION	pub const FREC_FORMAT_VERSION: u32
@@ -8462,6 +8478,15 @@ meshlet_stream::OpenMeshletStream	#[cfg(feature = "client")] pub struct OpenMesh
 meshlet_stream::PakBandDisk	#[cfg(feature = "client")] pub struct PakBandDisk { .. }
 meshlet_stream::PakBandDisk impl BandDisk	#[cfg(feature = "client")] impl BandDisk for PakBandDisk
 meshlet_stream::open_stream	#[cfg(feature = "client")] pub fn open_stream(_: &PayloadReader, _: AssetId) -> Result<OpenMeshletStream, MeshletLoadError>
+mobile_ram	#[cfg(feature = "client")] pub mod mobile_ram
+mobile_ram::MobileRamPlugin	#[cfg(feature = "client")] pub struct MobileRamPlugin { pub project_root: Option<PathBuf>, pub enabled: Option<bool> }
+mobile_ram::MobileRamPlugin impl Clone	#[cfg(feature = "client")] derive(Clone)
+mobile_ram::MobileRamPlugin impl Debug	#[cfg(feature = "client")] derive(Debug)
+mobile_ram::MobileRamPlugin impl Default	#[cfg(feature = "client")] derive(Default)
+mobile_ram::MobileRamPlugin impl Plugin	#[cfg(feature = "client")] impl Plugin for MobileRamPlugin
+mobile_ram::apply_step_down	#[cfg(feature = "client")] pub fn apply_step_down(_: bool, _: &mut World)
+mobile_ram::load_step_down	#[cfg(feature = "client")] pub fn load_step_down(_: &Path) -> Result<bool, String>
+mobile_ram::step_down_from_manifest	#[cfg(feature = "client")] pub fn step_down_from_manifest(_: &str) -> Result<bool, String>
 motion_matching_character	pub mod motion_matching_character
 motion_matching_character::MotionMatchCharacter	pub struct MotionMatchCharacter { pub aim_yaw: Option<f32>, pub follow_transform: bool }
 motion_matching_character::MotionMatchCharacter impl Clone	derive(Clone)
@@ -8556,13 +8581,43 @@ nav_world::world_pose	pub fn world_pose(_: &World, _: Entity) -> Affine3A
 net_body	#[cfg(feature = "net")] pub mod net_body
 net_body::BODY_PROFILE	#[cfg(feature = "net")] pub const BODY_PROFILE: &str
 net_body::BODY_ROTATION_TOLERANCE_RAD	#[cfg(feature = "net")] pub const BODY_ROTATION_TOLERANCE_RAD: f32
+net_body::BodyPredictionReplaySnapshot	#[cfg(feature = "net")] pub struct BodyPredictionReplaySnapshot { pub tick: u32, pub state_hash: u64, pub bodies: Vec<PredictedBodyPoseBits> }
+net_body::BodyPredictionReplaySnapshot impl Clone	#[cfg(feature = "net")] derive(Clone)
+net_body::BodyPredictionReplaySnapshot impl Debug	#[cfg(feature = "net")] derive(Debug)
+net_body::BodyPredictionReplaySnapshot impl Eq	#[cfg(feature = "net")] derive(Eq)
+net_body::BodyPredictionReplaySnapshot impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
+net_body::NetBodyContactFeed	#[cfg(feature = "net")] pub struct NetBodyContactFeed { pub tick: u32, pub pushers: Vec<(Entity, Vec3)>, pub contacts: Vec<PusherContact> }
+net_body::NetBodyContactFeed impl Clone	#[cfg(feature = "net")] derive(Clone)
+net_body::NetBodyContactFeed impl Debug	#[cfg(feature = "net")] derive(Debug)
+net_body::NetBodyContactFeed impl Default	#[cfg(feature = "net")] derive(Default)
+net_body::NetBodyContactFeed impl Resource	#[cfg(feature = "net")] derive(Resource)
 net_body::NetBodyPlugin	#[cfg(feature = "net")] pub struct NetBodyPlugin;
 net_body::NetBodyPlugin impl Plugin	#[cfg(feature = "net")] impl Plugin for NetBodyPlugin
-net_body::NetBodyReport	#[cfg(feature = "net")] pub struct NetBodyReport { pub server: bool, pub bodies: usize, pub asleep: usize, pub proxies: usize, pub bytes_per_second: Option<f64>, pub stats: NetBodyStats, pub rows: Vec<NetBodyRow> }
+net_body::NetBodyPrediction	#[cfg(feature = "net")] pub struct NetBodyPrediction { .. }
+net_body::NetBodyPrediction impl Default	#[cfg(feature = "net")] derive(Default)
+net_body::NetBodyPrediction impl Resource	#[cfg(feature = "net")] derive(Resource)
+net_body::NetBodyPrediction::body_telemetry	#[cfg(feature = "net")] pub fn body_telemetry(&self, _: Entity) -> Option<BodyTelemetry>
+net_body::NetBodyPrediction::refused_count	#[cfg(feature = "net")] pub fn refused_count(&self) -> usize
+net_body::NetBodyPrediction::stats	#[cfg(feature = "net")] pub fn stats(&self) -> NetBodyPredictionStats
+net_body::NetBodyPredictionSettings	#[cfg(feature = "net")] pub struct NetBodyPredictionSettings { pub policy: BodyPredictionPolicy, pub sweep_margin_m: f32, pub neighbor_margin_m: f32, pub quiet_linear_speed: f32, pub quiet_angular_speed: f32, pub max_visual_step_m: f32, pub smooth_blend_seconds: f32, pub snap_distance_m: f32 }
+net_body::NetBodyPredictionSettings impl Clone	#[cfg(feature = "net")] derive(Clone)
+net_body::NetBodyPredictionSettings impl Copy	#[cfg(feature = "net")] derive(Copy)
+net_body::NetBodyPredictionSettings impl Debug	#[cfg(feature = "net")] derive(Debug)
+net_body::NetBodyPredictionSettings impl Default	#[cfg(feature = "net")] impl Default for NetBodyPredictionSettings
+net_body::NetBodyPredictionSettings impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
+net_body::NetBodyPredictionSettings impl Resource	#[cfg(feature = "net")] derive(Resource)
+net_body::NetBodyPredictionStats	#[cfg(feature = "net")] pub struct NetBodyPredictionStats { pub entries: u64, pub exits: u64, pub rollbacks: u64, pub replayed_ticks: u64, pub refusals_total: u64, pub max_set_size: u32, pub last_refused: u32 }
+net_body::NetBodyPredictionStats impl Clone	#[cfg(feature = "net")] derive(Clone)
+net_body::NetBodyPredictionStats impl Copy	#[cfg(feature = "net")] derive(Copy)
+net_body::NetBodyPredictionStats impl Debug	#[cfg(feature = "net")] derive(Debug)
+net_body::NetBodyPredictionStats impl Default	#[cfg(feature = "net")] derive(Default)
+net_body::NetBodyPredictionStats impl Eq	#[cfg(feature = "net")] derive(Eq)
+net_body::NetBodyPredictionStats impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
+net_body::NetBodyReport	#[cfg(feature = "net")] pub struct NetBodyReport { pub server: bool, pub bodies: usize, pub asleep: usize, pub proxies: usize, pub predicted: usize, pub refused: usize, pub bytes_per_second: Option<f64>, pub stats: NetBodyStats, pub prediction_policy: BodyPredictionPolicy, pub prediction_stats: NetBodyPredictionStats, pub rows: Vec<NetBodyRow> }
 net_body::NetBodyReport impl Clone	#[cfg(feature = "net")] derive(Clone)
 net_body::NetBodyReport impl Debug	#[cfg(feature = "net")] derive(Debug)
 net_body::NetBodyReport impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
-net_body::NetBodyRow	#[cfg(feature = "net")] pub struct NetBodyRow { pub entity: Entity, pub net_id: Option<NetId>, pub role: &'static str, pub asleep: bool, pub kind: &'static str, pub position: Vec3, pub velocity: Vec3, pub bytes_per_second: Option<f64> }
+net_body::NetBodyRow	#[cfg(feature = "net")] pub struct NetBodyRow { pub entity: Entity, pub net_id: Option<NetId>, pub role: &'static str, pub asleep: bool, pub kind: &'static str, pub position: Vec3, pub velocity: Vec3, pub bytes_per_second: Option<f64>, pub ticks_in_set: u32, pub last_correction_m: f32, pub refused_reason: Option<&'static str> }
 net_body::NetBodyRow impl Clone	#[cfg(feature = "net")] derive(Clone)
 net_body::NetBodyRow impl Debug	#[cfg(feature = "net")] derive(Debug)
 net_body::NetBodyRow impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
@@ -8589,7 +8644,18 @@ net_body::NetBodyStats impl Default	#[cfg(feature = "net")] derive(Default)
 net_body::NetBodyStats impl Eq	#[cfg(feature = "net")] derive(Eq)
 net_body::NetBodyStats impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
 net_body::NetBodyStats impl Resource	#[cfg(feature = "net")] derive(Resource)
-net_body::ReplicatedBody	#[cfg(feature = "net")] pub struct ReplicatedBody { pub shape: NetBodyShape, pub rest_speed: f32, pub velocity_step: f32, pub speed_priority: f32, pub max_speed_priority: f32 }
+net_body::PredictedBodyPoseBits	#[cfg(feature = "net")] pub struct PredictedBodyPoseBits { pub entity: Entity, pub position: [u32; 3], pub rotation: [u32; 4], pub linear_velocity: [u32; 3], pub angular_velocity: [u32; 3] }
+net_body::PredictedBodyPoseBits impl Clone	#[cfg(feature = "net")] derive(Clone)
+net_body::PredictedBodyPoseBits impl Copy	#[cfg(feature = "net")] derive(Copy)
+net_body::PredictedBodyPoseBits impl Debug	#[cfg(feature = "net")] derive(Debug)
+net_body::PredictedBodyPoseBits impl Eq	#[cfg(feature = "net")] derive(Eq)
+net_body::PredictedBodyPoseBits impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
+net_body::PusherContact	#[cfg(feature = "net")] pub struct PusherContact { pub pusher: Entity, pub prop: Entity, pub pusher_pos: Vec3, pub pusher_vel: Vec3, pub pusher_mass: f32, pub contact_point: Vec3, pub push_normal: Vec3, pub direct_contact: bool }
+net_body::PusherContact impl Clone	#[cfg(feature = "net")] derive(Clone)
+net_body::PusherContact impl Copy	#[cfg(feature = "net")] derive(Copy)
+net_body::PusherContact impl Debug	#[cfg(feature = "net")] derive(Debug)
+net_body::PusherContact impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
+net_body::ReplicatedBody	#[cfg(feature = "net")] pub struct ReplicatedBody { pub shape: NetBodyShape, pub rest_speed: f32, pub velocity_step: f32, pub speed_priority: f32, pub max_speed_priority: f32, pub predict: bool }
 net_body::ReplicatedBody impl Clone	#[cfg(feature = "net")] derive(Clone)
 net_body::ReplicatedBody impl Component	#[cfg(feature = "net")] derive(Component)
 net_body::ReplicatedBody impl Debug	#[cfg(feature = "net")] derive(Debug)
@@ -8599,13 +8665,47 @@ net_body::ReplicatedBody impl Reflect	#[cfg(feature = "net")] derive(Reflect)
 net_body::ReplicatedBody impl Replicate	#[cfg(feature = "net")] derive(Replicate)
 net_body::ReplicatedBody::priority_for_speed	#[cfg(feature = "net")] pub fn priority_for_speed(&self, _: f32) -> f32
 net_body::ReplicatedBody::wire_velocity	#[cfg(feature = "net")] pub fn wire_velocity(&self, _: Vec3, _: bool) -> Vec3
+net_body::ReplicatedBody::with_prediction	#[cfg(feature = "net")] pub fn with_prediction(mut self, _: bool) -> Self
 net_body::ReplicatedBody::with_shape	#[cfg(feature = "net")] pub fn with_shape(_: NetBodyShape) -> Self
 net_body::body_position_tolerance	#[cfg(feature = "net")] pub fn body_position_tolerance(_: &NetProfile) -> f32
+net_body::body_prediction_policy	#[cfg(feature = "net")] pub fn body_prediction_policy(_: &World) -> BodyPredictionPolicy
 net_body::body_profile	#[cfg(feature = "net")] pub fn body_profile() -> NetProfile
 net_body::install_net_body	#[cfg(feature = "net")] pub fn install_net_body(_: &mut World)
 net_body::net_bodies_installed	#[cfg(feature = "net")] pub fn net_bodies_installed(_: &World) -> bool
 net_body::net_body_report	#[cfg(feature = "net")] pub fn net_body_report(_: &mut World, _: usize) -> NetBodyReport
 net_body::net_body_teleport	#[cfg(feature = "net")] pub fn net_body_teleport(_: &mut World, _: Entity, _: Transform) -> bool
+net_body::predict	#[cfg(feature = "net")] pub mod predict
+net_body::predict::BodyPredictionReplaySnapshot	#[cfg(feature = "net")] pub use net_body::BodyPredictionReplaySnapshot
+net_body::predict::BodyTelemetry	#[cfg(feature = "net")] pub struct BodyTelemetry { pub in_set: bool, pub ticks_in_set: u32, pub last_correction_m: f32, pub predicted_velocity: Option<Vec3>, pub refused: Option<BodyPredictionRefusal> }
+net_body::predict::BodyTelemetry impl Clone	#[cfg(feature = "net")] derive(Clone)
+net_body::predict::BodyTelemetry impl Copy	#[cfg(feature = "net")] derive(Copy)
+net_body::predict::BodyTelemetry impl Debug	#[cfg(feature = "net")] derive(Debug)
+net_body::predict::BodyTelemetry impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
+net_body::predict::NetBodyContactFeed	#[cfg(feature = "net")] pub use net_body::NetBodyContactFeed
+net_body::predict::NetBodyPredictSet	#[cfg(feature = "net")] pub struct NetBodyPredictSet;
+net_body::predict::NetBodyPredictSet impl Clone	#[cfg(feature = "net")] derive(Clone)
+net_body::predict::NetBodyPredictSet impl Copy	#[cfg(feature = "net")] derive(Copy)
+net_body::predict::NetBodyPredictSet impl Debug	#[cfg(feature = "net")] derive(Debug)
+net_body::predict::NetBodyPredictSet impl Eq	#[cfg(feature = "net")] derive(Eq)
+net_body::predict::NetBodyPredictSet impl Hash	#[cfg(feature = "net")] derive(Hash)
+net_body::predict::NetBodyPredictSet impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
+net_body::predict::NetBodyPredictSet impl SystemSet	#[cfg(feature = "net")] derive(SystemSet)
+net_body::predict::NetBodyPrediction	#[cfg(feature = "net")] pub use net_body::NetBodyPrediction
+net_body::predict::NetBodyPredictionSettings	#[cfg(feature = "net")] pub use net_body::NetBodyPredictionSettings
+net_body::predict::NetBodyPredictionStats	#[cfg(feature = "net")] pub use net_body::NetBodyPredictionStats
+net_body::predict::PredictedBodyPoseBits	#[cfg(feature = "net")] pub use net_body::PredictedBodyPoseBits
+net_body::predict::PusherContact	#[cfg(feature = "net")] pub use net_body::PusherContact
+net_body::predict::body_prediction_policy	#[cfg(feature = "net")] pub use net_body::body_prediction_policy
+net_body::predict::predicted_body_snapshot	#[cfg(feature = "net")] pub use net_body::predicted_body_snapshot
+net_body::predict::record_character_contacts	#[cfg(feature = "net")] pub use net_body::record_character_contacts
+net_body::predict::replay_body_prediction_from	#[cfg(feature = "net")] pub use net_body::replay_body_prediction_from
+net_body::predict::set_body_prediction	#[cfg(feature = "net")] pub use net_body::set_body_prediction
+net_body::predicted_body_snapshot	#[cfg(feature = "net")] pub fn predicted_body_snapshot(_: &World) -> Option<BodyPredictionReplaySnapshot>
+net_body::record_character_contacts	#[cfg(feature = "net")] pub fn record_character_contacts(_: &mut World, _: Entity, _: &CharacterInput, _: &MoveResult, _: f32)
+net_body::replay_body_prediction_from	#[cfg(feature = "net")] pub fn replay_body_prediction_from(_: &mut World, _: u32) -> Option<BodyPredictionReplaySnapshot>
+net_body::set_body_prediction	#[cfg(feature = "net")] pub fn set_body_prediction(_: &mut World, _: BodyPredictionPolicy) -> Result<BodyPredictionPolicy, BodyPredictionPolicyError>
+net_body::sync_net_tiered_prediction_settings	#[cfg(feature = "net")] pub fn sync_net_tiered_prediction_settings(_: &mut World) -> Result<bool, regia_physics::prediction::PredictionFacadeError>
+net_body::tiered_prediction_config_from_net	#[cfg(feature = "net")] pub fn tiered_prediction_config_from_net(_: &regia_net::TieredPredictionSettings) -> regia_physics::prediction::TieredPredictionConfig
 net_bots	#[cfg(feature = "net")] pub mod net_bots
 net_bots::BotDifficulty	#[cfg(feature = "net")] pub struct BotDifficulty { pub reaction_ticks: u32, pub aim_error_radians: f32, pub perception_radius: f32 }
 net_bots::BotDifficulty impl Clone	#[cfg(feature = "net")] derive(Clone)
@@ -8748,6 +8848,14 @@ net_character::NetCharacterBase impl PartialEq	#[cfg(feature = "net")] derive(Pa
 net_character::NetCharacterBase impl Replicate	#[cfg(feature = "net")] derive(Replicate)
 net_character::NetCharacterPlugin	#[cfg(feature = "net")] pub struct NetCharacterPlugin;
 net_character::NetCharacterPlugin impl Plugin	#[cfg(feature = "net")] impl Plugin for NetCharacterPlugin
+net_character::NetCharacterPredictSet	#[cfg(feature = "net")] pub struct NetCharacterPredictSet;
+net_character::NetCharacterPredictSet impl Clone	#[cfg(feature = "net")] derive(Clone)
+net_character::NetCharacterPredictSet impl Copy	#[cfg(feature = "net")] derive(Copy)
+net_character::NetCharacterPredictSet impl Debug	#[cfg(feature = "net")] derive(Debug)
+net_character::NetCharacterPredictSet impl Eq	#[cfg(feature = "net")] derive(Eq)
+net_character::NetCharacterPredictSet impl Hash	#[cfg(feature = "net")] derive(Hash)
+net_character::NetCharacterPredictSet impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
+net_character::NetCharacterPredictSet impl SystemSet	#[cfg(feature = "net")] derive(SystemSet)
 net_character::NetCharacterRow	#[cfg(feature = "net")] pub struct NetCharacterRow { pub entity: Entity, pub net_id: Option<NetId>, pub role: &'static str, pub position: Vec3, pub velocity: Vec3, pub grounded: bool, pub mode: MovementMode, pub base: Option<NetId>, pub base_local: Vec3, pub montage: Option<NetMontagePlay> }
 net_character::NetCharacterRow impl Clone	#[cfg(feature = "net")] derive(Clone)
 net_character::NetCharacterRow impl Debug	#[cfg(feature = "net")] derive(Debug)
@@ -9662,6 +9770,200 @@ physics_wind::air_velocity_at	pub fn air_velocity_at(_: Option<&SceneWind>, _: O
 physics_wind::apply_wind_drag	pub fn apply_wind_drag(_: Res<FixedTime>, _: Option<Res<SceneWind>>, _: Option<Res<WindField>>, _: Res<AirDensity>, _: ResMut<PhysicsWorld>, _: Query<(&'static RigidBodyHandle, &'static WindDrag)>, _: Local<Vec<(RigidBodyHandle, WindDrag)>>)
 physics_wind::drag_velocity	pub fn drag_velocity(_: Vec3, _: Vec3, _: &WindDrag, _: f32, _: f32, _: f32) -> Vec3
 physics_wind::explosions_to_wind_sources	pub fn explosions_to_wind_sources(_: Option<Res<WindField>>, _: MessageReader<crate::explosion::ExplosionEvent>, _: Commands)
+play_detect	pub mod play_detect
+play_detect::AudioObs	pub struct AudioObs { pub id: String, pub voices: u32, pub peak_db: Option<f32>, pub play_requested: bool }
+play_detect::AudioObs impl Clone	derive(Clone)
+play_detect::AudioObs impl Debug	derive(Debug)
+play_detect::AudioObs impl PartialEq	derive(PartialEq)
+play_detect::DEFAULT_INPUT_FRAMES	pub const DEFAULT_INPUT_FRAMES: u32
+play_detect::DEFAULT_MIN_DB	pub const DEFAULT_MIN_DB: f32
+play_detect::DEFAULT_STALL_FRAMES	pub const DEFAULT_STALL_FRAMES: u32
+play_detect::DEFAULT_WINDOW_FRAMES	pub const DEFAULT_WINDOW_FRAMES: u32
+play_detect::DetectError	pub enum DetectError { UnknownKind(String) }
+play_detect::DetectError impl Clone	derive(Clone)
+play_detect::DetectError impl Debug	derive(Debug)
+play_detect::DetectError impl Display	impl Display for DetectError
+play_detect::DetectError impl Eq	derive(Eq)
+play_detect::DetectError impl PartialEq	derive(PartialEq)
+play_detect::DetectError::code	pub fn code(&self) -> &'static str
+play_detect::DetectKind	pub enum DetectKind { DeadControl, SoftLock, ScriptError, SilentAudio }
+play_detect::DetectKind impl Clone	derive(Clone)
+play_detect::DetectKind impl Copy	derive(Copy)
+play_detect::DetectKind impl Debug	derive(Debug)
+play_detect::DetectKind impl Eq	derive(Eq)
+play_detect::DetectKind impl Hash	derive(Hash)
+play_detect::DetectKind impl Ord	derive(Ord)
+play_detect::DetectKind impl PartialEq	derive(PartialEq)
+play_detect::DetectKind impl PartialOrd	derive(PartialOrd)
+play_detect::DetectKind::as_str	pub fn as_str(self) -> &'static str
+play_detect::DetectKind::parse	pub fn parse(_: &str) -> Option<Self>
+play_detect::DetectParams	pub struct DetectParams { pub window_frames: u32, pub input_frames: u32, pub stall_frames: u32, pub min_db: f32, pub ignore_actions: Vec<String>, pub watch: Vec<String>, pub metric: Option<String>, pub expect_audio: Vec<String>, pub capture: bool }
+play_detect::DetectParams impl Clone	derive(Clone)
+play_detect::DetectParams impl Debug	derive(Debug)
+play_detect::DetectParams impl Default	impl Default for DetectParams
+play_detect::DetectParams impl PartialEq	derive(PartialEq)
+play_detect::Finding	pub struct Finding { pub seq: u64, pub kind: String, pub frame: u64, pub tick: u64, pub subject: FindingSubject, pub text: String, pub track_offset_ms: Option<u64>, pub wants_capture: bool, pub screenshot: Option<String> }
+play_detect::Finding impl Clone	derive(Clone)
+play_detect::Finding impl Debug	derive(Debug)
+play_detect::Finding impl Eq	derive(Eq)
+play_detect::Finding impl PartialEq	derive(PartialEq)
+play_detect::FindingSubject	pub enum FindingSubject { Action(String), Entity(String), Emitter(String) }
+play_detect::FindingSubject impl Clone	derive(Clone)
+play_detect::FindingSubject impl Debug	derive(Debug)
+play_detect::FindingSubject impl Eq	derive(Eq)
+play_detect::FindingSubject impl PartialEq	derive(PartialEq)
+play_detect::KIND_DEAD_CONTROL	pub const KIND_DEAD_CONTROL: &str
+play_detect::KIND_SCRIPT_ERROR	pub const KIND_SCRIPT_ERROR: &str
+play_detect::KIND_SILENT_AUDIO	pub const KIND_SILENT_AUDIO: &str
+play_detect::KIND_SOFT_LOCK	pub const KIND_SOFT_LOCK: &str
+play_detect::KeyTrackWriter	pub struct KeyTrackWriter { .. }
+play_detect::KeyTrackWriter impl Clone	derive(Clone)
+play_detect::KeyTrackWriter impl Debug	derive(Debug)
+play_detect::KeyTrackWriter impl Default	derive(Default)
+play_detect::KeyTrackWriter::is_empty	pub fn is_empty(&self) -> bool
+play_detect::KeyTrackWriter::len	pub fn len(&self) -> usize
+play_detect::KeyTrackWriter::new	pub fn new() -> Self
+play_detect::KeyTrackWriter::offset_ms	pub fn offset_ms(&self) -> u64
+play_detect::KeyTrackWriter::press_action	pub fn press_action(&mut self, _: &str) -> Result<(), TrackWriteError>
+play_detect::KeyTrackWriter::release_action	pub fn release_action(&mut self, _: &str) -> Result<(), TrackWriteError>
+play_detect::KeyTrackWriter::section	pub fn section(&mut self, _: &str)
+play_detect::KeyTrackWriter::to_ron	pub fn to_ron(&self) -> String
+play_detect::KeyTrackWriter::wait	pub fn wait(&mut self, _: u64)
+play_detect::KeyTrackWriter::write_atomic	pub fn write_atomic(&self, _: &Path) -> io::Result<()>
+play_detect::Observation	pub struct Observation { pub frame: u64, pub tick: u64, pub triggered_actions: Vec<String>, pub transform: [f32; 10], pub velocity: [f32; 3], pub anim_state: String, pub ui_focus: String, pub open_screens: Vec<String>, pub level_name: String, pub custom_metric: Option<String>, pub watch_digest: String, pub effects: Vec<String>, pub script_faults: Vec<ScriptFault>, pub audio: Vec<AudioObs>, pub track_offset_ms: Option<u64> }
+play_detect::Observation impl Clone	derive(Clone)
+play_detect::Observation impl Debug	derive(Debug)
+play_detect::Observation impl Default	impl Default for Observation
+play_detect::Observation impl PartialEq	derive(PartialEq)
+play_detect::PlayDetect	pub struct PlayDetect { .. }
+play_detect::PlayDetect impl Clone	derive(Clone)
+play_detect::PlayDetect impl Debug	derive(Debug)
+play_detect::PlayDetect impl Default	impl Default for PlayDetect
+play_detect::PlayDetect impl Resource	derive(Resource)
+play_detect::PlayDetect::attach_screenshot	pub fn attach_screenshot(&mut self, _: u64, _: impl Into<String>) -> bool
+play_detect::PlayDetect::disarm	pub fn disarm(&mut self)
+play_detect::PlayDetect::findings_since	pub fn findings_since(&self, _: u64) -> Vec<Finding>
+play_detect::PlayDetect::is_armed	pub fn is_armed(&self) -> bool
+play_detect::PlayDetect::kinds	pub fn kinds(&self) -> Vec<DetectKind>
+play_detect::PlayDetect::log_cursor	pub fn log_cursor(&self) -> u64
+play_detect::PlayDetect::metric_note	pub fn metric_note(&self) -> Option<&str>
+play_detect::PlayDetect::next_seq	pub fn next_seq(&self) -> u64
+play_detect::PlayDetect::next_tick	pub fn next_tick(&mut self) -> u64
+play_detect::PlayDetect::note_effect	pub fn note_effect(&mut self, _: &str)
+play_detect::PlayDetect::note_metric	pub fn note_metric(&mut self, _: &str)
+play_detect::PlayDetect::note_script_error	pub fn note_script_error(&mut self, _: &str, _: &str)
+play_detect::PlayDetect::params	pub fn params(&self) -> &DetectParams
+play_detect::PlayDetect::record_soft_lock	pub fn record_soft_lock(&mut self, _: u64, _: FindingSubject, _: impl Into<String>) -> Option<Finding>
+play_detect::PlayDetect::recording_ms	pub fn recording_ms(&self) -> Option<u64>
+play_detect::PlayDetect::set_enabled	pub fn set_enabled(&mut self, _: &[&str], _: DetectParams) -> Result<(), DetectError>
+play_detect::PlayDetect::set_log_cursor	pub fn set_log_cursor(&mut self, _: u64)
+play_detect::PlayDetect::set_recording	pub fn set_recording(&mut self, _: Option<u64>)
+play_detect::PlayDetect::step	pub fn step(&mut self, _: &Observation) -> Vec<Finding>
+play_detect::PlayDetect::take_effects	pub fn take_effects(&mut self) -> Vec<String>
+play_detect::PlayDetect::watches_script	pub fn watches_script(&self) -> bool
+play_detect::ScriptFault	pub struct ScriptFault { pub source: String, pub text: String }
+play_detect::ScriptFault impl Clone	derive(Clone)
+play_detect::ScriptFault impl Debug	derive(Debug)
+play_detect::ScriptFault impl Eq	derive(Eq)
+play_detect::ScriptFault impl Ord	derive(Ord)
+play_detect::ScriptFault impl PartialEq	derive(PartialEq)
+play_detect::ScriptFault impl PartialOrd	derive(PartialOrd)
+play_detect::TrackWriteError	pub enum TrackWriteError { EmptyAction }
+play_detect::TrackWriteError impl Clone	derive(Clone)
+play_detect::TrackWriteError impl Debug	derive(Debug)
+play_detect::TrackWriteError impl Display	impl Display for TrackWriteError
+play_detect::TrackWriteError impl Eq	derive(Eq)
+play_detect::TrackWriteError impl PartialEq	derive(PartialEq)
+play_detect::is_script_log_fault	pub fn is_script_log_fault(_: &str, _: &str) -> bool
+play_detect::quantize_half_metre	pub fn quantize_half_metre(_: f32) -> i32
+play_driver	pub mod play_driver
+play_driver::ARRIVE_RADIUS_M	pub const ARRIVE_RADIUS_M: f32
+play_driver::ARRIVE_VERTICAL_M	pub const ARRIVE_VERTICAL_M: f32
+play_driver::ActionCommand	pub struct ActionCommand { pub action: String, pub value: Vec3 }
+play_driver::ActionCommand impl Clone	derive(Clone)
+play_driver::ActionCommand impl Debug	derive(Debug)
+play_driver::ActionCommand impl PartialEq	derive(PartialEq)
+play_driver::ActionMapError	pub enum ActionMapError { UndeclaredAction(String), IncompatibleKind { action: String, expected: &'static str }, IncompleteDirectionalMove, NoMovementAction }
+play_driver::ActionMapError impl Clone	derive(Clone)
+play_driver::ActionMapError impl Debug	derive(Debug)
+play_driver::ActionMapError impl Display	impl Display for ActionMapError
+play_driver::ActionMapError impl Eq	derive(Eq)
+play_driver::ActionMapError impl PartialEq	derive(PartialEq)
+play_driver::ActionOverrides	pub struct ActionOverrides { pub move_action: Option<String>, pub forward: Option<String>, pub back: Option<String>, pub left: Option<String>, pub right: Option<String>, pub jump: Option<String>, pub interact: Option<String> }
+play_driver::ActionOverrides impl Clone	derive(Clone)
+play_driver::ActionOverrides impl Debug	derive(Debug)
+play_driver::ActionOverrides impl Default	derive(Default)
+play_driver::ActionOverrides impl Eq	derive(Eq)
+play_driver::ActionOverrides impl PartialEq	derive(PartialEq)
+play_driver::BLOCKED_FRAMES	pub const BLOCKED_FRAMES: u32
+play_driver::BLOCKED_PROGRESS_M	pub const BLOCKED_PROGRESS_M: f32
+play_driver::CompassDir	pub enum CompassDir { Idle, North, NorthEast, East, SouthEast, South, SouthWest, West, NorthWest }
+play_driver::CompassDir impl Clone	derive(Clone)
+play_driver::CompassDir impl Copy	derive(Copy)
+play_driver::CompassDir impl Debug	derive(Debug)
+play_driver::CompassDir impl Eq	derive(Eq)
+play_driver::CompassDir impl Hash	derive(Hash)
+play_driver::CompassDir impl PartialEq	derive(PartialEq)
+play_driver::CompassDir::axis_value	pub fn axis_value(self) -> Vec3
+play_driver::CompassDir::digital_flags	pub fn digital_flags(self) -> (bool, bool, bool, bool)
+play_driver::CompassDir::from_local_axes	pub fn from_local_axes(_: f32, _: f32) -> Self
+play_driver::CompassDir::from_world_dir	pub fn from_world_dir(_: Vec3, _: f32) -> Self
+play_driver::DEFAULT_TIMEOUT_FRAMES	pub const DEFAULT_TIMEOUT_FRAMES: u32
+play_driver::DriveConfig	pub struct DriveConfig { pub timeout_frames: u32, pub arrive_radius_m: f32, pub waypoint_radius_m: f32, pub off_path_distance_m: f32, pub off_path_frames: u32, pub blocked_frames: u32, pub max_failed_replans: u32, pub step_ms: u64, pub section_name: String, pub record: bool, pub then_action: Option<String> }
+play_driver::DriveConfig impl Clone	derive(Clone)
+play_driver::DriveConfig impl Debug	derive(Debug)
+play_driver::DriveConfig impl Default	impl Default for DriveConfig
+play_driver::DriveConfig impl PartialEq	derive(PartialEq)
+play_driver::DriveOutcome	pub enum DriveOutcome { Arrived(DriveSummary), Timeout(DriveSummary), Stuck(DriveSummary), Cancelled(DriveSummary) }
+play_driver::DriveOutcome impl Clone	derive(Clone)
+play_driver::DriveOutcome impl Debug	derive(Debug)
+play_driver::DriveOutcome impl PartialEq	derive(PartialEq)
+play_driver::DriveStatus	pub struct DriveStatus { pub frames: u32, pub distance_m: f32, pub replans: u32, pub jumps: u32, pub position: Vec3, pub goal_position: Vec3, pub remaining_m: f32, pub waypoints_left: usize, pub recording: bool }
+play_driver::DriveStatus impl Clone	derive(Clone)
+play_driver::DriveStatus impl Debug	derive(Debug)
+play_driver::DriveStatus impl PartialEq	derive(PartialEq)
+play_driver::DriveStepInput	pub struct DriveStepInput { pub position: Vec3, pub velocity: Vec3, pub camera_yaw: f32, pub goal_position: Vec3 }
+play_driver::DriveStepInput impl Clone	derive(Clone)
+play_driver::DriveStepInput impl Copy	derive(Copy)
+play_driver::DriveStepInput impl Debug	derive(Debug)
+play_driver::DriveStepInput impl PartialEq	derive(PartialEq)
+play_driver::DriveStepOutput	pub struct DriveStepOutput { pub commands: Vec<ActionCommand>, pub recording_offset_ms: Option<u64>, pub outcome: Option<DriveOutcome> }
+play_driver::DriveStepOutput impl Clone	derive(Clone)
+play_driver::DriveStepOutput impl Debug	derive(Debug)
+play_driver::DriveStepOutput impl PartialEq	derive(PartialEq)
+play_driver::DriveSummary	pub struct DriveSummary { pub frames: u32, pub distance_m: f32, pub replans: u32, pub jumps: u32, pub last_position: Vec3 }
+play_driver::DriveSummary impl Clone	derive(Clone)
+play_driver::DriveSummary impl Debug	derive(Debug)
+play_driver::DriveSummary impl PartialEq	derive(PartialEq)
+play_driver::DriverActionMap	pub struct DriverActionMap { pub movement: MoveBinding, pub jump: Option<String>, pub interact: Option<String> }
+play_driver::DriverActionMap impl Clone	derive(Clone)
+play_driver::DriverActionMap impl Debug	derive(Debug)
+play_driver::DriverActionMap impl Eq	derive(Eq)
+play_driver::DriverActionMap impl PartialEq	derive(PartialEq)
+play_driver::DriverActionMap::commands_for	pub fn commands_for(&self, _: CompassDir, _: bool, _: Option<&str>) -> Vec<ActionCommand>
+play_driver::DriverActionMap::record_targets	pub fn record_targets(&self, _: CompassDir, _: bool, _: Option<&str>) -> BTreeSet<String>
+play_driver::DriverActionMap::release_all	pub fn release_all(&self, _: Option<&str>) -> Vec<ActionCommand>
+play_driver::DriverActionMap::resolve	pub fn resolve(_: &InputConfig, _: &ActionOverrides) -> Result<Self, ActionMapError>
+play_driver::MAX_FAILED_REPLANS	pub const MAX_FAILED_REPLANS: u32
+play_driver::MoveBinding	pub enum MoveBinding { Axis2D { action: String }, Digital4 { forward: String, back: String, left: String, right: String }, SplitAxes1D { forward_axis: String, right_axis: String } }
+play_driver::MoveBinding impl Clone	derive(Clone)
+play_driver::MoveBinding impl Debug	derive(Debug)
+play_driver::MoveBinding impl Eq	derive(Eq)
+play_driver::MoveBinding impl PartialEq	derive(PartialEq)
+play_driver::OFF_PATH_DISTANCE_M	pub const OFF_PATH_DISTANCE_M: f32
+play_driver::OFF_PATH_FRAMES	pub const OFF_PATH_FRAMES: u32
+play_driver::PlayDriver	pub struct PlayDriver { .. }
+play_driver::PlayDriver impl Clone	derive(Clone)
+play_driver::PlayDriver impl Debug	derive(Debug)
+play_driver::PlayDriver::action_map	pub fn action_map(&self) -> &DriverActionMap
+play_driver::PlayDriver::cancel	pub fn cancel(&mut self) -> DriveStepOutput
+play_driver::PlayDriver::start	pub fn start(_: DriveConfig, _: DriverActionMap, _: Vec3, _: Vec3, _: Option<Vec<Vec3>>) -> Self
+play_driver::PlayDriver::status	pub fn status(&self) -> DriveStatus
+play_driver::PlayDriver::step	pub fn step(&mut self, _: &DriveStepInput, _: impl FnMut(Vec3, Vec3) -> Option<Vec<Vec3>>) -> DriveStepOutput
+play_driver::PlayDriver::take_track	pub fn take_track(&mut self) -> Option<KeyTrackWriter>
+play_driver::SETTLE_MAX_FRAMES	pub const SETTLE_MAX_FRAMES: u32
+play_driver::SETTLE_SPEED_MPS	pub const SETTLE_SPEED_MPS: f32
+play_driver::WAYPOINT_RADIUS_M	pub const WAYPOINT_RADIUS_M: f32
 player	pub mod player
 player::AiController	pub struct AiController { pub possessed: Entity, pub view_target: Entity }
 player::AiController impl Clone	derive(Clone)
@@ -11829,7 +12131,7 @@ season::FoliageKind impl Reflect	#[cfg(feature = "client")] derive(Reflect)
 season::FoliageKind::from_name	#[cfg(feature = "client")] pub fn from_name(_: &str) -> Option<Self>
 season::FoliageKind::name	#[cfg(feature = "client")] pub fn name(self) -> &'static str
 season::SEASONS	#[cfg(feature = "client")] pub const SEASONS: [&str; 4]
-season::SeasonLook	#[cfg(feature = "client")] pub struct SeasonLook { pub tint: [f32; 3], pub density: f32, pub leaf_fall: f32 }
+season::SeasonLook	#[cfg(feature = "client")] pub struct SeasonLook { pub tint: [f32; 3], pub density: f32, pub leaf_fall: f32, pub remap: Option<regia_render::SeasonRemap> }
 season::SeasonLook impl Clone	#[cfg(feature = "client")] derive(Clone)
 season::SeasonLook impl Copy	#[cfg(feature = "client")] derive(Copy)
 season::SeasonLook impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -13525,6 +13827,7 @@ shock_shake::ShockShake impl Copy	#[cfg(feature = "client")] derive(Copy)
 shock_shake::ShockShake impl Debug	#[cfg(feature = "client")] derive(Debug)
 shock_shake::ShockShake impl Default	#[cfg(feature = "client")] impl Default for ShockShake
 shock_shake::ShockShake impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+shock_shake::ShockShake impl Tunable	#[cfg(feature = "client")] impl Tunable for ShockShake
 shock_shake::ShockShake::amplitude	#[cfg(feature = "client")] pub fn amplitude(&self, _: f32) -> f32
 shock_shake::ShockShake::arrival_delay_s	#[cfg(feature = "client")] pub fn arrival_delay_s(&self, _: f32) -> f32
 shock_shake::ShockShake::arrival_frame	#[cfg(feature = "client")] pub fn arrival_frame(&self, _: f32, _: f32, _: u64) -> u64
@@ -14558,6 +14861,49 @@ tags::fnv1a64	pub const fn fnv1a64(_: &[u8]) -> u64
 tags::tag_table_migration_sources	pub fn tag_table_migration_sources() -> Vec<u32>
 tags::tag_table_schema_fingerprint	pub fn tag_table_schema_fingerprint() -> String
 tags::validate_tag_name	pub fn validate_tag_name(_: &str) -> Result<(), TagError>
+terrain_collider	#[cfg(feature = "client")] pub mod terrain_collider
+terrain_collider::DEFAULT_TERRAIN_COLLIDER_CHUNKS_PER_FRAME	#[cfg(feature = "client")] pub const DEFAULT_TERRAIN_COLLIDER_CHUNKS_PER_FRAME: usize
+terrain_collider::DEFAULT_TERRAIN_COLLIDER_CHUNK_CELLS	#[cfg(feature = "client")] pub const DEFAULT_TERRAIN_COLLIDER_CHUNK_CELLS: usize
+terrain_collider::RuntimeTerrainCollider	#[cfg(feature = "client")] pub struct RuntimeTerrainCollider { .. }
+terrain_collider::RuntimeTerrainCollider impl Debug	#[cfg(feature = "client")] derive(Debug)
+terrain_collider::RuntimeTerrainCollider impl Default	#[cfg(feature = "client")] derive(Default)
+terrain_collider::RuntimeTerrainCollider impl Resource	#[cfg(feature = "client")] derive(Resource)
+terrain_collider::RuntimeTerrainCollider::chunk_entity	#[cfg(feature = "client")] pub fn chunk_entity(&self, _: [u32; 2]) -> Option<Entity>
+terrain_collider::RuntimeTerrainCollider::field	#[cfg(feature = "client")] pub fn field(&self) -> Option<&CollisionHeightfield>
+terrain_collider::RuntimeTerrainCollider::is_synced	#[cfg(feature = "client")] pub fn is_synced(&self) -> bool
+terrain_collider::RuntimeTerrainCollider::mark_all_dirty	#[cfg(feature = "client")] pub fn mark_all_dirty(&mut self)
+terrain_collider::RuntimeTerrainCollider::stats	#[cfg(feature = "client")] pub fn stats(&self) -> TerrainColliderStats
+terrain_collider::RuntimeTerrainCollider::terrain_entity	#[cfg(feature = "client")] pub fn terrain_entity(&self) -> Option<Entity>
+terrain_collider::RuntimeTerrainColliderPlugin	#[cfg(feature = "client")] pub struct RuntimeTerrainColliderPlugin;
+terrain_collider::RuntimeTerrainColliderPlugin impl Default	#[cfg(feature = "client")] derive(Default)
+terrain_collider::RuntimeTerrainColliderPlugin impl Plugin	#[cfg(feature = "client")] impl Plugin for RuntimeTerrainColliderPlugin
+terrain_collider::TerrainColliderChunk	#[cfg(feature = "client")] pub struct TerrainColliderChunk { pub terrain: Entity, pub index: [u32; 2] }
+terrain_collider::TerrainColliderChunk impl Clone	#[cfg(feature = "client")] derive(Clone)
+terrain_collider::TerrainColliderChunk impl Component	#[cfg(feature = "client")] derive(Component)
+terrain_collider::TerrainColliderChunk impl Copy	#[cfg(feature = "client")] derive(Copy)
+terrain_collider::TerrainColliderChunk impl Debug	#[cfg(feature = "client")] derive(Debug)
+terrain_collider::TerrainColliderChunk impl Eq	#[cfg(feature = "client")] derive(Eq)
+terrain_collider::TerrainColliderChunk impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+terrain_collider::TerrainColliderConfig	#[cfg(feature = "client")] pub struct TerrainColliderConfig { pub chunk_cells: usize, pub max_chunks_per_frame: usize, pub enabled: bool }
+terrain_collider::TerrainColliderConfig impl Clone	#[cfg(feature = "client")] derive(Clone)
+terrain_collider::TerrainColliderConfig impl Copy	#[cfg(feature = "client")] derive(Copy)
+terrain_collider::TerrainColliderConfig impl Debug	#[cfg(feature = "client")] derive(Debug)
+terrain_collider::TerrainColliderConfig impl Default	#[cfg(feature = "client")] impl Default for TerrainColliderConfig
+terrain_collider::TerrainColliderConfig impl Eq	#[cfg(feature = "client")] derive(Eq)
+terrain_collider::TerrainColliderConfig impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+terrain_collider::TerrainColliderConfig impl Resource	#[cfg(feature = "client")] derive(Resource)
+terrain_collider::TerrainColliderStats	#[cfg(feature = "client")] pub struct TerrainColliderStats { pub chunks_total: u32, pub chunks_dirty: u32, pub chunks_rebuilt_last_frame: u32, pub chunks_rebuilt_total: u64, pub generation: u64 }
+terrain_collider::TerrainColliderStats impl Clone	#[cfg(feature = "client")] derive(Clone)
+terrain_collider::TerrainColliderStats impl Copy	#[cfg(feature = "client")] derive(Copy)
+terrain_collider::TerrainColliderStats impl Debug	#[cfg(feature = "client")] derive(Debug)
+terrain_collider::TerrainColliderStats impl Default	#[cfg(feature = "client")] derive(Default)
+terrain_collider::TerrainColliderStats impl Eq	#[cfg(feature = "client")] derive(Eq)
+terrain_collider::TerrainColliderStats impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+terrain_collider::TerrainColliderSyncIo	#[cfg(feature = "client")] pub struct TerrainColliderSyncIo<'w, 's> { .. }
+terrain_collider::TerrainColliderSyncIo impl SystemParam	#[cfg(feature = "client")] derive(SystemParam)
+terrain_collider::flush_terrain_collider	#[cfg(feature = "client")] pub fn flush_terrain_collider(_: &mut World)
+terrain_collider::flush_terrain_collider_rect	#[cfg(feature = "client")] pub fn flush_terrain_collider_rect(_: &mut World, _: &DirtyRect) -> u32
+terrain_collider::sync_runtime_terrain_collider	#[cfg(feature = "client")] pub fn sync_runtime_terrain_collider(_: Commands, _: TerrainColliderSyncIo<'_, '_>)
 thermal	#[cfg(feature = "client")] pub mod thermal
 thermal::ThermalGovernor	#[cfg(feature = "client")] pub struct ThermalGovernor { .. }
 thermal::ThermalGovernor impl Clone	#[cfg(feature = "client")] derive(Clone)
@@ -14960,6 +15306,7 @@ vehicle_feedback::VehicleFeedback impl Component	derive(Component)
 vehicle_feedback::VehicleFeedback impl Debug	derive(Debug)
 vehicle_feedback::VehicleFeedback impl Default	impl Default for VehicleFeedback
 vehicle_feedback::VehicleFeedback impl PartialEq	derive(PartialEq)
+vehicle_feedback::VehicleFeedback impl Tunable	impl Tunable for VehicleFeedback
 vehicle_feedback::VehicleFeedback.axles	pub axles: Vec<AxleSteeringTorque>
 vehicle_feedback::VehicleFeedback.device	pub device: Option<u64>
 vehicle_feedback::VehicleFeedback.high	pub high: f32

@@ -388,6 +388,7 @@ log::console::ConsoleLine	pub struct ConsoleLine<'a> { .. }
 log::console::ConsoleLine impl Drop	impl Drop for ConsoleLine<'_>
 log::console::ConsoleLine impl Write	impl Write for ConsoleLine<'_>
 log::console::NonBlockingConsole	pub use log::NonBlockingConsole
+log::default_filter	pub fn default_filter() -> String
 log::devenv	pub mod devenv
 log::devenv::ENABLED	pub const ENABLED: bool
 log::devenv::flag	pub fn flag(_: &str) -> bool
@@ -874,14 +875,19 @@ math::det::exp	pub fn exp(_: f32) -> f32
 math::det::quat_from_axis_angle	pub fn quat_from_axis_angle(_: Vec3, _: f32) -> Quat
 math::det::quat_from_euler_xyz	pub fn quat_from_euler_xyz(_: f32, _: f32, _: f32) -> Quat
 math::det::quat_from_euler_yxz	pub fn quat_from_euler_yxz(_: f32, _: f32, _: f32) -> Quat
+math::det::quat_from_rotation_arc	pub fn quat_from_rotation_arc(_: Vec3, _: Vec3) -> Quat
 math::det::quat_from_rotation_x	pub fn quat_from_rotation_x(_: f32) -> Quat
 math::det::quat_from_rotation_y	pub fn quat_from_rotation_y(_: f32) -> Quat
 math::det::quat_from_rotation_z	pub fn quat_from_rotation_z(_: f32) -> Quat
+math::det::quat_mul	pub fn quat_mul(_: Quat, _: Quat) -> Quat
+math::det::quat_normalize	pub fn quat_normalize(_: Quat) -> Quat
+math::det::quat_rotate	pub fn quat_rotate(_: Quat, _: Vec3) -> Vec3
 math::det::quat_slerp	pub fn quat_slerp(_: Quat, _: Quat, _: f32) -> Quat
 math::det::quat_to_euler_yxz	pub fn quat_to_euler_yxz(_: Quat) -> (f32, f32, f32)
 math::det::quat_to_scaled_axis	pub fn quat_to_scaled_axis(_: Quat) -> Vec3
 math::det::sin	pub fn sin(_: f32) -> f32
 math::det::sin_cos	pub fn sin_cos(_: f32) -> (f32, f32)
+math::det::sin_cos_turns_f64	pub fn sin_cos_turns_f64(_: f64) -> (f64, f64)
 math::det::tan	pub fn tan(_: f32) -> f32
 math::det_acos	pub fn det_acos(_: f32) -> f32
 math::det_acos_approx	pub fn det_acos_approx(_: f32) -> f32
@@ -1632,6 +1638,9 @@ memory::CallPath::depth	pub fn depth(&self) -> usize
 memory::CallPath::is_empty	pub fn is_empty(&self) -> bool
 memory::CallPath::names	pub fn names(&self) -> impl Iterator<Item = &'static str> + '_
 memory::CallPath::truncated	pub fn truncated(&self) -> bool
+memory::ExactPeaks	pub struct ExactPeaks(_);
+memory::ExactPeaks impl Debug	derive(Debug)
+memory::ExactPeaks impl Drop	impl Drop for ExactPeaks
 memory::FrameScope	pub struct FrameScope { .. }
 memory::FrameScope impl Drop	impl Drop for FrameScope
 memory::LeakCheck	pub struct LeakCheck { .. }
@@ -1699,6 +1708,7 @@ memory::OwnerSnapshot::is_empty	pub fn is_empty(&self) -> bool
 memory::OwnerSnapshot::iter	pub fn iter(&self) -> impl Iterator<Item = &OwnerMemory>
 memory::OwnerSnapshot::len	pub fn len(&self) -> usize
 memory::OwnerSnapshot::live_bytes	pub fn live_bytes(&self, _: &str) -> u64
+memory::PEAK_PUBLISH_THRESHOLD	pub const PEAK_PUBLISH_THRESHOLD: u64
 memory::ReportingAllocator	pub struct ReportingAllocator<A = System> { .. }
 memory::ReportingAllocator impl Clone	derive(Clone)
 memory::ReportingAllocator impl Copy	derive(Copy)
@@ -1771,10 +1781,13 @@ memory::disarm_trace	pub fn disarm_trace()
 memory::enable_counting	pub fn enable_counting()
 memory::enter	pub fn enter(_: Subsystem) -> MemoryScope
 memory::enter_owner	pub fn enter_owner(_: &'static MemoryOwner) -> super::MemoryScope
+memory::exact_peaks	pub fn exact_peaks() -> ExactPeaks
+memory::exact_peaks_on	pub fn exact_peaks_on() -> bool
 memory::fallible	pub fn fallible<R>(_: impl FnOnce() -> R) -> R
 memory::frame	pub fn frame(_: &'static CallFrame) -> FrameScope
 memory::live_heap_bytes	pub fn live_heap_bytes() -> Option<u64>
 memory::owner_snapshot	pub fn owner_snapshot() -> OwnerSnapshot
+memory::peak_slack_bytes	pub fn peak_slack_bytes() -> u64
 memory::release_free_memory	pub fn release_free_memory() -> Option<usize>
 memory::scoped	pub fn scoped<R>(_: Subsystem, _: impl FnOnce() -> R) -> R
 memory::scoped_frame	pub fn scoped_frame<R>(_: &'static CallFrame, _: impl FnOnce() -> R) -> R
@@ -2199,6 +2212,7 @@ tasks::TaskPoolSizes impl Debug	derive(Debug)
 tasks::TaskPoolSizes impl Eq	derive(Eq)
 tasks::TaskPoolSizes impl PartialEq	derive(PartialEq)
 tasks::block_on	pub use bevy_tasks::block_on
+tasks::dedicated_pool	pub fn dedicated_pool(_: usize, _: &str) -> TaskPool
 tasks::init	pub fn init(_: TaskPoolOptions) -> TaskPoolSizes
 tasks::par_chunks	pub fn par_chunks<T, R, F>(_: &[T], _: usize, _: F) -> Vec<R> where T: Sync, R: Send + 'static, F: Fn(usize, &[T]) -> R + Send + Sync
 tasks::par_chunks_mut	pub fn par_chunks_mut<T, R, F>(_: &mut[T], _: usize, _: F) -> Vec<R> where T: Send, R: Send + 'static, F: Fn(usize, &mut[T]) -> R + Send + Sync
@@ -2258,6 +2272,8 @@ telemetry::notes_pending	pub fn notes_pending() -> bool
 telemetry::set_gauge	pub fn set_gauge(_: Gauge, _: u64)
 user_config	pub mod user_config
 user_config::CONFIG_DIR_ENV	pub const CONFIG_DIR_ENV: &str
+user_config::is_test_harness_exe	pub fn is_test_harness_exe(_: &Path) -> bool
+user_config::test_harness_config_dir	pub fn test_harness_config_dir() -> Option<PathBuf>
 user_config::user_config_dir	pub fn user_config_dir() -> PathBuf
 user_config::user_config_dir_from	pub fn user_config_dir_from(_: impl Fn(&str) -> Option<OsString>, _: bool) -> PathBuf
 version	pub mod version

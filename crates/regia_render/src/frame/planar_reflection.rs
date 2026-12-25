@@ -68,6 +68,17 @@ impl FrameRenderer {
         let size = settings.extent([scene.width, scene.height]);
         let view_id = crate::planar_reflection::planar_reflection_view_id(slot);
         let (source_eye, source_target) = (scene.eye, scene.target);
+        let mut scene = scene;
+        if settings.reduced_quality {
+            // One cascade and a small map: the reflection is a second view, and its shadows
+            // are read only through a half-resolution (or smaller) image.
+            scene.directional_shadows = false;
+            scene.quality.csm_cascade_count = 1;
+            scene.quality.csm_resolution = scene.quality.csm_resolution.clamp(1, 512);
+            scene.quality.local_shadow_atlas_size /= 2;
+            scene.quality.contact_shadows = false;
+            scene.quality.extra_directional_shadows = 0;
+        }
         let eye_camera = camera.eye_camera();
         let scene = eye_camera.aim(FrameScene {
             width: size[0],
@@ -100,6 +111,7 @@ impl FrameRenderer {
                 clip_from_world: frame.clip_from_world.to_cols_array_2d(),
                 plane: [plane.normal.x, plane.normal.y, plane.normal.z, plane.offset],
                 size,
+                roughness_blur: settings.roughness_blur,
             });
         }
         frame
@@ -126,16 +138,54 @@ impl FrameRenderer {
     }
 
     /// The reflection drawn for the main view looking from `eye` at `target`, with its texture,
-    /// for the translucent layers; the first drawn wins when several match.
+    /// for the translucent layers. When several match, the one closest to horizontal wins, so a
+    /// wall mirror does not take the single water binding from a pond in the same view. Equal
+    /// slopes keep the first drawn (the nearer one, when the planner drew nearest first).
     pub(super) fn planar_reflection_for(
         &self,
         eye: [f32; 3],
         target: [f32; 3],
     ) -> Option<(wgpu::TextureView, &DrawnPlanarReflection)> {
-        self.planar_drawn
+        let candidates: Vec<usize> = self
+            .planar_drawn
             .iter()
-            .filter(|drawn| same_point(drawn.source_eye, eye) && same_point(drawn.source_target, target))
-            .find_map(|drawn| self.texture_target_view(drawn.view_id).map(|view| (view, drawn)))
+            .enumerate()
+            .filter(|(_, drawn)| same_camera(drawn, eye, target))
+            .map(|(index, _)| index)
+            .collect();
+        let index = candidates.into_iter().fold(None, |best, index| match best {
+            None => Some(index),
+            Some(current)
+                if self.planar_drawn[index].plane[1].abs()
+                    > self.planar_drawn[current].plane[1].abs() + 1.0e-4 =>
+            {
+                Some(index)
+            }
+            Some(current) => Some(current),
+        })?;
+        let view = self.texture_target_view(self.planar_drawn[index].view_id)?;
+        Some((view, &self.planar_drawn[index]))
+    }
+
+    /// Every reflection drawn for the camera at `eye` looking at `target`, in draw order, at
+    /// most `limit`. The mirror composite reads the first two.
+    pub(super) fn planar_reflections_for(
+        &self,
+        eye: [f32; 3],
+        target: [f32; 3],
+        limit: usize,
+    ) -> Vec<(wgpu::TextureView, DrawnPlanarReflection)> {
+        let matched: Vec<DrawnPlanarReflection> = self
+            .planar_drawn
+            .iter()
+            .copied()
+            .filter(|drawn| same_camera(drawn, eye, target))
+            .take(limit)
+            .collect();
+        matched
+            .into_iter()
+            .filter_map(|drawn| self.texture_target_view(drawn.view_id).map(|view| (view, drawn)))
+            .collect()
     }
 }
 
@@ -155,11 +205,17 @@ pub(crate) struct DrawnPlanarReflection {
     pub(super) plane: [f32; 4],
     /// The image's size in pixels.
     pub(super) size: [u32; 2],
+    /// Extra blur of this reflection per unit of perceptual roughness.
+    pub(super) roughness_blur: f32,
 }
 
 /// `true` when two camera points agree to within a tenth of a millimeter.
 fn same_point(a: [f32; 3], b: [f32; 3]) -> bool {
     a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1.0e-4)
+}
+
+fn same_camera(drawn: &DrawnPlanarReflection, eye: [f32; 3], target: [f32; 3]) -> bool {
+    same_point(drawn.source_eye, eye) && same_point(drawn.source_target, target)
 }
 
 /// The main view's world-to-view and view-to-clip matrices, as the frame builds them from a

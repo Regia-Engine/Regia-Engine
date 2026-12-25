@@ -2041,6 +2041,23 @@ fn finite(v: Option<f32>) -> Option<f32> {
     v.filter(|v| v.is_finite())
 }
 
+/// Publishes the user render scale for the resolution policy (ADR-16436).
+///
+/// `None` clears the user scale. An existing override resource keeps its other fields.
+fn publish_user_render_scale(world: &mut World, scale: Option<f32>) {
+    let user = scale
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.25, 1.0));
+    if let Some(mut overrides) = world.get_resource_mut::<regia_render::ResolutionScaleOverrides>() {
+        overrides.user = user;
+        return;
+    }
+    world.insert_resource(regia_render::ResolutionScaleOverrides {
+        user,
+        ..Default::default()
+    });
+}
+
 /// Writes the `render_scale` and `shadow_quality` overrides of `graphics` onto `profile`
 /// (already holding the preset's values). `motion_blur` forces the profile's allow bit when
 /// `Some`; `None` leaves the bit the preset or the host wrote.
@@ -2103,6 +2120,7 @@ fn apply_preset(world: &mut World, settings: &GameSettings) -> bool {
     if world.get_resource::<AppliedPreset>().and_then(|a| a.0) == Some(preset)
         && world.get_resource::<AppliedOverrides>() == Some(&overrides)
     {
+        publish_user_render_scale(world, finite(settings.graphics.render_scale));
         return false;
     }
     if !world.contains_resource::<regia_render::RenderSettings>() {
@@ -2136,6 +2154,7 @@ fn apply_preset(world: &mut World, settings: &GameSettings) -> bool {
         &settings.graphics,
         forced,
     );
+    publish_user_render_scale(world, finite(settings.graphics.render_scale));
     world.insert_resource(overrides);
     world.insert_resource(AppliedPreset(
         Some(preset),

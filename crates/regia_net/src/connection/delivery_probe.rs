@@ -6,6 +6,11 @@ use crate::cc::PACING_BURST_PACKETS;
 
 /// A busy connection periodically verifies that its access rate still applies.
 const REFRESH_MS: u64 = 6 * super::DISPERSION_WINDOW_MS;
+/// Serialization time, at a path's measured access rate, of the padded members of a refresh
+/// train. Long enough for a dispersion sample (48 ms) with room to spare; a full train takes
+/// about 340 ms on a 64 kbit/s uplink and overflows a small access queue, delaying or dropping
+/// the inputs behind it.
+const REFRESH_TRAIN_MS: f64 = 64.0;
 /// Time for the initial train to return receiver timestamps before later traffic can supersede it.
 const FEEDBACK_GRACE_MS: u64 = 700;
 /// Keepalive intervals after the train's departure with nothing heard from the peer before a
@@ -49,6 +54,9 @@ pub(super) struct DeliveryProbe {
     /// Virtual departure time after charging every accepted IP datagram.
     next_ms: f64,
     rate: Option<f64>,
+    /// Dispersion rate of the latest sampled train, whatever its verdict. A wide verdict leaves
+    /// `rate` empty, but the train's spread still measures the path.
+    train_rate: Option<f64>,
 }
 
 impl DeliveryProbe {
@@ -72,6 +80,23 @@ impl DeliveryProbe {
     /// and its first data still leaves at once.
     pub(super) fn pads_train(&self) -> bool {
         self.needs_padding() && self.train.as_ref().is_some_and(|t| t.count > 0)
+    }
+
+    /// Length the members after a train's timing marker are padded to. A first train, and a
+    /// refresh on a path without a measured access rate, pad each to three quarters of the MTU
+    /// (margin for outer transport protection). A refresh on a path with a measured rate spreads
+    /// [`REFRESH_TRAIN_MS`] of that rate, at least the half MTU a sample needs, over its padded
+    /// members, so the train costs the path a few ticks of queue.
+    pub(super) fn pad_target(&self, mtu: usize) -> usize {
+        let full = mtu - mtu.div_ceil(4);
+        match (self.sampled_ms, self.rate) {
+            (Some(_), Some(rate)) => {
+                let bytes = (rate * REFRESH_TRAIN_MS / 1_000.0).max((mtu / 2) as f64);
+                let members = (PACING_BURST_PACKETS - 1) as f64;
+                ((bytes / members).ceil() as usize).min(full)
+            }
+            _ => full,
+        }
     }
 
     pub(super) fn received(&mut self, now_ms: u64, bytes: usize, mtu: usize) {
@@ -155,6 +180,14 @@ impl DeliveryProbe {
 
     pub(super) fn rate(&self) -> Option<f64> {
         self.rate
+    }
+
+    /// Wire bytes per second the latest sampled train delivered, narrow or wide (ADR-16242).
+    /// Four datagrams of a full MTU spread over several serialization times, so on a path too
+    /// fast for a narrow verdict they resolve far higher rates than a pair of small input
+    /// datagrams, whose spread on a jittery path is mostly the jitter.
+    pub(super) fn train_rate(&self) -> Option<f64> {
+        self.train_rate
     }
 
     pub(super) fn order_started(&mut self, now_ms: u64) {
@@ -294,7 +327,19 @@ impl DeliveryProbe {
                 if span >= 48 {
                     self.sampled_ms = Some(now_ms);
                     self.rate = (rate < mtu as f64 * 1_000.0 / tick_ms.max(1) as f64 * 1.1).then_some(rate);
+                    self.train_rate = Some(rate);
                 } else if bytes >= mtu && t.count == PACING_BURST_PACKETS {
+                    self.sampled_ms = Some(now_ms);
+                    self.rate = None;
+                    self.train_rate = Some(rate);
+                } else if self.sampled_ms.is_some()
+                    && self
+                        .rate
+                        .is_some_and(|measured| f64::from(span) * 2.0 * measured < bytes as f64 * 1_000.0)
+                {
+                    // A refresh train sized to the measured rate crossed the path in under half
+                    // the time that rate predicts: the access rate no longer applies, and the
+                    // next refresh is a full train.
                     self.sampled_ms = Some(now_ms);
                     self.rate = None;
                 }
@@ -409,6 +454,77 @@ mod tests {
         assert_eq!(path.next_send_ms(now + 50, 100.0), now + 50);
     }
 
+    /// A path measured at 16 kB/s after its first train (members of 1,200 bytes, 75 ms apart).
+    fn measured() -> DeliveryProbe {
+        let mut path = train();
+        for i in 0..4 {
+            path.observe(
+                &report(100 + i, vec![(100, 100 + i)], (i * 75) as u16),
+                2_000,
+                33,
+                1_200,
+            );
+        }
+        assert_eq!(path.rate(), Some(16_000.0));
+        path
+    }
+
+    /// Sends a refresh train at the refresh time: a 100-byte timing marker and three padded
+    /// members, stamped at `stamps` by the peer.
+    fn refresh_train(path: &mut DeliveryProbe, stamps: [u16; 4]) -> u64 {
+        let now = 2_000 + REFRESH_MS;
+        path.refresh(now);
+        assert!(path.refreshing());
+        let pad = path.pad_target(1_200);
+        path.sent(now, 104, 100, true);
+        for seq in 105..108 {
+            path.sent(now, seq, pad + crate::cc::DATAGRAM_OVERHEAD_BYTES, false);
+        }
+        for (i, stamp) in stamps.into_iter().enumerate() {
+            let seq = 104 + i as u64;
+            path.observe(&report(seq, vec![(104, seq)], stamp), now + 200, 33, 1_200);
+        }
+        now
+    }
+
+    /// ADR-16165: a refresh on a measured slow path pads about [`REFRESH_TRAIN_MS`] of the measured
+    /// rate, not the first train's three quarters of the MTU per member.
+    #[test]
+    fn a_refresh_on_a_measured_path_pads_a_train_sized_to_the_rate() {
+        let mut first = DeliveryProbe::default();
+        first.arm();
+        assert_eq!(first.pad_target(1_200), 900);
+        let path = measured();
+        // 64 ms at 16 kB/s is 1,024 bytes over three members.
+        assert_eq!(path.pad_target(1_200), 342);
+        // Half an MTU at least, so the sample has the bytes it needs.
+        let mut thin = measured();
+        thin.rate = Some(4_000.0);
+        assert_eq!(thin.pad_target(1_200), 200);
+        let mut fast = measured();
+        fast.rate = None;
+        assert_eq!(fast.pad_target(1_200), 900);
+    }
+
+    #[test]
+    fn a_short_refresh_train_on_the_same_path_measures_the_rate_again() {
+        let mut path = measured();
+        // 3 x (342 + 28) bytes at 16 bytes per ms.
+        refresh_train(&mut path, [500, 523, 546, 569]);
+        let rate = path.rate().expect("still a measured access rate");
+        assert!((15_000.0..=17_000.0).contains(&rate), "{rate}");
+        assert!(!path.refreshing());
+    }
+
+    #[test]
+    fn a_short_refresh_train_that_crosses_faster_releases_the_rate() {
+        let mut path = measured();
+        let now = refresh_train(&mut path, [500, 502, 504, 506]);
+        assert_eq!(path.rate(), None);
+        assert_eq!(path.next_send_ms(now + 200, 100.0), now + 200);
+        assert_eq!(path.pad_target(1_200), 900);
+    }
+
     #[test]
     fn producer_allowance_uses_evidence_and_respects_the_existing_cap() {
         let mut path = train();
@@ -514,5 +630,44 @@ mod tests {
         path.observe(&report(103, vec![(100, 103)], 40), 2_750, 33, 1_200);
         assert!(path.sampled_ms.is_some());
         assert_eq!(path.rate, None);
+    }
+
+    /// A wide verdict sets no pacing rate but keeps the train's own dispersion as a capacity
+    /// floor; a new path forgets it.
+    #[test]
+    fn a_wide_train_keeps_its_dispersion_rate() {
+        let mut path = train();
+        assert_eq!(path.train_rate(), None);
+        path.observe(&report(100, vec![(100, 100)], 40), 2_000, 33, 1_200);
+        path.observe(&report(103, vec![(100, 103)], 45), 2_000, 33, 1_200);
+        assert_eq!(path.rate(), None);
+        assert_eq!(path.train_rate(), Some(720_000.0));
+        path.reset_path();
+        assert_eq!(path.train_rate(), None);
+
+        let mut path = train();
+        path.observe(&report(100, vec![(100, 100)], 10), 2_000, 33, 1_200);
+        path.observe(&report(103, vec![(100, 103)], 235), 2_000, 33, 1_200);
+        assert_eq!(path.rate(), Some(16_000.0));
+        assert_eq!(path.train_rate(), Some(16_000.0));
+    }
+
+    /// On a wide path the capacity reading is the larger of the train's rate and the passive
+    /// pairs in the window: a pair spread by jitter does not pull it under the train.
+    #[test]
+    fn a_wide_train_floors_the_passive_capacity_reading() {
+        use super::super::Connection;
+
+        let mut link = Connection::new(Default::default());
+        link.capacity_samples.push_back((1_900, 57_000.0));
+        assert_eq!(link.path_capacity_bytes_per_second(2_000), Some(57_000.0));
+        link.delivery_probe = train();
+        link.delivery_probe
+            .observe(&report(100, vec![(100, 100)], 40), 2_000, 33, 1_200);
+        link.delivery_probe
+            .observe(&report(103, vec![(100, 103)], 45), 2_000, 33, 1_200);
+        assert_eq!(link.path_capacity_bytes_per_second(2_000), Some(720_000.0));
+        link.capacity_samples.push_back((2_000, 900_000.0));
+        assert_eq!(link.path_capacity_bytes_per_second(2_000), Some(900_000.0));
     }
 }

@@ -11,7 +11,7 @@
 
 use regia_app::prelude::*;
 use regia_phys_core::Vec3;
-use regia_phys_core::predict::{ErrorSummary, ReconcileReport};
+use regia_phys_core::predict::{ErrorSummary, ReconcileReport, TieredPredictionConfig};
 use regia_physics::prediction::PhysicsPrediction;
 use serde_json::{Value, json};
 
@@ -85,7 +85,37 @@ fn report_json(report: &ReconcileReport) -> Value {
             "max_error": summary_json(max_error),
             "bodies_corrected": bodies_corrected,
         }),
+        ReconcileReport::Tiered {
+            from_tick,
+            near_ticks,
+            max_error,
+            near_corrected,
+            mid_snapped,
+            far_extrapolated,
+            bodies_corrected,
+        } => json!({
+            "kind": "tiered",
+            "from_tick": from_tick,
+            "near_ticks": near_ticks,
+            "max_error": summary_json(max_error),
+            "near_corrected": near_corrected,
+            "mid_snapped": mid_snapped,
+            "far_extrapolated": far_extrapolated,
+            "bodies_corrected": bodies_corrected,
+        }),
     }
+}
+
+fn tiered_config_json(cfg: &TieredPredictionConfig) -> Value {
+    json!({
+        "enabled": cfg.enabled,
+        "near_radius_m": cfg.near_radius_m,
+        "mid_radius_m": cfg.mid_radius_m,
+        "hysteresis_m": cfg.hysteresis_m,
+        "max_extrapolate_ticks": cfg.max_extrapolate_ticks,
+        "extrapolate_with_gravity": cfg.extrapolate_with_gravity,
+        "mid_blend_scale": cfg.mid_blend_scale,
+    })
 }
 
 /// `physics.prediction_stats`: the prediction counters, or `{ "present": false }` when the scene has
@@ -95,6 +125,7 @@ pub fn prediction_stats(world: &World, _params: &Value) -> Result<Value, RpcErro
         return Ok(json!({ "present": false }));
     };
     let s = p.stats();
+    let cfg = p.tiered_config();
     Ok(json!({
         "present": true,
         "backend": "phys_core",
@@ -112,7 +143,192 @@ pub fn prediction_stats(world: &World, _params: &Value) -> Result<Value, RpcErro
         "smoother_snaps": s.smoothing.total_snaps,
         "smoother_active": s.smoothing.active,
         "over_budget": s.smoothing.over_budget,
+        "tiered": tiered_config_json(&cfg),
+        "tiered_reconciles": s.core.tiered_reconciles,
+        "near_resims": s.core.near_resims,
+        "near_resim_ticks_total": s.core.near_resim_ticks_total,
+        "skipped_whole_world_rewinds": s.core.skipped_whole_world_rewinds,
+        "mid_snaps": s.core.mid_snaps,
+        "far_extrapolations": s.core.far_extrapolations,
+        "last_near_bodies": s.core.last_near_bodies,
+        "last_mid_bodies": s.core.last_mid_bodies,
+        "last_far_bodies": s.core.last_far_bodies,
+        "last_resim_constraints": s.core.last_resim_constraints,
         "last_report": p.last_report().as_ref().map(report_json),
+    }))
+}
+
+fn parse_vec3(value: &Value, name: &str, max_abs: f64) -> Result<Vec3, RpcError> {
+    let arr = value
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .ok_or_else(|| error(PREDICTION_BAD_INPUT, format!("`{name}` must be [x, y, z]")))?;
+    let mut out = [0.0f32; 3];
+    for (slot, elem) in out.iter_mut().zip(arr) {
+        match elem.as_f64() {
+            Some(n) if n.is_finite() && n.abs() <= max_abs => *slot = n as f32,
+            _ => {
+                return Err(error(
+                    PREDICTION_BAD_INPUT,
+                    format!("`{name}` entries must be finite within +/-{max_abs}"),
+                ));
+            }
+        }
+    }
+    Ok(Vec3::new(out[0], out[1], out[2]))
+}
+
+fn parse_opt_f32(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<f32>, RpcError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(n) if n.is_finite() => Ok(Some(n as f32)),
+            _ => Err(error(
+                PREDICTION_BAD_INPUT,
+                format!("`{key}` must be a finite number"),
+            )),
+        },
+    }
+}
+
+fn parse_opt_bool(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<bool>, RpcError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| error(PREDICTION_BAD_INPUT, format!("`{key}` must be a boolean"))),
+    }
+}
+
+/// `physics.prediction_tiered`: configure or inspect distance-tiered prediction on
+/// [`PhysicsPrediction`] (ADR-16727).
+pub fn prediction_tiered(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    if !world.contains_resource::<PhysicsPrediction>() {
+        return Err(prediction_off());
+    }
+    let obj = match params {
+        Value::Null => None,
+        Value::Object(m) => Some(m),
+        _ => return Err(error(PREDICTION_BAD_INPUT, "parameters must be a JSON object")),
+    };
+
+    const ALLOWED: &[&str] = &[
+        "enabled",
+        "near_radius_m",
+        "mid_radius_m",
+        "hysteresis_m",
+        "max_extrapolate_ticks",
+        "extrapolate_with_gravity",
+        "mid_blend_scale",
+        "focus_position",
+        "focus_entities",
+    ];
+    if let Some(map) = obj {
+        for key in map.keys() {
+            if !ALLOWED.contains(&key.as_str()) {
+                return Err(error(PREDICTION_BAD_INPUT, format!("unknown parameter `{key}`")));
+            }
+        }
+    }
+
+    let (cfg, entities_json) = {
+        let Some(mut p) = world.get_resource_mut::<PhysicsPrediction>() else {
+            return Err(prediction_off());
+        };
+        let mut cfg = p.tiered_config();
+        let mut updated_cfg = false;
+        if let Some(map) = obj {
+            if let Some(v) = parse_opt_bool(map, "enabled")? {
+                cfg.enabled = v;
+                updated_cfg = true;
+            }
+            if let Some(v) = parse_opt_f32(map, "near_radius_m")? {
+                cfg.near_radius_m = v;
+                updated_cfg = true;
+            }
+            if let Some(v) = parse_opt_f32(map, "mid_radius_m")? {
+                cfg.mid_radius_m = v;
+                updated_cfg = true;
+            }
+            if let Some(v) = parse_opt_f32(map, "hysteresis_m")? {
+                cfg.hysteresis_m = v;
+                updated_cfg = true;
+            }
+            if let Some(v) = opt_u64(params, "max_extrapolate_ticks")
+                .map_err(|e| error(PREDICTION_BAD_INPUT, e.message))?
+            {
+                let ticks = u32::try_from(v)
+                    .map_err(|_| error(PREDICTION_BAD_INPUT, "`max_extrapolate_ticks` must fit in u32"))?;
+                cfg.max_extrapolate_ticks = ticks;
+                updated_cfg = true;
+            }
+            if let Some(v) = parse_opt_bool(map, "extrapolate_with_gravity")? {
+                cfg.extrapolate_with_gravity = v;
+                updated_cfg = true;
+            }
+            if let Some(v) = parse_opt_f32(map, "mid_blend_scale")? {
+                cfg.mid_blend_scale = v;
+                updated_cfg = true;
+            }
+            if updated_cfg {
+                p.set_tiered_config(cfg).map_err(|e| {
+                    let mut err = error(PREDICTION_REFUSED, &e);
+                    if let Some(Value::Object(data)) = err.data.as_mut() {
+                        data.insert("reason".into(), json!(e.code()));
+                    }
+                    err
+                })?;
+            }
+            if let Some(v) = map.get("focus_position").filter(|v| !v.is_null()) {
+                let pos = parse_vec3(v, "focus_position", 1.0e7)?;
+                p.set_focus_position(pos);
+            }
+            if let Some(v) = map.get("focus_entities").filter(|v| !v.is_null()) {
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| error(PREDICTION_BAD_INPUT, "`focus_entities` must be an array"))?;
+                let mut entities = Vec::with_capacity(arr.len());
+                for elem in arr {
+                    let bits = elem.as_u64().ok_or_else(|| {
+                        error(
+                            PREDICTION_BAD_INPUT,
+                            "`focus_entities` entries must be entity ids",
+                        )
+                    })?;
+                    let ent = Entity::try_from_bits(bits)
+                        .ok_or_else(|| error(PREDICTION_BAD_INPUT, format!("{bits} is not an entity id")))?;
+                    entities.push(ent);
+                }
+                p.set_focus_entities(&entities).map_err(|e| {
+                    let mut err = error(PREDICTION_REFUSED, &e);
+                    if let Some(Value::Object(data)) = err.data.as_mut() {
+                        data.insert("reason".into(), json!(e.code()));
+                    }
+                    err
+                })?;
+            }
+        }
+        p.classify_tiers();
+        let entities: Vec<Value> = p
+            .bindings()
+            .iter()
+            .map(|&(entity, _)| {
+                let tier = p.entity_tier(entity).map_or("near", |t| t.name());
+                json!({
+                    "entity": entity.to_bits(),
+                    "tier": tier,
+                })
+            })
+            .collect();
+        (p.tiered_config(), entities)
+    };
+
+    let stats = prediction_stats(world, &Value::Null)?;
+    Ok(json!({
+        "tiered": tiered_config_json(&cfg),
+        "entities": entities_json,
+        "stats": stats,
     }))
 }
 
@@ -299,5 +515,34 @@ mod tests {
             prediction_stats(&world, &json!({})).expect("stats")["reconciles"],
             0
         );
+    }
+
+    #[test]
+    fn prediction_tiered_configures_and_skips_rewind_for_mid_body() {
+        let (mut world, entity) = predicted_world();
+        // Move focus 60 m away so the bound body at origin falls into Mid (30..100 m).
+        let out = prediction_tiered(
+            &mut world,
+            &json!({
+                "enabled": true,
+                "near_radius_m": 30.0,
+                "mid_radius_m": 100.0,
+                "focus_position": [60.0, 0.0, 0.0],
+            }),
+        )
+        .expect("tiered");
+        assert_eq!(out["tiered"]["enabled"], true);
+        assert_eq!(out["entities"][0]["tier"], "mid");
+
+        let inj = prediction_inject(
+            &mut world,
+            &json!({ "entity": entity.to_bits(), "ticks_ago": 4, "position_offset": [0.5, 0.0, 0.0] }),
+        )
+        .expect("inject");
+        assert_eq!(inj["report"]["kind"], "tiered");
+        assert_eq!(inj["report"]["near_ticks"], 0);
+        assert_eq!(inj["report"]["mid_snapped"], 1);
+        assert_eq!(inj["stats"]["skipped_whole_world_rewinds"], 1);
+        assert_eq!(inj["stats"]["mid_snaps"], 1);
     }
 }

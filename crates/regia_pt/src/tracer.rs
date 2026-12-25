@@ -13,7 +13,7 @@ use wgpu::util::DeviceExt;
 
 use crate::PtError;
 use crate::output::{PtImage, PtMetadata};
-use crate::pack::{FLAG_JITTER, Globals, Packed, PtCache, pack_with};
+use crate::pack::{FLAG_JITTER, FLAG_LIGHT_TREE, Globals, Packed, PtCache, pack_with};
 use crate::presets::PtQuality;
 use crate::scene::PtScene;
 
@@ -91,6 +91,19 @@ pub struct PtSettings {
     pub jitter: bool,
     /// Samples recorded per GPU submission (bounds the length of one submit).
     pub samples_per_submit: u32,
+    /// How next-event estimation picks its one local light ([`PickLight`]).
+    pub pick_light: PickLight,
+}
+
+/// How the tracer's next-event estimation picks the one local light to sample (ADR-16315).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PickLight {
+    /// The power-weighted table over every light (the default; byte-identical to before).
+    #[default]
+    Power,
+    /// A walk down the light tree mixed with the power table, weighted by the tree's backward
+    /// probability.
+    Tree,
 }
 
 impl Default for PtSettings {
@@ -102,6 +115,7 @@ impl Default for PtSettings {
             rr_start: 3,
             jitter: true,
             samples_per_submit: 4,
+            pick_light: PickLight::Power,
         }
     }
 }
@@ -1059,6 +1073,7 @@ impl<'a> PtSession<'a> {
             rr_start: settings.rr_start.max(1),
             jitter: settings.jitter,
             samples_per_submit: settings.samples_per_submit.clamp(1, 256),
+            pick_light: settings.pick_light,
         };
         packed.globals.dims[2] = settings.max_bounces;
         packed.globals.dims[3] = settings.seed;
@@ -1069,6 +1084,9 @@ impl<'a> PtSession<'a> {
         packed.globals.media_f[2] = quality.caustic_cap();
         if settings.jitter {
             packed.globals.counts[3] |= FLAG_JITTER;
+        }
+        if settings.pick_light == PickLight::Tree {
+            packed.globals.counts[3] |= FLAG_LIGHT_TREE;
         }
         let accum_bytes = pixels * AOV_COUNT as u64 * 16;
         let records = u64::from(settings.samples_per_submit) * u64::from(settings.max_bounces);

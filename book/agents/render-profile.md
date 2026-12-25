@@ -148,6 +148,12 @@ default. An explicit `quality.detect` overrides the package for this launch; a s
 uses the package again unless the player saved a preset. `quality.get_detected.configuration`
 returns the same provenance. See [Packaging](../user-guide/packaging.md).
 
+## Internal resolution and the probe budget (ADR-16436, ADR-16455)
+
+`render.get_profile` adds `resolution` and `probe_updates_per_frame`. `resolution` is null until a frame has decided a size. When present it is `output_width`, `output_height`, `internal_width`, `internal_height`, `scale`, `permille`, `backing_scale`, `reason` (`native`, `profile`, `user`, `agent`, `backing_scale`) and `reconstruct_taau`. `probe_updates_per_frame` is null when unset (the Apple-GPU hint), `0` for the authored cadence, or a positive settled-probe cap.
+
+`render.set_profile` takes `render_scale` (a number from 0.05 to 1, or null) and `probe_updates_per_frame` (an integer >= 0, or null) without a `preset`. Either one is enough. A bad value is `invalid_params`. Neither field edits the profile's authored `render_scale`. The full order is [Resolution policy](resolution-policy.md).
+
 <!-- example-calls (ADR-12468) -->
 ## More example calls
 
@@ -156,3 +162,15 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 ```json
 render.get_sssr_cutoff
 ```
+
+## Detection on a phone with little RAM
+
+The first-launch pick ([Auto quality](auto-quality.md)) reads the GPU table, then on Android and
+iOS caps the tier at Mobile Low when total RAM is 4096 MiB or less. iOS also applies its class
+table: the Simulator is Mobile Low, A14–A15 under 6 GiB are Mobile Low, A19 under 8 GiB is Mobile
+Low, and a GPU below A14 is Mobile Low with rule `ios_gpu_unsupported`. Those rules only lower a
+tier. `quality.get_detected` reports the RAM and which ceiling applied (`ram_mib`, `ceiling`).
+
+With `[render] low_memory_step_down = true`, three `LowMemory` events inside 60 seconds lower the
+live profile one tier for the rest of the run. The setting is off unless the project turns it on.
+The stepped tier is not written back to the saved preset.

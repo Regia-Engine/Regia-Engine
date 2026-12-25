@@ -1889,6 +1889,13 @@ struct BakedGiSetGpu {
 // Counts `BrickGrid` builds on this thread. Steady frames must not add to it.
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static BRICK_GRID_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -2531,6 +2538,7 @@ impl BakedGiRuntime {
     /// lookup's resolution (half unless a measurement asks otherwise; one whose buffer would pass
     /// the device's storage-binding limit falls back to half). Returns whether a volume lights
     /// this frame (`false`: none fits the device, set [`BakedGiStatus::error`]).
+    #[tracing::instrument(skip_all)]
     pub(crate) fn begin(
         &mut self,
         d: &wgpu::Device,

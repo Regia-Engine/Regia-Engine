@@ -328,6 +328,28 @@ impl FinishWorkers {
         }
     }
 
+    /// [`Self::cut`] that always ends the segment: without workers the recorded encoder is
+    /// finished on this thread and queued in order. For command buffers recorded elsewhere that
+    /// must follow everything recorded in `encoder` so far.
+    pub(crate) fn cut_or_finish(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        segments: &mut Segments,
+    ) {
+        self.cut(device, encoder, segments);
+        if self.shared.is_some() {
+            return;
+        }
+        let fresh = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("frame segment"),
+        });
+        let done = std::mem::replace(encoder, fresh);
+        pass_cuts::boundary(encoder);
+        let _finish = tracing::info_span!("finish_segment").entered();
+        segments.push_finished(done.finish());
+    }
+
     /// Finishes `last` on this thread, then any segment no worker has started yet (a
     /// descheduled worker never makes the frame slower than finishing on one thread),
     /// waits for the rest, and returns every command buffer of the frame in recording
@@ -684,6 +706,64 @@ mod tests {
         let bytes = read.slice(..).get_mapped_range().expect("mapped").to_vec();
         let slots: Vec<u8> = bytes.chunks(4).map(|slot| slot[0]).collect();
         assert_eq!(slots, [10, 11, 10, 13, 13]);
+    }
+
+    /// ADR-16074: `cut_or_finish` closes the recording so far with or without workers, so a
+    /// command buffer recorded elsewhere and queued next runs between it and the tail.
+    #[test]
+    fn cut_or_finish_places_a_queued_buffer_between_prefix_and_tail() {
+        let device = crate::test_device();
+        let d = &device.device;
+        let make = |size: u64, usage, fill: u8| {
+            let buf = d.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage,
+                mapped_at_creation: true,
+            });
+            buf.slice(..)
+                .get_mapped_range_mut()
+                .expect("mapped at creation")
+                .copy_from_slice(&vec![fill; size as usize]);
+            buf.unmap();
+            buf
+        };
+        for threads in [0, 2] {
+            let mut workers = FinishWorkers::default();
+            workers.set_threads(threads);
+            let markers: Vec<wgpu::Buffer> = (0..3u8)
+                .map(|i| make(4, wgpu::BufferUsages::COPY_SRC, i + 10))
+                .collect();
+            let dst = make(12, wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, 0);
+            let read = d.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 12,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            let mut segments = Segments::default();
+            // Prefix writes slots 0 and 1, the queued buffer slots 1 and 2, the tail slot 2:
+            // only prefix, queued, tail in that order leaves [10, 11, 12].
+            encoder.copy_buffer_to_buffer(&markers[0], 0, &dst, 0, 4);
+            encoder.copy_buffer_to_buffer(&markers[0], 0, &dst, 4, 4);
+            workers.cut_or_finish(d, &mut encoder, &mut segments);
+            let mut side = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            side.copy_buffer_to_buffer(&markers[1], 0, &dst, 4, 4);
+            side.copy_buffer_to_buffer(&markers[1], 0, &dst, 8, 4);
+            segments.push_finished(side.finish());
+            encoder.copy_buffer_to_buffer(&markers[2], 0, &dst, 8, 4);
+            encoder.copy_buffer_to_buffer(&dst, 0, &read, 0, 12);
+            assert_eq!(segments.len(), 2, "{threads} workers");
+            let buffers = workers.join(segments, encoder).expect("join");
+            assert_eq!(buffers.len(), 3, "{threads} workers");
+            device.queue.submit(buffers);
+            read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            let _ = d.poll(wgpu::PollType::wait_indefinitely());
+            let bytes = read.slice(..).get_mapped_range().expect("mapped").to_vec();
+            let slots: Vec<u8> = bytes.chunks(4).map(|slot| slot[0]).collect();
+            assert_eq!(slots, [10, 11, 12], "{threads} workers");
+        }
     }
 
     /// ADR-287 (review diff-core #1): an encode worker holds a segment only inside a driver call,

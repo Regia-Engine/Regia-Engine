@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Rest accuracy in awake piles with a known geometric height and different load paths.
 
+#[path = "support/threads.rs"]
+mod threads;
+
 use regia_phys_core::constants::LINEAR_SLOP;
 use regia_phys_core::float::{det_max, det_min};
 use regia_phys_core::hash::{Mix, STATE_HASH_TAG};
@@ -21,6 +24,7 @@ struct Pile {
 
 impl Pile {
     fn new(mode: Mode, hertz: f32) -> Self {
+        threads::register();
         let mut world = World::new(WorldDef {
             mode,
             contact_hertz: hertz,
@@ -354,6 +358,7 @@ fn measure_fine_column() {
 #[ignore = "measures equilibrium and energy at the finer rate"]
 fn measure_column() {
     for multiplier in [SubstepMultiplier::One, SubstepMultiplier::Four] {
+        threads::register();
         let mut world = World::new(WorldDef {
             enable_sleep: false,
             contact_hertz: 120.0,

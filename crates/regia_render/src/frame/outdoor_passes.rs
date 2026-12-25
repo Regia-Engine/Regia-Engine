@@ -246,12 +246,13 @@ impl FrameRenderer {
             let set = timer.as_ref().map(|(set, _)| set.clone());
             // Spec 54: the composite's begin/end stamps bracket each outdoor pass's breadcrumb.
             let mut crumb = None;
-            self.outdoor.composite(
+            self.outdoor.composite_inner(
                 d,
                 q,
                 device.shared_pipelines(),
                 encoder,
                 &composite,
+                timer.is_none(),
                 |encoder, name, end| {
                     drop(crumb.take());
                     if !end {
@@ -265,6 +266,8 @@ impl FrameRenderer {
                 },
             )?;
         }
+        self.outdoor_ran_atmo = run_atmo && shaded.is_some() && self.outdoor.aerial_lut_view().is_some();
+        self.outdoor_ran_fog = run_fog && shaded.is_some() && self.outdoor.froxel_fog_view().is_some();
         // Passes that did not run write back-to-back stamps (0 ms) so the
         // fixed resolve range never reads an unwritten query.
         if let Some((set_ts, _)) = timer {

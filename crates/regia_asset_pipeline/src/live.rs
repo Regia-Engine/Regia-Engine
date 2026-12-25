@@ -171,6 +171,7 @@ fn cooks_to_fckd(path: &Path) -> bool {
         || name.ends_with(".fgiv")
         || name.ends_with(".flmap")
         || name.ends_with(".cube")
+        || name.ends_with(".spring.ron")
         || name.ends_with(crate::texture_pack::TEXPACK_SUFFIX)
         || crate::data_cook::is_data_table_name(&name)
 }

@@ -10,16 +10,36 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The ECS adapter: `EcsModWorld`, `LuaModsPlugin` (and its `lua.*` agent methods, save sections and
+# fuzz targets), `ModFiles::from_mods_vfs`, and the `Component`/`Reflect`/`Resource` derives on
+# `LuaComponent`, `LuaValue` and `LuaMods` (ADR-16218). A game that owns its own simulation builds
+# with `default-features = false` and implements `ModWorld`/`ModWorldView` itself; that build links
+# no ECS crate (`cargo xtask check-lua-core`).
+default = ["ecs"]
+ecs = [
+    "dep:regia_agent",
+    "dep:regia_app",
+    "dep:regia_ecs",
+    "dep:regia_framework",
+    "dep:regia_asset",
+    "dep:regia_scene",
+]
+
 [dependencies]
-regia_agent = { workspace = true }
-regia_app = { workspace = true }
+regia_agent = { workspace = true, optional = true }
+regia_app = { workspace = true, optional = true }
 regia_core = { workspace = true }
 # Component reflection added after the dependency audit base.
-regia_ecs = { workspace = true }
-regia_framework = { workspace = true }
+regia_ecs = { workspace = true, optional = true }
+regia_framework = { workspace = true, optional = true }
 # `ModFiles::from_mods_vfs`: Lua mods read from `mods://` (ADR-2418); already linked through regia_framework.
-regia_asset = { workspace = true }
-regia_scene = { workspace = true }
+regia_asset = { workspace = true, optional = true }
+regia_scene = { workspace = true, optional = true }
+# The mod-folder content hash (`ModFiles` identity); the same function `regia_asset::content_hash_hex` uses.
+blake3 = { workspace = true }
+# `regia.query_batch` (ADR-16097): the deterministic spatial index and its batch, run on the compute pool.
+regia_phys_core = { workspace = true }
 # The Lua 5.1.5 C runtime, compiled from source by lua-src (no system Lua), bound by mlua (ADR-1751).
 mlua = { workspace = true }
 postcard = { workspace = true }
@@ -28,6 +48,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# `regia.tune.dial` / `regia.tune.get` (ADR-16389). The lua feature is plain helpers, not a second runtime.
+regia_tune = { workspace = true, features = ["lua"] }
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW / O_NONBLOCK when a mod file is opened (the opened file is the one checked).
@@ -36,3 +58,36 @@ libc = { workspace = true }
 [dev-dependencies]
 regia_test_utils = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+# Test targets that drive the ECS adapter (`LuaModsPlugin`, `EcsModWorld`, the `mods://` mount, the
+# agent fuzz registry): skipped by `--no-default-features`, which tests the ECS-free host.
+[[test]]
+name = "ecs"
+required-features = ["ecs"]
+
+[[test]]
+name = "format_corpus"
+required-features = ["ecs"]
+
+[[test]]
+name = "fuzz"
+required-features = ["ecs"]
+
+[[test]]
+name = "mod_identity"
+required-features = ["ecs"]
+
+[[test]]
+name = "mod_mounts"
+required-features = ["ecs"]
+
+[[test]]
+name = "mods_vfs"
+required-features = ["ecs"]
+
+# 14 mods of 15 to 30 units: tick time serial and parallel, and the cost of one host call (with
+# `ecs`); a match of 9 mods in a game-owned world, batch and per-entity calls (with or without it).
+[[bench]]
+name = "mods_tick"
+path = "benches/mods_tick/main.rs"
+harness = false

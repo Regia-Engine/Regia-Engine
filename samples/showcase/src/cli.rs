@@ -67,6 +67,8 @@ pub struct RunArgs {
     pub ambience: bool,
     /// Ambient life: motes, insects, leaves and birds (`--ambient-life`, ADR-3024).
     pub ambient_life: bool,
+    /// Foliage dynamics: a row of dynamic shrubs, contacts and grass trample (`--foliage-dynamics`, spec 141).
+    pub foliage_dynamics: bool,
     /// Where the agent endpoint is advertised (`.regia/agent/`).
     pub project_dir: Option<PathBuf>,
     /// Quit after this many fixed steps (`0`: run until the agent asks to quit).
@@ -86,12 +88,14 @@ pub struct RunArgs {
     pub demo_out: Option<PathBuf>,
     /// The demo's starting tier (`--tier NAME`); `None` (or `auto`) detects one from the GPU.
     pub tier: Option<regia_render::QualityTier>,
+    /// Write `level_load_wall_ms` for a headless run (`--level-load-wall-out FILE`). Not a scripted stamp.
+    pub level_load_wall_out: Option<PathBuf>,
 }
 
 /// The usage text.
 pub const USAGE: &str = "usage: showcase <SCENE_DIR> [--window] [--fullscreen] [--gpu-timing] [--check] [--size WxH] [--plain] [--scatter-lod N] [--exposure-ev EV] [--hiz] [--gpu-driven]\n\
-       \x20               [--cpu-draw] [--entity-scatter] [--render-profile NAME] [--grass] [--contact-ao] [--foliage-wind] [--ambience] [--ambient-life]\n\
-       \x20               [--project-dir DIR] [--exit-after-frames N] [--replay-root DIR]...\n\
+       \x20               [--cpu-draw] [--entity-scatter] [--render-profile NAME] [--grass] [--contact-ao] [--foliage-wind] [--ambience] [--ambient-life] [--foliage-dynamics]\n\
+       \x20               [--project-dir DIR] [--exit-after-frames N] [--level-load-wall-out FILE] [--replay-root DIR]...\n\
        \x20               [--xr simulator|openxr|auto] [--xr-preset comfortable|moderate|free]\n\
        \x20      showcase --demo [SCENE_DIR] [--headless] [--demo-out DIR] [--tier auto|Low|Medium|High|Ultra|Deck] [--size WxH]\n\
        \x20      showcase --write-example DIR\n\
@@ -133,6 +137,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         foliage_wind: false,
         ambience: false,
         ambient_life: false,
+        foliage_dynamics: false,
         project_dir: None,
         exit_after_frames: 0,
         xr: None,
@@ -141,10 +146,12 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         demo: false,
         demo_out: None,
         tier: None,
+        level_load_wall_out: None,
     };
     let mut scatter_lod_given = false;
     let mut level_steps: Option<u64> = None;
     let mut level_out: Option<PathBuf> = None;
+    let mut level_wall: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--list-errors" => return Ok(Command::ListErrors),
@@ -162,6 +169,15 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
                     return Err("--level-load-out needs a path".into());
                 }
                 level_out = Some(value.into());
+            }
+            "--level-load-wall-out" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--level-load-wall-out needs a value".to_string())?;
+                if value.is_empty() {
+                    return Err("--level-load-wall-out needs a path".into());
+                }
+                level_wall = Some(value.into());
             }
             "--window" => run.window = true,
             "--fullscreen" => {
@@ -185,6 +201,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
                 run.window = true;
             }
             "--ambient-life" => run.ambient_life = true,
+            "--foliage-dynamics" => run.foliage_dynamics = true,
             flag @ ("--write-example"
             | "--size"
             | "--scatter-lod"
@@ -261,6 +278,12 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
             }
         }
     }
+    if level_wall.is_some() && (level_steps.is_some() || level_out.is_some()) {
+        return Err(
+            "level_load_wall_headless: --level-load-wall-out cannot combine with --level-load-steps".into(),
+        );
+    }
+    run.level_load_wall_out = level_wall;
     if level_steps.is_some() || level_out.is_some() {
         let (Some(steps), Some(out)) = (level_steps, level_out) else {
             return Err("--level-load-steps and --level-load-out are set together".into());
@@ -403,6 +426,19 @@ mod tests {
         };
         assert!(!off.ambient_life);
         assert!(USAGE.contains("[--ambient-life]"));
+    }
+
+    #[test]
+    fn foliage_dynamics_is_opt_in() {
+        let Ok(Command::Run(on)) = parse(args(&["s", "--foliage-dynamics"])) else {
+            panic!("expected a run");
+        };
+        assert!(on.foliage_dynamics);
+        let Ok(Command::Run(off)) = parse(args(&["s"])) else {
+            panic!("expected a run");
+        };
+        assert!(!off.foliage_dynamics);
+        assert!(USAGE.contains("[--foliage-dynamics]"));
     }
 
     #[test]

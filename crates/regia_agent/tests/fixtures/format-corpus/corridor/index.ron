@@ -1,0 +1,11 @@
+(
+    format: "corridor",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "the current version: cross-section, superelevation, ditch, cut bench, catch rounding and vertical profile",
+        ),
+    ],
+)

@@ -774,12 +774,12 @@ impl TerrainHeightPatches {
     }
 
     /// Whether a draw takes this queue's bands.
-    fn draw_is_linked(&self) -> bool {
+    pub(crate) fn draw_is_linked(&self) -> bool {
         self.lock().draw_linked
     }
 
     /// Queues `rect` of `map` for the linked draw only: the ECS map already holds these heights.
-    fn send_to_draw(&self, map: &TerrainMap, rect: DirtyRect) {
+    pub(crate) fn send_to_draw(&self, map: &TerrainMap, rect: DirtyRect) {
         let target = PatchTarget::of(map);
         let width = map.width() as usize;
         let samples: Arc<[u16]> = (rect.row_start..rect.row_end)

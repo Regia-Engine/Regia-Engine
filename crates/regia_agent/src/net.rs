@@ -56,6 +56,16 @@ fn endpoint_status(world: &World) -> Value {
             let mut v = serde_json::to_value(&report.status).unwrap_or(Value::Null);
             if let Value::Object(map) = &mut v {
                 map.insert("label".into(), json!(label));
+                map.insert("silence_timeouts".into(), json!(state.peer_silence(label)));
+                // ADR-16964: the operator's hint when the system granted a small send buffer.
+                if let Some(warning) = report
+                    .status
+                    .socket
+                    .as_ref()
+                    .and_then(|socket| socket.send_buffer_warning())
+                {
+                    map.insert("send_buffer_warning".into(), json!(warning));
+                }
             }
             v
         })
@@ -350,15 +360,18 @@ pub fn lockstep(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 /// `net.migration`: each published host journal's or successor's status (spec 120 § 10.5,
 /// ADR-8853): the state, the successors with their journal lag and budget, the full states and
 /// the digest checks; and under `handoff` (ADR-8901) the endpoint's side of the hand-off: the
-/// roster, the thresholds, the last hand-off's time and, on a promoted successor, who resumed.
+/// roster, the thresholds, the last hand-off's time and, on a promoted successor, who resumed;
+/// and under `reliable` (ADR-16229) the counters of its reliable messages.
 pub fn migration(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let target = endpoint_param(params)?;
     let state = world.get_resource::<NetAgentState>();
-    // A label may be published by the journal, by the hand-off, or by both.
+    // A label may be published by the journal, the hand-off and the reliable layer, or by any of
+    // them.
     let labels: std::collections::BTreeSet<&str> = state.map_or_else(Default::default, |s| {
         s.migration()
             .keys()
             .chain(s.handoff().keys())
+            .chain(s.reliable().keys())
             .map(String::as_str)
             .collect()
     });
@@ -390,6 +403,13 @@ pub fn migration(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                             s.handoff()
                                 .get(*label)
                                 .and_then(|h| serde_json::to_value(h).ok())
+                                .unwrap_or(Value::Null),
+                        );
+                        map.insert(
+                            "reliable".into(),
+                            s.reliable()
+                                .get(*label)
+                                .and_then(|c| serde_json::to_value(c).ok())
                                 .unwrap_or(Value::Null),
                         );
                     }
@@ -595,6 +615,7 @@ mod tests {
                 link: None,
                 crypto: Default::default(),
                 version_mismatch: None,
+                refusal: None,
                 input_timing: None,
                 reconnect: None,
                 streams: Vec::new(),
@@ -604,6 +625,10 @@ mod tests {
                 spectators: None,
                 password_backoff: None,
                 tick_timeline: None,
+                local_seat: None,
+                tables: None,
+                flush_budget: None,
+                payload_compression: None,
             },
             peers: Vec::new(),
             rejections: Vec::new(),
@@ -770,6 +795,42 @@ mod tests {
     }
 
     #[test]
+    fn status_shows_server_table_sizes() {
+        let mut world = World::new();
+        let mut state = NetAgentState::default();
+        let mut server = report("server");
+        state.publish("client", server.clone());
+        server.status.tables = Some(regia_net::ServerTables {
+            connections: 4,
+            session_peers: 4,
+            address_holds: 1,
+            deferred_key_inits: 2,
+            ..regia_net::ServerTables::default()
+        });
+        state.publish("server", server);
+        world.insert_resource(state);
+        let out = status(&mut world, &json!({})).expect("net.status");
+        crate::contract::assert_result_named("net.status", &out);
+        let endpoints = out["endpoints"].as_array().expect("endpoints");
+        let find = |label: &str| {
+            endpoints
+                .iter()
+                .find(|e| e["label"] == label)
+                .unwrap_or_else(|| panic!("endpoint {label}: {out}"))
+        };
+        let tables = &find("server")["tables"];
+        assert_eq!(tables["connections"], json!(4), "{out}");
+        assert_eq!(tables["session_peers"], json!(4));
+        assert_eq!(tables["address_holds"], json!(1));
+        assert_eq!(tables["deferred_key_inits"], json!(2));
+        assert_eq!(tables["dormant"], json!(0));
+        assert!(
+            find("client").get("tables").is_none(),
+            "absent on a client: {out}"
+        );
+    }
+
+    #[test]
     fn interruption_reaches_status_peers_and_overlay() {
         let mut world = World::new();
         let mut state = NetAgentState::default();
@@ -811,6 +872,8 @@ mod tests {
                 msgs_capped: 2,
                 msgs_last_second: 0,
             }],
+            compression: None,
+            seat_health: Default::default(),
         });
         state.publish("server", server);
         world.insert_resource(state);
@@ -1136,6 +1199,62 @@ mod tests {
         assert_eq!(none["endpoints"].as_array().map(Vec::len), Some(0));
     }
 
+    /// `net.migration` reports the counters `ReliableHost::publish` and `ReliableClient::publish`
+    /// store: a promoted host that takes a message again, finds one lost and refuses a payload.
+    #[test]
+    fn net_migration_reports_the_reliable_counters() {
+        use regia_net::PeerId;
+        use regia_net::handoff::reliable::{DeliveryLedger, ReliableClient, ReliableConfig, ReliableHost};
+
+        let peer = PeerId(1);
+        let mut old = ReliableHost::new(ReliableConfig::default());
+        old.add_peer(peer).expect("the first host's player");
+        let mut client = ReliableClient::new(ReliableConfig::default());
+        client.send(b"applied and journaled").expect("send");
+        let sent = client.poll_out().expect("the message leaves");
+        old.on_payload(peer, &sent).expect("the host takes it");
+        assert!(old.poll_message().is_some());
+        old.journal_events(1, &[]).expect("tick 1 is journaled");
+        // The message is in the ledger, and its acknowledgment never reached the client.
+        let ledger = old.ledger().encode().expect("the ledger encodes");
+        client.host_lost();
+        let ledger = DeliveryLedger::decode(&ledger).expect("the ledger decodes");
+        let mut host = ReliableHost::promoted(ReliableConfig::default(), ledger);
+        client.send(b"sent while the host was gone").expect("send");
+        client.resumed();
+        assert!(host.on_payload(peer, &[0x4C]).is_err(), "a cut acknowledgment");
+        while let Some(payload) = client.poll_out() {
+            host.on_payload(peer, &payload)
+                .expect("the resume and what follows");
+        }
+        while let Some((_, payload)) = host.poll_out() {
+            client.on_payload(&payload).expect("the verdict");
+        }
+
+        let mut state = NetAgentState::default();
+        host.publish("client1", &mut state);
+        client.publish("client2", &mut state);
+        state.publish_migration("server", Default::default());
+        let mut world = World::new();
+        world.insert_resource(state);
+        let all = migration(&mut world, &json!({})).expect("net.migration");
+        assert_eq!(all["endpoints"].as_array().map(Vec::len), Some(3));
+        let h = migration(&mut world, &json!({"endpoint": "client1"})).expect("promoted host");
+        let h = &h["endpoints"][0]["reliable"];
+        assert_eq!(h["resumes"], 1, "{h}");
+        assert_eq!(h["refused"], 1, "{h}");
+        assert_eq!(h["lost"], 0, "{h}");
+        assert_eq!(h["rewound"], 0, "{h}");
+        let c = migration(&mut world, &json!({"endpoint": "client2"})).expect("client");
+        let c = &c["endpoints"][0];
+        assert_eq!(c["handoff"], Value::Null);
+        assert_eq!(c["reliable"]["sent"], 2, "{c}");
+        assert_eq!(c["reliable"]["resumes"], 1, "{c}");
+        assert!(c["reliable"]["redelivered"].is_u64(), "{c}");
+        let s = migration(&mut world, &json!({"endpoint": "server"})).expect("journal only");
+        assert_eq!(s["endpoints"][0]["reliable"], Value::Null);
+    }
+
     /// SP-47: the actual NetLink adapter publishes into the existing agent method without a
     /// manual JournalStatus or HandoffStatus injection.
     #[test]
@@ -1191,6 +1310,40 @@ mod tests {
             migration(&mut world, &json!({"endpoint":"adapter"})).is_err(),
             "stop removes the adapter's agent readout"
         );
+    }
+
+    /// A reserved successor route is visible without routing codes or credentials.
+    #[test]
+    fn net_migration_reports_relay_successor_routes_without_credentials() {
+        use regia_net::handoff::{HandoffClient, HandoffConfig, HandoffHost, SuccessorRoute};
+        use regia_net::{PeerId, ServerIdentity};
+        let mut host = HandoffHost::with_secret(HandoffConfig::default(), [44; 32]);
+        let relay = ([192, 0, 2, 1], 7800).into();
+        host.set_peers(&[(PeerId(1), ([192, 0, 2, 1], 40_001).into())]);
+        host.set_successors(&[PeerId(1)]);
+        let mut client = HandoffClient::new(HandoffConfig::default())
+            .with_identity(ServerIdentity::derived(&[45; 32]).expect("identity"));
+        client.set_peer(PeerId(1));
+        client
+            .set_route(SuccessorRoute::Relay {
+                relay,
+                direct_hint: None,
+                join_code: *b"ABC234",
+            })
+            .expect("route");
+        client.set_appointed(true);
+        host.on_payload(PeerId(1), &client.poll_out().expect("announce"))
+            .expect("announce");
+        let mut state = NetAgentState::default();
+        host.publish("relay-host", &mut state);
+        let mut world = World::new();
+        world.insert_resource(state);
+        let report = migration(&mut world, &json!({"endpoint": "relay-host"})).expect("net.migration");
+        let successor = &report["endpoints"][0]["handoff"]["successors"][0];
+        assert_eq!(successor["route"], "relay");
+        assert_eq!(successor["addr"], "192.0.2.1:7800");
+        let text = report.to_string();
+        assert!(!text.contains("ABC234") && !text.contains("ticket") && !text.contains("secret"));
     }
 
     /// ADR-8901: a host's and a client's hand-off publish through `HandoffHost::publish` /
@@ -1599,6 +1752,80 @@ mod tests {
             "{row}"
         );
         assert_eq!(row["input_feedback"]["inputs_late"], json!(0), "{row}");
+    }
+
+    #[test]
+    fn peer_timeout_status_reports_live_policies_and_clears_departures() {
+        use regia_net::{
+            ClientConfig, LoopbackNet, NetClient, NetGame, NetServer, PeerTimeout, ServerConfig,
+        };
+        struct Game;
+        impl NetGame for Game {
+            type Message = u8;
+            type Input = u8;
+            type JoinData = ();
+            const GAME_ID: &'static str = "agent.peer_timeout";
+            const PROTOCOL_VERSION: u32 = 1;
+        }
+        let net = LoopbackNet::new();
+        let address = ([127, 0, 0, 1], 7000).into();
+        let mut server: NetServer<Game, _> = NetServer::with_secret(
+            net.bind(address).expect("server"),
+            ServerConfig::default(),
+            [1; 32],
+        );
+        let mut client: NetClient<Game, _> = NetClient::connect(
+            net.bind(([127, 0, 0, 1], 0).into()).expect("client"),
+            address,
+            ClientConfig::default(),
+            &(),
+        )
+        .expect("connect");
+        for now in (0..1_000).step_by(10) {
+            client.receive(now);
+            server.receive(now);
+            client.flush(now);
+            server.flush(now);
+        }
+        let peer = client.peer_id().expect("connected");
+        server.set_peer_timeout(peer, PeerTimeout::Never);
+        client.set_server_timeout(PeerTimeout::Ms(45_000));
+        let mut state = NetAgentState::default();
+        server.publish("server", &mut state);
+        client.publish("client", &mut state);
+        let mut world = World::new();
+        world.insert_resource(state);
+        let out = crate::dispatch::call_in_process(&mut world, "net.status", json!({}))
+            .expect("immediate")
+            .expect("status");
+        crate::contract::assert_result_named("net.status", &out);
+        assert_eq!(
+            out["endpoints"][0]["silence_timeouts"][0]["timeout"],
+            json!({"mode": "ms", "timeout_ms": 45_000})
+        );
+        assert_eq!(
+            out["endpoints"][0]["silence_timeouts"][0]["effective"]["timeout_ms"],
+            45_000
+        );
+        assert_eq!(
+            out["endpoints"][1]["silence_timeouts"][0]["timeout"],
+            json!({"mode": "never"})
+        );
+        assert_eq!(
+            out["endpoints"][1]["silence_timeouts"][0]["effective"],
+            Value::Null
+        );
+        assert!(server.kick(peer, regia_net::handshake::DisconnectReason::Kicked));
+        server.publish("server", &mut world.resource_mut::<NetAgentState>());
+        let out = status(&mut world, &json!({})).expect("status");
+        assert_eq!(out["endpoints"][1]["silence_timeouts"], json!([]));
+        world.resource_mut::<NetAgentState>().remove("client");
+        assert!(
+            world
+                .resource::<NetAgentState>()
+                .peer_silence("client")
+                .is_empty()
+        );
     }
 
     #[test]

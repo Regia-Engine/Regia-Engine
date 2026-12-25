@@ -8,7 +8,9 @@
 //! and reviving kira handles is executed by [`crate::Audio`], which owns the backend.
 
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+use crate::id_hash::{IdMap, IdSet};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,6 +83,7 @@ impl VoiceKind {
 }
 
 /// One voice scored for a reconcile pass. Reused so the budget decision does not scan by id.
+#[derive(Clone, Copy)]
 struct ScoredVoice {
     score: KeepScore,
     id: SoundInstanceId,
@@ -89,6 +92,44 @@ struct ScoredVoice {
     stopping: bool,
     /// Its last revive failed: it takes only a free slot, never a playing voice's.
     revive_failed: bool,
+}
+
+/// The budget's rank order, best first: failed revives last, then priority, then a playing
+/// voice ahead of a waiting one, then level, then the older id.
+fn rank_order(a: &ScoredVoice, b: &ScoredVoice) -> CmpOrdering {
+    a.revive_failed
+        .cmp(&b.revive_failed)
+        .then_with(|| b.score.priority.total_cmp(&a.score.priority))
+        .then_with(|| b.real.cmp(&a.real))
+        .then_with(|| b.score.level.total_cmp(&a.score.level))
+        .then_with(|| a.id.0.cmp(&b.id.0))
+}
+
+/// Fills `changed` with the voices whose state the budget changes (real and not kept, or
+/// virtual and kept), in [`rank_order`], and returns how many voices are kept: the first
+/// `limit` eligible (audible, not stopping) voices in that order. Reorders `ranked`.
+fn rank_changes(ranked: &mut [ScoredVoice], changed: &mut Vec<ScoredVoice>, limit: usize) -> usize {
+    let mut eligible = 0;
+    let mut slot = 0;
+    while slot < ranked.len() {
+        if !ranked[slot].inaudible && !ranked[slot].stopping {
+            ranked.swap(eligible, slot);
+            eligible += 1;
+        }
+        slot += 1;
+    }
+    let kept = eligible.min(limit);
+    if kept > 0 && eligible > kept {
+        ranked[..eligible].select_nth_unstable_by(kept - 1, rank_order);
+    }
+    changed.clear();
+    for (slot, voice) in ranked.iter().enumerate() {
+        if voice.real != (slot < kept) {
+            changed.push(*voice);
+        }
+    }
+    changed.sort_unstable_by(rank_order);
+    kept
 }
 
 /// How strongly the voice budget keeps a voice: priority first, then the audible level, which
@@ -236,6 +277,26 @@ pub mod voice_priority {
     pub const CRITICAL: f32 = 3.0;
 }
 
+/// Voice counts and the start-path counters (`Audio::voice_budget_stats`). The counters are cumulative
+/// since the `Audio` was made; a reader diffs two readings for a per-frame rate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VoiceStats {
+    /// Voices that own a mixer handle.
+    pub real: usize,
+    /// Virtualised voices (kept with a cursor, no mixer handle).
+    pub virtual_voices: usize,
+    /// The real-voice budget.
+    pub limit: usize,
+    /// Positional plays refused before any voice was made because no path could reach the
+    /// listener (beyond the emitter's `max_distance` with no ground path).
+    pub culled_inaudible: u64,
+    /// Cue plays refused by the per-cue start limit for the current tick.
+    pub rate_limited: u64,
+    /// Starts that had to scan for a voice to virtualise (the budget was full).
+    pub budget_scans: u64,
+}
+
 /// Actions the reconciler wants performed on kira handles.
 #[derive(Default, Debug)]
 pub struct ReconcileActions {
@@ -245,23 +306,49 @@ pub struct ReconcileActions {
     pub revive: Vec<SoundInstanceId>,
 }
 
+/// Per-frame voice counts from [`VoiceManager::reconcile`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoiceFrameCounts {
+    /// Voices submitted to reconcile.
+    pub candidates: usize,
+    /// Voices scored this frame. Reconcile scores every candidate.
+    pub scored: usize,
+    /// Audible voices that kept a slot, including virtual voices that will revive.
+    pub playing: usize,
+    /// Real audible voices that lost their slot to the cap.
+    pub stolen: usize,
+    /// True after reconcile. False before the first one, and on a tick that skipped it.
+    pub frame_ready: bool,
+}
+
 /// The registry of live voices and the virtualisation policy.
 pub struct VoiceManager {
     /// All live voices, real and virtual.
     pub entries: Vec<VoiceEntry>,
-    /// Slot of each id. Rebuilt when `entries` shrinks. A public edit of `entries` that
-    /// disagrees with this map falls back to a scan.
-    index: HashMap<SoundInstanceId, usize>,
+    /// Slot of each id, kept exact by every change made through this type. A public edit of
+    /// `entries` that leaves the counts apart, or a stale slot, falls back to a scan.
+    index: IdMap<SoundInstanceId, usize>,
     /// Real-voice counts by activity key. Keys stay after they hit zero so the next frame
     /// does not allocate them again.
     activity: HashMap<String, u32>,
     /// Reconcile scratch. Capacity sticks across frames.
     ranked: Vec<ScoredVoice>,
     /// Virtual voices whose last revive failed ([`Self::note_revive_failed`]).
-    revive_failed: HashSet<SoundInstanceId>,
+    revive_failed: IdSet<SoundInstanceId>,
+    /// Reconcile scratch for the voices changing state, sorted into rank order before they are
+    /// reported. Capacity sticks across frames.
+    changed: Vec<ScoredVoice>,
+    /// Upper bound on the real-voice count: exact after a reconcile, a recount or a budget scan,
+    /// raised by every start and revive in between, never lowered by a virtualise. While it is
+    /// within the limit a new voice needs no budget scan.
+    real_bound: usize,
+    /// Over-budget victim scans run since the manager was made.
+    budget_scans: u64,
     next_id: u64,
     limit: usize,
     threshold_gain: f32,
+    /// Counts from the latest [`Self::reconcile`].
+    frame_counts: VoiceFrameCounts,
 }
 
 impl VoiceManager {
@@ -270,13 +357,17 @@ impl VoiceManager {
     pub fn new(limit: usize, threshold_gain: f32) -> Self {
         Self {
             entries: Vec::new(),
-            index: HashMap::new(),
+            index: IdMap::default(),
             activity: HashMap::new(),
             ranked: Vec::new(),
-            revive_failed: HashSet::new(),
+            revive_failed: IdSet::default(),
+            changed: Vec::new(),
+            real_bound: 0,
+            budget_scans: 0,
             next_id: 1,
             limit: limit.max(1),
             threshold_gain,
+            frame_counts: VoiceFrameCounts::default(),
         }
     }
 
@@ -284,16 +375,21 @@ impl VoiceManager {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.index.clear();
+        self.real_bound = 0;
         for count in self.activity.values_mut() {
             *count = 0;
         }
     }
 
     /// Keeps persistent ownership after every mixer handle has been detached.
-    pub(crate) fn retain_for_output_resume(&mut self, ids: &std::collections::HashSet<SoundInstanceId>) {
+    pub(crate) fn retain_for_output_resume<S: std::hash::BuildHasher>(
+        &mut self,
+        ids: &std::collections::HashSet<SoundInstanceId, S>,
+    ) {
         self.entries
             .retain(|entry| ids.contains(&entry.id) && !entry.stopping);
         self.reindex();
+        self.recount_real();
         for count in self.activity.values_mut() {
             *count = 0;
         }
@@ -328,6 +424,9 @@ impl VoiceManager {
         let id = SoundInstanceId(self.next_id);
         self.next_id += 1;
         entry.id = id;
+        if entry.instance.is_some() {
+            self.real_bound += 1;
+        }
         let slot = self.entries.len();
         self.entries.push(entry);
         self.index.insert(id, slot);
@@ -337,8 +436,16 @@ impl VoiceManager {
     /// Removes a voice outright, returning its entry. Used when a request that already
     /// registered voices fails: the rollback stops and drops them.
     pub fn remove(&mut self, id: SoundInstanceId) -> Option<VoiceEntry> {
-        let index = self.entries.iter().position(|e| e.id == id)?;
-        Some(self.entries.swap_remove(index))
+        let slot = self.entries.iter().position(|e| e.id == id)?;
+        let entry = self.entries.swap_remove(slot);
+        self.index.remove(&id);
+        // `swap_remove` moved the last entry into the freed slot.
+        if let Some(moved) = self.entries.get(slot)
+            && let Some(moved_slot) = self.index.get_mut(&moved.id)
+        {
+            *moved_slot = slot;
+        }
+        Some(entry)
     }
 
     /// The worst-scoring real voice to virtualise when the budget is over-committed, or `None`
@@ -360,6 +467,85 @@ impl VoiceManager {
             .map(|e| e.id)
     }
 
+    /// Virtualises the worst-scoring real voices until the real count is within the limit (the
+    /// [`Self::over_budget_victim`] order, one victim at a time). Skips the scan outright while
+    /// the real-voice upper bound is within the limit, so a start below the budget costs O(1).
+    pub(crate) fn enforce_budget(&mut self) {
+        if self.real_bound <= self.limit {
+            return;
+        }
+        self.budget_scans += 1;
+        let (mut real, mut victim) = self.real_count_and_victim();
+        while real > self.limit {
+            let Some(id) = victim else {
+                break;
+            };
+            if let Some(entry) = self.get_mut(id) {
+                entry.virtualise();
+            }
+            // Virtualising takes the voice's handle, so one fewer real voice; a second victim is
+            // searched only while still over the limit.
+            (real, victim) = if real - 1 > self.limit {
+                self.real_count_and_victim()
+            } else {
+                (real - 1, None)
+            };
+        }
+        self.real_bound = real;
+    }
+
+    /// The real-voice count and the [`Self::over_budget_victim`] candidate in one pass: the first
+    /// real, unprotected voice in entry order that no later one beats (inaudible before audible,
+    /// then the lowest keep score). Each voice's score is computed at most once.
+    fn real_count_and_victim(&self) -> (usize, Option<SoundInstanceId>) {
+        let threshold = self.threshold_gain;
+        let mut real = 0usize;
+        // The best candidate so far: its id, inaudibility and (lazily) its keep score.
+        let mut best: Option<(&VoiceEntry, bool, Option<KeepScore>)> = None;
+        for entry in &self.entries {
+            if entry.instance.is_none() {
+                continue;
+            }
+            real += 1;
+            if entry.kind == VoiceKind::ProtectedSpeech {
+                continue;
+            }
+            let inaudible = entry.inaudible(threshold);
+            let Some((current, current_inaudible, current_score)) = best.as_mut() else {
+                best = Some((entry, inaudible, None));
+                continue;
+            };
+            // The `over_budget_victim` comparator with `current` as the earlier element: a later
+            // voice replaces it only when strictly better as a victim (ties keep the first).
+            let replace = match inaudible.cmp(current_inaudible) {
+                CmpOrdering::Greater => true,
+                CmpOrdering::Less => false,
+                CmpOrdering::Equal => {
+                    let current_score = *current_score.get_or_insert_with(|| current.keep_score());
+                    let score = entry.keep_score();
+                    if current_score.total_cmp(&score) == CmpOrdering::Greater {
+                        best = Some((entry, inaudible, Some(score)));
+                    }
+                    false
+                }
+            };
+            if replace {
+                best = Some((entry, inaudible, None));
+            }
+        }
+        (real, best.map(|(entry, ..)| entry.id))
+    }
+
+    /// Sets the real-voice upper bound to the exact count.
+    pub(crate) fn recount_real(&mut self) {
+        self.real_bound = self.real_count();
+    }
+
+    /// Over-budget victim scans run so far (`enforce_budget` past its bound check).
+    pub fn budget_scans(&self) -> u64 {
+        self.budget_scans
+    }
+
     /// How many voices currently own a kira handle.
     pub fn real_count(&self) -> usize {
         self.entries.iter().filter(|e| e.instance.is_some()).count()
@@ -372,11 +558,13 @@ impl VoiceManager {
 
     /// A voice by id.
     pub fn get(&self, id: SoundInstanceId) -> Option<&VoiceEntry> {
-        if let Some(&slot) = self.index.get(&id)
-            && self.entries.get(slot).is_some_and(|entry| entry.id == id)
-        {
-            note_lookup(1);
-            return Some(&self.entries[slot]);
+        match self.index.get(&id) {
+            Some(&slot) if self.entries.get(slot).is_some_and(|entry| entry.id == id) => {
+                note_lookup(1);
+                return Some(&self.entries[slot]);
+            }
+            None if self.index_covers_entries() => return None,
+            _ => {}
         }
         let mut seen = 0u64;
         let found = self.entries.iter().find(|entry| {
@@ -393,11 +581,13 @@ impl VoiceManager {
 
     /// A voice by id, mutably.
     pub fn get_mut(&mut self, id: SoundInstanceId) -> Option<&mut VoiceEntry> {
-        if let Some(&slot) = self.index.get(&id)
-            && self.entries.get(slot).is_some_and(|entry| entry.id == id)
-        {
-            note_lookup(1);
-            return Some(&mut self.entries[slot]);
+        match self.index.get(&id) {
+            Some(&slot) if self.entries.get(slot).is_some_and(|entry| entry.id == id) => {
+                note_lookup(1);
+                return Some(&mut self.entries[slot]);
+            }
+            None if self.index_covers_entries() => return None,
+            _ => {}
         }
         let len = self.entries.len() as u64;
         let mut seen = 0u64;
@@ -414,6 +604,13 @@ impl VoiceManager {
         for (slot, entry) in self.entries.iter().enumerate() {
             self.index.insert(entry.id, slot);
         }
+    }
+
+    /// Whether the index holds one slot per entry. Every structural change inside this type keeps
+    /// it exact, so an id missing from it is not live; only a caller that pushed or removed through
+    /// the public `entries` field leaves the counts apart, and lookups then fall back to a scan.
+    fn index_covers_entries(&self) -> bool {
+        self.index.len() == self.entries.len()
     }
 
     /// Removes finished voices, advances ages and (unpaused) virtual cursors by `dt`, and returns the
@@ -471,24 +668,42 @@ impl VoiceManager {
 
     /// Retires finished/stopped voices without advancing time, including between host starts.
     pub(crate) fn prune_finished(&mut self) {
-        let before = self.entries.len();
+        // The first slot a removal shifts; entries before it keep their slots.
+        let mut first_removed = usize::MAX;
+        let mut slot = 0usize;
+        let index = &mut self.index;
         self.entries.retain(|entry| {
-            if entry.stopping {
-                let stopped = entry.instance.as_ref().is_none_or(|i| i.is_stopped());
-                return !stopped;
+            let keep = if entry.stopping {
+                entry.instance.as_ref().is_some_and(|i| !i.is_stopped())
+            } else {
+                match entry.instance.as_ref() {
+                    Some(instance) => !instance.is_stopped(),
+                    None => {
+                        // Virtual: survives until its (non-looping) content runs out. An empty
+                        // sound never loops (`checked_loop_region`), so it never survives on its
+                        // loop.
+                        (entry.params.loop_region.is_some() && entry.asset.duration_secs() != 0.0)
+                            || entry.virtual_cursor_secs < entry.asset.duration_secs()
+                    }
+                }
+            };
+            if !keep {
+                first_removed = first_removed.min(slot);
+                index.remove(&entry.id);
             }
-            match entry.instance.as_ref() {
-                Some(instance) => !instance.is_stopped(),
-                None => {
-                    // Virtual: survives until its (non-looping) content runs out. An empty sound
-                    // never loops (`checked_loop_region`), so it never survives on its loop.
-                    (entry.params.loop_region.is_some() && entry.asset.duration_secs() != 0.0)
-                        || entry.virtual_cursor_secs < entry.asset.duration_secs()
+            slot += 1;
+            keep
+        });
+        if first_removed != usize::MAX {
+            if !self.index_covers_entries() {
+                self.reindex();
+                return;
+            }
+            for (slot, entry) in self.entries.iter().enumerate().skip(first_removed) {
+                if let Some(at) = self.index.get_mut(&entry.id) {
+                    *at = slot;
                 }
             }
-        });
-        if self.entries.len() != before {
-            self.reindex();
         }
     }
 
@@ -501,6 +716,7 @@ impl VoiceManager {
     /// Records that `id` revived.
     pub(crate) fn note_revived(&mut self, id: SoundInstanceId) {
         self.revive_failed.remove(&id);
+        self.real_bound += 1;
     }
 
     /// Decides which voices to virtualise and which to revive. Pure: no kira calls.
@@ -539,29 +755,51 @@ impl VoiceManager {
         // priority real voice. Within one priority a playing voice stays ahead of a waiting one
         // whatever their levels (a swap is a hard cut), and level orders the rest. A voice whose
         // revive failed ranks last, so it takes only a slot nothing else wants.
-        self.ranked.sort_unstable_by(|a, b| {
-            a.revive_failed
-                .cmp(&b.revive_failed)
-                .then_with(|| b.score.priority.total_cmp(&a.score.priority))
-                .then_with(|| b.real.cmp(&a.real))
-                .then_with(|| b.score.level.total_cmp(&a.score.level))
-                .then_with(|| a.id.0.cmp(&b.id.0))
-        });
-        let mut kept = 0;
-        for voice in &self.ranked {
-            let keep = !voice.inaudible && !voice.stopping && kept < self.limit;
-            if keep {
-                kept += 1;
-            }
-            if voice.real && !keep {
+        //
+        // The kept set is the first `limit` eligible voices (audible, not stopping) in that
+        // order. The order is total (ids are unique), so a selection finds the same set as a
+        // full sort in linear time; only the voices that change state are sorted, to report
+        // them in rank order.
+        let limit = self.limit;
+        let VoiceManager { ranked, changed, .. } = self;
+        let kept = rank_changes(ranked, changed, limit);
+        let mut dropped = 0;
+        let mut stolen = 0;
+        for voice in changed.iter() {
+            if voice.real {
+                dropped += 1;
+                if !voice.inaudible && !voice.stopping {
+                    stolen += 1;
+                }
                 actions.virtualise.push(voice.id);
-            }
-            if !voice.real && keep {
+            } else {
                 actions.revive.push(voice.id);
             }
         }
+        // The real voices right now: the kept ones that are already playing plus the dropped
+        // ones. A revive raises the bound itself ([`Self::note_revived`]).
+        self.real_bound = kept - actions.revive.len() + dropped;
+        let submitted = self.ranked.len();
+        self.frame_counts = VoiceFrameCounts {
+            candidates: submitted,
+            scored: submitted,
+            playing: kept,
+            stolen,
+            frame_ready: true,
+        };
 
         actions
+    }
+
+    /// Counts from the latest [`Self::reconcile`].
+    #[must_use]
+    pub fn frame_counts(&self) -> VoiceFrameCounts {
+        self.frame_counts
+    }
+
+    /// A tick that did not reconcile: the previous counts are not this frame's.
+    pub(crate) fn note_reconcile_skipped(&mut self) {
+        self.frame_counts.frame_ready = false;
     }
 
     /// Counts live (real) voices started from cue `cue`.
@@ -631,6 +869,224 @@ mod tests {
             paused: false,
             held: false,
         }
+    }
+
+    /// The full-sort budget walk the selection replaces: rank everything, keep the first
+    /// `limit` eligible voices, report the changes in rank order.
+    fn reference_changes(ranked: &[ScoredVoice], limit: usize) -> (Vec<u64>, Vec<u64>) {
+        let mut sorted = ranked.to_vec();
+        sorted.sort_unstable_by(rank_order);
+        let (mut virtualise, mut revive) = (Vec::new(), Vec::new());
+        let mut kept = 0;
+        for voice in &sorted {
+            let keep = !voice.inaudible && !voice.stopping && kept < limit;
+            if keep {
+                kept += 1;
+            }
+            if voice.real && !keep {
+                virtualise.push(voice.id.0);
+            }
+            if !voice.real && keep {
+                revive.push(voice.id.0);
+            }
+        }
+        (virtualise, revive)
+    }
+
+    /// The linear selection keeps the same voices as the full sort and reports the same
+    /// changes in the same order, on random sets with ties in priority and level.
+    #[test]
+    fn budget_selection_matches_the_full_sort() {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..400 {
+            let count = (next() % 300) as usize;
+            let limit = 1 + (next() % 80) as usize;
+            let mut ranked: Vec<ScoredVoice> = (0..count)
+                .map(|i| {
+                    let bits = next();
+                    ScoredVoice {
+                        score: KeepScore {
+                            priority: f64::from((bits % 4) as u8),
+                            level: f64::from(((bits >> 8) % 6) as u8) * 0.25,
+                        },
+                        id: SoundInstanceId(1 + (i as u64) * 3),
+                        real: (bits >> 16) % 3 == 0,
+                        inaudible: (bits >> 20) % 5 == 0,
+                        stopping: (bits >> 24) % 11 == 0,
+                        revive_failed: (bits >> 28) % 13 == 0,
+                    }
+                })
+                .collect();
+            let expected = reference_changes(&ranked, limit);
+            let mut changed = Vec::new();
+            let kept = rank_changes(&mut ranked, &mut changed, limit);
+            let virtualise: Vec<u64> = changed.iter().filter(|v| v.real).map(|v| v.id.0).collect();
+            let revive: Vec<u64> = changed.iter().filter(|v| !v.real).map(|v| v.id.0).collect();
+            assert_eq!(
+                (virtualise, revive),
+                expected,
+                "case {case}: {count} voices, limit {limit}"
+            );
+            let eligible = ranked.iter().filter(|v| !v.inaudible && !v.stopping).count();
+            assert_eq!(kept, eligible.min(limit), "case {case}");
+        }
+    }
+
+    /// Real voices started on a headless mixer, for budget tests that need kira handles.
+    fn real_entries(count: usize) -> Vec<VoiceEntry> {
+        let mut audio = crate::Audio::new(&crate::AudioSettings {
+            headless: true,
+            voice_limit: Some(count + 1),
+            ..crate::AudioSettings::default()
+        });
+        let sound = asset(10.0);
+        for _ in 0..count {
+            audio
+                .start_asset(&sound, PlaybackParams::default())
+                .expect("headless start");
+        }
+        std::mem::take(&mut audio.voices.entries)
+    }
+
+    /// Every id maps to its entry's slot and the index holds nothing else.
+    fn assert_index_exact(manager: &VoiceManager) {
+        assert_eq!(manager.index.len(), manager.entries.len());
+        for (slot, entry) in manager.entries.iter().enumerate() {
+            assert_eq!(manager.index.get(&entry.id), Some(&slot), "{:?}", entry.id);
+        }
+    }
+
+    /// A random mix of real and virtual voices with tied priorities and levels, some inaudible,
+    /// stopping or protected, in random order.
+    fn random_budget_set(next: &mut impl FnMut() -> u64, reals: Vec<VoiceEntry>) -> Vec<VoiceEntry> {
+        let mut voices: Vec<VoiceEntry> = reals
+            .into_iter()
+            .chain((0..(next() % 12)).map(|i| entry(i, 1.0)))
+            .collect();
+        for voice in &mut voices {
+            let bits = next();
+            voice.gain = [0.0, 0.0005, 0.25, 0.5, 1.0, f32::NAN][(bits % 6) as usize];
+            voice.priority = f32::from(((bits >> 8) % 3) as u8);
+            voice.base_volume_db = -f32::from(((bits >> 16) % 3) as u8) * 6.0;
+            voice.stopping = (bits >> 24).is_multiple_of(11);
+            if (bits >> 32).is_multiple_of(13) {
+                voice.kind = VoiceKind::ProtectedSpeech;
+            }
+        }
+        for i in (1..voices.len()).rev() {
+            voices.swap(i, (next() % (i as u64 + 1)) as usize);
+        }
+        voices
+    }
+
+    /// The one-pass scan names the same victim as `over_budget_victim`, and a start over the
+    /// limit virtualises that victim, on random sets of real kira voices.
+    #[test]
+    fn budget_scan_matches_over_budget_victim() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..60 {
+            let reals = real_entries(4 + (next() % 10) as usize);
+            let mut voices = random_budget_set(&mut next, reals);
+            let Some(last) = voices.pop() else {
+                continue;
+            };
+            let mut manager = VoiceManager::new(voices.len() + 2, 0.001);
+            for voice in voices {
+                manager.push(voice);
+            }
+            manager.limit = 1 + (next() % 6) as usize;
+            let (real, victim) = manager.real_count_and_victim();
+            assert_eq!(real, manager.real_count(), "case {case}: real count");
+            if real > manager.limit {
+                assert_eq!(victim, manager.over_budget_victim(), "case {case}: scan victim");
+            }
+            manager.recount_real();
+            manager.prune_finished();
+            manager.push(last);
+            let expected = manager.over_budget_victim();
+            let real_before = manager.real_count();
+            manager.enforce_budget();
+            assert_index_exact(&manager);
+            match expected {
+                Some(victim) => {
+                    let entry = manager.get(victim).expect("victim stays registered");
+                    assert!(entry.instance.is_none(), "case {case}: {victim:?} virtualised");
+                    assert!(manager.real_count() < real_before, "case {case}");
+                }
+                None => assert_eq!(manager.real_count(), real_before, "case {case}"),
+            }
+            assert!(
+                manager.real_count() <= manager.limit
+                    || manager
+                        .entries
+                        .iter()
+                        .filter(|e| e.instance.is_some())
+                        .all(|e| e.kind == VoiceKind::ProtectedSpeech),
+                "case {case}: within the limit unless only protected voices remain"
+            );
+        }
+    }
+
+    /// The index names every entry's slot after pushes, removals, prunes and retains.
+    #[test]
+    fn voice_index_stays_exact_through_removals() {
+        let mut manager = VoiceManager::new(4, 0.001);
+        let ids: Vec<SoundInstanceId> = (0..12).map(|i| manager.push(entry(i, 1.0))).collect();
+        assert_index_exact(&manager);
+        manager.remove(ids[3]);
+        manager.remove(ids[11]);
+        assert_index_exact(&manager);
+        assert!(manager.get(ids[3]).is_none(), "a removed id is a miss");
+        for id in [ids[0], ids[5], ids[6]] {
+            if let Some(entry) = manager.get_mut(id) {
+                entry.virtual_cursor_secs = 20.0; // past the 10 s content
+            }
+        }
+        manager.prune_finished();
+        assert_index_exact(&manager);
+        assert!(manager.get(ids[5]).is_none(), "a pruned id is a miss");
+        assert!(manager.get(ids[7]).is_some());
+        let keep: std::collections::HashSet<SoundInstanceId> = [ids[1], ids[8]].into_iter().collect();
+        manager.retain_for_output_resume(&keep);
+        assert_index_exact(&manager);
+        assert_eq!(manager.entries.len(), 2);
+    }
+
+    /// The budget scan runs only once the real-voice bound passes the limit; virtual voices
+    /// never trigger it.
+    #[test]
+    fn budget_scans_wait_for_the_real_bound() {
+        let mut manager = VoiceManager::new(2, 0.001);
+        for id in 0..10 {
+            manager.push(entry(id, 1.0));
+            manager.enforce_budget();
+        }
+        assert_eq!(manager.budget_scans(), 0, "virtual voices never fill the budget");
+        manager.note_revived(SoundInstanceId(1));
+        manager.note_revived(SoundInstanceId(2));
+        manager.enforce_budget();
+        assert_eq!(manager.budget_scans(), 0, "at the limit, not over it");
+        manager.note_revived(SoundInstanceId(3));
+        manager.enforce_budget();
+        assert_eq!(manager.budget_scans(), 1, "past the bound, one exact scan");
+        manager.enforce_budget();
+        assert_eq!(
+            manager.budget_scans(),
+            1,
+            "the scan reset the bound to the exact count"
+        );
     }
 
     /// The level is a tie-break inside one priority (`keep_score`), but its term is not bounded

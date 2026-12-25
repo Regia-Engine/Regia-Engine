@@ -114,6 +114,39 @@ impl Default for VfxSettings {
     }
 }
 
+/// The default protection of a crowded scene: past a number of live effects the most significant
+/// keep their full rate and the rest spawn less or not at all
+/// ([`crate::significance::VfxSignificance::set_crowd_caps`]). The plugin keeps the scene on it;
+/// caps the host sets on the scene itself replace it.
+#[derive(Resource, Debug, Clone, PartialEq)]
+pub struct VfxCrowdCaps {
+    /// Protect crowded scenes. Off: any number of effects plays at the authored rate.
+    pub enabled: bool,
+    /// The caps; `None` takes them from the profile ([`crate::quality::crowd_caps`]).
+    pub caps: Option<crate::significance::SignificanceCaps>,
+}
+
+impl Default for VfxCrowdCaps {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            caps: None,
+        }
+    }
+}
+
+impl VfxCrowdCaps {
+    /// The caps in force under `profile` (`None` while off).
+    #[must_use]
+    pub fn resolve(&self, profile: &VfxProfile) -> Option<crate::significance::SignificanceCaps> {
+        self.enabled.then(|| {
+            self.caps
+                .clone()
+                .unwrap_or_else(|| crate::quality::crowd_caps(profile))
+        })
+    }
+}
+
 /// Installs the VFX CPU state: resources, messages and per-frame systems.
 pub struct VfxPlugin;
 
@@ -122,6 +155,7 @@ impl Plugin for VfxPlugin {
         app.init_resource::<VfxSettings>()
             .init_resource::<VfxView>()
             .init_resource::<VfxLook>()
+            .init_resource::<VfxCrowdCaps>()
             .init_resource::<CameraShake>()
             .init_resource::<crate::lights::VfxFrameLights>()
             .init_resource::<crate::fire_light::FireLights>()
@@ -148,54 +182,79 @@ impl Plugin for VfxPlugin {
                 FixedUpdate,
                 shift_vfx_origin
                     .after(regia_scene::streaming::StreamSet::Rebase)
-                    .before(regia_scene::streaming::StreamSet::Plan),
+                    .before(regia_scene::streaming::StreamSet::Plan)
+                    .in_set(regia_app::FixedAnchor::ShiftVfx),
             )
             .add_message::<SpawnEffect>()
             .add_message::<crate::decal::SpawnDecal>()
             .add_message::<CameraShakeRequest>()
             .add_message::<crate::crash::CrashEvent>()
-            .add_systems(Startup, (insert_empty_scene, init_vfx_scene).chain())
             .add_systems(
                 Startup,
-                (load_decal_library, init_decal_pool, ingest_static_decals).chain(),
+                (
+                    insert_empty_scene.in_set(regia_app::StartupAnchor::InsertEmptyScene),
+                    init_vfx_scene.in_set(regia_app::StartupAnchor::InitVfxScene),
+                )
+                    .chain(),
+            )
+            .add_systems(
+                Startup,
+                (
+                    load_decal_library.in_set(regia_app::StartupAnchor::LoadDecalLibrary),
+                    init_decal_pool.in_set(regia_app::StartupAnchor::InitDecalPool),
+                    ingest_static_decals.in_set(regia_app::StartupAnchor::IngestStaticDecals),
+                )
+                    .chain(),
             )
             .add_systems(
                 Update,
                 (
-                    sync_vfx_medium,
-                    apply_effect_requests,
-                    crate::hover::drive_hover_washes,
-                    crate::plume::drive_thruster_plumes,
-                    crate::crash::drive_crash_sequences,
-                    crate::crash::publish_blast_gusts,
-                    crate::decal::apply_decal_requests,
-                    crate::shake::apply_shake_requests,
+                    sync_vfx_medium.in_set(regia_app::UpdateAnchor::SyncVfxMedium),
+                    apply_effect_requests.in_set(regia_app::UpdateAnchor::ApplyEffectRequests),
+                    crate::hover::drive_hover_washes.in_set(regia_app::UpdateAnchor::DriveHoverWashes),
+                    crate::plume::drive_thruster_plumes.in_set(regia_app::UpdateAnchor::DriveThrusterPlumes),
+                    crate::crash::drive_crash_sequences.in_set(regia_app::UpdateAnchor::DriveCrashSequences),
+                    crate::crash::publish_blast_gusts.in_set(regia_app::UpdateAnchor::PublishBlastGusts),
+                    crate::decal::apply_decal_requests.in_set(regia_app::UpdateAnchor::ApplyDecalRequests),
+                    crate::shake::apply_shake_requests.in_set(regia_app::UpdateAnchor::ApplyShakeRequests),
                 )
                     .chain()
                     .before(tick_vfx_scene),
             )
             .add_message::<regia_asset::SourceAssetChanged>()
-            .add_systems(Update, reload_vfx_files.before(apply_effect_requests))
+            .add_systems(
+                Update,
+                reload_vfx_files
+                    .before(apply_effect_requests)
+                    .in_set(regia_app::UpdateAnchor::ReloadVfxFiles),
+            )
             .add_systems(
                 Update,
                 (
-                    tick_vfx_scene,
+                    tick_vfx_scene.in_set(regia_app::UpdateAnchor::TickVfxScene),
                     (
-                        crate::decal::update_decals,
-                        crate::decal::follow_anchored_decals,
-                        collect_hidden_static_decals,
+                        crate::decal::update_decals.in_set(regia_app::UpdateAnchor::UpdateDecals),
+                        crate::decal::follow_anchored_decals
+                            .in_set(regia_app::UpdateAnchor::FollowAnchoredDecals),
+                        collect_hidden_static_decals.in_set(regia_app::UpdateAnchor::CollectHiddenDecals),
                     )
                         .chain(),
-                    tick_camera_shake,
-                    (gather_vfx_lights, crate::fire_light::drive_fire_lights).chain(),
+                    tick_camera_shake.in_set(regia_app::UpdateAnchor::TickCameraShake),
+                    (
+                        gather_vfx_lights.in_set(regia_app::UpdateAnchor::GatherVfxLights),
+                        crate::fire_light::drive_fire_lights.in_set(regia_app::UpdateAnchor::DriveFireLights),
+                    )
+                        .chain(),
                 ),
             );
         // The ranking measures against this frame's view (ADR-3275).
         app.add_systems(
             Update,
-            sync_vfx_significance_view
+            (apply_crowd_caps, sync_vfx_significance_view)
+                .chain()
                 .after(apply_effect_requests)
-                .before(tick_vfx_scene),
+                .before(tick_vfx_scene)
+                .in_set(regia_app::UpdateAnchor::SyncVfxSignificance),
         );
     }
 }
@@ -737,11 +796,42 @@ pub fn tick_vfx_scene(
     );
 }
 
-/// Copies [`VfxView`] into the scene's significance ranking, only while caps are active (without
-/// caps the scene is not touched, so nothing changes for a host that never sets them).
+/// Keeps the scene's crowd caps on [`VfxCrowdCaps`] and the profile. It writes them only when one
+/// of the two changed or the scene lacks caps it should hold. A scene inserted over an older one
+/// (a library load replaces it) does not count as added, so a new scene is recognized by holding
+/// no crowd caps while the resource gives some with `full_instances`.
+fn apply_crowd_caps(
+    crowd: Res<VfxCrowdCaps>,
+    settings: Res<VfxSettings>,
+    scene: Option<ResMut<VfxScene>>,
+    mut applied: Local<bool>,
+) {
+    let Some(mut scene) = scene else { return };
+    let missing = crowd.enabled
+        && scene.significance().crowd_caps().is_none()
+        && crowd
+            .caps
+            .as_ref()
+            .is_none_or(|caps| caps.full_instances.is_some());
+    if *applied && !crowd.is_changed() && !settings.is_changed() && !scene.is_added() && !missing {
+        return;
+    }
+    *applied = true;
+    scene
+        .significance_mut()
+        .set_crowd_caps(crowd.resolve(&settings.profile));
+}
+
+/// Copies [`VfxView`] into the scene's significance ranking, only while caps can rank: the host's,
+/// or the crowd caps once the scene holds as many effects as they allow at full rate.
 fn sync_vfx_significance_view(view: Res<VfxView>, scene: Option<ResMut<VfxScene>>) {
     let Some(mut scene) = scene else { return };
-    if !scene.significance().caps().is_active() {
+    let sig = scene.significance();
+    let crowd_near = sig
+        .crowd_caps()
+        .and_then(|caps| caps.full_instances)
+        .is_some_and(|full| sig.crowd_engaged() || scene.live_effects() > full as usize);
+    if !sig.caps().is_active() && !crowd_near {
         return;
     }
     let next = crate::significance::SignificanceView::from_camera(&view.camera, view.width, view.height);
@@ -763,10 +853,12 @@ pub(crate) fn tick_camera_shake(time: Res<Time>, settings: Res<VfxSettings>, mut
 /// Gathers this frame's particle lights (budgeted).
 fn gather_vfx_lights(
     settings: Res<VfxSettings>,
-    scene: ResMut<VfxScene>,
+    mut scene: ResMut<VfxScene>,
     mut lights: ResMut<crate::lights::VfxFrameLights>,
 ) {
+    let started = std::time::Instant::now();
     scene.gather_lights(&mut lights, settings.profile.light_budget);
+    scene.note_lights_ms(crate::scene::millis_since(started));
 }
 
 #[cfg(test)]
@@ -1282,6 +1374,49 @@ mod tests {
     /// ADR-3275 end to end: with caps set, the plugin hands the frame's `VfxView` to the ranking
     /// before the tick, so an effect behind the camera pauses and spawns nothing, and one in front
     /// plays; without caps the view is never copied.
+    /// [`VfxCrowdCaps`] reaches the scene, follows the resource and the profile, and survives a new
+    /// scene.
+    #[test]
+    fn the_plugin_keeps_the_crowd_caps_on_the_scene() {
+        let mut app = medium_app(regia_scene::level::AtmospherePreset::Earth, 9.81);
+        let full = |app: &App| {
+            app.world()
+                .resource::<VfxScene>()
+                .significance()
+                .crowd_caps()
+                .and_then(|caps| caps.full_instances)
+        };
+        let expected =
+            crate::quality::crowd_caps(&app.world().resource::<VfxSettings>().profile).full_instances;
+        assert!(expected.is_some());
+        assert_eq!(full(&app), expected, "on by default");
+        app.insert_resource(VfxCrowdCaps {
+            enabled: false,
+            caps: None,
+        });
+        app.update();
+        assert_eq!(full(&app), None, "switched off");
+        app.insert_resource(VfxCrowdCaps {
+            enabled: true,
+            caps: Some(crate::significance::SignificanceCaps {
+                full_instances: Some(7),
+                ..Default::default()
+            }),
+        });
+        app.update();
+        assert_eq!(full(&app), Some(7), "the caps of the host");
+        app.insert_resource(VfxScene::new(crate::scene::VfxLibrary::new()));
+        app.update();
+        assert_eq!(full(&app), Some(7), "a new scene gets them too");
+        app.insert_resource(VfxCrowdCaps::default());
+        app.world_mut()
+            .resource_mut::<VfxSettings>()
+            .profile
+            .particle_capacity = 10_000;
+        app.update();
+        assert_eq!(full(&app), Some(24), "the caps follow the profile");
+    }
+
     #[test]
     fn the_plugin_feeds_the_view_to_the_significance_ranking() {
         let mut app = medium_app(regia_scene::level::AtmospherePreset::Earth, 9.81);

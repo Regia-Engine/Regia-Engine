@@ -142,6 +142,7 @@ fn in_scatter(planet: &AtmosphereParameters, elevation: f32, azimuth: f32, wall_
         rr_start: 3,
         jitter: true,
         samples_per_submit: 128,
+        pick_light: Default::default(),
     };
     let img = tracer().render(&scene, &settings).expect("render");
     let pt = img.beauty.iter().map(|c| lum(*c)).sum::<f64>() / img.beauty.len() as f64;

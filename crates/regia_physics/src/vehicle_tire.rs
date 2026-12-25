@@ -1121,6 +1121,13 @@ pub fn tire_warnings(config: &crate::vehicle::VehicleConfig) -> Vec<TireWarning>
 // Formula search once, not once per grounded step.
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PEAK_SLIP_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

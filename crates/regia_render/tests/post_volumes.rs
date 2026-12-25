@@ -480,7 +480,7 @@ fn format_version_migrates_and_newer_is_refused() {
     // Version 2 (ADR-1863) only added the optional lens-effect overrides: a version-1 volume
     // upgrades with its overrides untouched and the new ones unset. Version 3 (ADR-2323) only
     // added the convex-hull shape and the optional LUT, so the same holds for it.
-    assert_eq!(POST_VOLUME_FORMAT_VERSION, 3);
+    assert_eq!(POST_VOLUME_FORMAT_VERSION, 4);
     let v1 = PostVolume {
         format_version: 1,
         overrides: saturation(1.2),
@@ -497,7 +497,7 @@ fn format_version_migrates_and_newer_is_refused() {
     assert!(!newer.is_supported());
     let err = newer.migrate().expect_err("newer refused");
     assert!(err.to_string().contains("newer"), "{err}");
-    assert_eq!(post_volume_migration_sources(), vec![0, 1, 2]);
+    assert_eq!(post_volume_migration_sources(), vec![0, 1, 2, 3]);
 }
 
 #[test]
@@ -519,9 +519,7 @@ fn the_fingerprint_names_every_field_and_variant() {
         "chromatic_aberration",
         "ev_min:f32",
         "adapt_down_speed:f32",
-        "AgX",
-        "AcesFitted",
-        "Neutral",
+        "TonemapOperator{AgX|AcesFitted|Neutral|None|}",
     ] {
         assert!(
             fingerprint.contains(needle),
@@ -545,8 +543,9 @@ fn overrides_report_the_fields_they_set() {
         ..PostOverrides::default()
     };
     assert_eq!(overrides.set_fields(), vec!["contrast", "fog_tint", "eye"]);
-    // 21 fields in format v1, plus the four lens-effect overrides of v2 (ADR-1863).
-    assert_eq!(PostOverrides::FIELDS.len(), 25);
+    // 21 fields in format v1, four lens-effect overrides in v2 (ADR-1863), 26 photographic
+    // overrides in v4 (ADR-15276).
+    assert_eq!(PostOverrides::FIELDS.len(), 51);
     let lens = PostOverrides {
         lens_flare_intensity: Some(1.0),
         chromatic_aberration: Some(0.002),
@@ -813,4 +812,82 @@ fn lens_effect_overrides_blend_from_the_cameras_strengths() {
             "chromatic_aberration"
         ]
     );
+}
+
+#[test]
+fn photographic_grade_blends_like_the_other_scalars() {
+    let overrides = PostOverrides {
+        vibrance: Some(100.0),
+        ..PostOverrides::default()
+    };
+    let post = blended(&PostSettings::default(), &[contribution(0.5, 0, 1, overrides)]);
+    assert!((post.grade.photo.vibrance - 50.0).abs() < 1.0e-4);
+    let untouched = blended(
+        &PostSettings::default(),
+        &[contribution(1.0, 0, 1, PostOverrides::default())],
+    );
+    assert_eq!(untouched.grade.photo, regia_render::PhotographicGrade::default());
+}
+
+#[test]
+fn every_photographic_kind_blends_and_keeps_its_invariants() {
+    // A full-weight curve that rises steeply, blended at half weight over the identity, stays a
+    // non-decreasing curve.
+    let steep = [0.0, 0.6, 0.62, 0.64, 0.66, 0.68, 0.7, 1.0];
+    let base = PostSettings::default();
+    let post = blended(
+        &base,
+        &[contribution(
+            0.5,
+            0,
+            1,
+            PostOverrides {
+                curve_master: Some(steep),
+                mixer_sat: Some([100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -100.0]),
+                ..PostOverrides::default()
+            },
+        )],
+    );
+    let knots = post.grade.photo.curve_master;
+    assert!(knots.windows(2).all(|w| w[1] >= w[0]), "{knots:?}");
+    assert!((knots[1] - (1.0 / 7.0 + 0.6) * 0.5).abs() < 1.0e-4, "{knots:?}");
+    let sat = post.grade.photo.mixer_sat;
+    assert!(
+        (sat[0] - 50.0).abs() < 1.0e-4 && (sat[7] + 50.0).abs() < 1.0e-4,
+        "{sat:?}"
+    );
+
+    // Wheel hue blends around the circle: 350° and 10° at equal weight meet at 0°, not 180°.
+    let mut base = PostSettings::default();
+    base.grade.photo.wheel_shadows = [350.0, 40.0, 0.0];
+    let post = blended(
+        &base,
+        &[contribution(
+            0.5,
+            0,
+            1,
+            PostOverrides {
+                wheel_shadows: Some([10.0, 40.0, 20.0]),
+                ..PostOverrides::default()
+            },
+        )],
+    );
+    let wheel = post.grade.photo.wheel_shadows;
+    let hue = if wheel[0] > 180.0 {
+        wheel[0] - 360.0
+    } else {
+        wheel[0]
+    };
+    assert!(hue.abs() < 1.0e-2, "{wheel:?}");
+    assert!((wheel[2] - 10.0).abs() < 1.0e-4, "{wheel:?}");
+
+    // The local-tone switch flips only at half weight or more.
+    let off = PostOverrides {
+        local_tone: Some(false),
+        ..PostOverrides::default()
+    };
+    let light = blended(&PostSettings::default(), &[contribution(0.3, 0, 1, off)]);
+    assert_eq!(light.grade.photo.local_tone, None);
+    let heavy = blended(&PostSettings::default(), &[contribution(0.6, 0, 1, off)]);
+    assert_eq!(heavy.grade.photo.local_tone, Some(false));
 }

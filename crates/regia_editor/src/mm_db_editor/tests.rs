@@ -142,6 +142,7 @@ fn ops_write_the_canonical_bytes_of_the_expected_asset() {
         trim: (0.0, 0.0),
         spans: Vec::new(),
         distance_matched: false,
+        custom_features: Vec::new(),
     });
     let moved = expected.entries.remove(0);
     expected.entries.insert(2, moved);
@@ -330,6 +331,7 @@ fn rebuild_warnings_match_the_runtime_builder() {
         trim: (0.0, 0.0),
         spans: Vec::new(),
         distance_matched: false,
+        custom_features: Vec::new(),
     });
     let dir = temp("rebuild");
     let path = write_source(&dir, &source);

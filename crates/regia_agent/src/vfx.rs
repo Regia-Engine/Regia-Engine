@@ -697,7 +697,8 @@ pub fn set_look(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 
 /// `vfx.stats`: the particle budgets this frame. The profile's pool capacity and smoke
 /// budget, what the CPU scheduler counts against them (live, alpha, mesh, pending uploads),
-/// and each live instance against its system budget.
+/// the live effect count with what the effects cost the CPU in the last frame, and each live
+/// instance against its system budget.
 pub fn stats(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     let Some(scene) = world.get_resource::<regia_vfx::VfxScene>() else {
         return Err(RpcError::new(
@@ -712,6 +713,7 @@ pub fn stats(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
         .map(|settings| settings.profile)
         .unwrap_or_default();
     let stats = scene.budget_stats();
+    let cpu = scene.cpu_times();
     let instances: Vec<Value> = stats
         .instances
         .iter()
@@ -737,6 +739,17 @@ pub fn stats(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
         "smoke_headroom": profile.smoke_budget.saturating_sub(stats.live_alpha),
         "last_scheduled": stats.last_scheduled,
         "pending_jobs": stats.pending_jobs,
+        "live_effects": scene.live_effects(),
+        "cpu": {
+            "spawn_ms": cpu.spawn_ms,
+            "update_ms": cpu.update_ms,
+            "lights_ms": cpu.lights_ms,
+            "upload_ms": cpu.upload_ms,
+            "record_ms": cpu.record_ms,
+            "total_ms": cpu.total_ms,
+            "average_ms": cpu.average_ms,
+            "spawned": cpu.spawned,
+        },
         "instances": instances,
     }))
 }

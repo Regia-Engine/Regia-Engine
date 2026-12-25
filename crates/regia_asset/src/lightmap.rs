@@ -66,7 +66,21 @@ use thiserror::Error;
 use crate::baked_gi::{SectionRef, from_rgb9e5, rgb9e5};
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static LIGHTMAP_ENTRY_CALLS: Cell<u64> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static LIGHTMAP_ENTRY_SCANS: Cell<u64> = const { Cell::new(0) };
 }
 

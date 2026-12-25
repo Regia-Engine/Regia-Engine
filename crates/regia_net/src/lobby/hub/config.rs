@@ -59,8 +59,9 @@ pub const DEFAULT_RELAY_PORT: u16 = 7812;
 /// Allocation ports a fresh `hub.toml` asks the relay to open.
 pub const DEFAULT_RELAY_ALLOCATION_CAP: u16 = 256;
 
-/// Relay control requests one source address may make per second, unless `hub.toml` says otherwise.
-pub const DEFAULT_RELAY_PER_ADDRESS_PER_SEC: u32 = 30;
+/// Relay control requests one source address may make per second, unless `hub.toml` says otherwise:
+/// the relay's own default, so a full match behind one address can join at once.
+pub const DEFAULT_RELAY_PER_ADDRESS_PER_SEC: u32 = crate::relay::RELAY_SOURCE_REQUESTS_PER_SECOND;
 
 /// Player keys one ban file may list. The same cap as `HubServer::set_operator_bans`.
 const BAN_FILE_CAP: usize = 4_096;
@@ -171,7 +172,7 @@ enabled = true
 bind = \"0.0.0.0\"
 port = 7812
 allocation_cap = 256
-per_address_per_sec = 30
+per_address_per_sec = 128
 
 [bans]
 path = \"hub-bans.txt\"
@@ -1384,7 +1385,11 @@ ask_per_address_per_10s = 99
         assert!(fresh.relay.enabled);
         assert_eq!(fresh.relay.port, DEFAULT_RELAY_PORT);
         assert_eq!(fresh.relay.allocation_cap, DEFAULT_RELAY_ALLOCATION_CAP);
-        assert_eq!(fresh.relay.per_address_per_sec, 30);
+        assert_eq!(fresh.relay.per_address_per_sec, DEFAULT_RELAY_PER_ADDRESS_PER_SEC);
+        assert_eq!(
+            DEFAULT_RELAY_PER_ADDRESS_PER_SEC, 128,
+            "the value hub.toml writes"
+        );
         assert_eq!(fresh.bans.path, "hub-bans.txt");
         assert_eq!(fresh.log.dir, "logs");
         assert_eq!(

@@ -149,3 +149,41 @@ A compile cannot be interrupted, and on a DX12 cold start one takes seconds. The
 ends as a deliberate exit, without exit handlers, instead of waiting. Workers that may be abandoned this way are
 spawned with `GpuWorkerBuilder::abandoned_at_exit` (the warm queue's and the material-graph workers); any other GPU
 worker is still waited for within the shared budget. See [warm waits](warm-wait.md).
+
+## GPU teardown after the window is gone (ADR-16433)
+
+Hiding the window does not keep Windows from marking the process not responding. The window handle
+stays alive until the event loop dispatches destruction, and the clean exit used to drop GPU
+resources on that same thread before the loop could pump. The desktop runner now runs the exit
+through the surface step, drops the OS window handles, pumps destruction (the existing drain, at
+most eight turns), and only then drops GPU resources, the device and the pipeline cache. A resource
+destructor still runs, so a save is not skipped. iOS does not return to a pump, so it keeps the
+single full sequence.
+
+The exit logs one line per stage, and an info span `gpu_shutdown` with the field `stage`:
+
+```text
+regia exit: OS windows released; GPU teardown waits for the event loop to pump destruction
+regia exit: gpu stage surface took 1.2 ms
+regia exit: gpu stage pipelines took 40.0 ms
+regia exit: gpu stage buffers/textures took 800.0 ms
+regia exit: gpu stage device/queue took 30.0 ms
+regia exit: gpu driver stages surface 0.0 ms (0 calls, 0 skipped), pipelines 12.0 ms (40 calls, 0 skipped), buffers/textures 700.0 ms (2000 calls, 0 skipped), device/queue 20.0 ms (1 calls, 0 skipped)
+regia exit: drop renderers and GPU resources took 900.0 ms
+```
+
+The renderer frees bind groups and pipelines before buffers and textures. Those objects name the
+allocations; destroying the allocations first makes the driver wait on memory that is still in use.
+
+`CleanExitSettings::skip_gpu_teardown` (default `false`) skips the driver calls after the last
+present. Native GPU objects and the device, including its memory allocator, are leaked. The
+operating system reclaims them when the process exits: WDDM frees the process's device and
+allocations on Windows, the kernel closes the DRM or NVIDIA file descriptors on Linux and Android,
+and the kernel releases Metal devices and IOSurface objects on macOS. The ICD's process-exit detach
+is not relied on. The default path still destroys the device before those handlers (ADR-5794). The
+pipeline cache is read first. User-data destructors, the cache save and the log flush still run.
+The mode does not end the process; the host returns from `main`. There is no agent method. Set the
+field in Rust before the exit, as with `world_drop_deadline`.
+
+On Windows the default log filter also drops the `audio_thread_priority` target
+(`default_filter()`). `DEFAULT_FILTER` itself is unchanged, and `REGIA_LOG` still overrides it.

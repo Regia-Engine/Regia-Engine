@@ -526,6 +526,11 @@ fn param_rows(
                         let r = ui.add(egui::TextEdit::singleline(&mut x).desired_width(90.0));
                         (r.lost_focus() && x != *s).then_some(ParamValue::Text(x))
                     }
+                    (ParamKind::Text, ParamValue::Text(s)) => {
+                        let mut x = s.clone();
+                        let r = ui.add(egui::TextEdit::singleline(&mut x).desired_width(140.0));
+                        (r.lost_focus() && x != *s).then_some(ParamValue::Text(x))
+                    }
                     _ => None,
                 };
                 if let Some(v) = new {

@@ -65,6 +65,10 @@ const GATE_ONLY: &[(&str, &str)] = &[
     ),
     ("render.grey_card", "renders a fixed grey-card scene on the CPU"),
     ("vfx.crash_fireball", "simulates a fixed effect"),
+    (
+        "scatter.impostor_check",
+        "a mutated grid and cell bake a full impostor atlas",
+    ),
 ];
 
 /// One method group.

@@ -141,3 +141,13 @@ depend on thread timing. `docs/06-testing-and-ci.md` in the repository has the f
 
 Related: [Memory per subsystem](memory.md) (`memory.report`, `memory.mark`), [Instant load](instant-load.md)
 (`render.boot_timeline`: the times of the same start-up).
+
+## Launch to play
+
+`regia editor --project P --play-on-start --exit-after-play-frames N --timing-stamp PATH` opens the project's default level, starts play, and writes a `launch-timing` version 1 stamp (ADR-16417). `N` counts presented play frames, including the first. The default and `0` both mean 1. The editor saves nothing on that exit.
+
+`process_start_unix_ms` is the operating system's process start, so time before `main` counts. The other fields are milliseconds after that instant: `window_shown_ms`, `level_loaded_ms`, `play_started_ms`, `first_play_present_ms`. A headless run uses the first completed play frame as the present and records `window_shown_ms` when the loop is ready. The intervals satisfy `window_shown_ms <= level_loaded_ms <= play_started_ms <= first_play_present_ms`.
+
+`cargo xtask launch-to-play [--project P] [--runs 7] [--cold] [--json] [--check]` launches one extra warm-up and reports the median and the min-max. `--cold` on Linux drops the page cache first. On Windows and macOS it prints `cold_unavailable`, exits 0 and records nothing. `--check` prints `recorded, not enforced (n/3)` until three warm recordings exist, then the warm first-present median must be within 3 seconds and within the first recording's ceiling.
+
+Error codes (stderr, lowercase): `cold_unavailable`, `launch_stamp_json`, `launch_stamp_unreadable`, `launch_stamp_field`, `launch_editor_missing`. Once three warm recordings exist, a median past 3 seconds or past the first recording's ceiling prints `over_budget` and exits 1. `evict_failed` is printed when a page-cache drop on Linux cannot advise a file.

@@ -87,9 +87,17 @@ reload's structured outcome:
   "detail": "Reloaded in 1.3 s (12 types, 340 instances)",
   "toast": "Reloaded in 1.3 s (12 types, 340 instances)",
   "elapsed_ms": 1300, "types": 12, "instances": 340,
-  "scripts_rebuilt": 3, "scripts_dropped": 0
+  "scripts_rebuilt": 3, "scripts_dropped": 0,
+  "diagnostics": []
 }
 ```
+
+`diagnostics` is the same array `agent.build_game` returns: `level`, `message`, and when the
+compiler reported them `file` and `line`. `code`, `column` and `suggestion` are present and null
+when cargo's hot-reload parser has no value for them. A refusal that did not run cargo leaves the
+array empty. A failed compile fills it with the error diagnostics, including file and line.
+`editor.code_status` carries the same array for the last report, so `regia://diagnostics/latest`
+can read it without walking jobs (see [MCP resources](mcp.md)).
 
 `scripts_rebuilt` counts the game's script slots (`Scripts` on an entity) that the reload built
 again through the new library: their next tick runs the new code, with their reflected fields

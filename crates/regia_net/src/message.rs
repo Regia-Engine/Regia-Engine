@@ -411,8 +411,9 @@ fn clear_erased<M: NetMessage>(world: &mut World) {
 #[cfg_attr(feature = "ecs", derive(Resource))]
 #[derive(Debug, Default, Clone)]
 pub struct NetMessageRegistry {
-    types: Vec<MessageType>,
-    by_type: HashMap<TypeId, u16>,
+    // Shared, so the copy the apply takes each tick (`dispatch_copy`) is a reference-count bump.
+    types: std::sync::Arc<Vec<MessageType>>,
+    by_type: std::sync::Arc<HashMap<TypeId, u16>>,
     /// Counters per registered type, by index.
     pub counters: Vec<MessageCounters>,
 }
@@ -427,7 +428,7 @@ impl NetMessageRegistry {
         M::layout(&mut h);
         let index = self.types.len() as u16;
         let name = M::message_id();
-        self.types.push(MessageType {
+        std::sync::Arc::make_mut(&mut self.types).push(MessageType {
             name,
             stable_id: message_stable_id(name),
             version: M::VERSION,
@@ -446,9 +447,23 @@ impl NetMessageRegistry {
             #[cfg(feature = "ecs")]
             clear: clear_erased::<M>,
         });
-        self.by_type.insert(TypeId::of::<M>(), index);
+        std::sync::Arc::make_mut(&mut self.by_type).insert(TypeId::of::<M>(), index);
         self.counters.push(MessageCounters::default());
         index
+    }
+
+    /// The types without the counters: what a tick's apply dispatches with, while the counters
+    /// stay on the world's registry. Allocates nothing.
+    ///
+    /// Only the ECS runtime calls this. An ECS-free build has no apply step, so the method is not
+    /// compiled there.
+    #[cfg(feature = "ecs")]
+    pub(crate) fn dispatch_copy(&self) -> Self {
+        Self {
+            types: self.types.clone(),
+            by_type: self.by_type.clone(),
+            counters: Vec::new(),
+        }
     }
 
     /// The index of a registered type.
@@ -491,7 +506,7 @@ impl NetMessageRegistry {
     pub fn hash_into(&self, h: &mut LayoutHasher) {
         h.write_str("messages");
         h.write_u64(self.types.len() as u64);
-        for t in &self.types {
+        for t in self.types.iter() {
             h.write_str(t.name);
             h.write_u64(u64::from(t.version));
             h.write_str(t.direction.as_str());

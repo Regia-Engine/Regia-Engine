@@ -103,6 +103,7 @@ fn resolved(world: &mut World, camera: Entity) -> (LensEffects, LensEffects) {
     let requested = post.lens_effects;
     if let Some(settings) = world.get_resource::<RenderSettings>() {
         gate_lens_effects(&mut post, &settings.profile);
+        regia_render::gate_local_tone(&mut post, &settings.profile);
     }
     (requested, post.lens_effects)
 }

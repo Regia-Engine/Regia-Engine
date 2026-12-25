@@ -38,7 +38,7 @@ struct Frame {
 @group(0) @binding(0) var<uniform> frame: Frame;
 
 // `layout::MAX_EMITTERS`. Event ranks index the link and child-init tables with this bound.
-const MAX_EMITTERS: u32 = 256u;
+const MAX_EMITTERS: u32 = 4096u;
 
 // PCG-style 32-bit hash (O'Neill 2014); integer-exact, so results are portable.
 fn hash_u32(seed: u32) -> u32 {
@@ -211,6 +211,7 @@ struct Emitter {
     kill_axis_x: vec4<f32>,
     kill_axis_y: vec4<f32>,
     kill_axis_z: vec4<f32>,
+    art: vec4<u32>,
 };
 
 struct SpawnJob {
@@ -441,8 +442,34 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
         pos_age[i] = vec4<f32>(pa.xyz, vl.w);
         return;
     }
-    // depth-buffer collision: e.kill.y: 0 none, 1 slide, 2 kill
-    if (e.kill.y >= 1.0) {
+    // e.kill.y: 0 none, 1 slide, 2 kill (depth-buffer collision), 3 ground follow
+    if (e.kill.y > 2.5) {
+        // Ground follow: the particle rides the visible surface under its own (x, z). The ray
+        // through a particle off the surface meets it at another (x, z), so the height comes from
+        // fixed-point steps: the height found through one guess is the next guess, exact after one
+        // step on level ground and converging on any slope the camera sees the face of.
+        var guess = pa.xyz;
+        var hit = vec4<f32>(0.0);
+        var seen = false;
+        for (var n = 0u; n < 4u; n++) {
+            let clip = frame.view_proj * vec4<f32>(guess, 1.0);
+            let ndc = clip.xyz / max(clip.w, 1e-6);
+            let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 1.0 - (ndc.y * 0.5 + 0.5));
+            seen = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && ndc.z > 0.0 && ndc.z < 1.0;
+            if (!seen) { break; }
+            hit = world_from_depth(uv, textureSampleLevel(depth_tex, depth_sampler, uv, 0i));
+            guess = vec3<f32>(pa.x, hit.y, pa.z);
+        }
+        // A surface found away from the particle's column is nearer geometry hiding the ground (or
+        // the sky): keep the height. The slack covers a depth pixel's footprint, which grows with
+        // distance. `kill_axis_x.w` is the reach.
+        let miss = hit.xz - pa.xz;
+        let slack = 0.25 + 0.02 * hit.w;
+        if (seen && dot(miss, miss) <= slack * slack && abs(hit.y - pa.y) <= e.kill_axis_x.w) {
+            pa = vec4<f32>(pa.x, hit.y + e.kill.z, pa.z, pa.w);
+            vel_life[i] = vec4<f32>(v.x, 0.0, v.z, vl.w);
+        }
+    } else if (e.kill.y >= 1.0) {
         let clip = frame.view_proj * vec4<f32>(pa.xyz, 1.0);
         let ndc = clip.xyz / max(clip.w, 1e-6);
         let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 1.0 - (ndc.y * 0.5 + 0.5));
@@ -951,6 +978,12 @@ fn sample_local(init: ChildInit, s: u32) -> vec3<f32> {
         let sc = det_sin_cos(phi);
         return vec3<f32>(r * sc.y, r * sc.x, l);
     }
+    if (kind == 4u) {
+        let r = sqrt(lerp(init.shape.z, init.shape.w, child_unit(s, 0u)));
+        let phi = TAU * child_unit(s, 1u);
+        let sc = det_sin_cos(phi);
+        return vec3<f32>(r * sc.y, r * sc.x, 0.0);
+    }
     return vec3<f32>(0.0);
 }
 
@@ -1188,6 +1221,7 @@ struct Emitter {
     kill_axis_x: vec4<f32>,
     kill_axis_y: vec4<f32>,
     kill_axis_z: vec4<f32>,
+    art: vec4<u32>,
 };
 
 @group(1) @binding(0) var<storage, read> pos_age: array<vec4<f32>>;
@@ -1207,9 +1241,234 @@ struct Emitter {
 // The 256 px fireball sheet (`atlas::FIREBALL_*`), mipmapped, 4× anisotropic.
 @group(1) @binding(13) var fireball_tex: texture_2d<f32>;
 @group(1) @binding(14) var fireball_sampler: sampler;
+// Host particle art (`.vfx.ron` v10, `art.rs`): the shared texture array, its linear and nearest
+// samplers, and the explicit UV rect table (`art::ART_MAX_RECTS`).
+@group(1) @binding(15) var art_tex: texture_2d_array<f32>;
+@group(1) @binding(16) var art_linear: sampler;
+@group(1) @binding(17) var art_nearest: sampler;
+@group(1) @binding(18) var<uniform> art_rects: array<vec4<f32>, 256>;
 
 fn particle_of(list: u32, instance: u32) -> u32 {
     return lists[list + instance].y;
+}
+
+// `Emitter.art` flag bits (`art::flags`).
+const ART_TEXTURED: u32 = 1u;
+const ART_PREMULTIPLIED: u32 = 2u;
+const ART_NEAREST: u32 = 16u;
+const ART_NO_MIPS: u32 = 32u;
+const ART_LIT: u32 = 64u;
+const ART_NORMAL_MAP: u32 = 128u;
+const ART_RECTS: u32 = 256u;
+// Side of an art layer in texels (`art::ART_SIZE`).
+const ART_SIZE: f32 = 256.0;
+
+// One frame of a textured emitter: its rect in the layer (xy origin, zw size; v down the image)
+// and the array layer.
+struct ArtFrame {
+    rect: vec4<f32>,
+    layer: u32,
+};
+
+// Frame `f` of the art record `art` (`art::art_record`): a cell of the cols × rows grid, or rect
+// `f` of the explicit run. Frames past one sheet continue on the texture's next layer, and the
+// last layer holds the rest.
+fn art_frame(art: vec4<u32>, f: u32) -> ArtFrame {
+    let layers = max(art.w >> 16u, 1u);
+    var per_layer = 1u;
+    var rect = vec4<f32>(0.0, 0.0, 1.0, 1.0);
+    if ((art.x & ART_RECTS) != 0u) {
+        per_layer = max(art.z >> 16u, 1u);
+        rect = art_rects[min((art.z & 0xffffu) + f % per_layer, 255u)];
+    } else {
+        let cols = max(art.w & 0xffu, 1u);
+        let rows = max((art.w >> 8u) & 0xffu, 1u);
+        per_layer = cols * rows;
+        let cell = f % per_layer;
+        rect = vec4<f32>(f32(cell % cols) / f32(cols), f32(cell / cols) / f32(rows), 1.0 / f32(cols), 1.0 / f32(rows));
+    }
+    return ArtFrame(rect, (art.y & 0xffu) + min(f / per_layer, layers - 1u));
+}
+
+// The normal-map layer that goes with colour layer `layer`: the same layer offset when the
+// normal map has as many layers, its last layer otherwise.
+fn art_normal_layer(art: vec4<u32>, layer: u32) -> u32 {
+    let normal_layers = max((art.y >> 16u) & 0xffu, 1u);
+    return ((art.y >> 8u) & 0xffu) + min(layer - (art.y & 0xffu), normal_layers - 1u);
+}
+
+// The flipbook frame of a particle (`quality::flipbook_cursor`, no cross-fade).
+fn art_cursor(e: Emitter, t: f32, age: f32, phase_seed: f32) -> u32 {
+    let frames = max(u32(e.flip.y), 1u);
+    if (frames <= 1u) {
+        return 0u;
+    }
+    let n = f32(frames);
+    let phase = select(0.0, fract(phase_seed), e.flip.w > 0.5);
+    let cursor = select(t * n, max(age, 0.0) * e.flip.z, e.flip.z > 0.0) + phase * n;
+    let wrapped = cursor - floor(cursor / n) * n;
+    return min(u32(wrapped), frames - 1u);
+}
+
+// A sheet coordinate under the texture's address mode (`render.texture.address`): clamp, repeat
+// or mirror.
+fn art_address(uv: vec2<f32>, flags: u32) -> vec2<f32> {
+    let mode = (flags >> 2u) & 3u;
+    if (mode == 1u) {
+        return fract(uv);
+    }
+    if (mode == 2u) {
+        let m = uv - 2.0 * floor(uv * 0.5);
+        return select(m, vec2<f32>(2.0) - m, m > vec2<f32>(1.0));
+    }
+    return clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+// The isotropic level of detail of a footprint whose screen gradients are `gx`, `gy` (in layer
+// UV): log2 of the longer axis in texels, the scale factor of the Vulkan specification's
+// isotropic LOD (§ "Scale Factor and Level of Detail Operation"). The art samplers have no
+// anisotropy, so this level matches the one an implicit or gradient sample selects.
+fn art_lod(gx: vec2<f32>, gy: vec2<f32>) -> f32 {
+    let tx = gx * ART_SIZE;
+    let ty = gy * ART_SIZE;
+    return 0.5 * log2(max(max(dot(tx, tx), dot(ty, ty)), 1e-12));
+}
+
+// One art sample at the level the caller's gradients select (taken in uniform control flow);
+// `NO_MIPS` reads the full-resolution level. An explicit level runs at the full sample rate,
+// where explicit-gradient samples run at a fraction of it on current desktop parts; the
+// cross-faded flipbook takes two of these per fragment.
+fn art_sample(uv: vec2<f32>, layer: u32, flags: u32, gx: vec2<f32>, gy: vec2<f32>) -> vec4<f32> {
+    let lod = select(art_lod(gx, gy), 0.0, (flags & ART_NO_MIPS) != 0u);
+    if ((flags & ART_NEAREST) != 0u) {
+        return textureSampleLevel(art_tex, art_nearest, uv, layer, lod);
+    }
+    return textureSampleLevel(art_tex, art_linear, uv, layer, lod);
+}
+
+// `art_sample` at `max(λ + bias, floor_lod)`. `bias` is the Vulkan LOD bias (added to λ before
+// the level is clamped). The first frame of a cross-fade keeps `art_sample`; only the second
+// frame uses this (ADR-16460).
+fn art_sample_biased(uv: vec2<f32>, layer: u32, flags: u32, gx: vec2<f32>, gy: vec2<f32>, bias: f32, floor_lod: f32) -> vec4<f32> {
+    let base = select(art_lod(gx, gy), 0.0, (flags & ART_NO_MIPS) != 0u);
+    let lod = max(base + bias, floor_lod);
+    if ((flags & ART_NEAREST) != 0u) {
+        return textureSampleLevel(art_tex, art_nearest, uv, layer, lod);
+    }
+    return textureSampleLevel(art_tex, art_linear, uv, layer, lod);
+}
+
+// A tangent-space normal from a normal-map layer. The array is sRGB, so the sample is encoded
+// back with the sRGB transfer function (IEC 61966-2-1) before the usual `2 v - 1` unpack.
+fn art_normal(uv: vec2<f32>, layer: u32, flags: u32, gx: vec2<f32>, gy: vec2<f32>) -> vec3<f32> {
+    let c = clamp(art_sample(uv, layer, flags, gx, gy).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let e = select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), c * 12.92, c <= vec3<f32>(0.0031308));
+    let n = e * 2.0 - vec3<f32>(1.0);
+    return normalize(vec3<f32>(n.xy, max(n.z, 0.05)));
+}
+
+// Light reaching a lit particle surface of world normal `n` (display-referred, like a lit
+// sprite): Lambert from the sun over the frame's ambient floor; under a sky (ADR-1425) the sun
+// plus the sky from above and the ground from below by the normal's world-up facing. Lit mesh
+// assets and lit particle materials share it.
+fn particle_light(n: vec3<f32>) -> vec3<f32> {
+    let sun_len = length(frame.light0.xyz);
+    let sun = select(vec3<f32>(0.0, 1.0, 0.0), frame.light0.xyz / max(sun_len, 1e-6), sun_len > 1e-4);
+    let ndl = max(dot(n, sun), 0.0);
+    if (frame.sky_up.w > 0.5) {
+        let facing = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+        return frame.light1.rgb * ndl + mix(frame.sky_down.rgb, frame.sky_up.rgb, facing);
+    }
+    let amb = clamp(frame.light0.w, 0.0, 1.0);
+    return frame.light1.rgb * (amb + (1.0 - amb) * ndl);
+}
+"#;
+
+/// Group-2 water-surface depth and column optics bindings shared by billboard, mesh-particle
+/// and trail pipelines (ADR-15783). When no water surface is active (`flags.x < 0.5`),
+/// `apply_water_column` returns the unchanged premultiplied output with zero texture loads.
+pub const WATER_SURFACE_BINDINGS: &str = r#"
+struct WaterSurfaceParams {
+    flags: vec4<f32>,   // x = active (0/1), y = eye underwater (0/1), z = surface_y, w = unused
+    sigma_t: vec4<f32>, // rgb = underwater extinction (m^-1), w = unused
+    volume: vec4<f32>,  // rgb = underwater column in-scatter (target units), w = unused
+};
+
+@group(2) @binding(0) var<uniform> water_params: WaterSurfaceParams;
+@group(2) @binding(1) var water_depth_tex: texture_depth_2d;
+@group(2) @binding(2) var water_optics_tex: texture_2d<f32>;
+
+// Depth-tests a particle or trail fragment against the published water surface and applies
+// Beer-Lambert column attenuation and underwater in-scatter (ADR-15783).
+fn apply_water_column(
+    frag_pos: vec2<f32>,
+    world: vec3<f32>,
+    p_depth: f32,
+    rgb: vec3<f32>,
+    alpha: f32,
+    additive_share: f32,
+    keep_alpha: bool,
+) -> vec4<f32> {
+    let add_s = clamp(additive_share, 0.0, 1.0);
+    let alpha_weight = select(1.0 - add_s, 1.0, keep_alpha);
+    if (water_params.flags.x < 0.5) {
+        return vec4<f32>(rgb * alpha, alpha * alpha_weight);
+    }
+    let uv = clamp(frag_pos * frame.viewport.zw, vec2<f32>(0.0), vec2<f32>(0.99999));
+    let wdim = textureDimensions(water_depth_tex, 0);
+    let wpx = clamp(
+        vec2<i32>(uv * vec2<f32>(wdim)),
+        vec2<i32>(0),
+        vec2<i32>(wdim) - vec2<i32>(1),
+    );
+    let wd = textureLoad(water_depth_tex, wpx, 0);
+    let has_surf = wd < 1.0;
+    let wuv = (vec2<f32>(wpx) + vec2<f32>(0.5)) / vec2<f32>(wdim);
+    let surf_w = world_from_depth(wuv, wd);
+    let ray = world - frame.cam_pos_near.xyz;
+    let ray_len = max(length(ray), 1e-4);
+    let view_ray = (frame.view * vec4<f32>(ray / ray_len, 0.0)).xyz;
+    let cos_fwd = max(-view_ray.z, 0.1);
+    let dist_p = max(p_depth, 0.0) / cos_fwd;
+    if (water_params.flags.y < 0.5) {
+        // Above-water eye: particles in front of the water surface stay unchanged.
+        if (!has_surf || p_depth <= surf_w.w + 0.01) {
+            return vec4<f32>(rgb * alpha, alpha * alpha_weight);
+        }
+        let optics = textureLoad(water_optics_tex, wpx, 0);
+        let surf_t = clamp(optics.a, 0.0, 1.0);
+        if (surf_t <= 1e-4) {
+            return vec4<f32>(0.0);
+        }
+        let dist_s = length(surf_w.xyz - frame.cam_pos_near.xyz);
+        let d_w = max(dist_p - dist_s, 0.0);
+        let t_w = exp(-max(optics.rgb, vec3<f32>(0.0)) * d_w);
+        let t_mean = dot(t_w, vec3<f32>(0.33333334));
+        return vec4<f32>(
+            rgb * t_w * (surf_t * alpha),
+            alpha * surf_t * t_mean * alpha_weight,
+        );
+    }
+    // Underwater eye: particles on the water side travel through the water column from the eye;
+    // particles past the underside surface cross Snell's window then the water column.
+    if (!has_surf || p_depth <= surf_w.w + 0.01) {
+        let t_w = exp(-max(water_params.sigma_t.rgb, vec3<f32>(0.0)) * dist_p);
+        let inscatter = water_params.volume.rgb * (vec3<f32>(1.0) - t_w);
+        let out_rgb = rgb * t_w + inscatter * (1.0 - add_s);
+        return vec4<f32>(out_rgb * alpha, alpha * alpha_weight);
+    }
+    let optics = textureLoad(water_optics_tex, wpx, 0);
+    let surf_t = clamp(optics.a, 0.0, 1.0);
+    if (surf_t <= 1e-4) {
+        return vec4<f32>(0.0);
+    }
+    let dist_s = length(surf_w.xyz - frame.cam_pos_near.xyz);
+    let t_s = exp(-max(water_params.sigma_t.rgb, vec3<f32>(0.0)) * dist_s);
+    let t_mean = dot(t_s, vec3<f32>(0.33333334));
+    return vec4<f32>(
+        rgb * t_s * (surf_t * alpha),
+        alpha * surf_t * t_mean * alpha_weight,
+    );
 }
 "#;
 
@@ -1218,6 +1477,28 @@ pub const BILLBOARD: &str = r#"
 override list_base: u32 = 0u;
 // 1: this pipeline draws only heat-haze particles (before every other list); 0: it skips them.
 override haze_pass: u32 = 0u;
+// 1: hardware additive-blend pipeline (no underwater in-scatter added); 0: premultiplied alpha.
+override additive_pass: u32 = 0u;
+// The billboard paths this pipeline's fragment stage keeps (`FEAT_*`, set by the host from the
+// emitters it draws). A path the mask drops is constant-folded away: a branch that no fragment
+// takes still costs every fragment its registers and occupancy, so a list of built-in puffs
+// does not pay for host art and the reverse. The default keeps every path.
+override billboard_features: u32 = 31u;
+// The particle material graph this pipeline draws (`Emitter.events.w`, ADR-16099): 0 draws the
+// emitters without a graph, `n` only the emitters of graph slot `n`. A graph pipeline's
+// `tile_scale` carries the graph's inputs (normalized age, flipbook frame, frame blend) instead of
+// the sprite rect: its fragment stage samples no sprite.
+override graph_id: u32 = 0u;
+// Second-frame sample of a cross-faded flipbook (ADR-16460). 0 fetches it at the same level as
+// the first frame. 1 and 2 add that many to its isotropic level. 3, 4 and 5 skip it when the
+// sprite is under 16, 32 or 48 pixels. 6 reads it no finer than level 4. The host passes this
+// only when it is not 0, so the default pipelines keep the two-sample cross-fade.
+override art_blend_mode: u32 = 0u;
+const FEAT_BUILTIN: u32 = 1u;
+const FEAT_ART: u32 = 2u;
+const FEAT_ART_LIT: u32 = 4u;
+const FEAT_ART_PREMULTIPLIED: u32 = 8u;
+const FEAT_ART_BLEND: u32 = 16u;
 
 struct VsOut {
     @builtin(position) position: vec4<f32>,
@@ -1228,7 +1509,9 @@ struct VsOut {
     @location(4) tile_b: vec4<f32>,     // second flipbook frame
     @location(5) shade: vec4<f32>,      // blend, lit, emissive (haze px on a haze card), self-shadow
     @location(6) world: vec3<f32>,
-    @location(7) @interpolate(flat) sheet: u32, // 1: the fireball sheet, 0: the 64 px atlas
+    @location(7) @interpolate(flat) sheet: u32, // 1: the fireball sheet, 0: the 64 px atlas, 2: host art
+    // Host art (sheet 2): x frame-a layer, y frame-b layer, z `art::flags`, w normal-map layer.
+    @location(8) @interpolate(flat) art: vec4<u32>,
 };
 
 // Black-body chromaticity in linear sRGB, normalised to its largest channel, for 900–3500 K
@@ -1338,7 +1621,13 @@ fn vs_billboard(
     if (is_haze != (haze_pass == 1u)) {
         // A constructor, not a function-local `var` of the struct (ADR-026).
         let z4 = vec4<f32>(0.0);
-        return VsOut(vec4<f32>(0.0, 0.0, -2.0, 1.0), z4, z4, vec2<f32>(0.0), z4, z4, z4, vec3<f32>(0.0), 0u);
+        return VsOut(vec4<f32>(0.0, 0.0, -2.0, 1.0), z4, z4, vec2<f32>(0.0), z4, z4, z4, vec3<f32>(0.0), 0u, vec4<u32>(0u));
+    }
+    // A material-graph emitter draws only in its graph's pipeline (and a missing graph, slot
+    // `0xffffffff`, in none); the built-in and art pipelines skip it.
+    if (e.events.w != graph_id) {
+        let z4 = vec4<f32>(0.0);
+        return VsOut(vec4<f32>(0.0, 0.0, -2.0, 1.0), z4, z4, vec2<f32>(0.0), z4, z4, z4, vec3<f32>(0.0), 0u, vec4<u32>(0u));
     }
     // Low-resolution soft particles (`VfxProfile::soft_particle_res`): in mode 1 this full-res
     // pass skips the soft emitters (dust, smoke, billows; drawn into the low-res layer), in
@@ -1347,7 +1636,7 @@ fn vs_billboard(
     let is_soft = e.curl.w > 0.5;
     if ((soft_mode == 1u && is_soft) || (soft_mode == 2u && !is_soft)) {
         let z4 = vec4<f32>(0.0);
-        return VsOut(vec4<f32>(0.0, 0.0, -2.0, 1.0), z4, z4, vec2<f32>(0.0), z4, z4, z4, vec3<f32>(0.0), 0u);
+        return VsOut(vec4<f32>(0.0, 0.0, -2.0, 1.0), z4, z4, vec2<f32>(0.0), z4, z4, z4, vec3<f32>(0.0), 0u, vec4<u32>(0u));
     }
 
     var size = at.x * lut_scalar(e.curve_ids.x, t);
@@ -1428,18 +1717,41 @@ fn vs_billboard(
     let view_p = frame.view * vec4<f32>(world, 1.0);
     // Atlas UVs are the 8×4 grid (`tile % 8`, `tile / 8`), not the flipbook's own
     // cols×rows: several sheets share one texture. `tile_rect` matches `atlas::TILES_X`.
+    var rect_a = tile_rect(base + frame_i);
+    var rect_b = tile_rect(base + frame_n);
+    var sheet = select(0u, 1u, base >= FIREBALL_TILE0);
+    var art = vec4<u32>(0u);
+    var builtin_lit = e.quality.y;
+    if ((e.art.x & ART_TEXTURED) != 0u) {
+        // Host art: the frame's own grid cell or UV rect in the emitter's array layers. The
+        // built-in puff lighting reads the atlas, so a textured emitter shades through its
+        // material flags (`ART_LIT`) instead.
+        let fa = art_frame(e.art, frame_i);
+        let fb = art_frame(e.art, frame_n);
+        rect_a = fa.rect;
+        rect_b = fb.rect;
+        sheet = 2u;
+        art = vec4<u32>(fa.layer, fb.layer, e.art.x, art_normal_layer(e.art, fa.layer));
+        builtin_lit = 0.0;
+    }
+    if (graph_id != 0u) {
+        // The graph's particle inputs (`fs_billboard_graph`); a graph emitter has no sprite rect.
+        rect_a = vec4<f32>(t, f32(frame_i), blend, 0.0);
+        builtin_lit = 0.0;
+    }
     return VsOut(
         position,
         vec4<f32>(rgb, alpha),
-        tile_rect(base + frame_i),
+        rect_a,
         uv_corner * 0.5 + vec2<f32>(0.5),
         // Camera-facing quads are spheres of half their size; stretched streaks stay flat.
         // w: the sprite's rotation, so lit puffs turn their sprite-space normal to the screen.
         vec4<f32>(e.kill.w, select(-view_p.z, centre_depth, sphere_r > 0.0), sphere_r, select(rot, 0.0, u32(e.render.x) == 1u)),
-        tile_rect(base + frame_n),
-        vec4<f32>(blend, e.quality.y, select(e.quality.x, e.origin.w, is_haze), e.quality.z),
+        rect_b,
+        vec4<f32>(blend, builtin_lit, select(e.quality.x, e.origin.w, is_haze), e.quality.z),
         world,
-        select(0u, 1u, base >= FIREBALL_TILE0),
+        sheet,
+        art,
     );
 }
 
@@ -1458,47 +1770,10 @@ fn haze(in: VsOut, mask: f32) -> vec4<f32> {
     return vec4<f32>(bent * mask, mask);
 }
 
-@fragment
-fn fs_billboard(in: VsOut) -> @location(0) vec4<f32> {
-    let on_sheet = in.sheet == 1u;
-    // Half a texel of the tile in use stops bleeding into the neighbour.
-    let inset = select(0.5 / 64.0, 0.5 / 256.0, on_sheet);
-    // local_uv.y grows up the screen; atlas rows grow down the image, so the tile's top
-    // row (v = −1 in `atlas.rs`, where flame tips and tongues are drawn) maps to the top.
-    let local = clamp(vec2<f32>(in.local_uv.x, 1.0 - in.local_uv.y), vec2<f32>(inset), vec2<f32>(1.0 - inset));
-    let uv = in.tile_scale.xy + local * in.tile_scale.zw;
-    let uv_b = in.tile_b.xy + local * in.tile_b.zw;
-    // Gradients in uniform control flow, then explicit-gradient samples in the branch.
-    let gx = dpdx(uv);
-    let gy = dpdy(uv);
-    var tex_a: vec4<f32>;
-    var tex_b: vec4<f32>;
-    if (on_sheet) {
-        // +0.5 mip bias: a far fireball card takes a smaller level (cheaper, no shimmer).
-        let k = 1.41421356;
-        tex_a = textureSampleGrad(fireball_tex, fireball_sampler, uv, gx * k, gy * k);
-        tex_b = textureSampleGrad(fireball_tex, fireball_sampler, uv_b, gx * k, gy * k);
-    } else {
-        // The 64 px atlas has one level: an explicit level 0 is the same texel as an implicit
-        // sample, at the full-rate sample instruction (explicit gradients are slower on RDNA).
-        tex_a = textureSampleLevel(atlas, atlas_sampler, uv, 0.0);
-        tex_b = textureSampleLevel(atlas, atlas_sampler, uv_b, 0.0);
-    }
-    let tex = mix(tex_a, tex_b, clamp(in.shade.x, 0.0, 1.0));
-    var alpha = in.color.a * tex.a;
-    // Empty texels (a sprite's clear corners and fringe, about a third of a puff quad)
-    // contribute exactly nothing in both blend modes: skip the depth fetch, the lighting
-    // and the blend. Haze cards bend the scene everywhere their mask is not zero.
-    if (haze_pass == 0u && alpha <= 0.0) {
-        discard;
-    }
-    if (haze_pass == 1u) {
-        // Haze needs a bound post-decal scene copy (`frame.decal.z`).
-        if (frame.decal.z < 0.5) {
-            discard;
-        }
-        return haze(in, clamp(alpha, 0.0, 1.0));
-    }
+// Soft-particle fades of a billboard fragment: the spherical billboard's chord opacity or the
+// flat soft fade against the scene depth (`alpha` unchanged when the emitter has neither).
+fn soft_fade(in: VsOut, alpha_in: f32) -> f32 {
+    var alpha = alpha_in;
     let spherical = in.soft_depth.z > 0.0;
     if (spherical) {
         // Spherical billboard (Umenhoffer, Szirmay-Kalos & Szijártó, "Spherical Billboards
@@ -1534,7 +1809,98 @@ fn fs_billboard(in: VsOut) -> @location(0) vec4<f32> {
         let x = clamp((surface.w - in.soft_depth.y) / max(in.soft_depth.x, 1e-4), 0.0, 1.0);
         alpha = alpha * (x * x * (3.0 - 2.0 * x));
     }
-    if (in.shade.y > 0.5 && !on_sheet) {
+    return alpha;
+}
+
+@fragment
+fn fs_billboard(in: VsOut) -> @location(0) vec4<f32> {
+    let builtin = (billboard_features & FEAT_BUILTIN) != 0u;
+    let on_sheet = builtin && in.sheet == 1u;
+    let on_art = (billboard_features & FEAT_ART) != 0u && in.sheet == 2u;
+    let art_flags = in.art.z;
+    let premultiplied = (billboard_features & FEAT_ART_PREMULTIPLIED) != 0u
+        && on_art
+        && (art_flags & ART_PREMULTIPLIED) != 0u;
+    // Half a texel of the tile in use stops bleeding into the neighbour (host art: half a
+    // texel of the 256-texel layer, in units of the frame's rect).
+    let inset = select(0.5 / 64.0, 0.5 / 256.0, on_sheet);
+    let art_inset = min(vec2<f32>(0.5 / ART_SIZE) / max(abs(in.tile_scale.zw), vec2<f32>(1e-4)), vec2<f32>(0.49));
+    let inset2 = select(vec2<f32>(inset), art_inset, on_art);
+    // local_uv.y grows up the screen; atlas rows grow down the image, so the tile's top
+    // row (v = −1 in `atlas.rs`, where flame tips and tongues are drawn) maps to the top.
+    let local = clamp(vec2<f32>(in.local_uv.x, 1.0 - in.local_uv.y), inset2, vec2<f32>(1.0) - inset2);
+    let uv = in.tile_scale.xy + local * in.tile_scale.zw;
+    let uv_b = in.tile_b.xy + local * in.tile_b.zw;
+    // Gradients in uniform control flow, then explicit-gradient samples in the branch. Host
+    // art takes them before its address mode wraps the coordinate, so a repeat seam keeps the
+    // fine level.
+    let gx = dpdx(uv);
+    let gy = dpdy(uv);
+    // UV change per pixel of the sprite. Modes 3..5 of `art_blend_mode` read it; every other
+    // pipeline leaves it unused, so the derivatives drop out of those pipelines.
+    let sprite_span = max(length(dpdx(in.local_uv)), length(dpdy(in.local_uv)));
+    let art_uv = art_address(uv, art_flags);
+    var tex_a: vec4<f32>;
+    var tex_b: vec4<f32>;
+    if (on_art) {
+        tex_a = art_sample(art_uv, in.art.x, art_flags, gx, gy);
+        tex_b = tex_a;
+        if ((billboard_features & FEAT_ART_BLEND) != 0u) {
+            // Mode 0 fetches both frames at the same level, outside a branch, so the two samples
+            // issue together. A particle between no two frames keeps its first frame. The mode is
+            // a pipeline constant: the other arm is not in the default pipelines.
+            if (art_blend_mode == 0u) {
+                let b = art_sample(art_address(uv_b, art_flags), in.art.y, art_flags, gx, gy);
+                tex_b = select(tex_a, b, in.shade.x > 0.0);
+            } else if (art_blend_mode <= 2u || art_blend_mode == 6u) {
+                let bias = select(0.0, select(1.0, 2.0, art_blend_mode == 2u), art_blend_mode != 6u);
+                let floor_lod = select(0.0, 4.0, art_blend_mode == 6u);
+                let b = art_sample_biased(art_address(uv_b, art_flags), in.art.y, art_flags, gx, gy, bias, floor_lod);
+                tex_b = select(tex_a, b, in.shade.x > 0.0);
+            } else {
+                let px = select(1.0 / sprite_span, 1e6, sprite_span < 1e-6);
+                var limit = 32.0;
+                if (art_blend_mode == 3u) {
+                    limit = 16.0;
+                } else if (art_blend_mode == 5u) {
+                    limit = 48.0;
+                }
+                if (px >= limit) {
+                    let b = art_sample(art_address(uv_b, art_flags), in.art.y, art_flags, gx, gy);
+                    tex_b = select(tex_a, b, in.shade.x > 0.0);
+                }
+            }
+        }
+    } else if (on_sheet) {
+        // +0.5 mip bias: a far fireball card takes a smaller level (cheaper, no shimmer).
+        let k = 1.41421356;
+        tex_a = textureSampleGrad(fireball_tex, fireball_sampler, uv, gx * k, gy * k);
+        tex_b = textureSampleGrad(fireball_tex, fireball_sampler, uv_b, gx * k, gy * k);
+    } else {
+        // The 64 px atlas has one level: an explicit level 0 is the same texel as an implicit
+        // sample, at the full-rate sample instruction (explicit gradients are slower on RDNA).
+        tex_a = textureSampleLevel(atlas, atlas_sampler, uv, 0.0);
+        tex_b = textureSampleLevel(atlas, atlas_sampler, uv_b, 0.0);
+    }
+    let tex = mix(tex_a, tex_b, clamp(in.shade.x, 0.0, 1.0));
+    // A premultiplied texture carries its own coverage in `tex.a` and may add light where it
+    // is zero (glow over a clear texel), so the particle alpha alone is the fade weight.
+    var alpha = in.color.a * select(tex.a, 1.0, premultiplied);
+    // Empty texels (a sprite's clear corners and fringe, about a third of a puff quad)
+    // contribute exactly nothing in both blend modes: skip the depth fetch, the lighting
+    // and the blend. Haze cards bend the scene everywhere their mask is not zero.
+    if (haze_pass == 0u && (alpha <= 0.0 || (premultiplied && all(tex == vec4<f32>(0.0))))) {
+        discard;
+    }
+    if (haze_pass == 1u) {
+        // Haze needs a bound post-decal scene copy (`frame.decal.z`).
+        if (frame.decal.z < 0.5) {
+            discard;
+        }
+        return haze(in, clamp(alpha, 0.0, 1.0));
+    }
+    alpha = soft_fade(in, alpha);
+    if (builtin && in.shade.y > 0.5 && !on_sheet) {
         // Noise-eroded rim (ADR-1444): a lit puff's thin edge is broken up by two octaves of
         // value noise seeded by the particle's own rotation, so overlapping puffs merge into
         // one ragged mass instead of reading as separate round sprites. The dense core
@@ -1545,7 +1911,7 @@ fn fs_billboard(in: VsOut) -> @location(0) vec4<f32> {
         alpha = alpha * mix(1.0, smoothstep(0.15, 0.75, en + 0.2), rim * 0.8);
     }
     var rgb = in.color.rgb;
-    if (in.shade.y > 0.5) {
+    if (builtin && in.shade.y > 0.5) {
         // Spherical billboard normal (Harris, GDC 2002) plus a top-lit hemispheric term, bent
         // by the sprite's own density: its gradient (central differences two texels apart,
         // per unit of the sphere's radius) tilts the normal away from the thicker side, so
@@ -1643,6 +2009,21 @@ fn fs_billboard(in: VsOut) -> @location(0) vec4<f32> {
             light = light + frame.fire_color.rgb * falloff * wrap;
         }
         rgb = rgb * light * max(in.shade.z, 0.0);
+    } else if ((billboard_features & FEAT_ART_LIT) != 0u && on_art && (art_flags & ART_LIT) != 0u) {
+        // Lit particle material: a flat card facing the camera (view-space +z), bent by the
+        // normal map in the sprite's own frame (x along u, y up the image), turned by the
+        // sprite's rotation like a lit puff, then taken to world space by the inverse of the
+        // view rotation (its transpose).
+        var nt = vec3<f32>(0.0, 0.0, 1.0);
+        if ((art_flags & ART_NORMAL_MAP) != 0u) {
+            nt = art_normal(art_uv, in.art.w, art_flags, gx, gy);
+        }
+        let cs = cos(in.soft_depth.w);
+        let sn = sin(in.soft_depth.w);
+        let n_view = vec3<f32>(nt.x * cs - nt.y * sn, nt.x * sn + nt.y * cs, nt.z);
+        let view_rot = mat3x3<f32>(frame.view[0].xyz, frame.view[1].xyz, frame.view[2].xyz);
+        let n_world = normalize(transpose(view_rot) * n_view);
+        rgb = rgb * particle_light(n_world) * max(in.shade.z, 0.0);
     } else {
         rgb = rgb * max(in.shade.z, 0.0);
     }
@@ -1710,9 +2091,57 @@ fn fs_billboard(in: VsOut) -> @location(0) vec4<f32> {
     } else {
         rgb = rgb * tex.rgb;
     }
-    // Premultiplied source. Alpha blend replaces the backdrop with this colour;
-    // additive adds it. The weight is the sprite alpha. Widening coverage without
-    // the same colour, or repainting the pixel afterward, hides a pink edge.
+    // Premultiplied source, depth-tested and column-tinted against the water surface when active
+    // (ADR-15783). Without a bound water surface this is `vec4(rgb * alpha, alpha)`: alpha blend
+    // replaces the backdrop with this colour, additive adds it, and the weight is the sprite
+    // alpha. Widening coverage without the same colour, or repainting the pixel afterward, hides
+    // a pink edge.
+    let out = apply_water_column(
+        in.position.xy,
+        in.world,
+        in.soft_depth.y,
+        rgb,
+        alpha,
+        select(0.0, 1.0, additive_pass == 1u),
+        true,
+    );
+    if (premultiplied) {
+        // `render.blend: Premultiplied`: the texture's colour is already weighted by its
+        // coverage, so the fades scale colour and coverage alike and the backdrop keeps
+        // `1 − alpha · tex.a` (one-over blend on the alpha list).
+        return vec4<f32>(out.rgb, out.a * tex.a);
+    }
+    return out;
+}
+"#;
+
+/// The fragment stage of a particle material graph's billboards (`.vfx.ron` v10 `render.graph`,
+/// ADR-16099), appended to [`BILLBOARD`] and the cooked graph's
+/// [`regia_matgraph::CookedParticleGraph::shader_source`]. The graph replaces the sprite and the
+/// built-in shading; the soft-particle fades, the emitter's emissive multiplier and the exposure
+/// divide stay, so a graph that writes the particle color back draws like an unlit sprite.
+pub const BILLBOARD_GRAPH: &str = r#"
+@fragment
+fn fs_billboard_graph(in: VsOut) -> @location(0) vec4<f32> {
+    // `local_uv.y` grows up the screen; the graph's `uv` (like a texture's) grows down it.
+    let input = ParticleMaterialInput(
+        vec2<f32>(in.local_uv.x, 1.0 - in.local_uv.y),
+        in.color,
+        frame.cam_up_time.w,
+        in.tile_scale.x,
+        in.tile_scale.y,
+        in.tile_scale.z,
+    );
+    let out = particle_material(input);
+    var alpha = max(out.alpha, 0.0);
+    if (alpha <= 0.0) {
+        discard;
+    }
+    alpha = soft_fade(in, alpha);
+    var rgb = (out.color + out.emissive) * max(in.shade.z, 0.0);
+    // Floor matches `quality::EXPOSURE_FLOOR` (as `fs_billboard`).
+    rgb = rgb / max(frame.sim.w, 1e-8);
+    // Premultiplied source, as `fs_billboard`: alpha blend replaces the backdrop, additive adds.
     return vec4<f32>(rgb * alpha, alpha);
 }
 "#;
@@ -1775,6 +2204,16 @@ struct VsOut {
     @location(1) normal: vec3<f32>,
     // 1: shade with the frame's sun and ambient (a `lit` mesh-asset emitter), 0: flat tint.
     @location(2) @interpolate(flat) lit: u32,
+    // The mesh's texture coordinate (v down the image; zero for the cube).
+    @location(3) uv: vec2<f32>,
+    // Host art (`Emitter.art`): x colour layer, y normal-map layer, z `art::flags` (0: untextured).
+    @location(4) @interpolate(flat) art: vec4<u32>,
+    // The flipbook frame's rect in the layer (xy origin, zw size).
+    @location(5) @interpolate(flat) rect: vec4<f32>,
+    // World-space tangent (xyz) and bitangent sign (w) for the normal map.
+    @location(6) tangent: vec4<f32>,
+    // World position for water-surface depth testing (ADR-15783).
+    @location(7) world: vec3<f32>,
 };
 
 fn rotate(v: vec3<f32>, axis: vec3<f32>, angle: f32) -> vec3<f32> {
@@ -1791,11 +2230,13 @@ const MESH_CULLED: vec4<f32> = vec4<f32>(2.0, 2.0, 2.0, 1.0);
 const MESH_BUCKET_HEAD: u32 = 65u;
 
 // One mesh-particle vertex: list entry `index` (into `lists`), object-space vertex `local`
-// (scaled by the particle size) with its face normal `normal` (zero for the cube). `want` is the
-// render-mesh slot this draw serves (`Emitter.events.y`: 0 = the built-in cube, k = registered
-// mesh k, `0xffffffff` = an unresolved mesh that draws nothing, `.vfx.ron` v8 `render.mesh`); a
-// particle of another slot is culled. `lightable`: a lit emitter is shaded (mesh assets only).
-fn mesh_particle_vertex(index: u32, local: vec3<f32>, normal: vec3<f32>, want: u32, lightable: bool) -> VsOut {
+// (scaled by the particle size) with its face normal `normal` (zero for the cube), tangent
+// `tangent` (xyz, bitangent sign in w), vertex colour `tint` and texture coordinate `uv`. `want`
+// is the render-mesh slot this draw serves (`Emitter.events.y`: 0 = the built-in cube, k =
+// registered mesh k, `0xffffffff` = an unresolved mesh that draws nothing, `.vfx.ron` v8
+// `render.mesh`); a particle of another slot is culled. `lightable`: a lit emitter is shaded
+// (mesh assets only).
+fn mesh_particle_vertex(index: u32, local: vec3<f32>, normal: vec3<f32>, tangent: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>, want: u32, lightable: bool) -> VsOut {
     let entry = lists[index];
     let p = entry.y;
     let pa = pos_age[p];
@@ -1804,7 +2245,7 @@ fn mesh_particle_vertex(index: u32, local: vec3<f32>, normal: vec3<f32>, want: u
     let c0 = color0[p];
     let e = emitters[u32(at.w)];
     if (e.events.y != want) {
-        return VsOut(MESH_CULLED, vec4<f32>(0.0), vec3<f32>(0.0), 0u);
+        return VsOut(MESH_CULLED, vec4<f32>(0.0), vec3<f32>(0.0), 0u, vec2<f32>(0.0), vec4<u32>(0u), vec4<f32>(0.0), vec4<f32>(0.0), vec3<f32>(0.0));
     }
     let t = clamp(pa.w / max(vl.w, 1e-5), 0.0, 1.0);
     let size = at.x * lut_scalar(e.curve_ids.x, t);
@@ -1814,8 +2255,66 @@ fn mesh_particle_vertex(index: u32, local: vec3<f32>, normal: vec3<f32>, want: u
     let axis = hash3_to_unit(p * 2654435761u + 1u);
     let world = pa.xyz + rotate(local * size, axis, angle);
     // The size is uniform, so the rotated face normal stays the world normal.
-    let lit = select(0u, 1u, lightable && e.quality.y > 0.5);
-    return VsOut(frame.view_proj * vec4<f32>(world, 1.0), vec4<f32>(rgb, alpha), rotate(normal, axis, angle), lit);
+    let lit = select(0u, 1u, lightable && (e.quality.y > 0.5 || (e.art.x & ART_LIT) != 0u));
+    var art = vec4<u32>(0u);
+    var rect = vec4<f32>(0.0, 0.0, 1.0, 1.0);
+    if ((e.art.x & ART_TEXTURED) != 0u) {
+        let f = art_frame(e.art, art_cursor(e, t, pa.w, at.w));
+        art = vec4<u32>(f.layer, art_normal_layer(e.art, f.layer), e.art.x, 0u);
+        rect = f.rect;
+    }
+    let t_world = vec4<f32>(rotate(tangent.xyz, axis, angle), tangent.w);
+    return VsOut(
+        frame.view_proj * vec4<f32>(world, 1.0),
+        vec4<f32>(rgb, alpha) * tint,
+        rotate(normal, axis, angle),
+        lit,
+        uv,
+        art,
+        rect,
+        t_world,
+        world,
+    );
+}
+
+// Texture and normal of a mesh-particle fragment. `n` is the interpolated world normal (flipped
+// for a back face); `gx`, `gy` the sheet coordinate's gradients, taken in uniform control flow.
+struct MeshSurface {
+    tex: vec4<f32>,
+    normal: vec3<f32>,
+};
+
+fn mesh_surface(in: VsOut, n: vec3<f32>, gx: vec2<f32>, gy: vec2<f32>) -> MeshSurface {
+    let flags = in.art.z;
+    if ((flags & ART_TEXTURED) == 0u) {
+        return MeshSurface(vec4<f32>(1.0), n);
+    }
+    // The address mode applies to the mesh coordinate inside the frame, so a repeating mesh
+    // UV tiles its own flipbook cell, never the neighbouring one.
+    let uv = in.rect.xy + art_address(in.uv, flags) * in.rect.zw;
+    let tex = art_sample(uv, in.art.x, flags, gx, gy);
+    var bent = n;
+    if ((flags & ART_NORMAL_MAP) != 0u && dot(in.tangent.xyz, in.tangent.xyz) > 1e-12) {
+        // Tangent frame (glTF convention: bitangent = cross(normal, tangent) × w), the tangent
+        // re-orthogonalised against the interpolated normal (Gram–Schmidt).
+        let nt = art_normal(uv, in.art.y, flags, gx, gy);
+        let t = normalize(in.tangent.xyz - n * dot(n, in.tangent.xyz) + vec3<f32>(1e-7));
+        let b = cross(n, t) * select(1.0, -1.0, in.tangent.w < 0.0);
+        bent = normalize(t * nt.x + b * nt.y + n * nt.z);
+    }
+    return MeshSurface(tex, bent);
+}
+
+// A mesh-particle fragment's output: the shaded colour weighted by the particle alpha and the
+// texture (a premultiplied texture keeps its own coverage, like a sprite), depth-tested and
+// column-tinted against the water surface when one is active (ADR-15783).
+fn mesh_output(in: VsOut, rgb: vec3<f32>, tex: vec4<f32>) -> vec4<f32> {
+    let p_depth = -(frame.view * vec4<f32>(in.world, 1.0)).z;
+    if ((in.art.z & ART_PREMULTIPLIED) != 0u) {
+        let out = apply_water_column(in.position.xy, in.world, p_depth, rgb * tex.rgb, in.color.a, 0.0, false);
+        return vec4<f32>(out.rgb, out.a * tex.a);
+    }
+    return apply_water_column(in.position.xy, in.world, p_depth, rgb * tex.rgb, in.color.a * tex.a, 0.0, false);
 }
 
 // The built-in cube (edge = particle size), 36 vertices per instance, over the whole mesh list.
@@ -1824,18 +2323,22 @@ fn vs_mesh(
     @builtin(vertex_index) vi: u32,
     @builtin(instance_index) ii: u32,
 ) -> VsOut {
-    return mesh_particle_vertex(u32(frame.sim.y) * 2u + ii, cube_vert(vi % 36u) * 0.5, vec3<f32>(0.0), 0u, false);
+    return mesh_particle_vertex(u32(frame.sim.y) * 2u + ii, cube_vert(vi % 36u) * 0.5, vec3<f32>(0.0), vec4<f32>(0.0), vec4<f32>(1.0), vec2<f32>(0.0), 0u, false);
 }
 
 // A registered mesh asset (`.vfx.ron` v8), or the built-in cube from its bucket (slot 0, never
 // lit): indexed, one draw per slot over only that slot's instances. `lists` is bound to the
 // bucketed list here (`mesh_draw::MESH_BUCKET`): slot k's instances start at `lists[k].x` past
 // the head. `local.w` carries the slot and `normal` the corner's normal (written into every
-// vertex at upload).
+// vertex at upload), with the corner's tangent, colour and texture coordinate
+// (`mesh_draw::VERTEX_STRIDE`).
 @vertex
 fn vs_mesh_asset(
     @location(0) local: vec4<f32>,
     @location(1) normal: vec4<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) tint: vec4<f32>,
+    @location(4) uv: vec2<f32>,
     @builtin(vertex_index) vi: u32,
     @builtin(instance_index) ii: u32,
 ) -> VsOut {
@@ -1844,9 +2347,9 @@ fn vs_mesh_asset(
         // The bucketed cube: the same corner expression and call as `vs_mesh`, so it rasterizes
         // exactly what the cube pass does (a corner read from the vertex buffer instead lets the
         // compiler contract the math differently and moves an edge pixel).
-        return mesh_particle_vertex(MESH_BUCKET_HEAD + lists[0u].x + ii, cube_vert(vi % 36u) * 0.5, vec3<f32>(0.0), 0u, false);
+        return mesh_particle_vertex(MESH_BUCKET_HEAD + lists[0u].x + ii, cube_vert(vi % 36u) * 0.5, vec3<f32>(0.0), vec4<f32>(0.0), vec4<f32>(1.0), vec2<f32>(0.0), 0u, false);
     }
-    return mesh_particle_vertex(MESH_BUCKET_HEAD + lists[slot].x + ii, local.xyz, normal.xyz, slot, true);
+    return mesh_particle_vertex(MESH_BUCKET_HEAD + lists[slot].x + ii, local.xyz, normal.xyz, tangent, tint, uv, slot, true);
 }
 
 // The back-face pass of a mesh asset (ADR-7285; the pipeline culls front faces; never the cube):
@@ -1856,51 +2359,46 @@ fn vs_mesh_asset(
 fn vs_mesh_asset_back(
     @location(0) local: vec4<f32>,
     @location(1) normal: vec4<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) tint: vec4<f32>,
+    @location(4) uv: vec2<f32>,
     @builtin(instance_index) ii: u32,
 ) -> VsOut {
     let slot = u32(local.w);
-    var out = mesh_particle_vertex(MESH_BUCKET_HEAD + lists[slot].x + ii, local.xyz, normal.xyz, slot, true);
+    var out = mesh_particle_vertex(MESH_BUCKET_HEAD + lists[slot].x + ii, local.xyz, normal.xyz, tangent, tint, uv, slot, true);
     if (out.lit == 0u) {
         out.position = MESH_CULLED;
     }
     return out;
 }
 
-// Light reaching a lit mesh-asset face of world normal `n` (display-referred, like a lit
-// sprite): Lambert from the sun over the frame's ambient floor; under a sky (ADR-1425) the sun
-// plus the sky from above and the ground from below by the normal's world-up facing.
-fn mesh_light(n: vec3<f32>) -> vec3<f32> {
-    let sun_len = length(frame.light0.xyz);
-    let sun = select(vec3<f32>(0.0, 1.0, 0.0), frame.light0.xyz / max(sun_len, 1e-6), sun_len > 1e-4);
-    let ndl = max(dot(n, sun), 0.0);
-    if (frame.sky_up.w > 0.5) {
-        let facing = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-        return frame.light1.rgb * ndl + mix(frame.sky_down.rgb, frame.sky_up.rgb, facing);
-    }
-    let amb = clamp(frame.light0.w, 0.0, 1.0);
-    return frame.light1.rgb * (amb + (1.0 - amb) * ndl);
-}
-
 @fragment
 fn fs_mesh(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    // Gradients of the sheet coordinate before any branch or discard.
+    let gx = dpdx(in.rect.xy + in.uv * in.rect.zw);
+    let gy = dpdy(in.rect.xy + in.uv * in.rect.zw);
     var rgb = in.color.rgb;
+    let len = length(in.normal);
+    let surface = mesh_surface(in, select(vec3<f32>(0.0, 0.0, 1.0), normalize(in.normal), len > 1e-8), gx, gy);
     if (in.lit == 1u) {
         // A lit mesh's back faces were drawn by the back-face pass before this one (mesh
         // particles blend without depth writes, so the sunlit front lands over them).
         if (!front) {
             discard;
         }
-        rgb = rgb * mesh_light(normalize(in.normal));
+        rgb = rgb * particle_light(surface.normal);
     }
-    return vec4<f32>(rgb * in.color.a, in.color.a);
+    return mesh_output(in, rgb, surface.tex);
 }
 
 // A lit mesh's back face (the pipeline culls front faces): shaded with the flipped normal, so
 // an open mesh seen from behind is lit by the sun on its side.
 @fragment
 fn fs_mesh_back(in: VsOut) -> @location(0) vec4<f32> {
-    let rgb = in.color.rgb * mesh_light(-normalize(in.normal));
-    return vec4<f32>(rgb * in.color.a, in.color.a);
+    let gx = dpdx(in.rect.xy + in.uv * in.rect.zw);
+    let gy = dpdy(in.rect.xy + in.uv * in.rect.zw);
+    let surface = mesh_surface(in, -normalize(in.normal), gx, gy);
+    return mesh_output(in, in.color.rgb * particle_light(surface.normal), surface.tex);
 }
 "#;
 
@@ -2180,6 +2678,8 @@ struct VsOut {
     @location(1) fade: vec4<f32>,
     // Ribbon texture (`.vfx.ron` v7): atlas tile + 1, 0 = none.
     @location(2) @interpolate(flat) tile: f32,
+    // World position for water-surface depth testing (ADR-15783).
+    @location(3) world: vec3<f32>,
 };
 
 @vertex
@@ -2189,6 +2689,7 @@ fn vs_trail(in: TrailVertex) -> VsOut {
         in.color,
         vec4<f32>(in.uv_pad.xyz, in.position_size.w),
         in.uv_pad.w,
+        in.position_size.xyz,
     );
 }
 
@@ -2221,7 +2722,9 @@ fn fs_trail(in: VsOut) -> @location(0) vec4<f32> {
     // divide the billboards use, so a trail survives EV 15 (exposure ~2.5e-5).
     let rgb = in.color.rgb / max(frame.sim.w, 1e-8);
     // The additive share emits without dimming what is behind (optically thin glowing gas);
-    // 0 (every other trail) is premultiplied over, exactly as before.
-    return vec4<f32>(rgb * alpha, alpha * (1.0 - clamp(in.fade.w, 0.0, 1.0)));
+    // 0 (every other trail) is premultiplied over, depth-tested against the water surface when
+    // active (ADR-15783).
+    let p_depth = -(frame.view * vec4<f32>(in.world, 1.0)).z;
+    return apply_water_column(in.position.xy, in.world, p_depth, rgb, alpha, in.fade.w, false);
 }
 "#;

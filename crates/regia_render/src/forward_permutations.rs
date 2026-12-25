@@ -115,6 +115,10 @@ pub const FORWARD_AXES: &[ForwardAxis] = &[
         what: "thin-film interference over the base specular: its Fresnel and map (group 3, ADR-1977)",
     },
     ForwardAxis {
+        name: "DETAIL_UV1",
+        what: "detail maps on the mesh's second UV set: the UV1 stream and its derivative tangent frame (ADR-16444)",
+    },
+    ForwardAxis {
         name: "FORWARD_LITE_LOW",
         what: "the lite shader's Mobile Low tier: one sun cascade, 4 local lights (ADR-1874)",
     },
@@ -185,6 +189,10 @@ pub const FORWARD_AXES: &[ForwardAxis] = &[
     ForwardAxis {
         name: "LITE_EXTRA_DIR_SHADOW",
         what: "the Mobile High lite shader's extra directional light shadow lookup, behind a flag that is off; no shipped tier composes it (ADR-12692)",
+    },
+    ForwardAxis {
+        name: "FORWARD_NO_CARD_MAPS",
+        what: "no baked card-map math or temporal hair alpha (ADR-15545)",
     },
 ];
 

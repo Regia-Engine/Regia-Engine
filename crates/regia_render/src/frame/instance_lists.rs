@@ -13,7 +13,9 @@ pub(super) struct InstanceListInputs<'a> {
     pub(super) scene: &'a FrameScene<'a>,
     /// The frame's draws.
     pub(super) draws: &'a [Draw],
-    /// Each shadow job's caster list.
+    /// The frame's shadow casters, as draw indices.
+    pub(super) shadow_ix: &'a [usize],
+    /// Each shadow job's caster list, a filter of `shadow_ix`.
     pub(super) job_casters: &'a [std::sync::Arc<[usize]>],
     /// Visible opaque draws.
     pub(super) opaque_ix: &'a [usize],
@@ -34,6 +36,7 @@ impl FrameRenderer {
         let InstanceListInputs {
             scene,
             draws,
+            shadow_ix,
             job_casters,
             opaque_ix,
             gpu_objects,
@@ -92,22 +95,24 @@ impl FrameRenderer {
             };
             // Double-sided casters join the lists too: their batches carry the cull mode
             // (`InstanceBatch::double_sided`) and draw with the cull-none pipeline.
-            let (mut shadow_src, mut depth_src) = self.culler.take_instance_lists();
-            for list in job_casters {
-                let dst = shadow_src.push_list();
-                dst.extend(list.iter().copied().map(to_shadow_src));
-            }
+            let mut depth_src = self.culler.take_depth_list();
             if scene.depth_prepass {
                 depth_src.extend(opaque_ix.iter().copied().map(to_src));
             }
+            let instance_started = std::time::Instant::now();
             let uploaded = {
                 let culler = &mut self.culler;
                 let belt = &mut self.belt;
-                culler.upload_instance_lists(d, belt, shadow_src.lists(), &depth_src)
+                let casters = shadow_ix.iter().map(|&index| (index, to_shadow_src(index)));
+                culler.upload_instance_lists(d, belt, draws.len(), casters, job_casters, &depth_src)
             };
-            // Give the lists back before `?`: an upload error must not drop their capacity.
-            self.culler.give_instance_lists(shadow_src, depth_src);
+            // Give the list back before `?`: an upload error must not drop its capacity.
+            self.culler.give_depth_list(depth_src);
             let (shadow_batches, depth_batches) = uploaded?;
+            self.persist.note_instance(
+                self.culler.instance_upload_bytes() as u64,
+                instance_started.elapsed(),
+            );
             let no_shadow = shadow_batches.iter().all(Vec::is_empty);
             if no_shadow && depth_batches.is_empty() {
                 None

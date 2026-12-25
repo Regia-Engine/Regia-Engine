@@ -546,8 +546,8 @@ pub fn draw_overlays(ui: &mut egui::Ui, world: &mut World, rect: egui::Rect, pan
         let align = overlay.corner.align();
         let anchor = align.pos_in_rect(&inner);
         let draw = Arc::clone(&overlay.draw);
-        egui::Area::new(ui.id().with(("extension-overlay", overlay.id.as_str(), pane)))
-            .order(egui::Order::Middle)
+        let id = ui.id().with(("extension-overlay", overlay.id.as_str(), pane));
+        crate::viewport_overlays::pane_area(ui, crate::viewport_overlays::PaneStack::Extensions, id)
             .pivot(align)
             .fixed_pos(anchor)
             .constrain_to(rect)

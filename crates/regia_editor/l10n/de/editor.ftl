@@ -251,8 +251,16 @@ ed-action-agent-acknowledge = Bestätigen
 ed-action-agent-approve = Plan genehmigen
 
 # agent_parity.rs
+# regia-source: 8e9b7363d30ce411
+ed-action-agent-create-brief = Kurzbeschreibung anlegen
+
+# agent_parity.rs
 # regia-source: b9590516976f1ba2
 ed-action-agent-mode = Sitzungsmodus
+
+# agent_parity.rs
+# regia-source: 7c07ec031cfd675d
+ed-action-agent-open-brief = Kurzbeschreibung öffnen
 
 # agent_parity.rs
 # regia-source: 3696d74a4150d1e1
@@ -301,6 +309,10 @@ ed-action-agent-start = Starten
 # agent_parity.rs
 # regia-source: d9ad53251f2330a5
 ed-action-agent-stop = Stoppen
+
+# agent_parity.rs
+# regia-source: 61bd58c0eb01daf6
+ed-action-agent-task-session = Neue Sitzung für eine Aufgabe…
 
 # agent_parity.rs
 # regia-source: c16e00a7a8b2fde2
@@ -1839,6 +1851,34 @@ ed-action-play-view-client = Client
 ed-action-play-view-server = Server
 
 # agent_parity.rs
+# regia-source: ccc0d895616d2688
+ed-action-playtest-attach = Screenshot anhängen
+
+# agent_parity.rs
+# regia-source: ecec3939c0c93840
+ed-action-playtest-broken = Defekt
+
+# agent_parity.rs
+# regia-source: 50d6e768ea550115
+ed-action-playtest-choice-checklist = Gib mir eine Checkliste
+
+# agent_parity.rs
+# regia-source: 36d3a1eea001aebb
+ed-action-playtest-choice-self = Teste es selbst
+
+# agent_parity.rs
+# regia-source: 66413c24dcf680e2
+ed-action-playtest-choice-skip = Überspringen
+
+# agent_parity.rs
+# regia-source: 5e8250fb85d64c23
+ed-action-playtest-close = Schließen
+
+# agent_parity.rs
+# regia-source: 0f01f3c4e50d6189
+ed-action-playtest-works = Funktioniert
+
+# agent_parity.rs
 # regia-source: 5e8250fb85d64c23
 ed-action-prefab-close-read-only = Schließen
 
@@ -3059,6 +3099,22 @@ ed-action-world-map-unload-selected = Auswahl entladen
 ed-action-world-settings-match-rules = Regeln bearbeiten …
 
 # activity_panel.rs
+# regia-source: f48ac77358c2843a
+ed-activity-panel-diff = Diff
+
+# activity_panel.rs
+# regia-source: 7a71a0764da64fa8
+ed-activity-panel-diff-later = editor.undo_to macht auch { $count } spätere Einträge rückgängig
+
+# activity_panel.rs
+# regia-source: ccd665350e58f5e0
+ed-activity-panel-diff-only = editor.undo_to macht nur diesen Eintrag rückgängig
+
+# activity_panel.rs
+# regia-source: 52c2bc15f65ab594
+ed-activity-panel-diff-unapplied = Dieser Eintrag liegt auf dem Redo-Zweig. editor.undo_to stellt nur die angewendete Historie linear wieder her.
+
+# activity_panel.rs
 # regia-source: 28398722f61bd282
 ed-activity-panel-method-filter = Methodenfilter
 
@@ -3135,8 +3191,24 @@ ed-agent-panel-active-mode = Aktiver Modus: { $label }
 ed-agent-panel-agent-command = Agent-Befehl
 
 # agent_panel.rs
+# regia-source: 56f3d214382ce992
+ed-agent-panel-brief = Projektkurzbeschreibung
+
+# agent_panel.rs
+# regia-source: e6bfc492d3e78290
+ed-agent-panel-brief-created = brief.md wurde angelegt.
+
+# agent_panel.rs
+# regia-source: f6bb7fff809f5d02
+ed-agent-panel-brief-exists = brief.md ist bereits vorhanden.
+
+# agent_panel.rs
 # regia-source: aad9d630f92ade7d
 ed-agent-panel-configure-agent-commands-in-preferences = Konfigurieren Sie Agent-Befehle in den Einstellungen, um diesen Bereich zu aktivieren.
+
+# agent_panel.rs
+# regia-source: d0eabfe73447dac7
+ed-agent-panel-enter-task-title = Geben Sie zuerst einen Aufgabentitel ein.
 
 # agent_panel.rs
 # regia-source: 3a3b1acfa280248d
@@ -3149,6 +3221,14 @@ ed-agent-panel-history-could-not-be-saved = Der Verlauf oder die vorgemerkten Au
 # agent_panel.rs
 # regia-source: 8ae1b734f5f3c944
 ed-agent-panel-message-to-agent = Nachricht an Agent
+
+# agent_panel.rs
+# regia-source: b8567a7b5204d74b
+ed-agent-panel-no-brief = Dieses Projekt hat keine brief.md. Drücken Sie Kurzbeschreibung anlegen, oder legen Sie die Datei im Projektordner an.
+
+# agent_panel.rs
+# regia-source: aadc336960995505
+ed-agent-panel-no-task-title = Kein Aufgabentitel
 
 # agent_panel.rs
 # regia-source: 46d45686602c9cfb
@@ -3169,6 +3249,10 @@ ed-agent-panel-staged-editor-calls = Vorgemerkte Editor-Aufrufe ({ $len })
 # agent_panel.rs
 # regia-source: 48fc8b9b757bc565
 ed-agent-panel-staged-restored = Nach einem Neustart wiederhergestellt: prüfen, dann genehmigen oder ablehnen
+
+# agent_panel.rs
+# regia-source: 49a84348961c8b72
+ed-agent-panel-task-title = Aufgabentitel
 
 # agent_panel.rs
 # regia-source: d0e2872a5b97fde3
@@ -9684,6 +9768,14 @@ ed-content-encryption-user-key-path = Pfad zur benutzerspezifischen Schlüsselda
 ed-content-favorites-back-alt-left = Zurück (Alt+Left)
 
 # content_favorites.rs
+# regia-source: 6a55ee13f27fe0c3
+ed-content-favorites-star-folder = Ordner zu den Favoriten hinzufügen
+
+# content_favorites.rs
+# regia-source: e0f2fcd51d3c1bc7
+ed-content-favorites-unstar-folder = Ordner aus den Favoriten entfernen
+
+# content_favorites.rs
 # regia-source: ee11a0e67ea3d3d6
 ed-content-favorites-back-to-folders = Zurück zu den Ordnern
 
@@ -13395,6 +13487,190 @@ ed-inspector-first-page = Erste Seite
 # inspector/reflect_ui.rs
 # regia-source: 09023907b59c38eb
 ed-inspector-go = Los
+
+# inspector/grade.rs
+# regia-source: b8a3d4df7d1c5e6b
+ed-inspector-grade-balance = Balance
+
+# inspector/grade.rs
+# regia-source: ff411a8b5132a115
+ed-inspector-grade-band-aqua = Aquamarin
+
+# inspector/grade.rs
+# regia-source: ecf3d3a7c1693e2d
+ed-inspector-grade-band-blue = Blau
+
+# inspector/grade.rs
+# regia-source: cf00d78fd5953f1c
+ed-inspector-grade-band-green = Grün
+
+# inspector/grade.rs
+# regia-source: 8eafb22ebdc7e668
+ed-inspector-grade-band-magenta = Magenta
+
+# inspector/grade.rs
+# regia-source: 8f450dd0b7bdb8cb
+ed-inspector-grade-band-orange = Orange
+
+# inspector/grade.rs
+# regia-source: 05f6e2fd9831623f
+ed-inspector-grade-band-purple = Lila
+
+# inspector/grade.rs
+# regia-source: 9ff1de19feac1b7c
+ed-inspector-grade-band-red = Rot
+
+# inspector/grade.rs
+# regia-source: 6baf78886c99db89
+ed-inspector-grade-band-yellow = Gelb
+
+# inspector/grade.rs
+# regia-source: c46cf589ee661d75
+ed-inspector-grade-blacks = Schwarz
+
+# inspector/grade.rs
+# regia-source: e25d54a8943385b0
+ed-inspector-grade-blending = Überblendung
+
+# inspector/grade.rs
+# regia-source: ecf3d3a7c1693e2d
+ed-inspector-grade-blue = Blau
+
+# inspector/grade.rs
+# regia-source: d3eac79f739323df
+ed-inspector-grade-clarity = Klarheit
+
+# inspector/grade.rs
+# regia-source: c91d043cb1c3a67c
+ed-inspector-grade-curve-canvas = { $curve }-Kurve, 8 Stützpunkte
+
+# inspector/grade.rs
+# regia-source: 6272cdb937213342
+ed-inspector-grade-darks = Dunkle Töne
+
+# inspector/grade.rs
+# regia-source: 96ec5baa01879034
+ed-inspector-grade-follow-tier = Stufe folgen
+
+# inspector/grade.rs
+# regia-source: cf00d78fd5953f1c
+ed-inspector-grade-green = Grün
+
+# inspector/grade.rs
+# regia-source: 8654133f4227b6dc
+ed-inspector-grade-highlights = Lichter
+
+# inspector/grade.rs
+# regia-source: 491d2919cd6ec3d9
+ed-inspector-grade-hue = Farbton
+
+# inspector/grade.rs
+# regia-source: e052ea808da7e837
+ed-inspector-grade-knot = Stützpunkt { $index }: Eingang { $input }, Ausgang { $output }
+
+# inspector/grade.rs
+# regia-source: e0311629f0f528e7
+ed-inspector-grade-knot-keys = Alt+Auf / Ab: Stützpunkt anheben oder absenken · Umschalt: grob · Entf: zurücksetzen
+
+# inspector/grade.rs
+# regia-source: 79622bcab9e57294
+ed-inspector-grade-lights = Helle Töne
+
+# inspector/grade.rs
+# regia-source: af8a790d2d4c1531
+ed-inspector-grade-local-highlights = Lokale Lichter
+
+# inspector/grade.rs
+# regia-source: 652f351a0566e13d
+ed-inspector-grade-local-shadows = Lokale Tiefen
+
+# inspector/grade.rs
+# regia-source: d3fdfae310257758
+ed-inspector-grade-local-tone = Lokaler Ton
+
+# inspector/grade.rs
+# regia-source: 1bcb5191fe8c11c1
+ed-inspector-grade-lum = Luminanz
+
+# inspector/grade.rs
+# regia-source: d7ef73341f974cd3
+ed-inspector-grade-master = Gesamt
+
+# inspector/grade.rs
+# regia-source: bb86dcc96f59b11a
+ed-inspector-grade-mixer = Mischer
+
+# inspector/grade.rs
+# regia-source: 302cbb19bf9a174a
+ed-inspector-grade-off = Aus
+
+# inspector/grade.rs
+# regia-source: 091d5807b5b33550
+ed-inspector-grade-on = Ein
+
+# inspector/grade.rs
+# regia-source: 9ff1de19feac1b7c
+ed-inspector-grade-red = Rot
+
+# inspector/grade.rs
+# regia-source: 086e6c267ade2609
+ed-inspector-grade-sat = Sättigung
+
+# inspector/grade.rs
+# regia-source: ef02828fe6f6b434
+ed-inspector-grade-section = Farbkorrektur
+
+# inspector/grade.rs
+# regia-source: acc775771c3791b6
+ed-inspector-grade-shadows = Tiefen
+
+# inspector/grade.rs
+# regia-source: 924bedd43300bd78
+ed-inspector-grade-split-compare = Geteilter Vergleich
+
+# inspector/grade.rs
+# regia-source: 0fc9c4076a882f46
+ed-inspector-grade-split-darks = Teilung Dunkle Töne
+
+# inspector/grade.rs
+# regia-source: b94c1b1243996050
+ed-inspector-grade-split-lights = Teilung Helle Töne
+
+# inspector/grade.rs
+# regia-source: 400f139f09c9efca
+ed-inspector-grade-split-shadows = Teilung Tiefen
+
+# inspector/grade.rs
+# regia-source: 7e5ca11fb8963347
+ed-inspector-grade-vibrance = Dynamik
+
+# inspector/grade.rs
+# regia-source: d83efb08cfbbdb1c
+ed-inspector-grade-wheel-highlights = Lichter-Farbrad
+
+# inspector/grade.rs
+# regia-source: 491d2919cd6ec3d9
+ed-inspector-grade-wheel-hue = Farbton
+
+# inspector/grade.rs
+# regia-source: 1bcb5191fe8c11c1
+ed-inspector-grade-wheel-lum = Luminanz
+
+# inspector/grade.rs
+# regia-source: ab73f9197e5a2f72
+ed-inspector-grade-wheel-midtones = Mitteltöne-Farbrad
+
+# inspector/grade.rs
+# regia-source: 086e6c267ade2609
+ed-inspector-grade-wheel-sat = Sättigung
+
+# inspector/grade.rs
+# regia-source: 548aa5d76c76e552
+ed-inspector-grade-wheel-shadows = Tiefen-Farbrad
+
+# inspector/grade.rs
+# regia-source: b76398c1f2f956af
+ed-inspector-grade-whites = Weiß
 
 # inspector/curve_drawer.rs
 # regia-source: 39c30a33312b1c48
@@ -23177,12 +23453,28 @@ ed-profiler-panel-ws-127-0-0-1 = ws://127.0.0.1:<port>
 ed-project-browse = Durchsuchen …
 
 # project.rs
+# regia-source: 2ceb11be2290bb1b
+ed-project-cancel = Abbrechen
+
+# project.rs
 # regia-source: fb43be2359ccab14
 ed-project-create-project = Projekt erstellen
 
 # project.rs
+# regia-source: 0379fc73608ab971
+ed-project-done = Fertig
+
+# project.rs
 # regia-source: 9434ea90b6fee97d
 ed-project-folder = Ordner
+
+# project.rs
+# regia-source: 3ff7011622375ee2
+ed-project-folder-missing = Der Ordner { $path } existiert nicht.
+
+# project.rs
+# regia-source: bbf9253449cc0cb5
+ed-project-folder-taken = { $path } existiert bereits und ist nicht leer.
 
 # project_health.rs
 # regia-source: 9384327e92d28d07
@@ -23274,20 +23566,28 @@ ed-project-icon-no-icon-packages-use-the = kein Symbol ({ $ICON_REL }); Pakete v
 ed-project-icon-replace-the-project-icon = Projektsymbol ersetzen?
 
 # project.rs
+# regia-source: 3914cb410fca44d4
+ed-project-import = Importieren
+
+# project.rs
 # regia-source: ef49aec68fd1dc66
 ed-project-name = Name
+
+# project.rs
+# regia-source: c8dbc107e169de8d
+ed-project-name-invalid = Verwenden Sie Buchstaben, Ziffern, Leerzeichen, Bindestriche oder Unterstriche, beginnend mit einem Buchstaben.
+
+# project.rs
+# regia-source: 08d66fafa85262c2
+ed-project-name-required = Geben Sie dem Projekt einen Namen.
 
 # project.rs
 # regia-source: f28d171a302d2b60
 ed-project-new-project = Neues Projekt
 
 # project.rs
-# regia-source: 610688b1deff6c31
-ed-project-open-a-project-or-create = Öffnen Sie ein Projekt oder erstellen Sie eines aus einer Vorlage.
-
-# project.rs
-# regia-source: e7effef77515ca89
-ed-project-open-folder = Ordner öffnen …
+# regia-source: b4681bb94dbdfe80
+ed-project-not-a-project = { $path } enthält kein Projekt. Mit „Ordner durchsuchen“ finden Sie die Projekte darin.
 
 # project.rs
 # regia-source: ea33ed2fa2f963a2
@@ -23640,6 +23940,22 @@ ed-project-settings-xr = XR
 # regia-source: e47baf2fd16b9d2b
 ed-project-template = Vorlage
 
+# project.rs
+# regia-source: 47026117117c8aa0
+ed-project-template-blank = Ein leeres Level und das Spiel-Crate, sonst nichts.
+
+# project.rs
+# regia-source: 1e62238d85d1737a
+ed-project-template-first-person = Ein Level aus den Augen der Spielfigur erkunden.
+
+# project.rs
+# regia-source: 63d588c767dee99a
+ed-project-template-third-person = Eine Figur mit einer Kamera, die ihr folgt.
+
+# project.rs
+# regia-source: 407bb6bea72144a3
+ed-project-template-top-down = Eine Sicht von oben für Taktik und Arenen.
+
 # project_upgrade.rs
 # regia-source: b869ba22f7523fb9
 ed-project-upgrade-archive = Das .tar-Archiv wird neben dem Projekt gespeichert. Build-Ausgaben und Caches sind ausgeschlossen.
@@ -23865,12 +24181,56 @@ ed-recent-meta-add-a-tag = Tag hinzufügen
 ed-recent-meta-add-tag = Tag hinzufügen
 
 # recent_meta.rs
+# regia-source: 4819cb5e903c9996
+ed-recent-meta-all-missing-notice = Keines der zuletzt verwendeten Projekte existiert mehr.
+
+# recent_meta.rs
+# regia-source: 2ceb11be2290bb1b
+ed-recent-meta-cancel-rename = Abbrechen
+
+# recent_meta.rs
+# regia-source: fac15b89e0668996
+ed-recent-meta-duplicate = Duplizieren
+
+# recent_meta.rs
+# regia-source: 8f2a1f9bf4a2bd3b
+ed-recent-meta-duplicated = Kopiert nach { $path }
+
+# recent_meta.rs
+# regia-source: 3914cb410fca44d4
+ed-recent-meta-empty-import = Importieren
+
+# recent_meta.rs
+# regia-source: f28d171a302d2b60
+ed-recent-meta-empty-new-project = Neues Projekt
+
+# recent_meta.rs
+# regia-source: 01cea3a7198c7aed
+ed-recent-meta-engine-version = Engine { $version }
+
+# recent_meta.rs
 # regia-source: 7dcf7ad36fc549e8
 ed-recent-meta-filter-by-tag = Nach Tag { $tag } filtern
 
 # recent_meta.rs
+# regia-source: 7ef8856731209a97
+ed-recent-meta-folder-gone = Der Ordner dieses Projekts fehlt. Entfernen Sie es aus der Liste, oder stellen Sie den Ordner wieder her.
+
+# recent_meta.rs
+# regia-source: d94fbc69d0029aa4
+ed-recent-meta-last-opened = Zuletzt geöffnet { $date }
+
+# recent_meta.rs
+# regia-source: 98ce297c72f5b04b
+ed-recent-meta-manage-tags = Tags verwalten
+
+# recent_meta.rs
 # regia-source: b52f6b2e5a4bc127
 ed-recent-meta-missing = Fehlt
+
+# recent_meta.rs
+# regia-source: f85c7eae7194cbce
+ed-recent-meta-new-name-for = Neuer Name für { $name }
 
 # recent_meta.rs
 # regia-source: 81ccbd7e2899a62b
@@ -23885,6 +24245,10 @@ ed-recent-meta-no-project-matches = Kein Projekt gefunden.
 ed-recent-meta-no-recent-projects = Keine zuletzt verwendeten Projekte.
 
 # recent_meta.rs
+# regia-source: 1f7698c061c208c9
+ed-recent-meta-open = Öffnen
+
+# recent_meta.rs
 # regia-source: 8db89619f41917b4
 ed-recent-meta-pin = Anheften
 
@@ -23893,8 +24257,8 @@ ed-recent-meta-pin = Anheften
 ed-recent-meta-pin-spoken = { $name } oben anheften
 
 # recent_meta.rs
-# regia-source: bce70cbdb856635e
-ed-recent-meta-recent = Zuletzt verwendet
+# regia-source: 446c46bc623ccce1
+ed-recent-meta-project-name-hint = Projektname
 
 # recent_meta.rs
 # regia-source: e54d5a33026ab30d
@@ -23917,6 +24281,18 @@ ed-recent-meta-remove-missing-projects-spoken = Alle fehlenden Projekte aus der 
 ed-recent-meta-remove-tag-from = Tag { $tag } von { $name } entfernen
 
 # recent_meta.rs
+# regia-source: 60320a18282b2b33
+ed-recent-meta-rename = Umbenennen
+
+# recent_meta.rs
+# regia-source: 9fbbc819fe7e66aa
+ed-recent-meta-run = Starten
+
+# recent_meta.rs
+# regia-source: a2d9a2a247421c1b
+ed-recent-meta-save-name = Namen speichern
+
+# recent_meta.rs
 # regia-source: c1f0b4a3410b60c1
 ed-recent-meta-search-projects-or-tag-name = Projekte suchen oder tag:Name
 
@@ -23931,6 +24307,26 @@ ed-recent-meta-show-in-file-manager = Im Dateimanager anzeigen
 # recent_meta.rs
 # regia-source: a8f028ae87a18769
 ed-recent-meta-show-in-file-manager-2 = { $name } im Dateimanager anzeigen
+
+# recent_meta.rs
+# regia-source: 6b516791ce138962
+ed-recent-meta-some-missing-notice = { $missing } von { $total } zuletzt verwendeten Projekten existieren nicht mehr.
+
+# recent_meta.rs
+# regia-source: 1b73d93966e88d86
+ed-recent-meta-sort-last-opened = Zuletzt geöffnet
+
+# recent_meta.rs
+# regia-source: ef49aec68fd1dc66
+ed-recent-meta-sort-name = Name
+
+# recent_meta.rs
+# regia-source: 2e532e19ed477a56
+ed-recent-meta-sort-path = Pfad
+
+# recent_meta.rs
+# regia-source: 8cc1310e9f4280a9
+ed-recent-meta-sort-projects = Projekte sortieren
 
 # recent_meta.rs
 # regia-source: 03aa3cfb08dff960
@@ -25838,6 +26234,10 @@ ed-shell-redone = Wiederholt
 ed-shell-regia-engine = Regia Engine
 
 # shell.rs
+# regia-source: 488350658b98bc69
+ed-shell-regia-version = Regia { $version }
+
+# shell.rs
 # regia-source: d8f982b54da65cd9
 ed-shell-reload-from-disk = Vom Datenträger neu laden
 
@@ -27379,6 +27779,270 @@ ed-tables-panel-write-the-open-table-to = Die geöffnete Tabelle in die Datei sc
 # regia-source: 2ceb11be2290bb1b
 ed-tasks-cancel = Abbrechen
 
+# terrain_cover.rs
+ed-terrain-cover-altitude-fade = Höhenübergang (m)
+
+# terrain_cover.rs
+ed-terrain-cover-bake-to-paint = In Bemalung backen
+
+# terrain_cover.rs
+ed-terrain-cover-cancel-generation = Erzeugung abbrechen
+
+# terrain_cover.rs
+ed-terrain-cover-capillary-rise = Kapillaraufstieg (m)
+
+# terrain_cover.rs
+ed-terrain-cover-clear-cover = Bedeckung löschen
+
+# terrain_cover.rs
+ed-terrain-cover-cover-maps = Bedeckungskarten
+
+# terrain_cover.rs
+ed-terrain-cover-curvature-response = Krümmungsreaktion
+
+# terrain_cover.rs
+ed-terrain-cover-export-png = PNG exportieren
+
+# terrain_cover.rs
+ed-terrain-cover-full-coverage-depth = Tiefe für volle Bedeckung (m)
+
+# terrain_cover.rs
+ed-terrain-cover-generate-sand = Sand erzeugen
+
+# terrain_cover.rs
+ed-terrain-cover-generate-snow = Schnee erzeugen
+
+# terrain_cover.rs
+ed-terrain-cover-generate-wetness = Nässe erzeugen
+
+# terrain_cover.rs
+ed-terrain-cover-generating = Bedeckung wird erzeugt…
+
+# terrain_cover.rs
+ed-terrain-cover-generation-state = Erzeugung: { $state }
+
+# terrain_cover.rs
+ed-terrain-cover-map = Karte
+
+# terrain_cover.rs
+ed-terrain-cover-paint-channel = Malkanal
+
+# terrain_cover.rs
+ed-terrain-cover-png-path = PNG-Pfad der Bedeckung
+
+# terrain_cover.rs
+ed-terrain-cover-preview-map = Kartenvorschau
+
+# terrain_cover.rs
+ed-terrain-cover-recent-swash = Letzter Wellenauflauf (m)
+
+# terrain_cover.rs
+ed-terrain-cover-repose-angle = Schüttwinkel (Grad)
+
+# terrain_cover.rs
+ed-terrain-cover-sand-depth = Sandtiefe (m)
+
+# terrain_cover.rs
+ed-terrain-cover-sand-settings = Sand-Einstellungen
+
+# terrain_cover.rs
+ed-terrain-cover-sculpt-hides-cover = Schalten Sie den Modellierpinsel aus, um die Bedeckungsschattierung auf dem Terrain zu sehen.
+
+# terrain_cover.rs
+ed-terrain-cover-shore-reach = Uferreichweite (m)
+
+# terrain_cover.rs
+ed-terrain-cover-slide-limit = Rutschgrenze (Grad)
+
+# terrain_cover.rs
+ed-terrain-cover-snow-depth = Schneetiefe (m)
+
+# terrain_cover.rs
+ed-terrain-cover-snow-line = Schneegrenze (m)
+
+# terrain_cover.rs
+ed-terrain-cover-snow-settings = Schnee-Einstellungen
+
+# terrain_cover.rs
+ed-terrain-cover-summary = Schnee- und Sandtiefe, Bedeckung und Uferfeuchte
+
+# terrain_cover.rs
+ed-terrain-cover-sun-melt = Sonnenschmelze
+
+# terrain_cover.rs
+ed-terrain-cover-sun-x = Sonne X
+
+# terrain_cover.rs
+ed-terrain-cover-sun-y = Sonne Y
+
+# terrain_cover.rs
+ed-terrain-cover-sun-z = Sonne Z
+
+# terrain_cover.rs
+ed-terrain-cover-value-at-white = Wert bei Weiß
+
+# terrain_cover.rs
+ed-terrain-cover-water-body-id = Gewässer-ID
+
+# terrain_cover.rs
+ed-terrain-cover-water-body-id-auto = Gewässer-ID (0 = automatisch)
+
+# terrain_cover.rs
+ed-terrain-cover-wet-band-settings = Einstellungen des Nassstreifens
+
+# terrain_cover.rs
+ed-terrain-cover-wind-strength = Windstärke
+
+# terrain_cover.rs
+ed-terrain-cover-wind-x = Wind X
+
+# terrain_cover.rs
+ed-terrain-cover-wind-z = Wind Z
+
+# terrain_corridor.rs
+# regia-source: cdf9f31a8700d97b
+ed-terrain-corridor-apply = Korridor anwenden
+
+# terrain_corridor.rs
+# regia-source: adbe011c51083bb7
+ed-terrain-corridor-bed-left = Linkes Bett
+
+# terrain_corridor.rs
+# regia-source: c0b4558f1b026e06
+ed-terrain-corridor-bed-right = Rechtes Bett
+
+# terrain_corridor.rs
+# regia-source: 62a79d0d6aff91f0
+ed-terrain-corridor-clamped-warning = { $count } begrenzte Stationen (max. Abtrag/Auftrag erreicht)
+
+# terrain_corridor.rs
+# regia-source: 57fd15cbd479d5a8
+ed-terrain-corridor-col-cum-cut = Kum. Abtrag
+
+# terrain_corridor.rs
+# regia-source: 90898b76d9a01a99
+ed-terrain-corridor-col-cum-fill = Kum. Auftrag
+
+# terrain_corridor.rs
+# regia-source: 1bdb842486d20a3a
+ed-terrain-corridor-col-cut-a = Abtrag A (m²)
+
+# terrain_corridor.rs
+# regia-source: 0bb0c9a751cb8f7d
+ed-terrain-corridor-col-fill-a = Auftrag A (m²)
+
+# terrain_corridor.rs
+# regia-source: a424c243253289e6
+ed-terrain-corridor-col-mass = Massenbilanz
+
+# terrain_corridor.rs
+# regia-source: 50720cfa5d4163bf
+ed-terrain-corridor-col-sta = Sta (m)
+
+# terrain_corridor.rs
+# regia-source: 1f0739009122bdb0
+ed-terrain-corridor-crown = Dachneigung
+
+# terrain_corridor.rs
+# regia-source: 6baf835f95920697
+ed-terrain-corridor-cut-slope = Abtrag H:V
+
+# terrain_corridor.rs
+# regia-source: 07638ea6df6126f8
+ed-terrain-corridor-fill-slope = Auftrag H:V
+
+# terrain_corridor.rs
+# regia-source: a96508ff4e53a8eb
+ed-terrain-corridor-follow-ground = Gelände folgen
+
+# terrain_corridor.rs
+# regia-source: 89127386f192207f
+ed-terrain-corridor-heading = Einschnitt- und Dammkorridor
+
+# terrain_corridor.rs
+# regia-source: 0284834b887d18d6
+ed-terrain-corridor-include-connected = Verbundene Straßen einbeziehen (Kreuzungen angleichen)
+
+# terrain_corridor.rs
+# regia-source: aac11be60db6dea8
+ed-terrain-corridor-junction-summary = { $count } Kreuzungen angeglichen (max. Kernstufe { $step } m)
+
+# terrain_corridor.rs
+# regia-source: 9d167ef77aed79b6
+ed-terrain-corridor-layer = Ebene
+
+# terrain_corridor.rs
+# regia-source: 911baae4b4c8333e
+ed-terrain-corridor-live-road-sync = Live-Vorschau bei Straßenänderung
+
+# terrain_corridor.rs
+# regia-source: 4f20edb48a6287c9
+ed-terrain-corridor-load = Laden
+
+# terrain_corridor.rs
+# regia-source: 14e3ad3945c3e1a9
+ed-terrain-corridor-max-cut = Max. Abtrag
+
+# terrain_corridor.rs
+# regia-source: e92baf7af607b89a
+ed-terrain-corridor-max-fill = Max. Auftrag
+
+# terrain_corridor.rs
+# regia-source: 0d2cde4077440916
+ed-terrain-corridor-max-grade = Max. Steigung
+
+# terrain_corridor.rs
+# regia-source: e40ef60820c42593
+ed-terrain-corridor-none-spline = Keine (Auswahl verwenden)
+
+# terrain_corridor.rs
+# regia-source: f0257bb5b7130aaa
+ed-terrain-corridor-offset = Versatz
+
+# terrain_corridor.rs
+# regia-source: 417b90913e05bc17
+ed-terrain-corridor-preview = Vorschau
+
+# terrain_corridor.rs
+# regia-source: b061ff5a347a296e
+ed-terrain-corridor-profile = Profil
+
+# terrain_corridor.rs
+# regia-source: 87943f6ba2712b3f
+ed-terrain-corridor-road-asset = Straßen-Asset
+
+# terrain_corridor.rs
+# regia-source: 7b1e60b2847f5b7d
+ed-terrain-corridor-rounding = Abrundung
+
+# terrain_corridor.rs
+# regia-source: 33f85f24c0f5f008
+ed-terrain-corridor-save = Speichern
+
+# terrain_corridor.rs
+# regia-source: 59f11423fb8837e2
+ed-terrain-corridor-show-preview = Grundriss und Böschungslinien anzeigen
+
+# terrain_corridor.rs
+# regia-source: 31dc0ed86b0f213c
+ed-terrain-corridor-spline = Spline
+
+# terrain_corridor.rs
+# regia-source: a59e7eb5d2008257
+ed-terrain-corridor-spline-y = Spline-Y
+
+# terrain_corridor.rs
+# regia-source: 2fba71bd651bdbfb
+ed-terrain-corridor-vertical-mode = Vertikal
+
+# terrain_corridor.rs
+# regia-source: c7f8b5029c49dd54
+ed-terrain-corridor-volume-summary = Zell-Abtrag { $cell_cut } m³, Auftrag { $cell_fill } m³ | AEA-Abtrag { $aea_cut } m³, Auftrag { $aea_fill } m³ (Schranke ±{ $bound } m³)
+
+# terrain_corridor.rs
+# regia-source: 0435082c15eb0973
+ed-terrain-corridor-volume-table = Stationsvolumentabelle
+
 # terrain_create.rs
 # regia-source: 2ceb11be2290bb1b
 ed-terrain-create-cancel = Abbrechen
@@ -27918,6 +28582,126 @@ ed-terrain-region-region-file = Regionsdatei
 # terrain_region.rs
 # regia-source: 8774e99777c5a916
 ed-terrain-region-terrain-region = Terrain-Region
+
+# terrain_rules/panel.rs
+ed-terrain-rules-add-input-range = Eingabebereich hinzufügen
+
+# terrain_rules/panel.rs
+ed-terrain-rules-add-rule = Regel hinzufügen
+
+# terrain_rules/panel.rs
+ed-terrain-rules-bake-rules = Regeln backen
+
+# terrain_rules/panel.rs
+ed-terrain-rules-baked-result = Gebackenes Ergebnis
+
+# terrain_rules/panel.rs
+ed-terrain-rules-baking = Terrain-Regeln werden gebacken…
+
+# terrain_rules/panel.rs
+ed-terrain-rules-cancel-rule-bake = Backen der Regeln abbrechen
+
+# terrain_rules/panel.rs
+ed-terrain-rules-contribution-weight = Beitragsgewicht
+
+# terrain_rules/panel.rs
+ed-terrain-rules-density = Dichte (0 bis 1)
+
+# terrain_rules/panel.rs
+ed-terrain-rules-exclusion-radius = Ausschlussradius (m)
+
+# terrain_rules/panel.rs
+ed-terrain-rules-existing-scatter-class = Vorhandene Streuklasse
+
+# terrain_rules/panel.rs
+ed-terrain-rules-fallback-layer = Ersatzebene
+
+# terrain_rules/panel.rs
+ed-terrain-rules-input = Eingabe
+
+# terrain_rules/panel.rs
+ed-terrain-rules-inside-falloff = Innerer Abfall
+
+# terrain_rules/panel.rs
+ed-terrain-rules-instances = { $count ->
+        [one] { $count } Instanz
+       *[other] { $count } Instanzen
+    }
+
+# terrain_rules/panel.rs
+ed-terrain-rules-layer-and-scatter-rules = Ebenen- und Streuregeln
+
+# terrain_rules/panel.rs
+ed-terrain-rules-layer-rule-name = Name der Ebenenregel
+
+# terrain_rules/panel.rs
+ed-terrain-rules-live-preview = Live-Vorschau
+
+# terrain_rules/panel.rs
+ed-terrain-rules-load-rules = Regeln laden
+
+# terrain_rules/panel.rs
+ed-terrain-rules-material-layers = Materialebenen
+
+# terrain_rules/panel.rs
+ed-terrain-rules-maximum = Maximum
+
+# terrain_rules/panel.rs
+ed-terrain-rules-minimum = Minimum
+
+# terrain_rules/panel.rs
+ed-terrain-rules-minimum-spacing = Mindestabstand (m)
+
+# terrain_rules/panel.rs
+ed-terrain-rules-move-rule-down = Regel nach unten
+
+# terrain_rules/panel.rs
+ed-terrain-rules-move-rule-up = Regel nach oben
+
+# terrain_rules/panel.rs
+ed-terrain-rules-no-terrain = Kein Terrain im Level.
+
+# terrain_rules/panel.rs
+ed-terrain-rules-preview-rule-and-result = Regel und Ergebnis als Vorschau
+
+# terrain_rules/panel.rs
+ed-terrain-rules-remove-range = Bereich entfernen
+
+# terrain_rules/panel.rs
+ed-terrain-rules-remove-rule = Regel entfernen
+
+# terrain_rules/panel.rs
+ed-terrain-rules-rule-file = Terrain-Regeldatei
+
+# terrain_rules/panel.rs
+ed-terrain-rules-rule-order = Regelreihenfolge
+
+# terrain_rules/panel.rs
+ed-terrain-rules-rule-seed = Regel-Seed
+
+# terrain_rules/panel.rs
+ed-terrain-rules-save-rules = Regeln speichern
+
+# terrain_rules/panel.rs
+ed-terrain-rules-scatter = Streuung
+
+# terrain_rules/panel.rs
+ed-terrain-rules-scatter-class = Streuklasse
+
+# terrain_rules/panel.rs
+ed-terrain-rules-scatter-rule-name = Name der Streuregel
+
+# terrain_rules/panel.rs
+ed-terrain-rules-seed = Seed
+
+# terrain_rules/panel.rs
+ed-terrain-rules-selected-rule-mask = Maske der ausgewählten Regel
+
+# terrain_rules/panel.rs
+ed-terrain-rules-skipped-rules = Übersprungene Regeln: { $missing }
+
+# terrain_rules/panel.rs
+ed-terrain-rules-target-layer = Zielebene
 
 # terrain_source_import.rs
 # regia-source: b8f855b49234b81b
@@ -34277,6 +35061,14 @@ ed-matgraph-editor-text = Text
 # regia-source: 559cd9bd170f0975
 ed-matgraph-editor-shared-value = Gemeinsamer Wert
 
+# profiler_advise_list.rs
+# regia-source: ecef0ad6887c6eb2
+ed-profiler-advise-list-heading = Was zuerst ändern
+
+# profiler_advise_list.rs
+# regia-source: f901a5feb282df15
+ed-profiler-advise-list-none = Keine Ursache passt zu diesem Fenster.
+
 # shell.rs
 # regia-source: 9de99bd189107815
 ed-panel-shared-material-values = Gemeinsame Materialwerte
@@ -35334,8 +36126,24 @@ ed-project-revision-control-hover = Ein Git-Repository mit Ignorierregeln für B
 ed-project-revision-control-was-not-set-up = Versionsverwaltung wurde nicht eingerichtet: { $reason }
 
 # project.rs
+# regia-source: e211c1305d7a6a07
+ed-project-scan-added = Projekte aus { $path } hinzugefügt: { $count }.
+
+# project.rs
+# regia-source: 99db251c5f6b7dfc
+ed-project-scan-folder = Ordner durchsuchen
+
+# project.rs
+# regia-source: 7f82553b39970256
+ed-project-scan-found-none = Keine neuen Projekte in { $path }.
+
+# project.rs
 # regia-source: bf9d6cdd02d3509f
 ed-project-set-up-revision-control = Versionsverwaltung einrichten (Git)
+
+# project.rs
+# regia-source: 9d8b8aa2b404c2c8
+ed-project-settings = Einstellungen
 
 # vcs/panel.rs
 # regia-source: bfffa922156fc35b
@@ -36064,3 +36872,360 @@ ed-logic-graph-editor-variable-read = { $name } lesen
 # logic_graph_editor/panel.rs
 # regia-source: 7e86504319c451b1
 ed-logic-graph-editor-variable-write = { $name } schreiben
+
+# brush_stroke.rs
+# regia-source: af64154c86024d67
+ed-brush-stroke-axis-x = X
+
+# brush_stroke.rs
+# regia-source: af64144c86024bb4
+ed-brush-stroke-axis-y = Y
+
+# brush_stroke.rs
+# regia-source: af64174c860250cd
+ed-brush-stroke-axis-z = Z
+
+# brush_stroke.rs
+# regia-source: 16d7f19d81e4bfb3
+ed-brush-stroke-jitter = Streuung
+
+# brush_stroke.rs
+# regia-source: ec7f560e5cfb2424
+ed-brush-stroke-jitter-hint = Zufälliger Versatz jedes Tupfers als Bruchteil des Radius. Derselbe Strich wiederholt sich deterministisch.
+
+# brush_stroke.rs
+# regia-source: 9cff0e0bd592f78c
+ed-brush-stroke-lazy = Nachziehender Pinsel
+
+# brush_stroke.rs
+# regia-source: 59f863bebaacc509
+ed-brush-stroke-lazy-hint = Seillänge. Der Pinsel folgt dem Zeiger, bis das Seil gespannt ist. 0 ist aus.
+
+# brush_stroke.rs
+# regia-source: 43bd9e320baf3b5a
+ed-brush-stroke-mirror-x = X spiegeln
+
+# brush_stroke.rs
+# regia-source: 43bd9f320baf3d0d
+ed-brush-stroke-mirror-y = Y spiegeln
+
+# brush_stroke.rs
+# regia-source: 43bd9c320baf37f4
+ed-brush-stroke-mirror-z = Z spiegeln
+
+# brush_stroke.rs
+# regia-source: d036686c64f887d5
+ed-brush-stroke-pressure-size = Druck beeinflusst Größe
+
+# brush_stroke.rs
+# regia-source: d38dbdc07a29db93
+ed-brush-stroke-pressure-size-hint = Ein leichter Stiftdruck zeichnet einen kleineren Tupfer. Eine Maus bleibt bei voller Größe.
+
+# brush_stroke.rs
+# regia-source: f00818490a7c99c1
+ed-brush-stroke-radial = Radiale Anzahl
+
+# brush_stroke.rs
+# regia-source: 92aeadb21ce9532f
+ed-brush-stroke-radial-axis = Radiale Achse
+
+# brush_stroke.rs
+# regia-source: 7216f71069e03ac2
+ed-brush-stroke-radial-hint = Kopien um die radiale Achse. 1 ist aus.
+
+# brush_stroke.rs
+# regia-source: e5dc1e97fb743ade
+ed-brush-stroke-spacing = Abstand
+
+# brush_stroke.rs
+# regia-source: 52262c1c4ac919e4
+ed-brush-stroke-spacing-hint = Abstand zwischen Tupfern als Bruchteil des Radius. 0.25 behält den eigenen Abstand des Pinsels bei.
+
+# brush_stroke.rs
+# regia-source: da6529a178d531c4
+ed-brush-stroke-stabilizer = Stabilisator
+
+# brush_stroke.rs
+# regia-source: c3123ea7f36f2650
+ed-brush-stroke-stabilizer-hint = Glättet eine unruhige Zeigerbewegung. 0 folgt dem Zeiger direkt.
+
+# brush_stroke.rs
+# regia-source: 8e5cbbecf3c94675
+ed-brush-stroke-stroke = Strich
+
+# editor_prefs.rs
+# regia-source: ac354466c62900d8
+ed-pref-brushes-stroke-settings-description = Strich-Einstellungen pro Pinsel (Abstand, Stabilisator, nachziehender Pinsel, Streuung, Symmetrie und Druck) als einzelnes JSON-Objekt. Leer behält die bisherige Tupfer-Platzierung jedes Pinsels bei.
+
+# editor_prefs.rs
+# regia-source: 370da6f533a656c2
+ed-pref-brushes-stroke-settings-label = Strich-Einstellungen
+
+# editor_prefs.rs
+# regia-source: cc37c1d33b2fdbe3
+ed-pref-category-brushes = Pinsel
+
+# terrain_panel.rs
+# regia-source: 18a7838d97ce9e68
+ed-terrain-panel-brush-stroke-foliage = Vegetation
+
+# terrain_panel.rs
+# regia-source: d331ac6687321a18
+ed-terrain-panel-brush-stroke-mesh-paint = Mesh-Bemalung
+
+# terrain_erosion_job.rs
+# regia-source: 0c4fb2feea14bb8d
+ed-terrain-erosion-job-light-weathering = Leichte Verwitterung
+
+# terrain_erosion_job.rs
+# regia-source: d89640205f0f88b9
+ed-terrain-erosion-job-river-carving = Flusseinschnitte
+
+# terrain_erosion_job.rs
+# regia-source: db3e9f914337ba36
+ed-terrain-erosion-job-sand-settle = Sand setzen
+
+# terrain_erosion_job.rs
+# regia-source: e1eaba71448a5c89
+ed-terrain-erosion-job-rain-uniform = Gleichmäßiger Regen
+
+# terrain_erosion_job.rs
+# regia-source: 91570651f1f4f85e
+ed-terrain-erosion-job-rain-patches = Fleckiger Regen
+
+# terrain_erosion_job.rs
+# regia-source: 20d72f9b48b6a70b
+ed-terrain-erosion-job-rain-highland = Regen auf den Höhen
+
+# terrain_erosion_job.rs
+# regia-source: fcebd18506f1e535
+ed-terrain-erosion-job-map-flow = Abfluss
+
+# terrain_erosion_job.rs
+# regia-source: d50438a4da2233d8
+ed-terrain-erosion-job-map-wetness = Nässe
+
+# terrain_erosion_job.rs
+# regia-source: c6cd278bac7af2c3
+ed-terrain-erosion-job-map-deposit = Abgelagertes Sediment
+
+# terrain_erosion_job.rs
+# regia-source: 5088ba1c842b5fd2
+ed-terrain-erosion-job-map-wear = Abgetragener Boden
+
+# terrain_erosion_job.rs
+# regia-source: 69e72290422df6c6
+ed-terrain-erosion-job-map-talus = Hangschutt
+
+# terrain_erosion_job.rs
+# regia-source: a550fc23e2fea13a
+ed-terrain-erosion-job-map-slope-failure = Hangrutsch
+
+# terrain_erosion_job.rs
+# regia-source: 21fc4cff95f98aaa
+ed-terrain-erosion-job-map-loose = Lockeres Material
+
+# terrain_erosion_job.rs
+# regia-source: 5f26e94135f41e33
+ed-terrain-erosion-job-water-steps = Wasserschritte
+
+# terrain_erosion_job.rs
+# regia-source: 984afe2bd363c533
+ed-terrain-erosion-job-rain = Regen
+
+# terrain_erosion_job.rs
+# regia-source: d1eb4e372d3079cb
+ed-terrain-erosion-job-evaporation = Verdunstung
+
+# terrain_erosion_job.rs
+# regia-source: f109fc9308965bc6
+ed-terrain-erosion-job-capacity = Sedimentkapazität
+
+# terrain_erosion_job.rs
+# regia-source: 904dae7a6c959ab7
+ed-terrain-erosion-job-channel-depth = Rinnentiefe (m)
+
+# terrain_erosion_job.rs
+# regia-source: 69606ce33ee62d1c
+ed-terrain-erosion-job-dissolve-rate = Löserate
+
+# terrain_erosion_job.rs
+# regia-source: 35f0556872563435
+ed-terrain-erosion-job-deposit-rate = Ablagerungsrate
+
+# terrain_erosion_job.rs
+# regia-source: d6553be8221610a1
+ed-terrain-erosion-job-talus-angle = Böschungswinkel
+
+# terrain_erosion_job.rs
+# regia-source: 66af4218b2ac2e46
+ed-terrain-erosion-job-settling-sweeps = Setzdurchläufe
+
+# terrain_erosion_job.rs
+# regia-source: 6786b620bfc418ba
+ed-terrain-erosion-job-wet-reach = Nässereichweite (m)
+
+# terrain_erosion_job.rs
+# regia-source: 661e4eefd12b0212
+ed-terrain-erosion-job-wet-rise = Nässehöhe (m)
+
+# terrain_erosion_job.rs
+# regia-source: 5788d224d55d340c
+ed-terrain-erosion-job-seed = Startwert
+
+# terrain_erosion_job.rs
+# regia-source: 362e1c55f1395d15
+ed-terrain-erosion-job-rain-pattern = Regenmuster
+
+# terrain_erosion_job.rs
+# regia-source: 4fe863d6e422c3dc
+ed-terrain-erosion-job-patch-size = Fleckengröße (m)
+
+# terrain_erosion_job.rs
+# regia-source: b4f4ebc2b051e26d
+ed-terrain-erosion-job-done = { $n } Höhenpunkte in { $seconds } s geändert
+
+# terrain_erosion_job.rs
+# regia-source: bc682fd6b7e18e6a
+ed-terrain-erosion-job-not-settled = Hänge sind noch bis zu { $excess } m zu steil: Setzdurchläufe erhöhen oder erneut ausführen.
+
+# terrain_erosion_job.rs
+# regia-source: a09b3eb0920e796e
+ed-terrain-erosion-job-canceled = Abgebrochen: Das Gelände ist unverändert
+
+# terrain_erosion_job.rs
+# regia-source: 920d345b2da6d6b8
+ed-terrain-erosion-job-failed = Fehlgeschlagen: { $why }
+
+# terrain_erosion_job.rs
+# regia-source: 55c2d3e7771f94dd
+ed-terrain-erosion-job-map-preview = Vorschau der Karte { $map }
+
+# terrain_erosion_job.rs
+# regia-source: 54b170dd54b9b23e
+ed-terrain-erosion-job-map-numbers = Höchstwert { $max } { $unit }, Mittel { $mean }, { $coverage } % bedeckt
+
+# terrain_erosion_job.rs
+# regia-source: 3ad4a26cb28ad97e
+ed-terrain-erosion-job-erosion = Erosion
+
+# terrain_erosion_job.rs
+# regia-source: 57ce5bc9b2b4287e
+ed-terrain-erosion-job-preset = Voreinstellung
+
+# terrain_erosion_job.rs
+# regia-source: 86ed3c7c3d093ced
+ed-terrain-erosion-job-only-region = Nur das Regionsrechteck
+
+# terrain_erosion_job.rs
+# regia-source: fa26866b14269366
+ed-terrain-erosion-job-use-mask = Regionsmaske beachten
+
+# terrain_erosion_job.rs
+# regia-source: 0ce07b65174493a6
+ed-terrain-erosion-job-layer-angles = Böschungswinkel nach Ebenennamen
+
+# terrain_erosion_job.rs
+# regia-source: 1e187919b52639f1
+ed-terrain-erosion-job-map = Karte
+
+# terrain_erosion_job.rs
+# regia-source: f29376806281276f
+ed-terrain-erosion-job-mask-folder = Maskenordner
+
+# terrain_erosion_job.rs
+# regia-source: ffa8d86a4f49b58d
+ed-terrain-erosion-job-no-rectangle = Zuerst unter Terrain-Region ein Rechteck wählen
+
+# terrain_erosion_job.rs
+# regia-source: 0130b7c9783ac0a9
+ed-terrain-erosion-job-saved = { $n } Masken in { $dir } gespeichert
+
+# agent_parity.rs
+# regia-source: 146e88444e602b38
+ed-action-terrain-erode = Erodieren
+
+# agent_parity.rs
+# regia-source: f4fe5712df1fe202
+ed-action-terrain-erode-cancel = Erosion abbrechen
+
+# agent_parity.rs
+# regia-source: 57bf7caf6881a679
+ed-action-terrain-erosion-save = Masken speichern
+
+# log_panel.rs
+# regia-source: 8813277358b2c9ce
+ed-log-panel-level-chip-hint = { $level }-Zeilen und alle schwerwiegenderen Stufen anzeigen
+
+# status_chrome.rs
+# regia-source: f2fbc9199cc91e28
+ed-status-chrome-fps = FPS
+
+# status_chrome.rs
+# regia-source: 149263d5ac854287
+ed-status-chrome-fps-hint = Pro Sekunde gezeichnete Editor-Frames; ein untätiger Editor zeichnet nur bei Eingaben neu
+
+# status_chrome.rs
+# regia-source: ef191ab7b2c9f986
+ed-status-chrome-frame = Frame
+
+# status_chrome.rs
+# regia-source: 580718841dae8b2d
+ed-status-chrome-frame-hint = Mittlere Zeit zwischen Editor-Frames in der letzten Sekunde
+
+# status_chrome.rs
+# regia-source: 16e1bead7b9c95ce
+ed-status-chrome-memory = Speicher
+
+# status_chrome.rs
+# regia-source: 63c66a5c8b62279d
+ed-status-chrome-memory-hint = Belegter Arbeitsspeicher des Editor-Prozesses
+
+# status_chrome.rs
+# regia-source: 81423a9789f2e00f
+ed-status-chrome-frame-value = { $ms } ms
+
+# status_chrome.rs
+# regia-source: 6b63bbf207d30015
+ed-status-chrome-memory-gb = { $value } GB
+
+# status_chrome.rs
+# regia-source: 6b789bf207e525bf
+ed-status-chrome-memory-mb = { $value } MB
+
+# shell.rs
+# regia-source: b80b245cb2612fa8
+ed-shell-toolbar-more = Weitere Spieloptionen
+
+# toolbar_chrome.rs
+# regia-source: 066b0883816157a1
+ed-toolbar-chrome-snapping = Einrasten
+
+# toolbar_chrome.rs
+# regia-source: ebbaf0c200abdca7
+ed-toolbar-chrome-snapping-hint = Gizmo-Ziehen an Raster-, Winkel- und Skalierungsschritten einrasten; Strg gedrückt halten kehrt es um
+
+# toolbar_chrome.rs
+# regia-source: 88fbb890e9d6ae03
+ed-toolbar-chrome-space-hint = Das Gizmo zwischen Welt- und lokalen Achsen umschalten
+
+# toolbar_chrome.rs
+# regia-source: c68209c14262ed1e
+ed-toolbar-chrome-space-local = Lokale Koordinaten
+
+# toolbar_chrome.rs
+# regia-source: ef4d13e0b687a429
+ed-toolbar-chrome-space-name = Transformationsbezug: { $space }
+
+# toolbar_chrome.rs
+# regia-source: b08e2bde46ed14d9
+ed-toolbar-chrome-space-world = Weltkoordinaten
+
+# toolbar_chrome.rs
+# regia-source: f327349ea98d39cf
+ed-toolbar-chrome-tool-name = Werkzeug { $tool }
+
+# viewport.rs / render_debug_panel.rs
+ed-viewport-scatter-lod = Streu-LOD
+ed-render-debug-panel-scatter-lod = Streu-LOD
+ed-scatter-lod-legend = Netz-LOD 0 grün, LOD 1 gelb, LOD 2 orange, LOD 3+ rot, Überblendung magenta, Impostor cyan

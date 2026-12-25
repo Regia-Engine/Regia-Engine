@@ -458,6 +458,7 @@ fn every_vector_guard_holds_on_computed_values() {
     const MOTION_BLUR: &str = include_str!("../shaders/motion_blur.wgsl");
     const DOF: &str = include_str!("../shaders/dof.wgsl");
     const LENS: &str = include_str!("../shaders/lens_effects.wgsl");
+    const WEATHER: &str = include_str!("../shaders/lens_weather.wgsl");
     const OIT: &str = include_str!("../shaders/oit_composite.wgsl");
     let (_gpu, device) = device();
     let samples: [[f32; 4]; 6] = [
@@ -502,6 +503,7 @@ fn every_vector_guard_holds_on_computed_values() {
         (MOTION_BLUR, "motion_blur", "finite4", 4, false),
         (DOF, "dof", "finite3", 3, false),
         (LENS, "lens_effects", "finite3", 3, false),
+        (WEATHER, "lens_weather", "finite3", 3, false),
         (SSSR, "sssr_common", "non_finite4", 4, true),
     ] {
         let functions = wgsl_fn(source, name);

@@ -23,7 +23,7 @@ path vertex (`PtSettings::max_bounces = 1`) is single scattering, and 128 to 256
 |---|---|
 | `settings` | The layer: `regia_render::CloudSettings`, as the raster sky reads it. |
 | `planet_radius_m` | The planet the layer's shells curve with. |
-| `albedo`, `phase` | `PtCloudField::from_settings` gives water droplets (albedo 1, `PtCloudPhase::DROPLET`, asymmetry 0.85). `CLOUD_MARCH_ALBEDO` with `PtCloudPhase::RASTER_DUAL_LOBE` are the march's own values. |
+| `albedo`, `phase` | `PtCloudField::from_settings` gives water droplets (albedo 1, the Mie phase `PtCloudPhase::mie` of the settings' droplet diameter). `CLOUD_MARCH_ALBEDO` with `PtCloudPhase::RASTER_DUAL_LOBE` are the march's old values. |
 | `curl` | The detail erosion swirls with the curl field, as the raster's cone light does (Desktop High and up). |
 | `density` | `PtCloudDensity::Noise`, or `Uniform(d)` for a shell with a closed-form answer. |
 
@@ -36,7 +36,8 @@ counts as it does for a surface. Cirrus (`CloudLook::cirrus`, a sheet the raster
 seeing.reference_trace { "scene": "current", "clouds": "droplet", "max_bounces": 256, "spp": 1024 }
 ```
 
-`clouds` is `off` (default), `droplet` (the physical reference) or `raster` (the march's phase and albedo).
+`clouds` is `off` (default), `droplet` (the single-lobe reference), `raster` (the march's old dual lobe and albedo)
+or `mie` (the approximate Mie droplet phase of the default 20 µm diameter, ADR-16293).
 `scene_info.clouds` says what went in (`null` for none, including a frame with no volumetric cloud or an airless planet).
 It needs `scene: "current"`. Score the result with `seeing.compare`. A wide trace is slow: a cloudy path has hundreds of
 vertices and each of them marches its shadow rays; start small.

@@ -755,12 +755,13 @@ fn query_triangle_and_hull_edges(triangle: &TriangleData, hull: &Hull) -> Separa
         let hull_normal1 = hull_planes[edge.face as usize].normal;
         let hull_normal2 = hull_planes[twin.face as usize].normal;
 
+        let bcd = dot(tri_normal, hull_edge);
+
         for j in 0..3 {
             let tri_edge = triangle_edges[j];
 
             let cab = dot(hull_normal1, tri_edge);
             let dab = dot(hull_normal2, tri_edge);
-            let bcd = dot(tri_normal, hull_edge);
             if cab * dab >= 0.0 || cab * bcd <= 0.0 {
                 continue;
             }
@@ -789,7 +790,24 @@ fn query_triangle_and_hull_edges(triangle: &TriangleData, hull: &Hull) -> Separa
     result
 }
 
+/// The two clip polygons of a face contact. They are large and only the written prefix is read, so
+/// a caller that tests many triangles keeps one pair instead of clearing a new pair each time.
+pub(crate) struct ClipBuffers {
+    front: [ClipVertex; 2 * MAX_CLIP_POINTS],
+    back: [ClipVertex; 2 * MAX_CLIP_POINTS],
+}
+
+impl Default for ClipBuffers {
+    fn default() -> Self {
+        Self {
+            front: [ClipVertex::default(); 2 * MAX_CLIP_POINTS],
+            back: [ClipVertex::default(); 2 * MAX_CLIP_POINTS],
+        }
+    }
+}
+
 /// Clips the triangle against a reference hull face (`b3CollideHullFace`).
+#[allow(clippy::too_many_arguments)]
 fn collide_hull_face(
     manifold: &mut LocalManifold,
     point_capacity: usize,
@@ -798,6 +816,7 @@ fn collide_hull_face(
     query: SeparatingAxis,
     cache: &mut SatCache,
     enable_speculative: bool,
+    clip: &mut ClipBuffers,
 ) -> f32 {
     debug_assert_eq!(query.kind, SeparatingFeature::FaceAxisB);
     debug_assert!(0 <= query.index_a && query.index_a < 3);
@@ -808,8 +827,8 @@ fn collide_hull_face(
     let ref_face_index = query.index_b as usize;
     let ref_plane = hull.planes[ref_face_index];
 
-    let mut buffer1 = [ClipVertex::default(); MAX_CLIP_POINTS];
-    let mut buffer2 = [ClipVertex::default(); MAX_CLIP_POINTS];
+    let buffer1 = &mut clip.front[..MAX_CLIP_POINTS];
+    let buffer2 = &mut clip.back[..MAX_CLIP_POINTS];
 
     buffer1[0] = ClipVertex {
         position: triangle.v1,
@@ -844,7 +863,7 @@ fn collide_hull_face(
 
         point_count = if input_is_buf1 {
             clip_polygon(
-                &mut buffer2,
+                buffer2,
                 &buffer1[..point_count],
                 clip_plane,
                 edge_index,
@@ -852,7 +871,7 @@ fn collide_hull_face(
             )
         } else {
             clip_polygon(
-                &mut buffer1,
+                buffer1,
                 &buffer2[..point_count],
                 clip_plane,
                 edge_index,
@@ -873,7 +892,7 @@ fn collide_hull_face(
         }
     }
 
-    let input = if input_is_buf1 { &buffer1 } else { &buffer2 };
+    let input = if input_is_buf1 { &*buffer1 } else { &*buffer2 };
     let cap = point_capacity.min(MAX_LOCAL_POINTS);
     let point_count = point_count.min(cap);
     let mut min_separation = FLT_MAX;
@@ -917,6 +936,7 @@ fn collide_hull_face(
 }
 
 /// Clips the incident hull face against the reference triangle (`b3CollideTriangleFace`).
+#[allow(clippy::too_many_arguments)]
 fn collide_triangle_face(
     manifold: &mut LocalManifold,
     point_capacity: usize,
@@ -925,6 +945,7 @@ fn collide_triangle_face(
     query: SeparatingAxis,
     cache: &mut SatCache,
     enable_speculative: bool,
+    clip: &mut ClipBuffers,
 ) -> f32 {
     debug_assert_eq!(query.kind, SeparatingFeature::FaceAxisA);
     debug_assert_eq!(query.index_a, 0);
@@ -934,8 +955,10 @@ fn collide_triangle_face(
     let ref_plane = triangle.plane;
     let inc_face = find_incident_face(hull, ref_plane.normal, query.index_b as usize);
 
-    let mut buffer1 = [ClipVertex::default(); 2 * MAX_CLIP_POINTS];
-    let mut buffer2 = [ClipVertex::default(); 2 * MAX_CLIP_POINTS];
+    let ClipBuffers {
+        front: buffer1,
+        back: buffer2,
+    } = clip;
     let mut point_count = 0usize;
 
     let face_first_edge = hull.faces[inc_face].edge as usize;
@@ -978,9 +1001,9 @@ fn collide_triangle_face(
         let clip_plane = make_plane_from_normal_and_point(side_normal, triangle_points[i]);
 
         point_count = if input_is_buf1 {
-            clip_polygon(&mut buffer2, &buffer1[..point_count], clip_plane, i, ref_plane)
+            clip_polygon(buffer2, &buffer1[..point_count], clip_plane, i, ref_plane)
         } else {
-            clip_polygon(&mut buffer1, &buffer2[..point_count], clip_plane, i, ref_plane)
+            clip_polygon(buffer1, &buffer2[..point_count], clip_plane, i, ref_plane)
         };
         debug_assert!(point_count <= 2 * MAX_CLIP_POINTS);
         input_is_buf1 = !input_is_buf1;
@@ -991,7 +1014,7 @@ fn collide_triangle_face(
         return FLT_MAX;
     }
 
-    let input = if input_is_buf1 { &buffer1 } else { &buffer2 };
+    let input = if input_is_buf1 { &*buffer1 } else { &*buffer2 };
     let cap = point_capacity.min(MAX_LOCAL_POINTS);
     let point_count = point_count.min(cap);
 
@@ -1105,6 +1128,29 @@ pub fn build_triangle_and_hull_face_contact(
     cache: &mut SatCache,
     enable_speculative: bool,
 ) {
+    let mut clip = ClipBuffers::default();
+    build_triangle_and_hull_face_contact_with(
+        manifold,
+        capacity,
+        triangle,
+        hull,
+        cache,
+        enable_speculative,
+        &mut clip,
+    );
+}
+
+/// [`build_triangle_and_hull_face_contact`] with the caller's clip buffers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_triangle_and_hull_face_contact_with(
+    manifold: &mut LocalManifold,
+    capacity: usize,
+    triangle: &[Vec3; 3],
+    hull: &Hull,
+    cache: &mut SatCache,
+    enable_speculative: bool,
+    clip: &mut ClipBuffers,
+) {
     manifold.point_count = 0;
 
     let triangle_data = TriangleData {
@@ -1127,6 +1173,7 @@ pub fn build_triangle_and_hull_face_contact(
         query,
         &mut face_cache,
         enable_speculative,
+        clip,
     );
 
     if manifold.point_count > 0 {
@@ -1146,6 +1193,33 @@ pub fn collide_triangle_and_hull(
     hull_b: &Hull,
     cache: &mut SatCache,
     enable_speculative: bool,
+) {
+    let mut clip = ClipBuffers::default();
+    collide_triangle_and_hull_with(
+        manifold,
+        capacity,
+        v1,
+        v2,
+        v3,
+        hull_b,
+        cache,
+        enable_speculative,
+        &mut clip,
+    );
+}
+
+/// [`collide_triangle_and_hull`] with the caller's clip buffers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collide_triangle_and_hull_with(
+    manifold: &mut LocalManifold,
+    capacity: usize,
+    v1: Vec3,
+    v2: Vec3,
+    v3: Vec3,
+    hull_b: &Hull,
+    cache: &mut SatCache,
+    enable_speculative: bool,
+    clip: &mut ClipBuffers,
 ) {
     manifold.point_count = 0;
     manifold.feature = TriangleFeature::None as u8;
@@ -1217,6 +1291,7 @@ pub fn collide_triangle_and_hull(
                 face_query,
                 &mut local_cache,
                 enable_speculative,
+                clip,
             );
 
             if manifold.point_count > 0 && abs_f(cache.separation - clipped_separation) < LINEAR_SLOP {
@@ -1266,6 +1341,7 @@ pub fn collide_triangle_and_hull(
                     face_query,
                     &mut local_cache,
                     enable_speculative,
+                    clip,
                 );
 
                 if manifold.point_count > 0 && abs_f(cache.separation - clipped_separation) < LINEAR_SLOP {
@@ -1352,6 +1428,7 @@ pub fn collide_triangle_and_hull(
                 query,
                 cache,
                 enable_speculative,
+                clip,
             );
             return;
         }
@@ -1366,6 +1443,7 @@ pub fn collide_triangle_and_hull(
                 query,
                 cache,
                 enable_speculative,
+                clip,
             );
             return;
         }
@@ -1430,6 +1508,7 @@ pub fn collide_triangle_and_hull(
             face_query_b,
             cache,
             enable_speculative,
+            clip,
         )
     } else {
         collide_triangle_face(
@@ -1440,6 +1519,7 @@ pub fn collide_triangle_and_hull(
             face_query_a,
             cache,
             enable_speculative,
+            clip,
         )
     };
 
@@ -1480,6 +1560,7 @@ pub fn collide_triangle_and_hull(
                     face_query_b,
                     cache,
                     enable_speculative,
+                    clip,
                 );
             }
         }

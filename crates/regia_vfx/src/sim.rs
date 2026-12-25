@@ -25,6 +25,13 @@ use std::sync::Arc;
 #[cfg(test)]
 thread_local! {
     /// Element moves of the death deque (insert shifts and discard scans).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static DEATH_MOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -54,7 +61,7 @@ use crate::mesh_shape::{SurfaceSample, VfxMesh};
 /// Largest cone half-angle (radians) the spawn shape samples; `validate` rejects authored angles at or above 89 degrees.
 const MAX_CONE_HALF_ANGLE: f32 = 1.55;
 
-use crate::format::{BlendMode, InitModule, RangeDef, ShapeDef, SpawnMode, VelocityMode, VfxSystemDef};
+use crate::format::{BlendMode, EmitterDef, RangeDef, ShapeDef, SpawnMode, VelocityMode, VfxSystemDef};
 
 /// One particle to insert into the GPU pool this frame (written into the spawn-job buffer).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -183,6 +190,14 @@ impl<V> Default for OrderMap<V> {
 }
 
 impl<V: Coalesce> OrderMap<V> {
+    /// Drops every key and keeps the node storage.
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.free_head = ORDER_NONE;
+        self.root = ORDER_NONE;
+        self.len = 0;
+    }
+
     fn len(&self) -> usize {
         self.len
     }
@@ -568,7 +583,7 @@ impl ChildSchedule {
 /// is added on top of that.
 fn child_class(emitter: &crate::format::EmitterDef) -> DrawHi {
     let mesh = emitter.render.mode == crate::format::RenderMode::Mesh;
-    let alpha = emitter.render.blend == BlendMode::Alpha && !mesh;
+    let alpha = emitter.render.blend.is_alpha_list() && !mesh;
     DrawHi {
         alpha: u32::from(alpha),
         mesh: u32::from(mesh),
@@ -667,6 +682,57 @@ struct EmitterState {
 }
 
 impl EmitterState {
+    /// The state emitter `index` of an instance with `seed` starts from.
+    fn new(seed: u64, index: usize) -> Self {
+        Self {
+            rate_accum: 0.0,
+            distance_accum: 0.0,
+            burst_fired: false,
+            rng: Self::rng(seed, index),
+            deaths: DeathSchedule::default(),
+            live: 0,
+            pending: Vec::new(),
+            pending_deaths: Vec::new(),
+            pending_holds: Vec::new(),
+            child_hi: ChildSchedule::default(),
+            mesh_misses: 0,
+        }
+    }
+
+    fn rng(seed: u64, index: usize) -> Rng {
+        Rng::with_stream(seed ^ (0x9e37_79b9_7f4a_7c15 + index as u64), index as u64 + 1)
+    }
+
+    /// Makes a retired state equal to [`Self::new`] while keeping its buffers.
+    fn reset(&mut self, seed: u64, index: usize) {
+        // Every field by name, so a new one cannot be left over from the previous effect.
+        let Self {
+            rate_accum,
+            distance_accum,
+            burst_fired,
+            rng,
+            deaths,
+            live,
+            pending,
+            pending_deaths,
+            pending_holds,
+            child_hi,
+            mesh_misses,
+        } = self;
+        *rate_accum = 0.0;
+        *distance_accum = 0.0;
+        *burst_fired = false;
+        *rng = Self::rng(seed, index);
+        deaths.times.clear();
+        *live = 0;
+        pending.clear();
+        pending_deaths.clear();
+        pending_holds.clear();
+        child_hi.due.clear();
+        child_hi.total = ChildSum::default();
+        *mesh_misses = 0;
+    }
+
     /// Drops every pending job and its budget: they never became particles, so they stop counting
     /// as live and their death records go too.
     fn discard_pending(&mut self) {
@@ -679,6 +745,38 @@ impl EmitterState {
         }
         self.pending.clear();
     }
+}
+
+/// The buffers of a retired instance, for the next instance of the same definition
+/// ([`VfxInstance::into_buffers`]).
+#[derive(Default)]
+pub(crate) struct InstanceBuffers {
+    emitters: Vec<EmitterState>,
+    ribbons: Vec<crate::ribbon::RibbonTrack>,
+}
+
+/// Live counts of one instance for the upload's draw bounds ([`VfxInstance::tally`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LiveTally {
+    /// Live particles on alpha-blended emitters.
+    pub(crate) alpha: u32,
+    /// Live mesh particles.
+    pub(crate) mesh: u32,
+    /// Live particles of the soft layer.
+    pub(crate) soft: u32,
+    /// Upper bound on live event children, by class.
+    pub(crate) children: (u32, u32, u32),
+}
+
+/// Which draw lists an emitter's particles count towards ([`VfxInstance::tally`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DrawClass {
+    /// `render.blend` is alpha (the smoke budget counts it whatever its mode).
+    pub(crate) alpha: bool,
+    /// A mesh emitter.
+    pub(crate) mesh: bool,
+    /// Drawn in the soft layer.
+    pub(crate) soft: bool,
 }
 
 /// Upper bound of an instance's intensity ([`VfxInstance::set_intensity`] clamps to it). The
@@ -715,8 +813,11 @@ pub struct VfxInstance {
     /// Set by [`Self::stop`]: the pending jobs are dropped instead of uploaded. A spent one-shot
     /// turns itself inactive without it, so its last jobs still become particles (ADR-1384).
     stopped: bool,
-    /// Per-emitter runtime state, parallel to `def.emitters`.
+    /// Per-emitter runtime state, parallel to `def.emitters`. Empty before the first
+    /// [`Self::advance`].
     emitters: Vec<EmitterState>,
+    /// States of a retired instance, taken by the first [`Self::advance`]; empty after it.
+    spare: Vec<EmitterState>,
     /// Spatial scale of new particles ([`Self::set_scale`]).
     scale: f32,
     /// Spawn-count and opacity multiplier of new particles ([`Self::set_intensity`]).
@@ -793,6 +894,7 @@ impl VfxInstance {
             active: true,
             stopped: false,
             emitters: Vec::new(),
+            spare: Vec::new(),
             scale: 1.0,
             intensity: 1.0,
             last_lod_scale: 1.0,
@@ -801,6 +903,27 @@ impl VfxInstance {
             palette: Vec::new(),
             ribbons: Vec::new(),
             externally_driven: false,
+        }
+    }
+
+    /// Hands this instance the buffers of a retired one. It plays exactly as without them.
+    pub(crate) fn adopt_buffers(&mut self, buffers: InstanceBuffers) {
+        self.spare = buffers.emitters;
+        self.ribbons = buffers.ribbons;
+        for track in &mut self.ribbons {
+            track.reset();
+        }
+    }
+
+    /// The buffers of a finished instance.
+    pub(crate) fn into_buffers(self) -> InstanceBuffers {
+        InstanceBuffers {
+            emitters: if self.emitters.is_empty() {
+                self.spare
+            } else {
+                self.emitters
+            },
+            ribbons: self.ribbons,
         }
     }
 
@@ -984,10 +1107,56 @@ impl VfxInstance {
                 let smoke = def
                     .emitters
                     .get(i)
-                    .is_some_and(|emitter| emitter.render.blend == BlendMode::Alpha);
+                    .is_some_and(|emitter| emitter.render.blend.is_alpha_list());
                 if smoke { state.live } else { 0 }
             })
             .sum()
+    }
+
+    /// `(live particles, of which alpha-blended)` in one pass; `classes` is parallel to the
+    /// definition's emitters.
+    pub(crate) fn live_and_alpha(&self, classes: &[DrawClass]) -> (u32, u32) {
+        let mut live = 0;
+        let mut alpha = 0;
+        for (i, state) in self.emitters.iter().enumerate() {
+            live += state.live;
+            if classes.get(i).is_some_and(|c| c.alpha) {
+                alpha += state.live;
+            }
+        }
+        (live, alpha)
+    }
+
+    /// The instance's live particles per draw list, with the bound on its event children. The
+    /// scene caps each child total at the child ring.
+    pub(crate) fn tally(&self, classes: &[DrawClass]) -> LiveTally {
+        let mut out = LiveTally::default();
+        let mut children = ChildSum::default();
+        for (i, state) in self.emitters.iter().enumerate() {
+            children = children.coalesce_add(state.child_hi.total);
+            let Some(class) = classes.get(i) else {
+                continue;
+            };
+            let live = |on: bool| if on { state.live } else { 0 };
+            out.alpha = out.alpha.saturating_add(live(class.alpha));
+            out.mesh = out.mesh.saturating_add(live(class.mesh));
+            out.soft = out.soft.saturating_add(live(class.soft));
+        }
+        let clamp = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        out.children = (clamp(children.alpha), clamp(children.mesh), clamp(children.soft));
+        out
+    }
+
+    /// Hands each emitter's pending jobs to `f` with the emitter's index, and clears them.
+    pub(crate) fn hand_over_jobs(&mut self, mut f: impl FnMut(usize, &[SpawnJob])) {
+        for (index, state) in self.emitters.iter_mut().enumerate() {
+            if !state.pending.is_empty() {
+                f(index, &state.pending);
+                state.pending.clear();
+                state.pending_deaths.clear();
+                state.pending_holds.clear();
+            }
+        }
     }
 
     /// Live particles of emitter `index`, pending jobs included (old-age death model).
@@ -999,12 +1168,9 @@ impl VfxInstance {
     ///
     /// Zero until a parent particle is scheduled. [`crate::scene::VfxScene::upload`] caps each
     /// total at the child ring and uses it for the alpha sort, the mesh sort and the soft layer.
+    #[cfg(test)]
     pub(crate) fn event_child_estimate(&self) -> (u32, u32, u32) {
-        let sum = self.emitters.iter().fold(ChildSum::default(), |acc, emitter| {
-            acc.coalesce_add(emitter.child_hi.total)
-        });
-        let clamp = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-        (clamp(sum.alpha), clamp(sum.mesh), clamp(sum.soft))
+        self.tally(&[]).children
     }
 
     /// Estimated live particles (exact under the old-age death model). A job scheduled and not
@@ -1068,31 +1234,16 @@ impl VfxInstance {
         if self.emitters.len() != def.emitters.len() {
             // A live reload changed the emitter count: keep the state (and death records) of
             // emitters that still exist so their GPU particles stay accounted for.
-            let mut old = std::mem::take(&mut self.emitters).into_iter();
-            self.emitters = def
-                .emitters
-                .iter()
-                .enumerate()
-                .map(|(i, _)| {
-                    old.next().unwrap_or_else(|| {
-                        let rng =
-                            Rng::with_stream(self.seed ^ (0x9e37_79b9_7f4a_7c15 + i as u64), i as u64 + 1);
-                        EmitterState {
-                            rate_accum: 0.0,
-                            distance_accum: 0.0,
-                            burst_fired: false,
-                            rng,
-                            deaths: DeathSchedule::default(),
-                            live: 0,
-                            pending: Vec::new(),
-                            pending_deaths: Vec::new(),
-                            pending_holds: Vec::new(),
-                            child_hi: ChildSchedule::default(),
-                            mesh_misses: 0,
-                        }
-                    })
-                })
-                .collect();
+            if self.emitters.is_empty() {
+                self.emitters = std::mem::take(&mut self.spare);
+                for (i, state) in self.emitters.iter_mut().enumerate() {
+                    state.reset(self.seed, i);
+                }
+            }
+            self.emitters.truncate(def.emitters.len());
+            for i in self.emitters.len()..def.emitters.len() {
+                self.emitters.push(EmitterState::new(self.seed, i));
+            }
         }
 
         // A stopped instance never uploads its pending jobs; drop them so it can retire. A spent
@@ -1141,6 +1292,10 @@ impl VfxInstance {
         let mut smoke_left = smoke_headroom;
         let lod_scale = def.lod_scale(lod.distance(self.origin));
         self.last_lod_scale = lod_scale;
+        // `active` never comes back on: what is left is particles playing out.
+        if !self.active {
+            return (0, 0);
+        }
         let mut scheduled = 0u32;
         let smoke_start = smoke_left;
         let axes = self.axes();
@@ -1199,7 +1354,13 @@ impl VfxInstance {
             if consumes_smoke {
                 count = count.min(smoke_left);
             }
-            let reservation = {
+            // Most emitters spawn nothing on most frames; the rest of the work is per batch.
+            if count == 0 {
+                continue;
+            }
+            let reservation = if emitter.update.events.is_empty() {
+                None
+            } else {
                 // `rate_scale` may be above 1. Clamping it would reserve fewer children than
                 // `spawn_counted` can schedule, and the sort would drop the extras.
                 let lod = if lod_scale.is_finite() {
@@ -1215,7 +1376,7 @@ impl VfxInstance {
                 let per = child_draw_upper(def, emitter_index, lod, intensity, 0);
                 if per.is_zero() { None } else { Some(per) }
             };
-            if count > 0 && !emitter.update.events.is_empty() {
+            if !emitter.update.events.is_empty() {
                 // The longest this batch can keep the instance's records in use.
                 let hold = self.age
                     + emitter.spawn.lifetime.max
@@ -1237,10 +1398,11 @@ impl VfxInstance {
                 } else {
                     axes
                 };
+            let birth_color = crate::curves::sample_color(&emitter.init.color, 0.0);
             for _ in 0..count {
                 let mut job = sample_job(
-                    &emitter.init,
-                    &emitter.spawn.lifetime,
+                    emitter,
+                    birth_color,
                     state,
                     ShapeSource {
                         mesh,
@@ -1398,16 +1560,19 @@ struct SpawnAxes {
     velocity: (Vec3, Vec3, Vec3),
 }
 
-/// Samples one particle of an emitter's init module.
+/// Samples one particle of an emitter's init module and spawn lifetime; `color` is the init
+/// module's birth color.
 fn sample_job(
-    init: &InitModule,
-    lifetime: &RangeDef,
+    emitter: &EmitterDef,
+    color: [f32; 4],
     state: &mut EmitterState,
     source: ShapeSource<'_>,
     origin: Vec3,
     inst_velocity: Vec3,
     axes: SpawnAxes,
 ) -> SpawnJob {
+    let init = &emitter.init;
+    let lifetime = &emitter.spawn.lifetime;
     let (right, up, forward) = axes.shape;
     let rng = &mut state.rng;
     let (local, normal) = sample_shape_local(&init.shape, rng, source);
@@ -1417,7 +1582,6 @@ fn sample_job(
     let size = rng.range(init.size.min..=init.size.max).max(0.001);
     let rotation = rng.range(init.rotation.min..=init.rotation.max);
     let spin = rng.range(init.spin.min..=init.spin.max);
-    let color = crate::curves::sample_color(&init.color, 0.0);
     SpawnJob {
         position: world.to_array(),
         velocity: velocity.to_array(),
@@ -1521,6 +1685,15 @@ fn sample_analytic(shape: &ShapeDef, rng: &mut Rng) -> Vec3 {
             let (sin, cos) = det_sin_cos(phi);
             Vec3::new(r * cos, r * sin, l)
         }
+        ShapeDef::Ring { radius } => {
+            // Uniform over the area: the squared radius is uniform.
+            let r = rng
+                .range(radius.min * radius.min..=radius.max * radius.max)
+                .sqrt();
+            let phi = rng.range(0.0..std::f32::consts::TAU);
+            let (sin, cos) = det_sin_cos(phi);
+            Vec3::new(r * cos, r * sin, 0.0)
+        }
     }
 }
 
@@ -1618,7 +1791,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::format::{BlendMode, EmitterDef, RenderMode, SpawnModule};
+    use crate::format::{BlendMode, InitModule, RenderMode, SpawnModule};
 
     /// Radial flies along the unrotated local offset, not the offset after the instance basis.
     #[test]
@@ -1689,6 +1862,10 @@ mod tests {
                     heat_haze: 0.0,
                     ribbon: Default::default(),
                     mesh: None,
+                    texture: None,
+                    uv_rects: Vec::new(),
+                    material: None,
+                    graph: None,
                 },
             }],
         }

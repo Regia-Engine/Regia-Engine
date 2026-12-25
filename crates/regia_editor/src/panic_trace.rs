@@ -34,7 +34,21 @@ use std::sync::{Mutex, Once, PoisonError};
 pub const MAX_LOGGED_BACKTRACE_LINES: usize = 80;
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CAPTURING: Cell<bool> = const { Cell::new(false) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CAPTURED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 

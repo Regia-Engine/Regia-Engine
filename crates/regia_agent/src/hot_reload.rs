@@ -10,8 +10,9 @@
 //! host's build and swap complete ([`HotReloadJobPending`], serviced by the editor's
 //! `code_reload::service_hot_reload_job`). The result carries the reload's structured outcome:
 //! `accepted`, `phase`, `generation`, `detail`, `toast`, `elapsed_ms`, `types`, `instances`,
-//! `scripts_rebuilt` and `scripts_dropped` (game script slots rebuilt from the new library or
-//! dropped because their type is gone, ADR-7206).
+//! `scripts_rebuilt`, `scripts_dropped` (game script slots rebuilt from the new library or
+//! dropped because their type is gone, ADR-7206) and `diagnostics` (the `agent.build_game`
+//! array for that attempt, ADR-16399).
 //!
 //! Rebuilding compiles and runs project code with the app's privileges, so the method needs the
 //! `build` permission (specs/23 § 5). While a reload job runs, a second call is refused with

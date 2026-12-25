@@ -55,6 +55,13 @@ pub(crate) static SOLID_VISITS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 thread_local! {
     /// Grid cells [`PlatformerWorld::collide_solids`] looked up on this thread (test only).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SOLID_CELL_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

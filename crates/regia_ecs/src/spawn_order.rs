@@ -24,6 +24,12 @@
 //! That fallback is not deterministic across runs (parallel spawns reserve ids in thread-timing
 //! order), so a caller whose sort feeds a deterministic simulation must use
 //! [`try_track_spawn_order`] and treat an error as fatal instead of calling [`track_spawn_order`].
+//!
+//! Tracking takes `C`'s only `on_remove` hook slot. An owner that also needs to see `C` leave
+//! an entity registers a [`SpawnOrderRemoval`] callback with
+//! [`try_track_spawn_order_with_removal`]: the hook forgets the arrival number and then calls
+//! it, once per removal, which costs far less than a `Remove` observer (an observer runs as a
+//! system, with its parameter fetch, for every removed component on every entity).
 
 use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
@@ -52,6 +58,9 @@ pub struct SpawnOrder<C: Component> {
     next: u64,
     seq: HashMap<Entity, u64>,
     tracking: bool,
+    /// The [`SpawnOrderRemoval`] the `on_remove` hook calls after forgetting the entity, if any.
+    #[reflect(ignore)]
+    removal: Option<TypeId>,
     #[reflect(ignore)]
     _component: PhantomData<fn() -> C>,
 }
@@ -62,6 +71,7 @@ impl<C: Component> Default for SpawnOrder<C> {
             next: 0,
             seq: HashMap::new(),
             tracking: false,
+            removal: None,
             _component: PhantomData,
         }
     }
@@ -107,6 +117,12 @@ impl<C: Component> SpawnOrder<C> {
         self.tracking
     }
 
+    /// True when the `on_remove` hook calls the removal callback `R`
+    /// ([`try_track_spawn_order_with_removal`]).
+    pub fn has_removal<R: SpawnOrderRemoval>(&self) -> bool {
+        self.tracking && self.removal == Some(TypeId::of::<R>())
+    }
+
     fn note(&mut self, entity: Entity) {
         let n = self.next;
         self.next += 1;
@@ -124,6 +140,27 @@ fn forget_removed<C: Component>(mut world: DeferredWorld<'_>, context: HookConte
     if let Some(mut order) = world.get_resource_mut::<SpawnOrder<C>>() {
         order.seq.remove(&context.entity);
     }
+}
+
+/// A callback chained into a tracked component's `on_remove` hook
+/// ([`try_track_spawn_order_with_removal`]): bevy gives each component one `on_remove` slot, and
+/// spawn-order tracking holds it, so an owner that must also see the component leave registers
+/// here instead of with a `Remove` observer.
+///
+/// [`SpawnOrderRemoval::removed`] runs once per removal of the component from an entity
+/// (`remove`, `take` and despawn alike), in the same order a `Remove<C>` observer would see
+/// them, while the component is still on the entity.
+pub trait SpawnOrderRemoval: 'static {
+    /// Called from the `on_remove` hook after the entity's arrival number is forgotten.
+    fn removed(world: DeferredWorld<'_>, context: HookContext);
+}
+
+fn forget_removed_then<C: Component, R: SpawnOrderRemoval>(
+    mut world: DeferredWorld<'_>,
+    context: HookContext,
+) {
+    forget_removed::<C>(world.reborrow(), context);
+    R::removed(world, context);
 }
 
 /// Why spawn-order tracking could not start ([`try_track_spawn_order`]).
@@ -152,6 +189,41 @@ pub fn try_track_spawn_order<C: Component>(world: &mut World) -> Result<(), Trac
     {
         return Ok(());
     }
+    install_tracking::<C>(world, forget_removed::<C>, None)
+}
+
+/// [`try_track_spawn_order`] with a removal callback: `C`'s `on_remove` hook forgets the entity's
+/// arrival number and then calls [`SpawnOrderRemoval::removed`] of `R`. Idempotent for the same
+/// `R`: returns `Ok(())` whenever tracking with `R` is on.
+///
+/// # Errors
+///
+/// The same as [`try_track_spawn_order`], plus [`TrackSpawnOrderError::HooksTaken`] when tracking
+/// is already on without `R` (plain tracking, or another callback, holds the `on_remove` slot);
+/// [`SpawnOrder::is_tracking`] then still reports true, and the caller can fall back to a
+/// `Remove<C>` observer.
+pub fn try_track_spawn_order_with_removal<C: Component, R: SpawnOrderRemoval>(
+    world: &mut World,
+) -> Result<(), TrackSpawnOrderError> {
+    if let Some(order) = world.get_resource::<SpawnOrder<C>>()
+        && order.is_tracking()
+    {
+        return if order.has_removal::<R>() {
+            Ok(())
+        } else {
+            Err(TrackSpawnOrderError::HooksTaken)
+        };
+    }
+    install_tracking::<C>(world, forget_removed_then::<C, R>, Some(TypeId::of::<R>()))
+}
+
+/// Installs the tracking hooks of `C`, with `on_remove` as the remove hook; the caller has checked
+/// that tracking is off.
+fn install_tracking<C: Component>(
+    world: &mut World,
+    on_remove: bevy_ecs::lifecycle::ComponentHook,
+    removal: Option<TypeId>,
+) -> Result<(), TrackSpawnOrderError> {
     if world.get_resource::<SpawnOrder<C>>().is_none() {
         world.insert_resource(SpawnOrder::<C>::default());
     }
@@ -163,10 +235,9 @@ pub fn try_track_spawn_order<C: Component>(world: &mut World) -> Result<(), Trac
     }
     let hooks = world.register_component_hooks::<C>();
     // Probe a copy first: installing `on_remove` and then failing `on_add` would leave the
-    // component's only `on_remove` slot taken by `forget_removed` while tracking stays off.
+    // component's only `on_remove` slot taken while tracking stays off.
     let mut probe = hooks.clone();
-    let installed =
-        probe.try_on_remove(forget_removed::<C>).is_some() && probe.try_on_add(note_added::<C>).is_some();
+    let installed = probe.try_on_remove(on_remove).is_some() && probe.try_on_add(note_added::<C>).is_some();
     if installed {
         *hooks = probe;
     } else {
@@ -174,6 +245,7 @@ pub fn try_track_spawn_order<C: Component>(world: &mut World) -> Result<(), Trac
     }
     if let Some(mut order) = world.get_resource_mut::<SpawnOrder<C>>() {
         order.tracking = true;
+        order.removal = removal;
     }
     Ok(())
 }
@@ -515,6 +587,150 @@ mod tests {
         assert!(!world.resource::<SpawnOrder<Body>>().is_tracking());
         // The hazard, pinned: the fallback sorts by id, not arrival.
         assert_eq!(sorted(&world, vec![a, b]), vec![b, a]);
+    }
+
+    /// The removals a [`SpawnOrderRemoval`] callback saw, in order.
+    #[derive(Resource, Default)]
+    struct RemovalLog(Vec<Entity>);
+
+    /// The removals a `Remove<Body>` observer saw, in order.
+    #[derive(Resource, Default)]
+    struct ObserverLog(Vec<Entity>);
+
+    struct LogRemoval;
+
+    impl SpawnOrderRemoval for LogRemoval {
+        fn removed(mut world: DeferredWorld<'_>, context: HookContext) {
+            // The entity is already forgotten, and the component is still on it.
+            let forgotten = world
+                .get_resource::<SpawnOrder<Body>>()
+                .is_some_and(|order| order.get(context.entity).is_none());
+            assert!(
+                forgotten,
+                "the callback runs after the arrival number is forgotten"
+            );
+            assert!(
+                world.get::<Body>(context.entity).is_some(),
+                "the component is still on the entity"
+            );
+            if let Some(mut log) = world.get_resource_mut::<RemovalLog>() {
+                log.0.push(context.entity);
+            }
+        }
+    }
+
+    struct OtherRemoval;
+
+    impl SpawnOrderRemoval for OtherRemoval {
+        fn removed(_world: DeferredWorld<'_>, _context: HookContext) {}
+    }
+
+    /// The callback sees every removal (`remove`, `take`, despawn, a despawn through commands)
+    /// once, in the order a `Remove` observer sees them.
+    #[test]
+    fn removal_callback_sees_removals_in_observer_order() {
+        let mut world = World::new();
+        assert_eq!(
+            try_track_spawn_order_with_removal::<Body, LogRemoval>(&mut world),
+            Ok(())
+        );
+        world.init_resource::<RemovalLog>();
+        world.init_resource::<ObserverLog>();
+        world.add_observer(|on: On<Remove<Body>>, mut log: ResMut<ObserverLog>| {
+            log.0.push(on.event().entity);
+        });
+        let entities: Vec<Entity> = (0..8).map(|_| world.spawn((Body, Other)).id()).collect();
+        world.entity_mut(entities[3]).remove::<Body>();
+        assert!(world.despawn(entities[6]));
+        assert!(world.entity_mut(entities[1]).take::<Body>().is_some());
+        let mut queue = bevy_ecs::world::CommandQueue::default();
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            for &e in [entities[7], entities[0], entities[5]].iter() {
+                commands.entity(e).despawn();
+            }
+            commands.entity(entities[2]).remove::<Body>();
+        }
+        queue.apply(&mut world);
+        // Not holding `Body` any more: removing it again is no removal.
+        world.entity_mut(entities[3]).remove::<Body>();
+        let seen = std::mem::take(&mut world.resource_mut::<RemovalLog>().0);
+        let observed = std::mem::take(&mut world.resource_mut::<ObserverLog>().0);
+        assert_eq!(
+            seen,
+            vec![
+                entities[3],
+                entities[6],
+                entities[1],
+                entities[7],
+                entities[0],
+                entities[5],
+                entities[2]
+            ]
+        );
+        assert_eq!(seen, observed);
+        let order = world.resource::<SpawnOrder<Body>>();
+        assert_eq!(order.len(), 1, "only entities[4] still holds Body");
+        assert!(order.has_removal::<LogRemoval>());
+        assert!(!order.has_removal::<OtherRemoval>());
+    }
+
+    /// Tracking with a callback is idempotent for the same callback; plain tracking or another
+    /// callback already in the slot is reported, and tracking stays on.
+    #[test]
+    fn removal_callback_tracking_is_idempotent_and_reports_a_taken_slot() {
+        let mut world = World::new();
+        assert_eq!(
+            try_track_spawn_order_with_removal::<Body, LogRemoval>(&mut world),
+            Ok(())
+        );
+        assert_eq!(
+            try_track_spawn_order_with_removal::<Body, LogRemoval>(&mut world),
+            Ok(())
+        );
+        // Plain tracking over it is a no-op that reports tracking on.
+        assert_eq!(try_track_spawn_order::<Body>(&mut world), Ok(()));
+        assert_eq!(
+            try_track_spawn_order_with_removal::<Body, OtherRemoval>(&mut world),
+            Err(TrackSpawnOrderError::HooksTaken)
+        );
+        assert!(world.resource::<SpawnOrder<Body>>().has_removal::<LogRemoval>());
+
+        // Plain tracking first: the callback cannot join, tracking stays on without it.
+        let mut world = World::new();
+        assert_eq!(try_track_spawn_order::<Body>(&mut world), Ok(()));
+        assert_eq!(
+            try_track_spawn_order_with_removal::<Body, LogRemoval>(&mut world),
+            Err(TrackSpawnOrderError::HooksTaken)
+        );
+        let order = world.resource::<SpawnOrder<Body>>();
+        assert!(order.is_tracking());
+        assert!(!order.has_removal::<LogRemoval>());
+
+        // The component in use: no tracking, no callback.
+        let mut world = World::new();
+        world.spawn(Body);
+        assert_eq!(
+            try_track_spawn_order_with_removal::<Body, LogRemoval>(&mut world),
+            Err(TrackSpawnOrderError::ComponentInUse)
+        );
+        assert!(!world.resource::<SpawnOrder<Body>>().has_removal::<LogRemoval>());
+
+        // Another owner holds a hook slot: both slots stay free of the tracking hooks.
+        let mut world = World::new();
+        world
+            .register_component_hooks::<HasAddHook>()
+            .on_add(|_world, _context| {});
+        assert_eq!(
+            try_track_spawn_order_with_removal::<HasAddHook, OtherRemoval>(&mut world),
+            Err(TrackSpawnOrderError::HooksTaken)
+        );
+        assert!(
+            world
+                .register_component_hooks::<HasAddHook>()
+                .try_on_remove(|_world, _context| {})
+                .is_some()
+        );
     }
 
     /// A mixed population shares ONE counter: the sequence numbers of two different components

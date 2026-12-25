@@ -13,8 +13,9 @@ use regia_core::math::{Ray, Vec3};
 use regia_net::NetPlayerId;
 use regia_net::lagcomp::echo::{EchoQueryError, echoes_report};
 use regia_net::lagcomp::{
-    ClaimInvalid, HitFilter, HitReport, LagCompError, LagCompHistory, LagCompQueryError, LagCompWindows,
-    LagCompensation, history_report, last_queries_report, rewound_shapes_report, stats_report,
+    BitTest, ClaimInvalid, HitFilter, HitReport, LagCompError, LagCompHistory, LagCompQueryError,
+    LagCompWindows, LagCompensation, history_report, last_queries_report, rewound_shapes_report,
+    stats_report,
 };
 use regia_net::model::{NetTickFrac, PeerId};
 use regia_net::runtime::NetNode;
@@ -175,7 +176,10 @@ fn raycast_gated(world: &mut World, params: &Value, allowed: bool) -> Result<Val
     let shooter = NetPlayerId { peer, local };
     let rewound = lc.rewind_tick(shooter).map_err(|e| err(e.into()))?;
     let ray = Ray::new(origin, direction);
-    let filter = HitFilter::default();
+    let filter = HitFilter {
+        bits: opt_bits_test(params)?,
+        ..HitFilter::default()
+    };
     let (hit, tick) = match crate::params::opt_f64(params, "tick")? {
         Some(t) => {
             let view = lc.at_tick(NetTickFrac(t)).map_err(|e| err(e.into()))?;
@@ -188,6 +192,27 @@ fn raycast_gated(world: &mut World, params: &Value, allowed: bool) -> Result<Val
         "hit": hit.as_ref().map(HitReport::of),
         "rewound_tick": tick,
     }))
+}
+
+/// `bits_mask` and `bits_equals` together, or neither. One without the other, or a value outside
+/// `0..=u32::MAX`, is plain `invalid_params` (no `data.reason`).
+fn opt_bits_test(params: &Value) -> Result<Option<BitTest>, RpcError> {
+    let mask = crate::params::opt_u64(params, "bits_mask")?;
+    let equals = crate::params::opt_u64(params, "bits_equals")?;
+    match (mask, equals) {
+        (None, None) => Ok(None),
+        (Some(mask), Some(equals)) => {
+            let mask = u32::try_from(mask)
+                .map_err(|_| RpcError::invalid_params("`bits_mask` must be an integer in 0..=4294967295"))?;
+            let equals = u32::try_from(equals).map_err(|_| {
+                RpcError::invalid_params("`bits_equals` must be an integer in 0..=4294967295")
+            })?;
+            Ok(Some(BitTest { mask, equals }))
+        }
+        _ => Err(RpcError::invalid_params(
+            "`bits_mask` and `bits_equals` are set together or not at all",
+        )),
+    }
 }
 
 /// `lagcomp.last_queries`: the newest queries (at most 16), oldest first, with shooter, ticks,
@@ -346,6 +371,7 @@ mod tests {
         assert_eq!(r["rewound_tick"], json!(8.0));
         assert_eq!(r["hit"]["tag"], json!("body"));
         assert_eq!(r["hit"]["net_id"], json!(1));
+        assert_eq!(r["hit"]["bits"], json!(0));
         let at = json!({ "peer": 1, "origin": [3.0, 0.0, 0.0], "direction": [0.0, 0.0, 1.0], "tick": 9.5 });
         let r = raycast(&mut w, &at).expect("raycast at tick");
         assert_eq!(r["hit"], Value::Null);
@@ -366,11 +392,15 @@ mod tests {
         assert_eq!(h["ticks"].as_array().map(Vec::len), Some(11));
         assert_eq!(h["ticks"][0]["shapes"][0]["tag"], json!("body"));
         assert_eq!(h["ticks"][0]["shapes"][0]["position"], json!([0.0, 0.0, 10.0]));
+        assert_eq!(h["ticks"][0]["bits"], json!(0));
 
         let q = last_queries(&mut w, &json!({ "limit": 1 })).expect("last queries");
         assert_eq!(q["queries"].as_array().map(Vec::len), Some(1));
         assert_eq!(q["queries"][0]["kind"], json!("raycast"));
         assert_eq!(q["queries"][0]["rewound_tick"], json!(9.5));
+        assert_eq!(q["queries"][0]["bits_mask"], Value::Null);
+        assert_eq!(q["queries"][0]["bits_equals"], Value::Null);
+        assert_eq!(q["queries"][0]["bits_filtered"], json!(0));
 
         // Every error reason.
         let bad = |w: &mut World, m: fn(&mut World, &Value) -> Result<Value, RpcError>, p: Value| {
@@ -491,6 +521,80 @@ mod tests {
         )
         .expect_err("bad origin");
         assert!(reason(&e).is_none());
+    }
+
+    /// `bits_mask` and `bits_equals` are a pair. A hit returns the recorded word.
+    #[test]
+    fn raycast_bits_pair_and_recorded_word() {
+        use regia_net::LagCompBits;
+
+        let (mut w, target) = server();
+        w.entity_mut(target).insert(LagCompBits(0x11));
+        w.resource_mut::<NetNode>().tick = NetTick(11);
+        lagcomp_record(&mut w);
+        w.resource_mut::<NetNode>().tick = NetTick(12);
+
+        let half = raycast(
+            &mut w,
+            &json!({
+                "peer": 1,
+                "origin": [0.0, 0.0, 0.0],
+                "direction": [0.0, 0.0, 1.0],
+                "tick": 11.0,
+                "bits_mask": 1
+            }),
+        )
+        .expect_err("mask without equals");
+        assert_eq!(half.code, INVALID_PARAMS);
+        assert!(reason(&half).is_none());
+
+        let wide = raycast(
+            &mut w,
+            &json!({
+                "peer": 1,
+                "origin": [0.0, 0.0, 0.0],
+                "direction": [0.0, 0.0, 1.0],
+                "tick": 11.0,
+                "bits_mask": 4294967296u64,
+                "bits_equals": 0
+            }),
+        )
+        .expect_err("mask past u32");
+        assert_eq!(wide.code, INVALID_PARAMS);
+        assert!(reason(&wide).is_none());
+
+        let hit = raycast(
+            &mut w,
+            &json!({
+                "peer": 1,
+                "origin": [0.0, 0.0, 0.0],
+                "direction": [0.0, 0.0, 1.0],
+                "tick": 11.0,
+                "bits_mask": 0x11,
+                "bits_equals": 0x11
+            }),
+        )
+        .expect("filtered ray");
+        assert_eq!(hit["hit"]["bits"], json!(0x11));
+        assert_eq!(hit["hit"]["net_id"], json!(1));
+
+        let blocked = raycast(
+            &mut w,
+            &json!({
+                "peer": 1,
+                "origin": [0.0, 0.0, 0.0],
+                "direction": [0.0, 0.0, 1.0],
+                "tick": 11.0,
+                "bits_mask": 0x11,
+                "bits_equals": 0
+            }),
+        )
+        .expect("shielded ray");
+        assert_eq!(blocked["hit"], Value::Null);
+        let q = last_queries(&mut w, &json!({ "limit": 1 })).expect("log");
+        assert_eq!(q["queries"][0]["bits_mask"], json!(0x11));
+        assert_eq!(q["queries"][0]["bits_equals"], json!(0));
+        assert_eq!(q["queries"][0]["bits_filtered"], json!(1));
     }
 
     /// Spec 90 § 6: `lagcomp.echoes` on a client returns the newest `limit` echoes, oldest first,

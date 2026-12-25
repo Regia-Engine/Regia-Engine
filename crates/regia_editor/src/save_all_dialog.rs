@@ -564,9 +564,7 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World, extra: &[DirtyDoc])
         SavePurpose::SaveAll => "Save all",
         SavePurpose::Close | SavePurpose::LevelSwitch(_) => "Unsaved changes",
     };
-    egui::Window::new(title)
-        .collapsible(false)
-        .resizable(false)
+    crate::dialog_chrome::dialog(title)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             if rows.is_empty() {
@@ -601,11 +599,14 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World, extra: &[DirtyDoc])
             }
             // File ▸ Save all with nothing unsaved: the sentence above and one Close (ADR-8583).
             if rows.is_empty() && matches!(purpose, SavePurpose::SaveAll) {
-                let close = crate::agent_parity::action_button_text(
-                    ui,
-                    &crate::agent_parity::SAVE_ALL_CANCEL,
-                    tr!("ed-save-all-dialog-close", "Close"),
-                );
+                let close = crate::dialog_chrome::footer(ui, |ui| {
+                    crate::agent_parity::action_button_styled_text(
+                        ui,
+                        &crate::agent_parity::SAVE_ALL_CANCEL,
+                        crate::controls::ButtonKind::Secondary,
+                        &tr!("ed-save-all-dialog-close", "Close"),
+                    )
+                });
                 if !dialog.focus_asked {
                     close.request_focus();
                     dialog.focus_asked = true;
@@ -617,7 +618,7 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World, extra: &[DirtyDoc])
                 }
                 return;
             }
-            ui.horizontal(|ui| {
+            crate::dialog_chrome::footer(ui, |ui| {
                 let actions = if crate::window_session::accept_first(world) {
                     [
                         SaveDecision::Saved { extra: Vec::new() },
@@ -637,7 +638,12 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World, extra: &[DirtyDoc])
                         SaveDecision::DontSave => &crate::agent_parity::SAVE_ALL_DONT_SAVE,
                         SaveDecision::Cancel => &crate::agent_parity::SAVE_ALL_CANCEL,
                     };
-                    let response = crate::agent_parity::action_button(ui, definition);
+                    let kind = if matches!(&action, SaveDecision::Saved { .. }) {
+                        crate::controls::ButtonKind::Primary
+                    } else {
+                        crate::controls::ButtonKind::Secondary
+                    };
+                    let response = crate::agent_parity::action_button_styled(ui, definition, kind, None);
                     if matches!(&action, SaveDecision::Saved { .. }) && !dialog.focus_asked {
                         response.request_focus();
                         dialog.focus_asked = true;

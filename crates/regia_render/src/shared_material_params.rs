@@ -185,8 +185,8 @@ impl SharedParamTable {
             return false;
         };
         if alloc.len > 0 {
-            for slot in alloc.base..alloc.base + alloc.len {
-                self.values[slot] = [0.0; 4];
+            for value in self.values.iter_mut().skip(alloc.base).take(alloc.len) {
+                *value = [0.0; 4];
             }
             self.mark_dirty_range(alloc.base, alloc.base + alloc.len);
         }

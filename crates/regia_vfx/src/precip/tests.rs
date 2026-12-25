@@ -2,7 +2,7 @@
 //! § 11 tests 8-9: the CPU mirror of the vertex stage.
 
 use super::*;
-use crate::weather::{Weather, WeatherState};
+use crate::weather::{ParticulateLook, PrecipitationKind, Weather, WeatherConfig, WeatherState};
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -370,4 +370,50 @@ fn the_same_inputs_give_the_same_bits() {
         assert_eq!(hash4(i), hash4(i));
     }
     assert_ne!(hash4(1), hash4(2));
+}
+
+/// Dust draws motes from the snow budget and no water. Rain at the same precipitation draws no motes.
+#[test]
+fn a_dust_storm_draws_motes_and_no_water() {
+    let config = WeatherConfig::default();
+    let dust = WeatherState {
+        precipitation: 1.0,
+        precipitation_kind: PrecipitationKind::Dust,
+        ..WeatherState::STORM
+    };
+    let rates = dust.rates(&config);
+    let mut integrator = PrecipIntegrator::default();
+    let budget = PrecipBudget::for_quality(QualityTier::High);
+    integrator.step(&rates, &config, [1.0, 0.0], &budget, 1.0);
+    let frame = integrator.frame(
+        [0.0, 2.0, 0.0],
+        [0.0; 3],
+        [0.0, -1.0],
+        1.0,
+        &rates,
+        &config,
+        &settings(),
+        [1.0, 0.0, 0.0],
+        QualityTier::High,
+    );
+    assert_eq!(frame.counts.rain, 0.0);
+    assert_eq!(frame.counts.snow, 0.0);
+    assert!(frame.counts.particulate > 0.0);
+    assert!(!frame.is_empty());
+    assert_eq!(frame.first_mote(), 0);
+    assert!(frame.particulate_offset_m > 0.0);
+    let mote = particulate_mote(0, &frame);
+    let index = 0u32;
+    let seed = hash4(index ^ MOTE_SALT);
+    let expect = ParticulateLook::DUST.size_mm * (0.6 + 0.8 * seed[3]);
+    assert!((mote.diameter_mm - expect).abs() < 1.0e-5);
+    assert!(mote.alpha > 0.0);
+    let rain = frame_at(
+        &PrecipIntegrator::default(),
+        WeatherState::STORM,
+        [0.0, 2.0, 0.0],
+        1.0,
+    );
+    assert_eq!(rain.counts.particulate, 0.0);
+    assert!(rain.counts.rain > 0.0 || rain.counts.snow > 0.0);
 }

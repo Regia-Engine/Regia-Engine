@@ -719,3 +719,135 @@ Bindable float fields are `spawn.rate`, `spawn.count_scale`, `spawn.burst`, `ini
 A sequence channel named `vfx.param.<name>` or `param.<name>` writes the runtime layer. `logic::SetEffectInput` and `logic::ClearEffectInput` push an order that the client drain applies to the same layer. The editor lists the layers with `editor.vfx_inputs` and writes them with `editor.vfx_input_set` and `editor.vfx_input_clear`. Promoting, renaming, deleting or changing a default is one undo step on the shared stack. A placed write that changes the saved map is one undo step and marks the level dirty. A write that changes nothing is not a step. A runtime write is not an undo step and is not saved. One save of the level is the undo-clean point.
 
 The effect editor shows each input's resolved value, a placed override, and a preview strip that writes the runtime layer for the open preview. The placed number is locked while a runtime value is present. Placed edits share the editor undo stack and are written into the level. The preview strip is not saved. The preview keeps its GPU pipelines when only a driven number, color or curve changes.
+
+## 9. Offline terrain cover maps (R6, ADR-16080)
+
+`regia_terrain::cover` generates sample-aligned snow/sand depth in meters and coverage in
+0..1 without changing terrain heights. Existing PNG mask rasters store coverage directly;
+depth exports use an explicit meters-at-white scale (16-bit grayscale). No content format changes.
+The CPU raster values remain f32 meters/coverage for rule-driven layers. Reuse the existing
+finite-difference heightfield, deterministic math, PNG codec, layer weights and stroke undo;
+no additional library is needed for this small composition of existing facilities.
+
+The solver uses fixed-order f64 arithmetic and deterministic trigonometry for slope limits.
+Per-axis one-sided boundary and centered interior differences give gradient and a four-neighbor
+Laplacian gives curvature. Snow supply follows an altitude ramp, normal/sun exposure, hollow
+curvature and signed normal/wind exposure (wind points toward where air travels). Sand uses
+hollows and lee exposure; windward faces lose cover. A hard slope limit removes all cover
+above the slide/repose angle (snow 45 degrees, dry sand 33 degrees by default). Unstable supply
+follows strictly downhill neighbors in descending height order, settling on the first stable
+sample at the foot; closed boundary sinks discard escaping supply. This is an edit-time visual
+cover model inspired by Fearing (2000), Onoue/Nishita (2005) and Bagnold (1941), not a dynamic
+avalanche or dune simulator. Optional aligned flow, deposition and loose-material masks add
+supply or scour without requiring R1; absent inputs contribute zero.
+
+Wet bands use spec 87 shore fields and map heights relative to the field's water level. They
+saturate at/below water, fall smoothly to zero over a capillary rise (default 1 m), optionally
+extend by recent swash, and are bounded horizontally by signed shore distance (positive water).
+No field sample means zero wetness. The horizontal gate also bounds below-level ground outside
+the baked water footprint. Fine sand can use a wider configurable rise.
+The packed ground-look image has snow coverage in R, sand coverage in G and wetness in B.
+The shader samples aligned texel centers, blends sand then snow, and combines local wetness
+with TerrainFrame wetness by max for the existing darkening and gloss. All additional shader
+logic lives in `@ground-look` markers and is stripped from an unconfigured terrain.
+
+Terrain tools expose generation settings, individual grayscale map preview, PNG export and
+coverage baking to an existing paint channel with one stroke undo entry. Edit-layer stacks
+use the existing layer-weight stroke path. Agent `editor.terrain_cover` drives the same functions;
+its guide documents units, limits, errors and persistence. Cover previews are session state;
+exported masks and baked layer weights persist through existing asset paths.
+
+Acceptance: fixed raster hashes, hard slope exclusions, foot accumulation, sun/wind/curvature
+response, optional-map validation, wet-band monotonicity and locality; editor/agent generation,
+preview/export/bake/undo; lavapipe paired frames prove local darkening while a dry region is
+unchanged. The GPU test fails with the unchanged base shader and uses no golden image.
+
+Generation and packing accept at most 4,194,304 samples per terrain to bound offline memory
+and work. Hosts needing larger terrains can supply a cropped or downsampled `TerrainMap`
+through the Rust API; the editor refuses an oversized map. Paint baking also respects the
+existing undo sample budget. Refusals leave prior maps intact.
+
+At a flat toe, a terminal unstable sample may transfer to a stable equal-height neighbor;
+that destination never transports again, retaining the acyclic solve while avoiding loss at a
+sample exactly on a ramp's flat foot. Other equal-height moves are forbidden.
+
+## 10. Rule-driven layer and scatter baking (R2, ADR-16093)
+
+An offline recipe evaluates a list of ranges over height (meters), slope (radians from up),
+aspect (radians clockwise from -Z toward +X; flat = 0), curvature (the R6 signed Laplacian,
+1/meters), R1 flow/deposition/loose material (the source map's units), R6 snow/sand coverage
+and wetness (0..1), seeded per-sample noise (0..1), and, for scatter, baked layer weights.
+Ranges have a closed support [min,max]; a positive falloff ramps inside each edge by
+smoothstep(t) = t*t*(3-2*t). Their product is the rule mask. Zero falloff is a hard range.
+Missing optional inputs skip the whole rule and report its index, name and all missing
+input names; absent data is never substituted with a zero raster. Supplied malformed or
+misaligned rasters are errors. Layer-weight inputs in layer rules are refused to avoid cycles.
+
+Layer rules are summed in stable (order, list index) order, each contributing mask*weight
+to its target layer. Normalize their sum, or select the explicit fallback layer if it is zero.
+Bake to the existing LayerWeightMap: floor each normalized weight*255, then give the
+remaining units to the greatest fractional remainders (ties: lower layer index). Thus each
+texel sums to exactly 255 integer units, representing a unit material mixture.
+
+Scatter uses the same masks, bilinearly sampled over the terrain, and optional baked weights.
+Extend the existing scatter placement with Bridson's active-list Poisson-disk algorithm
+(SIGGRAPH 2007): a background grid, uniformly sampled annulus candidates and 30 attempts
+before retiring an active point. A complete geometric point set is thinned by the density
+mask; density holes therefore do not prevent sampling disconnected suitable areas. Seeds
+and candidate streams derive from the recipe seed, rule index and spatial cell. Rules resolve
+in stable order. Existing scatter class mesh picks, slope alignment, scale/yaw/tilt jitter,
+holes, density assets and capsule exclusions remain shared with ordinary placement. Existing
+scatter/foliage instance data receives the result. Previously accepted rules and supplied
+external scatter sets impose disk exclusions; supplied roads/corridors use capsule chains.
+All spacings are horizontal meters. Exclusion disks use the sum of the two clearance radii.
+
+Use fixed-order f64/IEEE arithmetic, regia_core::math::Rng, deterministic transcendental
+functions, integer byte apportionment and ordered containers. Never depend on hash iteration
+or parallel reduction order. Refuse oversized work rather than truncate a successful result.
+
+Persistence is additive `.layerrules.ron` v1: existing frozen terrain-layer/scatter formats
+cannot express these input constraints. No raster, scatter, scene or frozen format changes.
+The editor's terrain tools provide add/remove/reorder, input ranges, rule-mask and baked-result
+previews, bake/apply, load/save and one undo entry. Agent operations share the same functions;
+missing-input reports and bounded previews are available without applying. Integration tests
+pin weights and instance hashes, hard slope limits, R6 snow response, spacing/exclusions,
+undo and paired software-Vulkan images without golden files.
+
+Reuse assessment: terrain weight maps, cover finite differences, scatter transforms, capsule
+exclusions, painted storage, editor workers and undo already exist in this workspace. Compose
+these facilities; no additional package or foreign implementation is needed for the mask and
+active-list orchestration. Sources: Smelik et al., “A Survey on Procedural Modelling for
+Virtual Worlds,” Computer Graphics Forum 33(6), 2014, https://doi.org/10.1111/cgf.12276;
+Bridson, “Fast Poisson Disk Sampling in Arbitrary Dimensions,” SIGGRAPH 2007,
+https://www.cs.ubc.ca/~rbridson/docs/bridson-siggraph07-poissondisk.pdf.
+
+R2 range-end refinement: coverage, wetness, seeded noise and baked weights have natural
+support 0..1. A requested range reaching a natural endpoint leaves that endpoint open
+(no inside fade there); full snow therefore does not disappear at coverage 1. Slope uses
+0..pi/2 similarly; aspect uses 0..tau so split ranges meet at north. Interior support edges keep the inside smoothstep; height/curvature
+are not given artificial domain endpoints. The missing-input rule is unchanged.
+
+## 11. Display displacement (ADR-16086)
+
+The drawn terrain may carry up to four directional sine waves that move only the display
+(`regia_terrain::DisplayDisplacement`, `TerrainDisplayDisplacement` resource). They add a
+height-only offset `Σ a·sin(2π(d·(x, z)/λ + p − v·t/λ))`. The shading normal comes from the
+analytic gradient. The wave rows and this frame's and the previous frame's phases are in the
+terrain `FrameUniform`. The host owns the display clock.
+
+- **Every pass.** The color, depth prepass, shadow cascade and velocity passes displace through
+  the same `displaced()`. Velocity reprojects with the previous phases. Shadow cache keys
+  include the rows.
+- **LOD.** A wave's weight is 1 at four or more vertices per wavelength and 0 at two or fewer,
+  set by the vertex's pyramid level, so shared vertices move the same way and bands do not crack.
+- **Bounds.** Amplitudes sum ≤ 8 m, slopes sum ≤ 1.5, wavelength 0.25 m to 100 km, speed
+  ≤ 1000 m/s.
+- **CPU mirror.** An `f64` evaluation with `regia_core::math::det` sines, the same on every
+  target. `displayed_height` (exact + offset) and `raycast_displayed` are the displayed queries;
+  `pick_terrain` uses them while the resource is active. Physics, AI, navigation and
+  `TerrainMap` queries stay exact.
+- **Acceptance.** The shader's own wave function, run on lavapipe, agrees with the mirror within
+  `DisplayDisplacement::gpu_tolerance_m`. The exact queries are unchanged with waves on. The LOD
+  seam tests stay green.
+- **Agent surface.** `terrain.display_displacement`, `terrain.set_display_displacement` and
+  `terrain.displayed_height` (`book/agents/terrain-display-displacement.md`).

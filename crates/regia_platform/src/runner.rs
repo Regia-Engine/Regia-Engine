@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use regia_app::prelude::*;
-use regia_app::{LoopControl, LoopMode};
+use regia_app::{LoopControl, LoopMode, SurfaceAccess};
 use regia_ecs::ecs::query::QueryState;
 use regia_ecs::ecs::world::WorldId;
 use winit::application::ApplicationHandler;
@@ -355,9 +355,12 @@ struct WinitRunner {
     /// occluded window does not clear the occlusion.
     zero_sized: HashMap<WindowId, bool>,
     exit: Option<AppExit>,
-    /// The clean exit ran inside the loop; the loop turns until the OS destroyed the windows
-    /// (ADR-10907). While set the world is empty: every callback returns at once.
+    /// The clean exit released the OS windows; the loop turns until the OS destroyed them
+    /// (ADR-10907). The GPU teardown is [`Self::gpu_exit`] and runs when the drain ends
+    /// (ADR-16433), so a callback during the drain still sees the world.
     exit_drain: Option<ExitDrain>,
+    /// GPU teardown waiting until the exit drain has pumped window destruction.
+    gpu_exit: Option<crate::exit::CleanExitResume>,
     /// Run the next frame directly from `about_to_wait` instead of waiting for `RedrawRequested`.
     /// Set after every resume: recreated surfaces have presented nothing yet, and on Wayland winit only
     /// delivers redraws after a frame callback, which an unmapped surface never gets.
@@ -374,6 +377,12 @@ struct WinitRunner {
     dirty: bool,
     /// The primary window has input focus (from `WindowEvent::Focused`).
     focused: bool,
+    /// A desktop focus loss left every game window without keyboard focus.
+    background: bool,
+    /// Start of the last background presentation opportunity.
+    last_background_probe: Option<Instant>,
+    /// A presentation update exceeded the background service period during this focus loss.
+    background_poll_overran: bool,
     /// Since when the surfaces have counted as hidden (occluded or stalled); `None` while visible.
     hidden_since: Option<Instant>,
     /// The forced-present override has been logged for this hidden episode.
@@ -392,6 +401,8 @@ struct WinitRunner {
     windows_created: u32,
     /// The primary window was created hidden ([`crate::WindowReveal`]) and is not shown yet.
     reveal_pending: bool,
+    /// OS cursors created from [`crate::CursorImage`]s, by image content.
+    cursor_images: crate::cursor_image::CursorImageCache<winit::window::CustomCursor>,
     /// The cached `Window` query of the extra-window opener and the world it was built for (a stage
     /// change swaps the world, and a query state only runs on its own world).
     window_query: Option<(WorldId, QueryState<Entity, With<Window>>)>,
@@ -701,6 +712,10 @@ impl WinitRunner {
                 crate::cursor_grab::CursorGrabState::for_backend(crate::platform::cursor_grab_backend(
                     &os_window,
                 )),
+                crate::window::WindowOcclusion::default(),
+                crate::WindowMinimized::default(),
+                crate::WindowPresent::default(),
+                crate::RenderFramesSkipped::default(),
             ))
             .id();
         world
@@ -709,6 +724,8 @@ impl WinitRunner {
         if let Err(error) = crate::alt_menu::install(&os_window) {
             tracing::warn!(target: "regia_platform", %error, "bare-Alt menu suppression unavailable");
         }
+        // Windows: the exe's icon resource 1 on the title bar and taskbar (no-op elsewhere).
+        crate::platform::apply_exe_icon(&os_window);
         self.windows.insert(os_window.id(), entity);
         self.primary = Some(entity);
         // iOS draws on UIKit's update cycle, which a ProMotion panel runs at 60 Hz unless something
@@ -943,9 +960,7 @@ impl WinitRunner {
                 self.primary = None;
                 self.focused = false;
             }
-            if let Some(mut focus) = self.app.world_mut().get_resource_mut::<FocusedWindow>() {
-                focus.window_destroyed(entity);
-            }
+            self.forget_window_focus(entity);
         }
     }
 
@@ -985,6 +1000,18 @@ impl WinitRunner {
             if row.get::<Name>().is_none() {
                 row.insert(Name::new(title));
             }
+            if row.get::<crate::window::WindowOcclusion>().is_none() {
+                row.insert(crate::window::WindowOcclusion::default());
+            }
+            if row.get::<crate::WindowMinimized>().is_none() {
+                row.insert(crate::WindowMinimized::default());
+            }
+            if row.get::<crate::WindowPresent>().is_none() {
+                row.insert(crate::WindowPresent::default());
+            }
+            if row.get::<crate::RenderFramesSkipped>().is_none() {
+                row.insert(crate::RenderFramesSkipped::default());
+            }
         }
         if let Some(os) = opened.handle {
             if let Ok(mut row) = self.app.world_mut().get_entity_mut(entity)
@@ -1011,6 +1038,103 @@ impl WinitRunner {
         self.publish_stage_stats(None);
         self.adopt_initial_focus(entity, opened.focused);
         self.report_appearance(entity, opened.theme_dark);
+    }
+
+    /// Whether to service this wake and how long after the frame start to schedule the next.
+    fn background_wake(&mut self, now: Instant) -> Option<(bool, Duration)> {
+        if !self.background
+            || self.reveal_pending
+            || self.all_hidden()
+            || self.surfaces_refused()
+            || self.present_skip_active()
+        {
+            return None;
+        }
+        let period = self.background_service_period();
+        let force = std::mem::take(&mut self.force_frame);
+        let due = hidden_frame_due(force, now.saturating_duration_since(self.last_frame), period);
+        Some((due, period))
+    }
+
+    fn background_service_period(&self) -> Duration {
+        let throttle = self.loop_control().throttle_period();
+        self.app
+            .world()
+            .get_resource::<FixedTime>()
+            .map_or(throttle, |fixed| {
+                fixed.step().clamp(Duration::from_millis(1), throttle)
+            })
+    }
+
+    fn note_poll_cost(&mut self, cost: Duration) {
+        if cost > self.background_service_period() {
+            // Present and driver work can consume a service tick even after an immediate acquire.
+            self.background_poll_overran = true;
+        }
+    }
+
+    fn begin_update(&mut self, now: Instant) -> regia_app::RunnerState {
+        self.last_frame = now;
+        self.dirty = false;
+        let all_hidden = self.all_hidden();
+        let skip_present = self.present_skip_active();
+        let mut runner = regia_app::RunnerState::new(
+            self.focused,
+            all_hidden || skip_present,
+            self.stalled,
+            self.surfaces_refused(),
+            self.loop_control().throttle_period().as_secs_f32() * 1000.0,
+        );
+        if skip_present {
+            self.set_hidden(false);
+            runner.surface_access = SurfaceAccess::Skip;
+        } else if self.background && !self.reveal_pending {
+            let period = self.loop_control().throttle_period();
+            let due = !self.background_poll_overran
+                && !all_hidden
+                && self
+                    .last_background_probe
+                    .is_none_or(|last| now.saturating_duration_since(last) >= period);
+            self.set_hidden(all_hidden);
+            runner.surface_access = if due {
+                self.last_background_probe = Some(now);
+                SurfaceAccess::Poll
+            } else {
+                SurfaceAccess::Skip
+            };
+        }
+        self.app.world_mut().insert_resource(runner);
+        runner
+    }
+
+    /// Applies the cursor image changes this frame's `apply_window_changes` queued: creating an OS
+    /// cursor needs the active event loop, which only the runner holds.
+    fn apply_cursor_images(&mut self, event_loop: &ActiveEventLoop) {
+        let world = self.app.world_mut();
+        let Some(mut pending) = world.get_resource_mut::<crate::cursor_image::PendingCursorImages>() else {
+            return;
+        };
+        if pending.0.is_empty() {
+            return;
+        }
+        let queued = std::mem::take(&mut pending.0);
+        // A window closed since the change was queued has nothing to set.
+        let requests: Vec<_> = {
+            let handles = world.resource::<WindowHandles>();
+            queued
+                .into_iter()
+                .filter_map(|(entity, image)| handles.get(entity).cloned().map(|os| (os, image)))
+                .collect()
+        };
+        let mut calls = world
+            .get_resource::<crate::CursorCalls>()
+            .copied()
+            .unwrap_or_default();
+        let mut backend = crate::cursor_image::WinitCursors { event_loop };
+        crate::cursor_image::apply_cursor_images(requests, &mut self.cursor_images, &mut backend, &mut calls);
+        if let Some(mut stored) = world.get_resource_mut::<crate::CursorCalls>() {
+            *stored = calls;
+        }
     }
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
@@ -1044,23 +1168,22 @@ impl WinitRunner {
             None => Vec::new(),
         };
         self.transition(drill_events);
-        self.last_frame = Instant::now();
-        self.dirty = false;
-        let runner = regia_app::RunnerState::new(
-            self.focused,
-            self.all_hidden(),
-            self.stalled,
-            self.surfaces_refused(),
-            self.loop_control().throttle_period().as_secs_f32() * 1000.0,
-        );
-        self.app.world_mut().insert_resource(runner);
+        let runner = self.begin_update(Instant::now());
         // A `Window` spawned on an earlier frame gets its OS window before this frame's
         // `PostUpdate`, which is what applies the component to that window.
         self.open_extra_windows(event_loop);
         self.app.update();
+        if runner.surface_access == SurfaceAccess::Poll {
+            self.note_poll_cost(self.last_frame.elapsed());
+        }
+        self.apply_cursor_images(event_loop);
         // Browser callbacks own cadence; never sleep or spin on the browser main thread.
         // A frozen native loop is paced by the event loop's wake-up time (`about_to_wait`).
-        if !cfg!(target_arch = "wasm32") && !self.loop_control().is_frozen() {
+        if !cfg!(target_arch = "wasm32")
+            && !self.loop_control().is_frozen()
+            && (runner.surface_access == SurfaceAccess::Normal
+                || self.loop_control().mode() == LoopMode::Lazy)
+        {
             let cost = self.last_frame.elapsed();
             if !self.pace_on_display(cost) {
                 let slept = self.app.pace_frame();
@@ -1122,12 +1245,13 @@ impl WinitRunner {
         }
     }
 
-    /// Runs the clean exit now, inside the event loop, and starts the exit drain over the windows it
-    /// dropped (ADR-10907). Afterwards the world is empty.
+    /// Runs the clean exit through the surface step, drops the OS windows, and starts the exit
+    /// drain (ADR-10907, ADR-16433). The GPU teardown waits in [`Self::gpu_exit`] until the drain
+    /// ends, so this thread can pump `WM_DESTROY` before it blocks in the resource drop.
     fn start_exit_drain(&mut self) {
         let events = self.tracker.exiting();
         if !events.is_empty() {
-            crate::exit::run_clean_exit(&mut self.app, &events);
+            self.gpu_exit = Some(crate::exit::release_os_windows(&mut self.app, &events));
         }
         let windows: Vec<WindowId> = self.windows.keys().copied().collect();
         tracing::info!(
@@ -1152,9 +1276,18 @@ impl WinitRunner {
                     drain.pending()
                 );
             }
+            // The windows are destroyed, or the drain gave up. The GPU drop can block; it no
+            // longer shares the thread with a live window (ADR-16433).
+            self.finish_gpu_exit();
             event_loop.exit();
         } else {
             event_loop.set_control_flow(ControlFlow::Poll);
+        }
+    }
+
+    fn finish_gpu_exit(&mut self) {
+        if let Some(resume) = self.gpu_exit.take() {
+            crate::exit::finish_clean_exit(&mut self.app, resume);
         }
     }
 
@@ -1172,6 +1305,48 @@ impl WinitRunner {
                 self.hidden.get(id).copied().unwrap_or(false)
                     || self.zero_sized.get(id).copied().unwrap_or(false)
             })
+    }
+
+    /// Every OS window is occluded, minimized, or holding a failed acquire (ADR-16437).
+    ///
+    /// Reads the reports, not [`crate::WindowPresent::skip`], which the render system sets a frame
+    /// later. An empty window map is not a skip: the loop has nothing to pace yet. A pending
+    /// resume clears the hold immediately so the resuming frame can acquire and reconfigure.
+    fn every_window_skips_present(&self) -> bool {
+        if self.windows.is_empty() {
+            return false;
+        }
+        let world = self.app.world();
+        self.windows.values().all(|entity| {
+            let occluded = world
+                .get::<crate::window::WindowOcclusion>(*entity)
+                .is_some_and(|state| state.occluded);
+            let minimized = world
+                .get::<crate::WindowMinimized>(*entity)
+                .is_some_and(|state| state.minimized);
+            let held = world
+                .get::<crate::WindowPresent>(*entity)
+                .is_some_and(|present| present.acquire_held() && !present.resume_requested());
+            occluded || minimized || held
+        })
+    }
+
+    /// True when present-skip pacing owns the loop: every window skips present, and a deferred
+    /// startup reveal is not still waiting for its first image (unless every window's acquire
+    /// already returned occluded).
+    fn present_skip_active(&self) -> bool {
+        if !self.every_window_skips_present() {
+            return false;
+        }
+        if !self.reveal_pending {
+            return true;
+        }
+        let world = self.app.world();
+        self.windows.values().all(|entity| {
+            world
+                .get::<crate::WindowPresent>(*entity)
+                .is_some_and(|present| present.acquire_held() && !present.resume_requested())
+        })
     }
 
     /// Any OS window is fullscreen.
@@ -1360,18 +1535,105 @@ impl WinitRunner {
         }
     }
 
+    /// `WindowEvent::Occluded`: when the report changed, stores it on the window's
+    /// [`crate::window::WindowOcclusion`] and writes [`WindowOccluded`].
+    ///
+    /// A window with no report yet counts as not occluded, so the first `Occluded(false)` writes
+    /// nothing. A window created already occluded holds its acquire without an `Occluded(true)`
+    /// event, so `Occluded(false)` still requests a resume when an acquire hold is active. The
+    /// report does not enter the hidden-rate map: a stalled redraw (Wayland frame callback) and a
+    /// zero-sized window still throttle, and a reported occlusion skips present at the frame cap
+    /// instead (ADR-16437).
+    fn window_occluded(&mut self, _id: WindowId, window: Entity, occluded: bool) {
+        let was = self
+            .app
+            .world()
+            .get::<crate::window::WindowOcclusion>(window)
+            .is_some_and(|state| state.occluded);
+        if !occluded {
+            let held = self
+                .app
+                .world()
+                .get::<crate::WindowPresent>(window)
+                .is_some_and(|present| present.acquire_held());
+            if was || held {
+                if let Some(mut present) = self.app.world_mut().get_mut::<crate::WindowPresent>(window) {
+                    present.request_resume();
+                }
+                self.force_frame = true;
+            }
+        }
+        if was == occluded {
+            return;
+        }
+        if let Some(mut state) = self
+            .app
+            .world_mut()
+            .get_mut::<crate::window::WindowOcclusion>(window)
+        {
+            state.occluded = occluded;
+        }
+        self.write(WindowOccluded { window, occluded });
+    }
+
     /// `WindowEvent::Focused`.
     fn focus_changed(&mut self, window: Entity, focused: bool) {
         if self.primary == Some(window) {
             self.focused = focused;
         }
-        self.app
-            .world_mut()
-            .resource_mut::<FocusedWindow>()
-            .update(window, focused);
+        let background = {
+            let mut focus = self.app.world_mut().resource_mut::<FocusedWindow>();
+            focus.update(window, focused);
+            focus.0.is_none()
+        };
+        self.set_background(background);
+        if focused {
+            // A window created already occluded may receive focus on unlock without an
+            // `Occluded(false)` transition; release an acquire hold when not explicitly hidden.
+            let should_resume = {
+                let world = self.app.world();
+                let occluded = world
+                    .get::<crate::window::WindowOcclusion>(window)
+                    .is_some_and(|state| state.occluded);
+                let minimized = world
+                    .get::<crate::WindowMinimized>(window)
+                    .is_some_and(|state| state.minimized);
+                let held = world
+                    .get::<crate::WindowPresent>(window)
+                    .is_some_and(|present| present.acquire_held());
+                held && !occluded && !minimized
+            };
+            if should_resume {
+                if let Some(mut present) = self.app.world_mut().get_mut::<crate::WindowPresent>(window) {
+                    present.request_resume();
+                }
+                self.force_frame = true;
+            }
+        }
         self.write(WindowFocused { window, focused });
         if focused && self.primary == Some(window) {
             self.reread_os_settings();
+        }
+    }
+
+    fn forget_window_focus(&mut self, window: Entity) {
+        if let Some(mut focus) = self.app.world_mut().get_resource_mut::<FocusedWindow>()
+            && focus.0 == Some(window)
+        {
+            focus.window_destroyed(window);
+            self.set_background(true);
+        }
+    }
+
+    fn set_background(&mut self, background: bool) {
+        if crate::platform::PACE_BACKGROUND_WINDOWS && self.background != background {
+            self.background = background;
+            self.last_background_probe = None;
+            self.background_poll_overran = false;
+            self.redraw_wanted_since = None;
+            self.stalled = false;
+            self.force_frame = true;
+            self.set_hidden(self.all_hidden());
         }
     }
 
@@ -1492,6 +1754,18 @@ impl WinitRunner {
             .and_then(|e| world.get::<crate::window_os::KeptWindowState>(e))
             .map(|state| state.0.clone());
         let status = old_primary.and_then(|e| world.get::<crate::window::WindowStatus>(e).cloned());
+        let occlusion = old_primary
+            .and_then(|e| world.get::<crate::window::WindowOcclusion>(e).copied())
+            .unwrap_or_default();
+        let minimized = old_primary
+            .and_then(|e| world.get::<crate::WindowMinimized>(e).copied())
+            .unwrap_or_default();
+        let present = old_primary
+            .and_then(|e| world.get::<crate::WindowPresent>(e).copied())
+            .unwrap_or_default();
+        let skipped = old_primary
+            .and_then(|e| world.get::<crate::RenderFramesSkipped>(e).copied())
+            .unwrap_or_default();
         let mut new_primary = None;
         let mut drop_world = |world: World| crate::stages::drop_stage_world(world, &settings);
         let mut prepare = |world: &mut World| {
@@ -1504,6 +1778,10 @@ impl WinitRunner {
                         PrimaryWindow,
                         Name::new("Primary Window"),
                         status.clone().unwrap_or_default(),
+                        occlusion,
+                        minimized,
+                        present,
+                        skipped,
                         crate::stages::KeptWindow,
                     ))
                     .id();
@@ -1592,6 +1870,23 @@ fn physical_key_name(key: winit::keyboard::PhysicalKey) -> String {
         winit::keyboard::PhysicalKey::Code(code) => format!("{code:?}"),
         winit::keyboard::PhysicalKey::Unidentified(native) => format!("Unidentified({native:?})"),
     }
+}
+
+/// The numeric OS code of a key winit has no [`winit::keyboard::KeyCode`] for; `None` for a named
+/// key. The text in [`KeyboardInput::physical_key`] is winit's `Debug` output (hexadecimal for
+/// Android), so consumers that need the number read this instead of parsing the text.
+fn native_key_code(key: winit::keyboard::PhysicalKey) -> Option<NativeKeyCode> {
+    use winit::keyboard::{NativeKeyCode as Winit, PhysicalKey};
+    let PhysicalKey::Unidentified(native) = key else {
+        return None;
+    };
+    Some(match native {
+        Winit::Android(code) => NativeKeyCode::Android(code),
+        Winit::MacOS(code) => NativeKeyCode::MacOs(code),
+        Winit::Windows(code) => NativeKeyCode::Windows(code),
+        Winit::Xkb(code) => NativeKeyCode::Xkb(code),
+        Winit::Unidentified => NativeKeyCode::Unidentified,
+    })
 }
 
 /// The physical key's name, except that a key winit cannot identify whose logical key is
@@ -1729,6 +2024,9 @@ impl ApplicationHandler for WinitRunner {
     /// runs the exit transitions between leaving fullscreen and dropping the device. After an
     /// `AppExit` it has already run inside the loop (ADR-10907) and this does nothing.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // The in-loop exit paused before the GPU teardown. Finish it if the drain never did
+        // (the loop is ending either way). A teardown that already finished took `gpu_exit`.
+        self.finish_gpu_exit();
         let events = self.tracker.exiting();
         if events.is_empty() {
             return;
@@ -1782,6 +2080,10 @@ impl ApplicationHandler for WinitRunner {
                     self.stalled = false;
                     self.set_hidden(false);
                 }
+                if self.present_skip_active() || (self.background && !self.reveal_pending) {
+                    // The timer owns background and present-skipped updates even if the OS floods redraws.
+                    return;
+                }
                 let throttle = self.loop_control().throttle_period();
                 if !redraw_runs_frame(self.surfaces_refused(), self.last_frame.elapsed(), throttle) {
                     // The OS refuses the surfaces as occluded: `about_to_wait` steps at the hidden rate.
@@ -1809,9 +2111,7 @@ impl ApplicationHandler for WinitRunner {
             WindowEvent::ThemeChanged(theme) => {
                 self.report_appearance(window, Some(theme == winit::window::Theme::Dark));
             }
-            WindowEvent::Occluded(occluded) => {
-                self.hidden.insert(id, occluded);
-            }
+            WindowEvent::Occluded(occluded) => self.window_occluded(id, window, occluded),
             WindowEvent::DroppedFile(path) => self.write(FileDropped { window, path }),
             WindowEvent::Ime(ime) => match ime {
                 Ime::Enabled => self.write_input(ImeEvent::Enabled(window)),
@@ -1822,21 +2122,44 @@ impl ApplicationHandler for WinitRunner {
                 Ime::Commit(text) => self.write_input(ImeEvent::Commit(window, text)),
                 Ime::Disabled => self.write_input(ImeEvent::Disabled(window)),
             },
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput {
+                event, is_synthetic, ..
+            } => {
                 if event.state == ElementState::Pressed
                     && event.logical_key
                         == winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack)
                 {
                     self.write(BackPressed);
                 }
-                self.write_input(KeyboardInput {
+                let state = button(event.state);
+                let input = self.write_input_with_id(KeyboardInput {
                     window,
                     physical_key: physical_key_name_for(event.physical_key, &event.logical_key),
                     logical_key: logical_key_name(&event.logical_key),
-                    state: button(event.state),
+                    state,
                     repeat: event.repeat,
                     timestamp,
                 });
+                if let Some(code) = native_key_code(event.physical_key) {
+                    self.write_input(NativeKeyInput {
+                        window,
+                        code,
+                        state: button(event.state),
+                        repeat: event.repeat,
+                        timestamp,
+                    });
+                }
+                if let Some(input) = input {
+                    // A key the OS reports as already down (held across focus gain) is not a press.
+                    if is_synthetic {
+                        self.write_input(KeySynthetic { window, input });
+                    }
+                    if let Some(typed) =
+                        TextTyped::from_key(window, event.text.as_deref(), state, is_synthetic)
+                    {
+                        self.write_input(typed);
+                    }
+                }
             }
             WindowEvent::MouseInput { state, button: b, .. } => self.write_input(MouseButtonInput {
                 window,
@@ -1890,10 +2213,7 @@ impl ApplicationHandler for WinitRunner {
                 if self.primary == Some(window) {
                     self.focused = false;
                 }
-                self.app
-                    .world_mut()
-                    .resource_mut::<FocusedWindow>()
-                    .window_destroyed(window);
+                self.forget_window_focus(window);
                 self.app
                     .world_mut()
                     .resource_mut::<WindowHandles>()
@@ -1945,6 +2265,13 @@ impl WinitRunner {
             self.stalled = false;
             self.redraw_wanted_since = None;
         }
+        if continuous && let Some((due, period)) = self.background_wake(Instant::now()) {
+            if due {
+                self.frame(event_loop);
+            }
+            event_loop.set_control_flow(control_flow_until(self.last_frame + period));
+            return;
+        }
         if continuous && self.surfaces_refused() {
             // The OS refuses every surface as occluded (ADR-7335): nothing can present, whatever the
             // window events say, so the focused-window override below does not apply. Step at the
@@ -1960,7 +2287,10 @@ impl WinitRunner {
             return;
         }
         let now = Instant::now();
-        let hidden_now = self.all_hidden() || self.stalled;
+        // A reported occlusion or minimize paces below, including when the OS also reports a zero
+        // size. A stalled redraw (Wayland frame callback, ADR-8170) still throttles.
+        let present_held = !self.stalled && self.present_skip_active();
+        let hidden_now = !present_held && (self.all_hidden() || self.stalled);
         if hidden_now {
             self.hidden_since.get_or_insert(now);
         } else {
@@ -2024,6 +2354,23 @@ impl WinitRunner {
                     Instant::now(),
                 )));
             }
+            return;
+        }
+        if self.present_skip_active() {
+            // A reported occlusion or minimize skips the redraw request macOS answers at once, and
+            // steps at the frame cap (60 Hz when uncapped) so fixed steps keep their rate
+            // (ADR-16437). A stalled redraw and a zero-sized window already returned through the
+            // throttle above; `SurfacesHidden` stays false.
+            self.set_hidden(false);
+            self.redraw_wanted_since = None;
+            let period = crate::WindowPresent::paced_present_period(
+                self.app.world().resource::<FramePacing>().period(),
+            );
+            let force = std::mem::take(&mut self.force_frame);
+            if hidden_frame_due(force, self.last_frame.elapsed(), period) {
+                self.frame(event_loop);
+            }
+            event_loop.set_control_flow(control_flow_until(self.last_frame + period));
             return;
         }
         if std::mem::take(&mut self.force_frame) {
@@ -2102,6 +2449,7 @@ pub(crate) fn run(mut app: App) -> AppExit {
         zero_sized: HashMap::new(),
         exit: None,
         exit_drain: None,
+        gpu_exit: None,
         force_frame: false,
         redraw_wanted_since: None,
         no_hidden_throttle: regia_core::brand::env_var_os("REGIA_NO_HIDDEN_THROTTLE")
@@ -2110,6 +2458,9 @@ pub(crate) fn run(mut app: App) -> AppExit {
         last_frame: Instant::now(),
         dirty: false,
         focused: false,
+        background: false,
+        last_background_probe: None,
+        background_poll_overran: false,
         hidden_since: None,
         forced_logged: false,
         last_visibility_log: None,
@@ -2119,6 +2470,7 @@ pub(crate) fn run(mut app: App) -> AppExit {
         stages,
         windows_created: 0,
         reveal_pending: false,
+        cursor_images: Default::default(),
         window_query: None,
         awaiting_windows: Vec::new(),
     };
@@ -2221,6 +2573,39 @@ mod tests {
         assert_eq!(touch_pressure(Some(Force::Normalized(f64::NAN))), None);
     }
 
+    /// Android gamepad buttons reach the game as unidentified keys; the numeric code travels
+    /// unchanged while the text form is winit's hexadecimal `Debug` output.
+    #[test]
+    fn an_unidentified_key_carries_its_native_code_as_a_number() {
+        use winit::keyboard::{KeyCode, NativeKeyCode as Winit, PhysicalKey};
+        let button_a = PhysicalKey::Unidentified(Winit::Android(96));
+        assert_eq!(native_key_code(button_a), Some(NativeKeyCode::Android(96)));
+        assert_eq!(physical_key_name(button_a), "Unidentified(Android(0x0060))");
+        let mode = PhysicalKey::Unidentified(Winit::Android(110));
+        assert_eq!(native_key_code(mode), Some(NativeKeyCode::Android(110)));
+        assert_eq!(
+            native_key_code(PhysicalKey::Unidentified(Winit::Xkb(300))),
+            Some(NativeKeyCode::Xkb(300))
+        );
+        assert_eq!(
+            native_key_code(PhysicalKey::Unidentified(Winit::Windows(0x5b))),
+            Some(NativeKeyCode::Windows(0x5b))
+        );
+        assert_eq!(
+            native_key_code(PhysicalKey::Unidentified(Winit::MacOS(0x37))),
+            Some(NativeKeyCode::MacOs(0x37))
+        );
+        assert_eq!(
+            native_key_code(PhysicalKey::Unidentified(Winit::Unidentified)),
+            Some(NativeKeyCode::Unidentified)
+        );
+        assert_eq!(
+            native_key_code(PhysicalKey::Code(KeyCode::KeyW)),
+            None,
+            "named keys have no native code"
+        );
+    }
+
     /// ADR-4932: Android's Back has no winit key code and reaches the game as
     /// `Unidentified(Android(0x0004))`, so without this a rebind capture would bind it and no
     /// cancel list could name it.
@@ -2270,6 +2655,7 @@ mod tests {
             zero_sized: HashMap::new(),
             exit: None,
             exit_drain: None,
+            gpu_exit: None,
             force_frame: false,
             redraw_wanted_since: None,
             no_hidden_throttle: false,
@@ -2277,6 +2663,9 @@ mod tests {
             last_frame: Instant::now(),
             dirty: false,
             focused: false,
+            background: false,
+            last_background_probe: None,
+            background_poll_overran: false,
             hidden_since: None,
             forced_logged: false,
             last_visibility_log: None,
@@ -2286,9 +2675,320 @@ mod tests {
             stages: None,
             windows_created: 0,
             reveal_pending: false,
+            cursor_images: Default::default(),
             window_query: None,
             awaiting_windows: Vec::new(),
         }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    #[test]
+    fn unfocused_acquire_cannot_delay_service_or_fixed_ticks() {
+        #[derive(Resource, Default)]
+        struct Counts {
+            input: usize,
+            network: usize,
+            pending_packets: usize,
+            fixed: usize,
+        }
+
+        let mut r = runner();
+        let window = r.app.world_mut().spawn_empty().id();
+        r.primary = Some(window);
+        r.windows.insert(WindowId::from(1), window);
+        r.focus_changed(window, true);
+        r.focus_changed(window, false);
+        assert!(!r.all_hidden());
+        assert!(!r.stalled);
+        assert!(!r.surfaces_refused());
+
+        LoopSettings::default().fixed_hz(50.0).apply(r.app.world_mut());
+        let tick = Duration::from_millis(20);
+        let throttle = r.loop_control().throttle_period();
+        r.app.insert_resource(TimeUpdateStrategy::ManualDuration(tick));
+        r.app.init_resource::<Counts>();
+        r.app.add_systems(
+            PreUpdate,
+            |mut input: MessageReader<MouseMotion>, mut c: ResMut<Counts>| {
+                c.input += input.read().count();
+            },
+        );
+        r.app.add_systems(Update, |mut c: ResMut<Counts>| {
+            let arrived = std::mem::take(&mut c.pending_packets);
+            c.network += arrived;
+        });
+        r.app
+            .add_systems(FixedUpdate, |mut c: ResMut<Counts>| c.fixed += 1);
+
+        // The compositor releases the first image at t=1s. A blocking acquire advances
+        // the fake driver's clock to that time. A zero-timeout poll simply sees no image.
+        #[derive(Resource, Default)]
+        struct Fifo {
+            elapsed: Duration,
+            waited: Duration,
+            attempts: Vec<Duration>,
+            acquired: usize,
+        }
+        r.app.init_resource::<Fifo>();
+        r.app.add_systems(
+            Render,
+            |state: Res<regia_app::RunnerState>, mut fifo: ResMut<Fifo>| {
+                let timeout = std::cell::Cell::new(Duration::from_secs(1));
+                let _ = state.surface_access.acquire(
+                    || {
+                        timeout.set(Duration::ZERO);
+                        true
+                    },
+                    || {
+                        let elapsed = fifo.elapsed;
+                        fifo.attempts.push(elapsed);
+                        let remaining = Duration::from_secs(1).saturating_sub(elapsed);
+                        fifo.waited = timeout.get().min(remaining);
+                        fifo.elapsed = elapsed + fifo.waited;
+                        if fifo.waited == remaining {
+                            fifo.acquired += 1;
+                        }
+                    },
+                );
+            },
+        );
+
+        let start = r.last_frame;
+        // The first redraw is already delivered. Subsequent OS wakeups have no redraw.
+        for ms in 0..1000 {
+            let elapsed = Duration::from_millis(ms);
+            let now = start + elapsed;
+            let wake = r.background_wake(now);
+            if ms > 0 && !wake.is_some_and(|(due, _)| due) {
+                continue;
+            }
+            r.begin_update(now);
+            r.app.world_mut().resource_mut::<Fifo>().elapsed = elapsed;
+            r.write_input(MouseMotion {
+                delta: (1.0, 0.0),
+                timestamp: InputTimestamp(elapsed),
+            });
+            r.app.world_mut().resource_mut::<Counts>().pending_packets += 1;
+            r.app.update();
+            assert_eq!(
+                r.app.world().resource::<Fifo>().waited,
+                Duration::ZERO,
+                "blocking acquire at {ms} ms"
+            );
+            assert_eq!(wake, Some((true, tick)));
+            assert!(!r.app.world().resource::<SurfacesHidden>().0);
+            let c = r.app.world().resource::<Counts>();
+            assert_eq!(c.input, ms as usize / 20 + 1);
+            assert_eq!(c.network, ms as usize / 20 + 1);
+        }
+        assert_eq!(throttle, Duration::from_millis(100));
+        let fifo = r.app.world().resource::<Fifo>();
+        assert_eq!(fifo.attempts, (0..10).map(|i| throttle * i).collect::<Vec<_>>());
+        assert_eq!(fifo.acquired, 0);
+        let c = r.app.world().resource::<Counts>();
+        assert_eq!((c.input, c.network, c.fixed), (50, 50, 50));
+        r.focus_changed(window, true);
+        let now = start + Duration::from_secs(1);
+        assert_eq!(r.background_wake(now), None);
+        assert_eq!(r.begin_update(now).surface_access, SurfaceAccess::Normal);
+        r.app.world_mut().resource_mut::<Fifo>().elapsed = Duration::from_secs(1);
+        r.app.update();
+        assert_eq!(r.app.world().resource::<Fifo>().acquired, 1);
+        assert!(!r.app.world().resource::<SurfacesHidden>().0);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    #[test]
+    fn slow_background_poll_parks_presentation_until_focus_returns() {
+        let mut r = runner();
+        let window = r.app.world_mut().spawn_empty().id();
+        r.primary = Some(window);
+        r.windows.insert(WindowId::from(1), window);
+        LoopSettings::default().fixed_hz(50.0).apply(r.app.world_mut());
+        let start = r.last_frame;
+        r.focus_changed(window, false);
+        let first = r.begin_update(start);
+        assert_eq!(first.surface_access, SurfaceAccess::Poll);
+        r.note_poll_cost(Duration::from_millis(20));
+        let next = r.begin_update(start + Duration::from_millis(100));
+        assert_eq!(next.surface_access, SurfaceAccess::Poll);
+        r.note_poll_cost(Duration::from_millis(42));
+        for ms in (120..=500).step_by(20) {
+            let now = start + Duration::from_millis(ms);
+            assert_eq!(r.background_wake(now), Some((true, Duration::from_millis(20))));
+            assert_eq!(r.begin_update(now).surface_access, SurfaceAccess::Skip);
+        }
+        r.focus_changed(window, true);
+        assert_eq!(
+            r.begin_update(start + Duration::from_millis(520)).surface_access,
+            SurfaceAccess::Normal
+        );
+        r.focus_changed(window, false);
+        assert_eq!(
+            r.begin_update(start + Duration::from_millis(540)).surface_access,
+            SurfaceAccess::Poll
+        );
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    #[test]
+    fn focus_transfer_and_first_reveal_do_not_park_the_application() {
+        let mut r = runner();
+        let a = r.app.world_mut().spawn_empty().id();
+        let b = r.app.world_mut().spawn_empty().id();
+        r.primary = Some(a);
+        let now = r.last_frame;
+        r.focus_changed(a, true);
+        r.focus_changed(b, true);
+        r.focus_changed(a, false);
+        assert_eq!(r.begin_update(now).surface_access, SurfaceAccess::Normal);
+        r.focus_changed(b, false);
+        r.reveal_pending = true;
+        assert_eq!(r.begin_update(now).surface_access, SurfaceAccess::Normal);
+        r.reveal_pending = false;
+        assert_eq!(r.begin_update(now).surface_access, SurfaceAccess::Poll);
+        let id = WindowId::from(1);
+        r.windows.insert(id, a);
+        r.hidden.insert(id, true);
+        assert_eq!(r.background_wake(now), None);
+        assert_eq!(
+            r.begin_update(now + Duration::from_secs(3)).surface_access,
+            SurfaceAccess::Skip
+        );
+        assert!(r.app.world().resource::<SurfacesHidden>().0);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    #[test]
+    fn occluded_or_minimized_skips_acquire_even_when_unfocused() {
+        let mut r = runner();
+        let window = r
+            .app
+            .world_mut()
+            .spawn((
+                crate::window::WindowOcclusion::default(),
+                crate::WindowMinimized::default(),
+                crate::WindowPresent::default(),
+                crate::RenderFramesSkipped::default(),
+            ))
+            .id();
+        let id = WindowId::from(1);
+        r.primary = Some(window);
+        r.windows.insert(id, window);
+        let now = r.last_frame;
+        r.focus_changed(window, true);
+        r.focus_changed(window, false);
+        assert!(r.background_wake(now).is_some());
+        assert_eq!(r.begin_update(now).surface_access, SurfaceAccess::Poll);
+
+        // Occluded while unfocused: no acquire poll at all, present-skip owns the loop.
+        r.window_occluded(id, window, true);
+        let t1 = now + Duration::from_secs(1);
+        assert_eq!(r.background_wake(t1), None);
+        let state = r.begin_update(t1);
+        assert_eq!(state.surface_access, SurfaceAccess::Skip);
+        assert!(state.occluded);
+        assert!(!r.app.world().resource::<SurfacesHidden>().0);
+
+        // Becoming visible while still unfocused returns to the poll path.
+        r.window_occluded(id, window, false);
+        let t2 = now + Duration::from_secs(2);
+        assert!(r.background_wake(t2).is_some());
+        assert_eq!(r.begin_update(t2).surface_access, SurfaceAccess::Poll);
+
+        // Minimized while unfocused also skips acquire completely.
+        r.app
+            .world_mut()
+            .get_mut::<crate::WindowMinimized>(window)
+            .expect("minimized")
+            .minimized = true;
+        let t3 = now + Duration::from_secs(3);
+        assert_eq!(r.background_wake(t3), None);
+        let state = r.begin_update(t3);
+        assert_eq!(state.surface_access, SurfaceAccess::Skip);
+        assert!(state.occluded);
+
+        // Restore and regain focus: normal acquire resumes.
+        r.app
+            .world_mut()
+            .get_mut::<crate::WindowMinimized>(window)
+            .expect("minimized")
+            .minimized = false;
+        r.focus_changed(window, true);
+        let t4 = now + Duration::from_secs(4);
+        assert_eq!(r.background_wake(t4), None);
+        let state = r.begin_update(t4);
+        assert_eq!(state.surface_access, SurfaceAccess::Normal);
+        assert!(!state.occluded);
+    }
+
+    #[test]
+    fn created_occluded_window_holds_until_visible_or_focused() {
+        let mut r = runner();
+        let window = r
+            .app
+            .world_mut()
+            .spawn((
+                crate::window::WindowOcclusion::default(),
+                crate::WindowMinimized::default(),
+                crate::WindowPresent::default(),
+                crate::RenderFramesSkipped::default(),
+            ))
+            .id();
+        let id = WindowId::from(9_u64);
+        r.primary = Some(window);
+        r.windows.insert(id, window);
+        let now = r.last_frame;
+
+        // Window created already occluded: no Occluded(true) event arrived, first acquire returns Occluded.
+        {
+            let world = r.app.world_mut();
+            let mut skipped = *world.get::<crate::RenderFramesSkipped>(window).expect("skipped");
+            world
+                .get_mut::<crate::WindowPresent>(window)
+                .expect("present")
+                .note_occluded_acquire(&mut skipped);
+            *world
+                .get_mut::<crate::RenderFramesSkipped>(window)
+                .expect("skipped") = skipped;
+        }
+        assert!(r.present_skip_active());
+        let state = r.begin_update(now);
+        assert_eq!(state.surface_access, SurfaceAccess::Skip);
+        assert!(state.occluded);
+
+        // An Occluded(false) event releases the hold even though WindowOcclusion was already false,
+        // without emitting a duplicate WindowOccluded message.
+        r.window_occluded(id, window, false);
+        assert!(r.force_frame);
+        assert!(!r.present_skip_active());
+        assert_eq!(
+            r.app
+                .world()
+                .resource::<Messages<WindowOccluded>>()
+                .iter_current_update_messages()
+                .count(),
+            0
+        );
+        let state = r.begin_update(now + Duration::from_millis(20));
+        assert_eq!(state.surface_access, SurfaceAccess::Normal);
+        assert!(!state.occluded);
+
+        // Focusing a window that is still acquire-held (when no Occluded(false) arrived) also resumes.
+        {
+            let world = r.app.world_mut();
+            let mut skipped = *world.get::<crate::RenderFramesSkipped>(window).expect("skipped");
+            world
+                .get_mut::<crate::WindowPresent>(window)
+                .expect("present")
+                .note_occluded_acquire(&mut skipped);
+        }
+        assert!(r.present_skip_active());
+        r.focus_changed(window, true);
+        assert!(!r.present_skip_active());
+        let state = r.begin_update(now + Duration::from_millis(40));
+        assert_eq!(state.surface_access, SurfaceAccess::Normal);
+        assert!(!state.occluded);
     }
 
     fn no_display_scale() -> Option<f64> {
@@ -2656,6 +3356,7 @@ mod tests {
         runner.app.world_mut().entity_mut(second).remove::<Window>();
         runner.open_extra_windows_with(false, |_| Some(opened(3)));
         assert_eq!(runner.app.world().resource::<FocusedWindow>().0, None);
+        assert_eq!(runner.background, crate::platform::PACE_BACKGROUND_WINDOWS);
         runner
             .app
             .world_mut()
@@ -2734,6 +3435,13 @@ mod tests {
 
     thread_local! {
         /// The density the fake OS reports to [`fake_display_scale`] (each test runs on its own thread).
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static FAKE_DPI: std::cell::Cell<i32> = const { std::cell::Cell::new(360) };
     }
 
@@ -3093,6 +3801,59 @@ mod tests {
         runner.adopt_initial_focus(window, true);
         let messages = runner.app.world().resource::<Messages<WindowFocused>>();
         assert_eq!(messages.iter_current_update_messages().count(), 1);
+    }
+
+    /// winit's `Occluded(true)` writes one `WindowOccluded { occluded: true }` and stores the state
+    /// on the window; a repeat of the same state writes nothing, and the change back writes `false`.
+    #[test]
+    fn an_occluded_report_writes_one_window_occluded() {
+        let mut runner = runner();
+        let window = runner
+            .app
+            .world_mut()
+            .spawn((
+                crate::window::WindowOcclusion::default(),
+                crate::WindowPresent::default(),
+            ))
+            .id();
+        let id = WindowId::from(7_u64);
+        runner.windows.insert(id, window);
+        let written = |runner: &WinitRunner| -> Vec<WindowOccluded> {
+            let messages = runner.app.world().resource::<Messages<WindowOccluded>>();
+            messages.iter_current_update_messages().copied().collect()
+        };
+        runner.window_occluded(id, window, false);
+        assert!(written(&runner).is_empty(), "a visible window starts visible");
+        runner.window_occluded(id, window, true);
+        runner.window_occluded(id, window, true);
+        assert_eq!(
+            written(&runner),
+            vec![WindowOccluded {
+                window,
+                occluded: true
+            }]
+        );
+        let state = runner.app.world().get::<crate::window::WindowOcclusion>(window);
+        assert_eq!(state.map(|s| s.occluded), Some(true));
+        assert!(
+            !runner.hidden.contains_key(&id),
+            "a reported occlusion does not enter the hidden-rate map"
+        );
+        assert!(!runner.all_hidden(), "the stall throttle stays off");
+        assert!(!runner.force_frame);
+        runner.window_occluded(id, window, false);
+        assert_eq!(written(&runner).len(), 2);
+        assert!(!written(&runner)[1].occluded);
+        let state = runner.app.world().get::<crate::window::WindowOcclusion>(window);
+        assert_eq!(state.map(|s| s.occluded), Some(false));
+        assert!(runner.force_frame, "a visible report resumes the loop");
+        assert!(
+            runner
+                .app
+                .world()
+                .get::<crate::WindowPresent>(window)
+                .is_some_and(|present| present.resume_requested())
+        );
     }
 
     /// `WindowEvent::Moved` counts on the window's status (telemetry's `window_events.moved`).

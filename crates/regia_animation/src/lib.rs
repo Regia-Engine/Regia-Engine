@@ -241,7 +241,8 @@ pub use skeleton_slots::{
 };
 pub use spring::{
     ColliderShape, SPRING_FORMAT_VERSION, SpringBoneSetup, SpringBones, SpringChain, SpringCollider,
-    SpringError, SpringLod, spring_migration_sources, spring_schema_fingerprint,
+    SpringError, SpringJointLimit, SpringLod, migrate_spring, spring_migration_sources,
+    spring_schema_fingerprint,
 };
 pub use state_machine::TransitionBlend;
 pub use sync::{SYNC_FORMAT_VERSION, SyncError, SyncSetup, sync_migration_sources, sync_schema_fingerprint};

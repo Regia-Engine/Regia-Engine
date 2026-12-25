@@ -89,6 +89,26 @@ impl<S: DatagramSocket> HubProcess<S> {
         }
     }
 
+    /// Updates only the attached relay, not the hub sessions: a loop woken by [`Self::wait`] calls
+    /// it between hub ticks so relayed datagrams leave on arrival while the hub's per-peer work
+    /// keeps its own cadence. Without a relay it does nothing.
+    pub fn update_relay(&mut self, now_ms: u64) {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+        if let Some(relay) = &mut self.relay {
+            relay.update(now_ms);
+        }
+    }
+
+    /// Waits up to `timeout_ms` before the next [`Self::update`]: with a relay attached it returns
+    /// as soon as a relay datagram arrives ([`RelayServer::wait`]), so relayed traffic is
+    /// forwarded on arrival instead of on the next tick; without one it sleeps.
+    pub fn wait(&mut self, timeout_ms: u32) {
+        match &mut self.relay {
+            Some(relay) => relay.wait(timeout_ms),
+            None => std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms))),
+        }
+    }
+
     /// Stops taking new sessions and new relay allocations, tells every peer the server is
     /// shutting down, and drops the hub sessions. A second call is a no-op.
     ///

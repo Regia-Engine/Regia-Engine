@@ -46,6 +46,10 @@ const SETTING_KEYS: &[&str] = &[
     "history_from_first_pass",
     "antilag_sigma",
     "antilag_block",
+    "fast_frames",
+    "fast_band",
+    "fast_floor",
+    "fast_restart",
 ];
 
 /// The scenario fields the call accepts at the top level.
@@ -59,6 +63,7 @@ const SCENARIO_KEYS: &[&str] = &[
     "pan_px",
     "box_speed",
     "step_frame",
+    "shadow_speed",
     "box_irradiance",
     "blue_noise",
 ];
@@ -146,6 +151,10 @@ fn parse_settings(value: Option<&Value>) -> Result<GiDenoiseSettings, RpcError> 
             "spatial_variance_frames" => s.spatial_variance_frames = number(key, v)? as f32,
             "antilag_sigma" => s.antilag_sigma = number(key, v)? as f32,
             "antilag_block" => s.antilag_block = count(key, v)?,
+            "fast_frames" => s.fast_frames = number(key, v)? as f32,
+            "fast_band" => s.fast_band = number(key, v)? as f32,
+            "fast_floor" => s.fast_floor = number(key, v)? as f32,
+            "fast_restart" => s.fast_restart = number(key, v)? as f32,
             "history_from_first_pass" => {
                 s.history_from_first_pass = v.as_bool().ok_or_else(|| {
                     coded(
@@ -220,6 +229,7 @@ fn scenario_for(kind: GiScenarioKind, params: &Map<String, Value>) -> Result<GiS
             "pan_px" => sc.pan_px = signed(key, v)?,
             "box_speed" => sc.box_speed = signed(key, v)?,
             "step_frame" => sc.step_frame = count(key, v)?,
+            "shadow_speed" => sc.shadow_speed = signed(key, v)?,
             "blue_noise" => {
                 sc.blue_noise = v
                     .as_bool()
@@ -270,6 +280,10 @@ fn report_json(r: &GiDenoiseReport) -> Value {
         "edge_leak": r.edge_leak,
         "disoccluded_rel_rmse": r.disoccluded_rel_rmse,
         "lag_frames": r.lag_frames,
+        "moving_shadow_trail": r.moving_shadow_trail,
+        "moving_shadow_lead": r.moving_shadow_lead,
+        "moving_shadow_still": r.moving_shadow_still,
+        "moving_shadow_flicker": r.moving_shadow_flicker,
         "mean_history": r.mean_history,
     })
 }
@@ -291,11 +305,16 @@ fn settings_json(s: &GiDenoiseSettings) -> Value {
         "history_from_first_pass": s.history_from_first_pass,
         "antilag_sigma": s.antilag_sigma,
         "antilag_block": s.antilag_block,
+        "fast_frames": s.fast_frames,
+        "fast_band": s.fast_band,
+        "fast_floor": s.fast_floor,
+        "fast_restart": s.fast_restart,
     })
 }
 
 /// `seeing.gi_denoise_check`: `{ scenario?, settings?, backend?, width?, height?, frames?,
-/// warmup?, spp?, seed?, pan_px?, box_speed?, step_frame?, box_irradiance?, blue_noise? }` →
+/// warmup?, spp?, seed?, pan_px?, box_speed?, step_frame?, box_irradiance?, blue_noise?,
+/// shadow_speed? }` →
 /// `{ backend, settings, scenarios: [...] }`.
 pub(crate) fn gi_denoise_check(world: &World, params: &Value) -> Result<Value, RpcError> {
     let empty = Map::new();
@@ -354,14 +373,26 @@ mod tests {
     fn default_call_scores_every_scenario() {
         let out = gi_denoise_check(&World::new(), &json!({})).expect("runs");
         let scenarios = out["scenarios"].as_array().expect("array");
-        assert_eq!(scenarios.len(), 4);
+        assert_eq!(scenarios.len(), GiScenarioKind::ALL.len());
+        assert_eq!(scenarios.len(), 5);
         for s in scenarios {
             let raw = s["raw_rel_rmse"].as_f64().expect("raw");
             let filtered = s["rel_rmse"].as_f64().expect("filtered");
-            assert!(filtered < raw / 5.0, "{s}");
+            // Scenes whose residual is noise stay on the 5× bar. `moving_shadow`'s residual
+            // is the shadow's temporal trail, so the image ratio is lower (about 4.7 at the
+            // defaults, detector off). The trail, still and flicker fields are that
+            // scenario's scores. 4× is the floor under that measurement.
+            if s["scenario"] == "moving_shadow" {
+                assert!(filtered * 4.0 < raw, "{s}");
+            } else {
+                assert!(filtered < raw / 5.0, "{s}");
+            }
         }
         assert_eq!(scenarios[3]["scenario"], "light_step");
         assert!(scenarios[3]["lag_frames"].as_u64().is_some());
+        assert_eq!(scenarios[4]["scenario"], "moving_shadow");
+        assert!(scenarios[4]["moving_shadow_trail"].is_array(), "{}", scenarios[4]);
+        assert!(scenarios[4]["moving_shadow_still"].as_f64().is_some());
         assert_eq!(out["settings"]["atrous_iterations"], 5);
         assert_eq!(out["backend"], "cpu");
     }

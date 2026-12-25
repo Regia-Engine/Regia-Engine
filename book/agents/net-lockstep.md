@@ -140,8 +140,11 @@ to the re-hosted match with `LockstepHost::resume` and `catch_up`.
 | `matrix_version`, `roster` | The newest round-trip matrix this seat holds, and whether a roster arrived (no roster: no migration). |
 
 Readout for the game: `MigrationEvent::HostLost`, `Electing { winner, rank }`, `Resuming { tick, in_ticks }`. The
-countdown is `resume_lead_ms`, 1,000 ms by default. `NoCandidate` means every survivor was tried, or a winner got no
-hello at all; a seat never resumes the match alone while others may still be in it.
+countdown is `resume_lead_ms`, 1,000 ms by default. There is no minimum seat count (ADR-16110): a lone survivor wins
+and resumes the match on its own, after `hello_wait_ms` when it expected others and none said hello. `NoCandidate` means
+this seat is not one the matrix and roster list, so it can neither lead nor follow. On the resumed host, a seat that
+said no hello stays in `seats[]` as a silent, lagging member until the timeout policy removes it (start grace, then
+`timeout_ms`).
 
 How to verify (the tests are in `crates/regia_net/src/lockstep/migration_tests.rs`, seeded virtual time):
 
@@ -154,6 +157,11 @@ How to verify (the tests are in `crates/regia_net/src/lockstep/migration_tests.r
   `an_impostor_on_the_next_port_is_skipped_by_the_pinned_key`.
 - `the_old_host_rejoins_the_migrated_match_as_a_player`, `the_migration_completes_under_reorder_and_loss`,
   `two_migrations_in_a_row`, `a_non_member_can_neither_win_nor_join_the_election`.
+- `the_host_of_two_drops_and_the_lone_survivor_hosts_and_keeps_stepping` (and the variants where the other survivor or
+  the ranked winner dies with the host): the last seat hosts, resumes at its next tick, steps its own inputs, and its
+  state equals a solo replay of its input log. `an_election_over_one_remaining_seat_elects_that_seat`.
+- `the_lone_survivor_of_two_resumes_without_a_listener_when_every_port_is_taken`,
+  `a_winner_that_cannot_listen_resumes_alone_once_the_other_survivor_is_given_up`: a lone winner needs no listener.
 
 ## Error codes
 

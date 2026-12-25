@@ -38,14 +38,36 @@ The sweep also compiles a minimal native Metal device-factory probe and runs it 
 `simctl spawn`, without a UIKit application, recording `metal_probe` in the summary.
 The `Host` trait separates transport from the sweep so a future device app runner can reuse it.
 
-`ios-sim-pass` builds hello_window, makes an iPhone/iPad test bundle, ad-hoc signs it, and uses the existing
-agent protocol: `agent.hello`, `play.wait_until`, `play.expect`, `play.pause`/`play.resume`, `seeing.screenshot`, `lifecycle.get`,
-`lifecycle.drill`, `memory.report`, `ui.soft_cursor`, `audio.session` and `quit.request`. It probes `render.set_profile` with `MobileLow` under the separate `SIM-PROFILE` diagnostic
-(the clear-only fixture has no RenderSettings; this failed probe still makes the command fail), waits until 120 frames,
-compares engine/compositor screenshots, drills 50 cycles, and drives five real background/resume
-cycles, observing the `regia lifecycle: Suspended` console record before each relaunch.
-App stdout/stderr are retained; no fixed background delay is used. The app is uninstalled on success and on a failed agent check. The output includes both
-PNGs and `summary.json`. Without `--out`, each functional pass gets a timestamped directory
+`ios-sim-pass` builds hello_window and arena, makes an iPhone/iPad test bundle of each, ad-hoc signs them, and runs
+them one after the other with the existing agent protocol: `agent.hello`, `play.wait_until`, `play.expect`,
+`play.pause`/`play.resume`, `play.inject_input`, `seeing.screenshot`, `lifecycle.get`, `lifecycle.drill`,
+`memory.report`, `ui.soft_cursor`, `ui.query`, `ui.focus`, `ui.text_state`, `ui.keyboard`, `audio.session`,
+`audio.simulate_interruption`, `render.set_profile` and `quit.request`.
+
+On hello_window (bundle `dev.regia.sim-harness`) it waits until 120 frames, compares engine/compositor screenshots,
+drills 50 cycles, and drives five real background/resume cycles, observing the `regia lifecycle: Suspended` console
+record before each relaunch. For IOS-14 it reads `audio.session` (category `ambient`). It then sends
+`audio.simulate_interruption` `began`, which must suspend the output and add one to `interruption_count`, and `ended`
+with `should_resume`, which must restart the output.
+
+On arena (bundle `dev.regia.sim-harness-arena`, artifacts under `arena/`) the `SIM-PROFILE` row sets `MobileLow` with
+`render.set_profile` and requires `after.preset == "MobileLow"`. Arena has a renderer, which hello_window does not.
+For IOS-13 (ADR-16336), after 60 frames:
+
+- It presses the HUD stick (`ui.query {name: "move_stick"}`, type `VirtualStick`) right of its center. While the
+  touch is held, the stick's `value` must read a rightward deflection; after lifting, the value must read zero.
+- It focuses the `chat` text field with `ui.focus` and injects key events with text. `ui.text_state` must then read
+  the typed text, and `ui.keyboard` must report `wanted` and `window_ime` (the on-screen keyboard request).
+- It saves `arena-ios13-screenshot.png`, which must be non-flat.
+
+On the Simulator, arena currently aborts at boot. Its forward pipeline layout needs 26 sampled textures per fragment
+stage, and the Simulator's Metal device allows 23. So `SIM-PROFILE` and IOS-13 read red there (connection reset after
+`agent.hello`), and `arena/app-stderr.log` holds the wgpu validation panic. They turn green once the renderer has a tier
+for those limits; the rows themselves need no change.
+
+App stdout/stderr are retained for each app; no fixed background delay is used. Each app is uninstalled on success
+and on a failed agent check. The output includes the PNGs and one `summary.json` that lists every row and each app's
+cleanup under `apps`. Without `--out`, each functional pass gets a timestamped directory
 under `target/ios-sim-pass/`. `--no-build` reuses an already-built Simulator executable.
 
 The default `--legacy-sdk-stamp 26.0` is the **test-only** UIKit compatibility workaround from
@@ -55,9 +77,9 @@ a device or distribution package. L3's production packaging command is still ind
 Acceptance is stricter than the earlier bring-up demo: hello_window intentionally clears to a
 single color, so the harness enables the existing UI software cursor at physical pixel (96, 96).
 This supplies real rendered pixel variation away from the center used for color agreement.
-Both unmodified captures must pass the non-flat check; missing UI rendering remains red. IOS-13 remains red until L2 provides an interactive input_lab fixture
-with VirtualStick and a focused text field. IOS-14 remains red until audio session configuration
-and an interruption hook can demonstrate output stopping and restarting. Missing methods are
+Both unmodified captures must pass the non-flat check; missing UI rendering remains red. IOS-13 and IOS-14 are real
+checks: a stick that does not move, text that does not arrive, a keyboard that is not requested, or an output that
+does not stop and restart is red. Missing methods are
 recorded as errors, never substituted with successful values. The harness does not add engine
 agent methods; it drives the protocol methods listed above.
 

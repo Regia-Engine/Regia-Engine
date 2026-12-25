@@ -51,6 +51,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::connection::{Channel, SendError, StreamId};
+use crate::handoff::reliable::Durable;
 use crate::payload::NetGame;
 use crate::server::NetServer;
 use crate::session::PeerId;
@@ -191,7 +192,8 @@ pub enum JournalError {
         /// The cap.
         max: usize,
     },
-    /// A tick's inputs or events blob over [`MAX_JOURNAL_RECORD_BYTES`].
+    /// A tick's inputs or events blob over [`MAX_JOURNAL_RECORD_BYTES`], or a control record over
+    /// [`MAX_JOURNAL_CONTROL_BYTES`].
     #[error("journal record of {len} bytes exceeds {max}")]
     RecordTooLarge {
         /// The blob's length.
@@ -219,6 +221,14 @@ pub enum JournalError {
         /// The newest journaled tick.
         newest: u64,
     },
+    /// An acknowledgment of a tick the host has not journaled.
+    #[error("acknowledgment of tick {tick}, the newest journaled is {newest:?}")]
+    AckPastNewest {
+        /// The tick acknowledged.
+        tick: u64,
+        /// The newest journaled tick.
+        newest: Option<u64>,
+    },
     /// A full state for a tick that is not the newest journaled tick.
     #[error("a full state must be of the newest journaled tick")]
     FullTickUnknown,
@@ -245,6 +255,7 @@ impl JournalError {
             Self::ApplyFailed(_) => "journal_apply_failed",
             Self::DigestMismatch { .. } => "journal_digest_mismatch",
             Self::TickNotAfter { .. } => "journal_tick_not_after",
+            Self::AckPastNewest { .. } => "journal_ack_past_newest",
             Self::FullTickUnknown => "journal_full_tick_unknown",
             Self::NotWarm => "journal_not_warm",
         }
@@ -458,7 +469,7 @@ pub enum JournalEvent {
     Dismissed {
         /// The client.
         peer: PeerId,
-        /// `left`, `interrupted`, `fell_behind` or `outranked`.
+        /// `left`, `interrupted`, `fell_behind`, `stalled` or `outranked`.
         reason: &'static str,
     },
     /// A successor's shadow is warm: it holds a full state and follows the log.
@@ -955,6 +966,13 @@ struct Successor {
     fell_behind_seen: u64,
     lag: LagHist,
     lag_now: u64,
+    /// The newest tick it ever acknowledged, and the ticks journaled since that moved.
+    progress: Option<u64>,
+    idle_ticks: u32,
+    /// It fell out of the log ring and has not acknowledged the seed after that yet.
+    out_of_ring: bool,
+    /// The control tick of the control record it was last sent.
+    control_told: Option<u64>,
 }
 
 impl Successor {
@@ -986,7 +1004,17 @@ impl Successor {
             fell_behind_seen: 0,
             lag: LagHist::default(),
             lag_now: 0,
+            progress: None,
+            idle_ticks: 0,
+            out_of_ring: false,
+            control_told: None,
         }
+    }
+
+    /// Whether its acknowledged tick has not moved for a whole journal window: the log alone can
+    /// no longer bring it up to date, so nothing waits for it.
+    fn stalled(&self, depth_ticks: u32) -> bool {
+        self.idle_ticks > depth_ticks
     }
 
     /// The last acknowledgment, when it is of the journal this successor was last seeded with:
@@ -1090,6 +1118,8 @@ pub struct JournalHost {
     scores: Vec<(PeerId, f32)>,
     scores_ms: Option<u64>,
     control: VecDeque<JournalOut>,
+    /// The newest control record ([`Self::record_control`]).
+    control_record: Option<(u64, Vec<u8>)>,
     held: VecDeque<JournalOut>,
     events: VecDeque<JournalEvent>,
     full_states: u64,
@@ -1115,6 +1145,7 @@ impl JournalHost {
             scores: Vec::new(),
             scores_ms: None,
             control: VecDeque::new(),
+            control_record: None,
             held: VecDeque::new(),
             events: VecDeque::new(),
             full_states: 0,
@@ -1154,7 +1185,8 @@ impl JournalHost {
     /// [`JournalConfig::score_smooth_ms`]. A successor missing from the list has left; an interrupted one is
     /// replaced; a vacancy goes to the best connected candidate; and every
     /// [`JournalConfig::rerank_ms`] a candidate takes the place of a sitting successor that fell
-    /// out of the journal and is not warm again (when the candidate's link is not starved), or
+    /// out of the journal and is not warm again, or that holds a full state and has acknowledged
+    /// nothing newer for [`JournalConfig::depth_ticks`] (when the candidate's link is not starved), or
     /// of the worst sitting successor when it is better connected by the switch margin. When the first successor goes, the second
     /// becomes the first and keeps its shadow.
     pub fn set_candidates(&mut self, now_ms: u64, candidates: &[Candidate]) {
@@ -1210,10 +1242,18 @@ impl JournalHost {
             self.last_rerank_ms = Some(now_ms);
             // A successor that fell out of the journal since the last comparison and is not warm
             // again: its link does not carry the journal.
-            let failing = self
-                .successors
-                .iter()
-                .position(|s| s.fell_behind > s.fell_behind_seen && !s.warm());
+            // Or it was sent a whole full state and stopped acknowledging. One whose first full
+            // state is still on its way is only slow: the next candidate would start over.
+            let depth_ticks = self.config.depth_ticks;
+            let failing = self.successors.iter().enumerate().find_map(|(i, s)| {
+                if s.fell_behind > s.fell_behind_seen && !s.warm() {
+                    Some((i, "fell_behind"))
+                } else if s.stalled(depth_ticks) && s.sent.is_some() {
+                    Some((i, "stalled"))
+                } else {
+                    None
+                }
+            });
             for s in &mut self.successors {
                 s.fell_behind_seen = s.fell_behind;
             }
@@ -1233,11 +1273,11 @@ impl JournalHost {
             if self.successors.len() >= self.config.successors
                 && let Some((best_starved, best_score)) = best
             {
-                if let Some(at) = failing
+                if let Some((at, reason)) = failing
                     && !best_starved
                 {
                     replaced = Some(self.successors[at].peer);
-                    self.dismiss(at, "fell_behind", true);
+                    self.dismiss(at, reason, true);
                 } else if let Some((worst_at, worst_starved, worst_score)) = worst
                     && worst_starved == best_starved
                     && best_score < worst_score * self.config.switch_factor
@@ -1324,6 +1364,9 @@ impl JournalHost {
                 self.restart_log();
             }
         }
+        for s in &mut self.successors {
+            s.idle_ticks = s.idle_ticks.saturating_add(1);
+        }
         self.newest_tick = Some(tick);
         self.ring.push_back(JournalRecord {
             tick,
@@ -1333,6 +1376,34 @@ impl JournalHost {
         });
         while self.ring.len() > self.config.depth_ticks as usize {
             self.ring.pop_front();
+        }
+        Ok(())
+    }
+
+    /// Journals the game's newest control record (the pause ledger's bytes `ledger` at control
+    /// tick `ctl_tick`, spec 124 § 10.5), which each successor hands out from
+    /// [`JournalSuccessor::control`]. The host keeps the newest by control tick and sends it once
+    /// to each successor, and again with every full state, because a successor that drops its
+    /// journal drops the record too. Fails when `ledger` is longer than
+    /// [`MAX_JOURNAL_CONTROL_BYTES`].
+    ///
+    /// The record goes before the log and spends the journal's budget: call this when the ledger
+    /// changes, not every tick.
+    pub fn record_control(&mut self, ctl_tick: u64, ledger: &[u8]) -> Result<(), JournalError> {
+        if ledger.len() > MAX_JOURNAL_CONTROL_BYTES {
+            return Err(JournalError::RecordTooLarge {
+                len: ledger.len(),
+                max: MAX_JOURNAL_CONTROL_BYTES,
+            });
+        }
+        if let Some((tick, bytes)) = &self.control_record
+            && (*tick > ctl_tick || (*tick == ctl_tick && bytes == ledger))
+        {
+            return Ok(());
+        }
+        self.control_record = Some((ctl_tick, ledger.to_vec()));
+        for s in &mut self.successors {
+            s.control_told = None;
         }
         Ok(())
     }
@@ -1350,10 +1421,11 @@ impl JournalHost {
         self.held.clear();
     }
 
-    /// Re-seeds the existing journal when an ECS tick cannot fit a log record. This uses the
-    /// same full-state restart as a gap in the tick sequence; no new message kind is introduced.
-    #[cfg(feature = "ecs")]
-    pub(crate) fn reseed_full(
+    /// Re-seeds the journal from a full state taken after `tick` instead of journaling that tick,
+    /// for a tick whose log record cannot fit ([`MAX_JOURNAL_RECORD_BYTES`]): the same restart
+    /// as a gap in the tick sequence, so every successor is seeded anew from `bytes`. `tick` must
+    /// be after the newest journaled tick.
+    pub fn reseed_full(
         &mut self,
         now_ms: u64,
         tick: u64,
@@ -1374,6 +1446,32 @@ impl JournalHost {
         self.restart_log();
         self.newest_tick = Some(tick);
         self.record_full(now_ms, tick, bytes, digest)
+    }
+
+    /// How far every successor's shadow world has applied the journal: what the host may tell its
+    /// clients is safe from a migration ([`crate::handoff::reliable::ReliableHost::set_durable`]).
+    /// A successor still being seeded, or one that has acknowledged nothing of its seed, holds it
+    /// at [`Durable::Nothing`], for at most [`JournalConfig::depth_ticks`]: a successor whose
+    /// acknowledged tick has not moved for that many journaled ticks no longer counts until it
+    /// moves again, so one client that stops acknowledging cannot fill every other client's send
+    /// window. One that fell out of the log ring is that far behind already: it counts again from
+    /// the first acknowledgment of its new seed. A successor whose link only just carries the
+    /// journal can therefore hold a message back for [`JournalConfig::depth_ticks`], not longer.
+    /// Should that successor be promoted all the same, the messages it lacks are reported
+    /// lost ([`crate::handoff::reliable::ReliableEvent::Lost`]). With no successor left that
+    /// counts this is [`Durable::NoSuccessor`].
+    pub fn durable(&self) -> Durable {
+        let mut through = None;
+        for s in &self.successors {
+            if s.out_of_ring || s.stalled(self.config.depth_ticks) {
+                continue;
+            }
+            match s.acked_tick() {
+                Some(t) if !s.needs_full => through = Some(through.map_or(t, |old: u64| old.min(t))),
+                _ => return Durable::Nothing,
+            }
+        }
+        through.map_or(Durable::NoSuccessor, Durable::Through)
     }
 
     /// Whether the game should take a full state now ([`Self::record_full`]): there is a
@@ -1534,6 +1632,10 @@ impl JournalHost {
                         s.seed_seq = full.seq;
                         s.warm_told = false;
                     }
+                    // The successor drops its control record whenever it drops its journal, also
+                    // for a failure this side has not heard of yet: every full state brings the
+                    // record again.
+                    s.control_told = None;
                     s.started_seq = full.seq;
                     s.sending = Some(Sending {
                         full: Arc::clone(full),
@@ -1561,6 +1663,23 @@ impl JournalHost {
                     s.spend(bytes.len());
                     bundle.extend_from_slice(&bytes);
                 }
+                // The newest control record, after the start of a seed: that start clears what the
+                // successor held.
+                if let Some((ctl_tick, ledger)) = &self.control_record
+                    && s.control_told != Some(*ctl_tick)
+                    && let Ok(bytes) = encode_journal_control(s.appointment, *ctl_tick, ledger)
+                {
+                    if bytes.len() > part_bytes.saturating_sub(bundle.len()) && !bundle.is_empty() {
+                        // One larger than the room goes first in the next payload.
+                        break 'peer;
+                    }
+                    if !s.spend(bytes.len()) {
+                        waiting = true;
+                        break 'peer;
+                    }
+                    s.control_told = Some(*ctl_tick);
+                    bundle.extend_from_slice(&bytes);
+                }
                 // The log, oldest first, several ticks to a message when it is behind.
                 while let (Some(next), Some(newest), Some(front)) = (s.next_log_tick, newest, ring_front) {
                     if next > newest {
@@ -1577,6 +1696,7 @@ impl JournalHost {
                         // The ring no longer holds the next record: only a full state taken
                         // since helps (`full_wanted` asks for one).
                         s.fell_behind += 1;
+                        s.out_of_ring = true;
                         s.needs_full = true;
                         s.next_log_tick = None;
                         s.sending = None;
@@ -1700,6 +1820,14 @@ impl JournalHost {
         if ack.appointment != s.appointment {
             return Err(JournalError::StaleAppointment);
         }
+        // `u64::MAX` says nothing is applied. A tick this journal never reached would count as
+        // durable for every client's messages.
+        if ack.applied_tick != u64::MAX && self.newest_tick.is_none_or(|newest| ack.applied_tick > newest) {
+            return Err(JournalError::AckPastNewest {
+                tick: ack.applied_tick,
+                newest: self.newest_tick,
+            });
+        }
         // Acknowledgments may arrive out of order: keep the newest.
         if let Some(old) = s.ack
             && (old.seen_seq, old.applied_tick.wrapping_add(1))
@@ -1709,6 +1837,15 @@ impl JournalHost {
             return Ok(());
         }
         s.ack = Some(ack);
+        if !s.needs_full && s.acked_tick().is_some() {
+            s.out_of_ring = false;
+        }
+        if let Some(acked) = s.acked_tick()
+            && s.progress.is_none_or(|old| acked > old)
+        {
+            s.progress = Some(acked);
+            s.idle_ticks = 0;
+        }
         if s.warm() && !s.warm_told {
             s.warm_told = true;
             self.events.push_back(JournalEvent::Warm { peer });
@@ -1750,6 +1887,8 @@ impl JournalHost {
                 .session()
                 .peers()
                 .filter(|p| p.role == crate::handshake::PeerRole::Player)
+                // The host's own seat (ADR-16182) cannot succeed the host.
+                .filter(|p| !server.session().is_local(p.id))
                 .map(|p| Candidate {
                     peer: p.id,
                     rtt_ms: p.link.rtt_ms as f32,

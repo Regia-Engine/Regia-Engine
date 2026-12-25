@@ -726,6 +726,13 @@ pub fn baseline_optional_features(adapter_features: wgpu::Features) -> wgpu::Fea
 }
 
 impl RenderDevice {
+    /// Whether the adapter reports an integrated / unified-memory GPU
+    /// (`wgpu::DeviceType::IntegratedGpu`).
+    #[must_use]
+    pub fn is_integrated_gpu(&self) -> bool {
+        self.adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
+    }
+
     /// Process-unique identity of this device.
     ///
     /// wgpu handle equality compares only per-instance resource ids, so two
@@ -1409,8 +1416,27 @@ impl TrackedDevice {
 
     /// Creates a render pipeline and counts it, with its first colour format, depth format,
     /// sample count and the calling site (ADR-7885, [`crate::CreateDetail`]).
+    ///
+    /// A descriptor with no label, or an empty one, is created under the calling site's file
+    /// and line. The create ring and the wgpu object then name that pipeline (ADR-16432).
     #[track_caller]
     pub fn create_render_pipeline(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
+        let site = std::panic::Location::caller();
+        let fallback = crate::compile_budget::blank_pipeline_label(desc.label, site);
+        if let Some(label) = fallback.as_deref() {
+            let owned = crate::compile_budget::relabel_render(desc, label);
+            return self.finish_render_pipeline(&owned, site);
+        }
+        self.finish_render_pipeline(desc, site)
+    }
+
+    /// Counts and compiles `desc`. `site` is the caller of [`Self::create_render_pipeline`].
+    #[track_caller]
+    fn finish_render_pipeline(
+        &self,
+        desc: &wgpu::RenderPipelineDescriptor<'_>,
+        site: &'static std::panic::Location<'static>,
+    ) -> wgpu::RenderPipeline {
         let format = desc
             .fragment
             .as_ref()
@@ -1421,7 +1447,7 @@ impl TrackedDevice {
             format,
             desc.depth_stencil.as_ref().map(|depth| depth.format),
             desc.multisample.count,
-            Some(std::panic::Location::caller()),
+            Some(site),
         );
         let _span = tracing::trace_span!("create_render_pipeline").entered();
         let _mem = regia_core::memory::enter_owner(&crate::heap_owners::PIPELINES);
@@ -1433,18 +1459,31 @@ impl TrackedDevice {
     }
 
     /// Creates a compute pipeline and counts it, with the calling site (ADR-7885).
+    ///
+    /// A descriptor with no label, or an empty one, is created under the calling site's file
+    /// and line (ADR-16432).
     #[track_caller]
     pub fn create_compute_pipeline(
         &self,
         desc: &wgpu::ComputePipelineDescriptor<'_>,
     ) -> wgpu::ComputePipeline {
-        crate::frame_stats::note_pipeline_shape(
-            desc.label,
-            None,
-            None,
-            0,
-            Some(std::panic::Location::caller()),
-        );
+        let site = std::panic::Location::caller();
+        let fallback = crate::compile_budget::blank_pipeline_label(desc.label, site);
+        if let Some(label) = fallback.as_deref() {
+            let owned = crate::compile_budget::relabel_compute(desc, label);
+            return self.finish_compute_pipeline(&owned, site);
+        }
+        self.finish_compute_pipeline(desc, site)
+    }
+
+    /// Counts and compiles `desc`. `site` is the caller of [`Self::create_compute_pipeline`].
+    #[track_caller]
+    fn finish_compute_pipeline(
+        &self,
+        desc: &wgpu::ComputePipelineDescriptor<'_>,
+        site: &'static std::panic::Location<'static>,
+    ) -> wgpu::ComputePipeline {
+        crate::frame_stats::note_pipeline_shape(desc.label, None, None, 0, Some(site));
         let _span = tracing::trace_span!("create_compute_pipeline").entered();
         let _mem = regia_core::memory::enter_owner(&crate::heap_owners::PIPELINES);
         let start = std::time::Instant::now();
@@ -1509,6 +1548,13 @@ thread_local! {
     /// ([`RenderDevice::wait_after_submit_on_this_thread`]).
     // Explicit reset drops the clone while TLS lives. A forgotten test hook must never drop
     // a device from TLS destruction (ADR-11099).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static WAIT_AFTER_SUBMIT: std::cell::RefCell<std::mem::ManuallyDrop<Option<wgpu::Device>>> =
         const { std::cell::RefCell::new(std::mem::ManuallyDrop::new(None)) };
 }

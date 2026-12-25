@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use regia_app::prelude::{App, Update};
 use regia_render::{FrameRenderer, LayerCamera, RenderDevice, RuntimeRenderer};
-use regia_terrain::water_body::gpu::ring_vertex_ocean;
+use regia_terrain::water_body::gpu::{RingOceanParams, ring_vertex_ocean};
 use regia_terrain::water_body::ocean::{
     OCEAN_BANDS, OCEAN_GRIDS, OCEAN_MAX_SIZE, OCEAN_QUERY_SIZE, OceanFrame, frame_of, loop_fraction,
     tables_for,
@@ -564,7 +564,19 @@ fn ring_vertices_match_the_cpu_surface_on_the_gpu() {
     let mut worst_query = 0.0f32;
     let mut checked = 0;
     for ((_, local), gpu) in points.iter().zip(&probe.positions) {
-        let cpu = ring_vertex_ocean(&sea, None, &maps, ring, c.seconds(), 16, *local).expect("ocean");
+        let cpu = ring_vertex_ocean(
+            &sea,
+            RingOceanParams {
+                shore: None,
+                maps: &maps,
+                ring,
+                seconds: c.seconds(),
+                cap: 16,
+                local: *local,
+                refraction: false,
+            },
+        )
+        .expect("ocean");
         for (a, b) in cpu.iter().zip(gpu) {
             worst_mirror = worst_mirror.max((a - b).abs());
         }
@@ -596,6 +608,7 @@ fn beach() -> Arc<ShoreField> {
             min: [-400.0, -400.0],
             max: [400.0, 400.0],
             cell: 2.0,
+            period: 8.0,
         },
         |x, _| LEVEL + (x - 200.0) / 10.0,
     )
@@ -631,7 +644,19 @@ fn shore_blend_matches_the_cpu_on_the_gpu() {
     let mut weights = Vec::new();
     for ((_, local), gpu) in points.iter().zip(&probe.positions) {
         let ring = (&probe.grid, probe.origin);
-        let cpu = ring_vertex_ocean(&sea, Some(&field), &maps, ring, c.seconds(), 16, *local).expect("ocean");
+        let cpu = ring_vertex_ocean(
+            &sea,
+            RingOceanParams {
+                shore: Some(field.as_ref()),
+                maps: &maps,
+                ring,
+                seconds: c.seconds(),
+                cap: 16,
+                local: *local,
+                refraction: false,
+            },
+        )
+        .expect("ocean");
         for (a, b) in cpu.iter().zip(gpu) {
             worst = worst.max((a - b).abs());
         }

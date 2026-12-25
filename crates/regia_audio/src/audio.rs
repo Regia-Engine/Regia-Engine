@@ -8,6 +8,8 @@
 
 use regia_core::clock::Instant;
 use std::collections::{HashMap, HashSet};
+
+use crate::id_hash::{IdMap, IdSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -78,7 +80,17 @@ struct PlayRequest {
 struct CueRuntime {
     selector: CueSelector,
     cooldown_until_secs: f64,
+    /// Plays started in tick `starts_tick` (the per-cue start limit).
+    starts: u32,
+    /// The `Audio::cue_tick` `starts` counts for; an older stamp means no starts yet this tick.
+    starts_tick: u64,
 }
+
+/// Default per-tick start limit of one cue's positional plays (`Audio::play_cue_at`,
+/// `Audio::play_cue_on` and their seeded forms): a burst past it in one tick is refused, first
+/// come first served. Eight overlapping starts of one sound in one frame already read as one
+/// louder event; more only cost voices. Flat plays have no default limit.
+pub const DEFAULT_CUE_STARTS_PER_TICK: u32 = 8;
 
 /// A cue pick ready to play: the selected asset and composed params, plus what committing the
 /// play needs (cooldown, caption) and what rolling it back needs (the selector before the
@@ -96,6 +108,9 @@ struct CuePick {
     /// The voice the steal policy chose when the cue is at `max_concurrent`. Stopped only once
     /// the new play has started (a refused, failed or inaudible play steals nothing).
     steal_victim: Option<SoundInstanceId>,
+    /// Fade used when `steal_victim` is stopped. `Random` cuts at once; the other policies keep
+    /// a short fade so the cut is not a click.
+    steal_fade: Duration,
 }
 
 /// Where a cue play sounds: flat (2D), at a world position, or attached to an entity's emitter
@@ -153,21 +168,39 @@ pub struct Audio {
     focus_duck_db: f32,
     pub(crate) voices: VoiceManager,
     /// Host-owned loops that survive an output suspend, keyed by their stable voice id.
-    persistent_loops: HashSet<SoundInstanceId>,
+    persistent_loops: IdSet<SoundInstanceId>,
     /// Plain voices a stall recovery keeps through its suspend (ADR-10275); empty otherwise.
     recovery_keep: HashSet<SoundInstanceId>,
     /// Voices a tool silenced for listening tests (`set_voice_debug_mute`); empty otherwise.
     debug_muted: HashSet<SoundInstanceId>,
     queue: Vec<PlayRequest>,
     played_log: Vec<PlayedOneShot>,
+    /// Emitter play requests since the last drain, oldest first. A start that never gets a
+    /// voice is still listed, so a silent-audio detector can see it (spec 41 § 14.1, ADR-16403).
+    emitter_play_requests: Vec<Entity>,
     /// Entries the `played_log` cap has dropped so far: a mark (`played_log_mark`) counts
     /// these too, so a truncate back to it stays right across a half-drain.
     played_log_dropped: usize,
     played_count: u64,
+    /// One-shots the backend refused since the start; monotonic.
+    rejected_count: u64,
+    /// The last drain refused a one-shot: a refusal streak is warned about once, at its start.
+    rejecting: bool,
+    /// Ticks so far ([`Audio::tick`] calls, early returns included): per-cue start counts
+    /// reset when it moves on.
+    cue_tick: u64,
+    /// Start limit per tick for a cue's positional plays when the cue has no override.
+    cue_starts_default: Option<u32>,
+    /// Per-cue start limit overrides (any place); `None` in the map means unlimited.
+    cue_starts_limits: HashMap<Arc<str>, Option<u32>>,
+    /// Positional plays refused before any voice was made ([`crate::VoiceStats`]).
+    culled_inaudible: u64,
+    /// Cue plays refused by the per-cue start limit ([`crate::VoiceStats`]).
+    rate_limited: u64,
     cues: HashMap<Arc<str>, SoundCue>,
     cue_runtime: HashMap<Arc<str>, CueRuntime>,
     cue_captions: Vec<crate::cue::CueCaptionPlay>,
-    emitters: HashMap<Entity, emitters::EmitterState>,
+    emitters: IdMap<Entity, emitters::EmitterState>,
     listeners: Vec<(Option<Entity>, ListenerFrame)>,
     hrir: emitters::HrirState,
     reverb: emitters::ReverbState,
@@ -175,7 +208,7 @@ pub struct Audio {
     /// The installed rock field, when it routes sound itself (cooked portals, W-25).
     sound_paths: Option<std::sync::Arc<dyn crate::audio_zone::RockField>>,
     /// Extended-source placements by emitter, set by the acoustics system (ADR-11235).
-    extended_overrides: HashMap<Entity, crate::acoustics::ExtendedOverride>,
+    extended_overrides: IdMap<Entity, crate::acoustics::ExtendedOverride>,
     /// The geometry-derived room reverb, blended under the authored zones (ADR-11235).
     room_reverb: Option<crate::reverb_zone::ReverbMix>,
     /// The room impulse response plays when no authored zone names an IR (ADR-11235).
@@ -210,6 +243,9 @@ pub struct Audio {
     /// the output: the mixer the voices played on is gone (device) or about to be rebuilt.
     suspended: bool,
     rng: regia_core::math::Rng,
+    /// [`StealPolicy::Random`] only. Seeded from [`AudioSettings::world_seed`] on `STEAL_STREAM`,
+    /// so a draw never consumes `rng` or a play's variation generator.
+    steal_rng: regia_core::math::Rng,
     /// The medium, the listener's contact and the path voices (`audio_propagation.rs`).
     propagation: propagation_impl::PropagationState,
     /// Streaming underrun watch (`audio/streams.rs`, ADR-872).
@@ -231,7 +267,7 @@ pub struct Audio {
     output_sample_rate: u32,
     /// Entities in the current [`Audio::sync_emitter_frames`] call. Cleared and refilled so the
     /// set is not allocated every frame.
-    sync_live: HashSet<Entity>,
+    sync_live: IdSet<Entity>,
     /// Crossfade weights of the patch layer being ticked.
     patch_weights: Vec<(usize, f32)>,
     /// Key-index order for [`crossfade_weights_into`](crate::patch::crossfade_weights_into).
@@ -262,6 +298,9 @@ pub struct Audio {
 
 /// The cue picker's seed: at creation, and again when a render-out mixdown starts (ADR-1520).
 pub(crate) const CUE_SEED: u64 = 0x5EED_0A11;
+
+/// Stream id for [`StealPolicy::Random`]. Independent of [`CUE_SEED`] and of per-play seeds.
+pub(crate) const STEAL_STREAM: u64 = 0xA11D_571A_4E00_0001;
 
 impl Audio {
     /// The most recent one-shot plays `played()` keeps: a diagnostics tail for tests and
@@ -331,7 +370,7 @@ impl Audio {
                 settings.voice_limit.unwrap_or_else(default_voice_limit),
                 threshold_gain,
             ),
-            persistent_loops: HashSet::new(),
+            persistent_loops: IdSet::default(),
             recovery_keep: HashSet::new(),
             debug_muted: HashSet::new(),
             duck: DuckEngine::new(&settings.duck_rules),
@@ -351,18 +390,26 @@ impl Audio {
             },
             queue: Vec::new(),
             played_log: Vec::new(),
+            emitter_play_requests: Vec::new(),
             played_log_dropped: 0,
             played_count: 0,
+            rejected_count: 0,
+            rejecting: false,
+            cue_tick: 0,
+            cue_starts_default: Some(DEFAULT_CUE_STARTS_PER_TICK),
+            cue_starts_limits: HashMap::new(),
+            culled_inaudible: 0,
+            rate_limited: 0,
             cues: HashMap::new(),
             cue_runtime: HashMap::new(),
             cue_captions: Vec::new(),
-            emitters: HashMap::new(),
+            emitters: IdMap::default(),
             listeners: vec![(None, ListenerFrame::default())],
             hrir: emitters::HrirState::default(),
             reverb: emitters::ReverbState::default(),
             zone_field: crate::audio_zone::ZoneField::default(),
             sound_paths: None,
-            extended_overrides: HashMap::new(),
+            extended_overrides: IdMap::default(),
             room_reverb: None,
             room_ir: false,
             music: MusicSystem::new(),
@@ -386,13 +433,14 @@ impl Audio {
             failing_resumes: 0,
             suspended: false,
             rng: regia_core::math::Rng::new(CUE_SEED),
+            steal_rng: regia_core::math::Rng::with_stream(settings.world_seed, STEAL_STREAM),
             propagation: propagation_impl::PropagationState::default(),
             streams: streams::StreamWatch::new(output_rate),
             mixdown: None,
             resume_after_mixdown: false,
             gate_held: false,
             output_sample_rate: output_rate,
-            sync_live: HashSet::new(),
+            sync_live: IdSet::default(),
             patch_weights: Vec::new(),
             patch_order: Vec::new(),
             ground_name_scratch: String::new(),
@@ -453,6 +501,24 @@ impl Audio {
     #[must_use]
     pub fn output_sample_rate(&self) -> u32 {
         self.output_sample_rate
+    }
+
+    /// Reseeds [`StealPolicy::Random`] from `seed` on its own stream (`STEAL_STREAM`).
+    ///
+    /// Cue variation does not read this generator. The same seed and the same sequence of plays
+    /// steal the same voices.
+    pub fn set_world_seed(&mut self, seed: u64) {
+        self.steal_rng = regia_core::math::Rng::with_stream(seed, STEAL_STREAM);
+    }
+
+    /// Voice counts from the latest reconcile.
+    ///
+    /// [`VoiceFrameCounts::frame_ready`](crate::VoiceFrameCounts::frame_ready) is false
+    /// until a reconcile runs, and false again on a tick that skips reconcile because the mixer
+    /// is down.
+    #[must_use]
+    pub fn voice_frame_counts(&self) -> crate::voices::VoiceFrameCounts {
+        self.voices.frame_counts()
     }
 
     /// Picks up a rate change the output made without a suspend: the cpal backend reopens its
@@ -641,15 +707,30 @@ impl Audio {
             self.activation_hold.release(self.drain_frames)
         };
         queue.append(&mut self.queue);
+        let mut rejected = 0u64;
         for request in queue {
             let label = request.asset.label().to_string();
             match self.start_request(request) {
                 Ok(_) => accepted += 1,
+                // A full mixer refuses every play of the frame, frame after frame: one WARN
+                // opens the streak, the rest go to debug and the count.
+                Err(error) if self.rejecting || rejected > 0 => {
+                    tracing::debug!(target: "regia_audio", sound = %label, "one-shot not started: {error}");
+                    rejected += 1;
+                }
                 Err(error) => {
-                    tracing::warn!(target: "regia_audio", sound = %label, "one-shot not started: {error}");
+                    tracing::warn!(
+                        target: "regia_audio",
+                        sound = %label,
+                        "one-shot not started: {error} (further refusals until a drain starts every \
+                         play are logged at debug; see `rejected_count`)"
+                    );
+                    rejected += 1;
                 }
             }
         }
+        self.rejecting = rejected > 0;
+        self.rejected_count += rejected;
         self.played_count += accepted;
         if accepted > 0 {
             tracing::debug!(target: "regia_audio", accepted, "one-shots started");
@@ -703,8 +784,11 @@ impl Audio {
         mut instance: SoundInstance,
         record_position: Option<Vec3>,
     ) -> SoundInstanceId {
+        let _span = tracing::trace_span!("audio_register_voice").entered();
         // Completion releases a slot for every kind of new play, even between engine ticks.
+        let prune_span = tracing::trace_span!("audio_register_prune").entered();
         self.voices.prune_finished();
+        drop(prune_span);
         // A voice the mixer has not rendered yet can stop without a declick fade (ADR-544).
         instance.watch_render_clock(self.backend.limiter().render_clock());
         let priority = params
@@ -755,11 +839,8 @@ impl Audio {
         self.hold_new_voice(id);
         // The voice budget is enforced the moment a voice starts, not on the next tick: a burst
         // of one-shots within one frame must not exceed the limit even transiently (spec § 3).
-        while let Some(victim) = self.voices.over_budget_victim() {
-            if let Some(entry) = self.voices.get_mut(victim) {
-                entry.virtualise();
-            }
-        }
+        let _budget_span = tracing::trace_span!("audio_register_budget").entered();
+        self.voices.enforce_budget();
         id
     }
 
@@ -924,6 +1005,40 @@ impl Audio {
         self.snapshots.active()
     }
 
+    /// Whether a snapshot named `name` is registered.
+    pub fn has_snapshot(&self, name: &str) -> bool {
+        self.snapshots.get(name).is_some()
+    }
+
+    /// Whether the snapshot `name` is on the stack (active or under another snapshot).
+    pub fn snapshot_pushed(&self, name: &str) -> bool {
+        self.snapshots.is_pushed(name)
+    }
+
+    /// Takes the snapshot `name` off the stack wherever it sits (unlike [`Self::pop_snapshot`],
+    /// which takes the top), blending to the new top over `fade`. Returns whether it was on the
+    /// stack; the snapshot stays registered.
+    pub fn remove_snapshot(&mut self, name: &str, fade: Duration) -> bool {
+        if !self.snapshots.remove(name) {
+            return false;
+        }
+        self.retarget_blends(fade);
+        self.retarget_filters(fade);
+        self.retarget_sends(fade);
+        true
+    }
+
+    /// The low-pass cutoff the active snapshot sets on `bus`, Hz (`None`: the layout's own).
+    pub fn snapshot_filter_cutoff(&self, bus: &str) -> Option<f64> {
+        self.snapshots.target_filter_cutoff(bus)
+    }
+
+    /// The send level the active snapshot sets from `bus` into `send`, dB (`None`: the
+    /// layout's own).
+    pub fn snapshot_send_db(&self, bus: &str, send: &str) -> Option<f32> {
+        self.snapshots.target_send(bus, send)
+    }
+
     fn retarget_blends(&mut self, fade: Duration) {
         let fade_secs = fade.as_secs_f32();
         let names: Vec<String> = self.bus_mix.keys().cloned().collect();
@@ -946,6 +1061,8 @@ impl Audio {
             CueRuntime {
                 selector: CueSelector::new(&cue),
                 cooldown_until_secs: 0.0,
+                starts: 0,
+                starts_tick: 0,
             },
         );
         self.cues.insert(Arc::from(cue.name.as_str()), cue);
@@ -1150,9 +1267,28 @@ impl Audio {
         place: CuePlace,
         bus_override: Option<&str>,
     ) -> Result<Option<SoundInstanceId>, AudioError> {
+        let _span = tracing::trace_span!("audio_cue_play").entered();
+        if self.cues.contains_key(name) {
+            let gate_span = tracing::trace_span!("audio_cue_gate").entered();
+            // A positional play nothing can hear never makes a voice: no pick, no allocation
+            // (the outcome is the same `None` the solver would give after the pick).
+            if let CuePlace::At { position, emitter } = &place
+                && self.surely_inaudible(*position, emitter, None)
+            {
+                self.culled_inaudible += 1;
+                return Ok(None);
+            }
+            if self.cue_start_limited(name, &place) {
+                self.rate_limited += 1;
+                return Ok(None);
+            }
+            drop(gate_span);
+        }
+        let pick_span = tracing::trace_span!("audio_cue_pick").entered();
         let Some(mut pick) = self.prepare_cue(name, seed)? else {
             return Ok(None);
         };
+        drop(pick_span);
         if let Some(bus) = bus_override {
             pick.params.bus = Some(bus.into());
         }
@@ -1163,7 +1299,7 @@ impl Audio {
                 // Steal only now: the new play started and is audible. A refused, failed or
                 // out-of-range play leaves the voice it would have replaced alone.
                 if let Some(victim) = pick.steal_victim {
-                    self.stop_cue_play(victim, Duration::from_millis(10));
+                    self.stop_cue_play(victim, pick.steal_fade);
                 }
                 self.commit_cue_play(&pick, id, name, duration_secs);
                 Ok(Some(id))
@@ -1244,6 +1380,22 @@ impl Audio {
         })
     }
 
+    /// Live plays of cue `name`, in voice-list order. A positional play's second path voice is
+    /// omitted while its play's first voice is live, matching [`Self::cue_plays_active`].
+    fn cue_play_ids(&self, name: &str) -> Vec<SoundInstanceId> {
+        self.voices
+            .iter()
+            .filter(|entry| entry.instance.is_some() && entry.cue.as_deref() == Some(name))
+            .filter(|entry| {
+                !self
+                    .path_primary(entry.id)
+                    .and_then(|primary| self.voices.get(primary))
+                    .is_some_and(|primary| primary.instance.is_some())
+            })
+            .map(|entry| entry.id)
+            .collect()
+    }
+
     /// Live plays of cue `name`: its voices with a live handle, where a positional play's second
     /// path voice counts only while its play's first voice is not live (one play, one count,
     /// whether it took the airborne path, the ground path or both).
@@ -1279,10 +1431,10 @@ impl Audio {
     /// victim is chosen here and stopped by the caller once the play started). Returns `None`
     /// when the play is refused, the pick otherwise.
     fn prepare_cue(&mut self, name: &str, seed: Option<u64>) -> Result<Option<CuePick>, AudioError> {
-        let key: Arc<str> = Arc::from(name);
-        if !self.cues.contains_key(&key) {
+        // The registered key is shared, not allocated again per play.
+        let Some(key) = self.cues.get_key_value(name).map(|(key, _)| key.clone()) else {
             return Err(AudioError::UnknownEntry(name.into()));
-        }
+        };
         // A cue built in Rust may have no entries; there is nothing to pick.
         if self.cues[&key].entries.is_empty() {
             return Ok(None);
@@ -1295,6 +1447,11 @@ impl Audio {
             (cue.max_concurrent, cue.steal, cue.cooldown)
         };
         let mut steal_victim = None;
+        let steal_fade = if steal == StealPolicy::Random {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(10)
+        };
         if let Some(max) = max_concurrent
             && self.cue_plays_active(name) >= max
         {
@@ -1302,6 +1459,10 @@ impl Audio {
                 StealPolicy::None => return Ok(None),
                 StealPolicy::Oldest => self.voices.oldest_of_cue(name),
                 StealPolicy::Quietest => self.voices.quietest_of_cue(name),
+                StealPolicy::Random => {
+                    let live = self.cue_play_ids(name);
+                    self.steal_rng.choose(&live).copied()
+                }
             };
         }
 
@@ -1340,6 +1501,7 @@ impl Audio {
             cooldown,
             selector_before,
             steal_victim,
+            steal_fade,
         }))
     }
 
@@ -1347,10 +1509,16 @@ impl Audio {
     /// must not silence the cue for the window), counts the play and queues its caption once
     /// (ADR-1697).
     fn commit_cue_play(&mut self, pick: &CuePick, id: SoundInstanceId, name: &str, duration_secs: f64) {
-        if !pick.cooldown.is_zero()
-            && let Some(runtime) = self.cue_runtime.get_mut(&pick.key)
-        {
-            runtime.cooldown_until_secs = self.now_secs + pick.cooldown.as_secs_f64();
+        let tick = self.cue_tick;
+        if let Some(runtime) = self.cue_runtime.get_mut(&pick.key) {
+            if !pick.cooldown.is_zero() {
+                runtime.cooldown_until_secs = self.now_secs + pick.cooldown.as_secs_f64();
+            }
+            if runtime.starts_tick != tick {
+                runtime.starts_tick = tick;
+                runtime.starts = 0;
+            }
+            runtime.starts = runtime.starts.saturating_add(1);
         }
         self.played_count += 1;
         if let Some(caption) = pick.caption.clone() {
@@ -1360,6 +1528,55 @@ impl Audio {
                 instance: id,
                 duration_secs,
             });
+        }
+    }
+
+    /// True when cue `name` has used its start limit for this tick at `place`.
+    fn cue_start_limited(&self, name: &str, place: &CuePlace) -> bool {
+        let limit = match self.cue_starts_limits.get(name) {
+            Some(limit) => *limit,
+            None if matches!(place, CuePlace::Flat) => None,
+            None => self.cue_starts_default,
+        };
+        let Some(limit) = limit else {
+            return false;
+        };
+        self.cue_runtime
+            .get(name)
+            .is_some_and(|runtime| runtime.starts_tick == self.cue_tick && runtime.starts >= limit)
+    }
+
+    /// Sets cue `name`'s start limit per tick, for every place it plays (flat, positional,
+    /// attached): `Some(n)` refuses the play past `n` starts in one tick, `None` lifts the limit.
+    /// Overrides [`Self::set_default_cue_starts_per_tick`]. The setting survives a re-registration
+    /// of the cue. Only started plays count; refused and inaudible ones do not.
+    pub fn set_cue_starts_per_tick(&mut self, name: &str, limit: Option<u32>) {
+        self.cue_starts_limits.insert(Arc::from(name), limit);
+    }
+
+    /// Removes cue `name`'s start limit override, so the default applies again.
+    pub fn clear_cue_starts_per_tick(&mut self, name: &str) {
+        self.cue_starts_limits.remove(name);
+    }
+
+    /// The default start limit per tick of a cue's positional plays (cues without an override);
+    /// `None` is unlimited. Starts at [`DEFAULT_CUE_STARTS_PER_TICK`].
+    pub fn set_default_cue_starts_per_tick(&mut self, limit: Option<u32>) {
+        self.cue_starts_default = limit;
+    }
+
+    /// The default start limit per tick of a cue's positional plays; `None` is unlimited.
+    #[must_use]
+    pub fn default_cue_starts_per_tick(&self) -> Option<u32> {
+        self.cue_starts_default
+    }
+
+    /// The start limit per tick that applies to cue `name`'s positional plays.
+    #[must_use]
+    pub fn cue_starts_per_tick(&self, name: &str) -> Option<u32> {
+        match self.cue_starts_limits.get(name) {
+            Some(limit) => *limit,
+            None => self.cue_starts_default,
         }
     }
 
@@ -2572,6 +2789,13 @@ impl Audio {
         self.played_count
     }
 
+    /// How many queued one-shots the backend refused so far (a full mixer, a missing bus);
+    /// monotonic. Only the first refusal of a streak of drains that refuse plays is logged as
+    /// a WARN.
+    pub fn rejected_count(&self) -> u64 {
+        self.rejected_count
+    }
+
     /// The one-shots recorded, oldest first (kept on every backend; tests read it). The log
     /// holds at most the most recent 4096 plays (`PLAYED_LOG_CAP`): past the cap the oldest
     /// half is dropped, so a long session does not grow it without bound.
@@ -2587,6 +2811,20 @@ impl Audio {
     /// Number of virtualised voices right now.
     pub fn virtual_voice_count(&self) -> usize {
         self.voices.virtual_count()
+    }
+
+    /// Voice counts and the start-path counters: pre-culled positional plays, cue plays the
+    /// per-tick start limit refused, and starts that scanned the full budget for a victim.
+    #[must_use]
+    pub fn voice_budget_stats(&self) -> crate::VoiceStats {
+        crate::VoiceStats {
+            real: self.voices.real_count(),
+            virtual_voices: self.voices.virtual_count(),
+            limit: self.voices.limit(),
+            culled_inaudible: self.culled_inaudible,
+            rate_limited: self.rate_limited,
+            budget_scans: self.voices.budget_scans(),
+        }
     }
 
     /// Live voices by kind name (`"one_shot"`, `"emitter"`, ...), for tools and debugging.
@@ -2626,6 +2864,9 @@ impl Audio {
     /// call it directly with a fixed step.
     #[tracing::instrument(target = "regia_audio", skip_all, level = "trace")]
     pub fn tick(&mut self, dt: f64) {
+        let _span = tracing::trace_span!("audio_tick").entered();
+        // Every call opens a new start window for the per-cue limit, a skipped or paused one too.
+        self.cue_tick += 1;
         self.backend
             .set_flame_context(regia_core::profiling::TaskFlameContext::capture_current());
         // First: a job started on a paused clock ticks with 0 here, and that is still its first tick.
@@ -2637,6 +2878,15 @@ impl Audio {
             return;
         }
         self.now_secs += dt;
+        // An output no device services is mixed here, before the voice bookkeeping below, so
+        // the sounds that finished in this step retire in this tick.
+        if !self.suspended {
+            let _span = tracing::trace_span!("audio_mix_unattended").entered();
+            let frames = self.backend.mix_unattended(dt);
+            if frames > 0 {
+                self.note_rendered_frames(frames);
+            }
+        }
         self.announcer.advance(dt);
         self.follow_output_rate();
         // Streams: did one run dry since the last tick? (Before voice bookkeeping moves them.)
@@ -2649,11 +2899,13 @@ impl Audio {
         self.tick_stretch();
 
         // Voices: aging, pruning, activity.
+        let voices_span = tracing::trace_span!("audio_tick_voices").entered();
         self.voices.tick_state(if self.mixer_down() { 0.0 } else { dt });
         self.persistent_loops.retain(|id| self.voices.get(*id).is_some());
         // Propagation: contact fade, ground-arrival rumbles, path bookkeeping (world sound: a
         // zero step while the gameplay pause is on, ADR-10105).
         self.tick_propagation(self.world_step(dt));
+        drop(voices_span);
 
         // Announcer line finished? Start the queued one. A line the voice budget virtualised is
         // still playing (its cursor runs and it revives in place), so only a retired entry ends it.
@@ -2745,7 +2997,9 @@ impl Audio {
         }
 
         // Virtualisation.
+        let _reconcile_span = tracing::trace_span!("audio_tick_reconcile").entered();
         let actions = if self.mixer_down() {
+            self.voices.note_reconcile_skipped();
             crate::voices::ReconcileActions::default()
         } else {
             self.voices.reconcile()
@@ -2758,6 +3012,7 @@ impl Audio {
         for id in actions.revive {
             self.revive_voice(id);
         }
+        self.voices.recount_real();
 
         // Patches (world sound: a zero step while the gameplay pause is on).
         self.tick_patches(self.world_step(dt));
@@ -3366,6 +3621,94 @@ mod cue_place_tests {
                 "voice {id:?} of the stolen play stopped"
             );
         }
+    }
+
+    fn live_ids(audio: &Audio, name: &str) -> Vec<SoundInstanceId> {
+        audio.cue_play_ids(name)
+    }
+
+    /// `StealPolicy::Random` draws victim indices from `Rng::with_stream(world_seed, STEAL_STREAM)`
+    /// after the variation pick. A play seed does not move that stream. The same world seed and
+    /// the same plays steal the same voices.
+    #[test]
+    fn random_steal_follows_the_world_seed_stream() {
+        fn stolen_sequence(seed: u64, seeded_plays: bool) -> Vec<u64> {
+            let mut audio = Audio::new(&AudioSettings {
+                headless: true,
+                world_seed: seed,
+                ..AudioSettings::default()
+            });
+            let mut cue = single_cue("hit");
+            cue.max_concurrent = Some(3);
+            cue.steal = StealPolicy::Random;
+            // A long clip so a 1/60 step does not retire it on its own.
+            cue.entries[0].asset = tone(48_000);
+            audio.register_cue(cue);
+            let mut stolen = Vec::new();
+            for play in 0..9 {
+                let before = live_ids(&audio, "hit");
+                let started = if seeded_plays {
+                    audio.play_cue_seeded("hit", 0xC0FFEE ^ (play as u64).wrapping_mul(17))
+                } else {
+                    audio.play_cue("hit")
+                }
+                .expect("play")
+                .expect("audible");
+                audio.tick(1.0 / 60.0);
+                let after = live_ids(&audio, "hit");
+                if before.len() >= 3 {
+                    let gone: Vec<u64> = before
+                        .iter()
+                        .filter(|id| !after.contains(id))
+                        .map(|id| id.0)
+                        .collect();
+                    assert_eq!(gone.len(), 1, "one victim, play {play}");
+                    stolen.push(gone[0]);
+                    assert!(after.contains(&started), "the new play is live");
+                }
+            }
+            assert_eq!(stolen.len(), 6, "the first three plays fill the cap");
+            stolen
+        }
+
+        let plain = stolen_sequence(0x5A11, false);
+        let seeded = stolen_sequence(0x5A11, true);
+        assert_eq!(seeded, plain, "a play seed does not change the victim");
+
+        let mut expect = regia_core::math::Rng::with_stream(0x5A11, STEAL_STREAM);
+        let mut audio = Audio::new(&AudioSettings {
+            headless: true,
+            world_seed: 0x5A11,
+            ..AudioSettings::default()
+        });
+        let mut cue = single_cue("hit");
+        cue.max_concurrent = Some(3);
+        cue.steal = StealPolicy::Random;
+        cue.entries[0].asset = tone(48_000);
+        audio.register_cue(cue);
+        let mut draws = 0;
+        for _ in 0..9 {
+            let before = live_ids(&audio, "hit");
+            audio.play_cue("hit").expect("play").expect("audible");
+            audio.tick(1.0 / 60.0);
+            if before.len() >= 3 {
+                let index = expect.range(0..before.len());
+                let after = live_ids(&audio, "hit");
+                let gone = before.iter().find(|id| !after.contains(id)).expect("victim");
+                assert_eq!(*gone, before[index], "draw {draws}");
+                draws += 1;
+            }
+        }
+        assert_eq!(draws, 6);
+
+        audio.set_world_seed(0x5A11);
+        let before = live_ids(&audio, "hit");
+        let mut fresh = regia_core::math::Rng::with_stream(0x5A11, STEAL_STREAM);
+        let index = fresh.range(0..before.len());
+        audio.play_cue("hit").expect("play").expect("audible");
+        let after = live_ids(&audio, "hit");
+        let gone = before.iter().find(|id| !after.contains(id)).expect("victim");
+        assert_eq!(*gone, before[index], "set_world_seed restarts the stream");
     }
 
     /// `play_cue_at` keeps the cue's authored low-pass (each path voice
@@ -4024,6 +4367,10 @@ mod patch_layers;
 #[cfg(test)]
 mod output_rate_tests;
 
+// The engine mixes the offline fallback each tick; refusal streaks warn once.
+#[cfg(test)]
+mod unattended_mix_tests;
+
 // The gameplay pause of the mixer (ADR-10105).
 mod game_pause;
 pub use game_pause::{DEFAULT_PAUSE_EXEMPT_BUSES, GAME_PAUSE_FADE, GamePauseSource};
@@ -4529,5 +4876,28 @@ mod immediate_budget_audibility_tests {
             "inaudible paths yield even with high importance"
         );
         assert_eq!(audio.real_voice_count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod emitter_play_request_tests {
+    use super::*;
+
+    #[test]
+    fn play_requests_drain_and_drop_the_oldest() {
+        let mut audio = Audio::new(&AudioSettings {
+            headless: true,
+            ..AudioSettings::default()
+        });
+        let first = Entity::PLACEHOLDER;
+        audio.note_emitter_play(first);
+        assert_eq!(audio.take_emitter_play_requests(), vec![first]);
+        assert!(audio.take_emitter_play_requests().is_empty());
+        for _ in 0..Audio::EMITTER_PLAY_CAP + 3 {
+            audio.note_emitter_play(first);
+        }
+        let kept = audio.take_emitter_play_requests();
+        assert_eq!(kept.len(), Audio::EMITTER_PLAY_CAP);
+        assert!(audio.emitter_peak_db(first).is_none());
     }
 }

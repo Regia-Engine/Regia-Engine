@@ -66,6 +66,36 @@ world.insert_resource(mist);
 Without a grid the mist lies on flat ground at `flat_ground_y`. Hosts that build their own
 renderer call `Renderer::set_valley_mist`.
 
+`mist_grid_from_map` places the grid on `[-half width, -half width]`, which is the drawn
+surface only when that map is centred on the origin. A heightfield that is not the drawn
+terrain — another `grid_origin`, or a map positioned somewhere else — uses
+`mist_grid_from_map_at(map, cell_m, concavity_radius_m, origin)` and passes the drawn
+surface's minimum corner as `origin`. The old function is unchanged.
+
+## How far the slices reach
+
+The froxel grid is 40 × 24 × 16. The 16 slices are exponential from the camera near plane to
+the camera far plane. At near 0.5 m and far 20 km the slice that contains 100 m is about 94 m
+thick and the next about 182 m. A camera already inside the mist (a few metres above the
+ground) still keeps the optical depth: samples along that ray stay in the layer, so the
+extinction times the slice length matches a stepped integral of the same density. A camera
+well above the layer, looking down at a shallow angle, crosses the ceiling inside one thick
+slice and keeps less of that integral.
+
+`VolumetricFogSettings.max_distance_m` caps the span. `0`, the default, uses the camera far
+plane, so existing frames do not move. A positive value packs the slices between the near
+plane and `min(camera far, max_distance_m)`. A pixel farther than the cap keeps the last
+slice; it does not go clear. Leave the cap at 0. A 160×90 frame with near 0.5 m, far 20 km,
+density 0.004 and the sun at 3860 lux (exposure EV 10) still changes 86.6% of pixels for a
+camera 2 m above a hollow floor, and every pixel for a camera 60 m above the ground. Capping
+the span at 400 m does not raise either share.
+
+Open ground uses half the scale height and half the ceiling (`k = 0.5` when the hollow term
+is 0), even when `open_ground_fraction` is 1. At 10 m above that ground, density 0.004 is
+about 0.001 per metre: 100 m of air is an optical depth near 0.11, not `density × 100`.
+Albedo scales the in-scatter only. Transmittance, which darkens the scene, does not read it,
+so a large albedo and the default 0.85 darken the same pixels.
+
 ## Agent surface
 
 - `render.get_valley_mist`: `{ enabled, density, scale_height_m, max_height_m, open_ground_fraction,
@@ -80,8 +110,19 @@ renderer call `Renderer::set_valley_mist`.
   `Terrain` into the grid (`grid_cell_m`, default 32; `concavity_radius_m`, default 300);
   `terrain: false` drops the grid. `frame` with `fps` (default 60) sets `time_s`.
 
-Errors: `F0002` for a wrong type, a number that is not finite as `f32`, a `wind_m_per_s` that is not two numbers
-or an `fps` that is not positive; `F0003` for `terrain: true` when the world has no `Terrain`.
+- `render.probe_valley_mist`: `{ points: [[x, y, z], ...] }` (required, at most 64). Optional
+  `eye` `[x, y, z]`, `near` (default 0.5), `far` (default 20000), `max_distance_m` (default 0,
+  the camera far plane) and `volumetric_fog` (default true, the full tier). Each point returns
+  `ground_height`, `concavity`, `hollow`, `density`, `grid_bound`, `slice_index` and
+  `slice_thickness_m`. Without `eye` the two slice fields are null. `grid_bound` is whether the
+  shader reads a height grid (false when the tier is off, or when no grid is stored). The result
+  also has `enabled` and `grid_bound` for the resource. No `ValleyMist` resource answers
+  `enabled: false`, density 0 and an unbound grid; it does not invent the resource default.
+
+Errors: `F0002` for a wrong type, a number that is not finite as `f32`, a `wind_m_per_s` that is not two numbers,
+an `fps` that is not positive, a `points` entry that is not three finite numbers, a `points` list
+longer than 64, a non-positive `near`, or a `far` that is not greater than `near`. `F0003` for
+`terrain: true` when the world has no `Terrain`.
 
 To check it: set the mist with `terrain: true`, put the camera low over a hollow with the sun at
 10 degrees (`TimeOfDay` or the directional light), take `seeing.screenshot`, step frames and
@@ -95,4 +136,5 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 ```json
 render.get_valley_mist
 render.set_valley_mist
+render.probe_valley_mist {"points": [[0.0, 2.0, -30.0]], "eye": [0.0, 2.0, 0.0], "near": 0.5, "far": 20000.0}
 ```

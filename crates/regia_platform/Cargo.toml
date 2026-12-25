@@ -81,7 +81,8 @@ arboard = { workspace = true, optional = true }
 # The UI Automation adapter of the screen-reader bridge (`accesskit` feature, ADR-1998).
 accesskit_windows = { workspace = true, optional = true }
 # `Win32_UI_Input_KeyboardAndMouse`: the keymap reader (`ToUnicodeEx`, `MapVirtualKeyExW`, ADR-14602).
-windows-sys = { workspace = true, features = ["Win32_Media", "Win32_UI_Input_KeyboardAndMouse"] }
+# `Win32_System_LibraryLoader`: the exe icon resource (`GetModuleHandleW`).
+windows-sys = { workspace = true, features = ["Win32_Media", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader"] }
 # Native crash capture on Windows: the exception filter (`native_crash`, ADR-158).
 crash-handler = { workspace = true }
 

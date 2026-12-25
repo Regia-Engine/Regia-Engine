@@ -107,6 +107,15 @@ pub(crate) fn state_channel(world: &mut World, params: &Value) -> Result<Value, 
                     "gate_held": c.gate_held,
                     // Spec 120 § 8.3, ADR-10124: far-tier updates sent as far records.
                     "far_records": c.far_records,
+                    // ADR-16163: removals sent as runs of consecutive ids.
+                    "removal_runs_on": link.removal_runs(),
+                    "removal_frames": c.removal_frames,
+                    "removal_runs": c.removal_runs,
+                    "removal_ids": c.removal_ids,
+                    // ADR-16196: spawn records sent as references to their frame's spawn template.
+                    "spawn_templates_on": link.spawn_templates(),
+                    "template_spawns": c.template_spawns,
+                    "template_bits_saved": c.template_bits_saved,
                     // Spec 120 § 8.1, ADR-8419: the measured state round trip and what follows it.
                     "rtt_ticks": link.rtt_ticks(),
                     "rtt_samples": c.rtt_samples,
@@ -153,6 +162,8 @@ pub(crate) fn state_channel(world: &mut World, params: &Value) -> Result<Value, 
         out["baselines_missing"] = json!(c.baseline_missing);
         out["record_errors"] = json!(c.record_errors);
         out["records_tombstoned"] = json!(c.tombstoned);
+        // ADR-16196: spawn records read as references to their frame's spawn template.
+        out["template_spawns"] = json!(c.template_spawns);
         out["entities_stored"] = json!(entities);
         out["versions_stored"] = json!(versions);
         // ADR-10051: the version ring's cap, the longest ring, the bytes the stored versions take

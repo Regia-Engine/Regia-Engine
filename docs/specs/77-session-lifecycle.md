@@ -70,7 +70,7 @@ pluggable trait only), host migration.
 |---|---|---|
 | `Handshaking` | transport up, no valid `Hello` yet | validates `Hello` (§ 4-§ 5); at most `session.max_handshaking` (default 32) peers in this state, further transports are closed |
 | `Loading` | `Welcome` sent; client loading | sends nothing but keepalives; its player controller exists (spawned at `Welcome`) but is not yet relevant to others unless the game makes it so |
-| `Joining` | `LevelReady` received | sends the join snapshot; the player's entities become relevant to others |
+| `Joining` | current `LevelReady` selected for dispatch (§ 6.1) | sends the join snapshot; the player's entities become relevant to others |
 | `InGame` | join snapshot acknowledged up to its `InGame` marker | normal replication, input consumption, message delivery |
 | `Grace` | dropped unexpectedly from `InGame` | player controller kept, possessed entity kept or frozen per `SessionRules` (§ 9); slot reserved; § 7.4 |
 | `Gone` | left, kicked, timed out, or grace expired | entities owned by the peer are despawned or handed to the server per `SessionRules` (§ 9); the peer id is retired |
@@ -228,6 +228,12 @@ manifest; the file on disk holds the packaged packs only.
 
 ### 6.1 Join snapshot
 
+Ready peers wait in `Loading` in order of arrival when several load together (ADR-17261).
+Each server update starts up to eight snapshots, stopping after the first snapshot that
+brings framed bytes including rules to 256 KiB or more. Capture happens on dispatch. A new
+travel, link replacement or disconnect cancels the old readiness. Duplicate readiness never
+creates a second request. This bounds simultaneous work without splitting a capture.
+
 When a peer becomes `Joining`, the server sends, reliably and in this order:
 
 1. `level_removed`: `EntityGuid`s of level-placed replicated entities the server has despawned since the level loaded (spec 71 § 4.5).
@@ -238,8 +244,9 @@ The client applies 1 before its first `InGame` frame (removed level entities nev
 Other relevant entities then stream in through the normal spawn budget (spec 72 § 7), so a join into a busy level spreads its cost over a
 few send ticks.
 
-As built (ADR-7212): `NetSession` feeds the core's join source from replication each step for the peers in `Loading`
-(`session::travel::join_snapshots_for`). Item 2 carries one 5-byte `JoinRecord` (own / game state, `NetId`) per join-critical
+`NetSession` keeps one sorted capture of ids, owners and public flags for all peers in `Loading`.
+It refreshes changed inputs before dispatch and materializes only the selected peers' records
+(ADR-7212, ADR-17261). Item 2 carries one 5-byte `JoinRecord` (own / game state, `NetId`) per join-critical
 entity; their state goes in the replication stream's join frame, where the peer's own and `sent_to_all` spawns rank first and
 pass the spawn budget while the connection's join window is open (one copy table per connection, so no second spawn path).
 The client despawns local entities with the item-1 `EntityGuid`s before `InGame`. Counts: `session.state` `join_snapshot`,
@@ -660,3 +667,43 @@ URLs were transcribed from the external set.
   reconnect with backoff is still open (spec 120 § 10.3).
 - **Timeouts**: `session.timeout_s` does not reach the transport configs at v0.5.0 (`net_session.rs:891-897`, :957-963). Spec 120
   § 10.1-10.2 sets one timeout policy (default 20 s, start grace 30 s, never for ping or loss) and an `Interrupted` state.
+
+## Addendum (ADR-17231): Host-to-client gameplay rules transfer, 2026-12-24
+
+When a client joins a host with differing local gameplay rules, or when the host changes rules mid-match
+(rotation, map vote, or live host edits), the session layer transfers the host's resolved plain-data rule
+set reliably on `StreamId::CONTROL` so both sides converge on the same 64-bit rules hash and client
+prediction stays armed:
+
+1. **Capability advertisement without breaking legacy clients.** `SESSION_WIRE_REVISION` remains `2`.
+   Clients that support rules transfer append a two-byte capability trailer (`[0x52, version]`, currently
+   `version = 1`) after the legacy `Hello` body. Legacy clients omit the trailer (`version = 0`): the
+   server never sends `RulesBegin` or `RulesChunk` to them and keeps the existing manifest and prediction
+   fallback. Clients receiving an unknown `version` byte on `RulesBegin`/`RulesChunk`/`RulesAck` consume
+   the frame safely without disconnecting and raise one `RulesMismatch` event.
+2. **Join handshake step.** When a client's `Hello` differs from the host's manifest only on `pack:@rules`,
+   the host has a resolved `RulesPayload`, and the client advertises version `1`, the handshake admits the
+   client rather than refusing with `ContentMismatch`. During `begin_join`, after `JoinRemoved` and
+   `JoinRecords` and before `InGame { tick }`, the host sends `RulesBegin` (version, monotonic
+   `transfer_id`, 64-bit `rules_hash`, 256-bit BLAKE3 `payload_digest`, `total_bytes`, `apply_tick = 0`)
+   followed by 16 KiB `RulesChunk` messages. The client holds `InGame` until the chunks complete, checks
+   `total_bytes <= session.rules_transfer_max_bytes` (default 1 MiB, hard ceiling 16 MiB) before
+   allocating, verifies the full BLAKE3 digest before touching the apply hook, invokes
+   `SessionRules::apply_rules` (or Lua `on_apply_rules`), recomputes its local hash, sends `RulesAck`, and
+   only then finishes joining.
+3. **Mid-match rule changes.** `SessionServer::broadcast_rules(payload, apply_tick)` (and `NetSession` /
+   `ServerHost` rotation and reload hooks) resends the chunked rules reliably to every connected peer that
+   advertised version `1` ahead of `apply_tick`. Both host (`advance_sim_tick` -> `RulesActivated`) and
+   clients (`advance_sim_tick` -> `RulesReceived` -> `RulesApplied`) activate the new rules on the exact
+   same simulation tick.
+4. **Refusal, corruption, truncation, and security.** Clients accept rules only from the joined host while
+   `Loading`/`Joining`/`InGame`; servers disconnect any client that attempts to send `RulesBegin` or
+   `RulesChunk` (`MalformedPacket`). Unverified, corrupted, truncated, or oversize transfers never reach the
+   apply hook. If verification fails or the game refuses to apply (e.g. `missing_content`), the client
+   stays connected, emits one typed `RulesMismatchEvent` and one `net.rules_mismatch` warning with both
+   hashes and the reason (never per tick), reports `"rules_mismatch"` in `net.rules_transfer`,
+   `session.state.rules_transfer`, and `net.play_feel.rules_transfer`, and retains the existing prediction
+   fallback (`session.predict_on_rules_mismatch`).
+5. **Lua-hosted games.** `regia_script_lua` exposes canonical plain-data serialization (`LuaRulesPayload`,
+   matching FNV-1a 64 and BLAKE3-256 hashes), `on_serialize_rules()`, `on_apply_rules(rules, apply_tick)`,
+   and `regia.rules()` with zero code-execution path and no dependency on `regia_net` or ECS.

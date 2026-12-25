@@ -268,7 +268,9 @@ impl FrameRenderer {
                         self.frame_index.wrapping_mul(0x9e37_79b9_7f4a_7c15)
                     } else {
                         0
-                    },
+                    }
+                    // Far-field canopy clipmap toggles and in-progress spread rebuilds (ADR-16450).
+                    ^ self.canopy_medium.screen_key(self.frame_index),
             })
         } else {
             None

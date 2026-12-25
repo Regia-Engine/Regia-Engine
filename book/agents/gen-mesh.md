@@ -15,7 +15,7 @@ Every result is the same to the bit on every platform: the crate uses only exact
 | Operation | Rust | Recipe | Notes |
 |---|---|---|---|
 | Extrude | `extrude(&Profile, &ExtrudeOptions)` | `shape.extrude { profile, holes?, depth, bevel? }` | The profile lies in the XY plane and is pushed along +Z from `z = 0` to `z = depth`. Any winding. Hard edges: each side face owns its 4 vertices. |
-| Bevel | `ExtrudeOptions::bevel = Some(Bevel { width, segments })` | `bevel: { width, segments }` | Rounds the edges of both caps with a quarter circle of `segments` facets (`1` is a 45° chamfer). `width ≤ depth / 2`. A width that turns an edge of the profile around is `gen_bevel_too_wide`. |
+| Bevel | `ExtrudeOptions::bevel = Some(Bevel { width, segments })` | `bevel: { width, segments }` | Rounds the edges of both caps with a quarter circle of `segments` facets (`1` is a 45° chamfer). `width ≤ depth / 2`. Collapsing edges and colliding/merging/splitting outlines (narrow necks, hole-to-outer and hole-to-hole merges) are resolved with a straight-skeleton wavefront (ADR-16564). A width that eliminates the entire profile is `gen_bevel_too_wide`. |
 | Box | `rounded_rect` + `extrude` | `shape.box { size, bevel? }` | Centered on the origin. With a bevel, the vertical edges get a corner radius of twice the bevel width so every edge is round. |
 | Lathe | `lathe(&[[r, y]], &LatheOptions { segments })` | `shape.lathe { profile, segments }` | Revolves `[r, y]` points (bottom to top, `r ≥ 0`) around +Y. Closed when the profile starts and ends at `r = 0`. |
 | Clip | `clip(&mesh, Plane { normal, offset }, cap)` | `op.clip { plane: { normal, offset }, cap? }` | Keeps `normal · p ≤ offset`. With `cap` (default on) the cut is closed with flat triangles, holes included (cutting a tube gives a ring). |
@@ -32,19 +32,21 @@ Every result is the same to the bit on every platform: the crate uses only exact
 "Watertight" means: after welding equal positions, every edge is used exactly once in each direction
 and no triangle collapses. The volume is positive when the faces point outward.
 
-Booleans (`union`, `difference`, `intersection`) use binary space partitioning trees (provenance row) with
-`f64` internals; a cut point is computed from its edge's end points in a canonical order, and a final pass welds
-corners closer than 2e-5 of the operands' size, drops sliver triangles and splits every triangle edge that a welded
-corner lies on, so a closed pair of operands gives a result that `mesh_stats` reports as watertight. A result that is
-still open (two curved surfaces that meet in a singular way, such as equal-radius cylinders crossing on a shared
-axis) is `gen_invalid_input` ("the result is not closed"), never an open mesh; move or resize one operand slightly. Normals and UVs are interpolated
-along the cuts (a subtracted solid's normals flip); vertex colors, tangents and skins are dropped. The result is
-flat-split (three vertices per triangle). Each operand takes at most `MAX_CSG_TRIANGLES` (12 000) triangles and the
-work grows with the square of that for a convex solid. An open or inward-facing operand is `gen_invalid_input`; a
-larger one is `gen_too_large`. Adding the `Union` and `Difference` operations breaks an exhaustive `match` on
-`regia_gen::Op`. Still not built: a bevel that merges outlines (a bevel wider than the narrowest feature is
-`gen_bevel_too_wide`), and rings past `MAX_RING_POINTS` points (1024 per ring in `gen.mesh`). The crate's texture synthesis helpers (noise, masks, wear) and
-heightfield tools are on [Procedural textures and heightfields](gen-textures.md) (ADR-7280).
+Booleans (`union`, `difference`, `intersection`) use an exact-predicate mesh arrangement (ADR-16564,
+provenance row): broad-phase AABB BVH, exact `orient3d` filtering, exact rational intersections and
+per-triangle 2D arrangements (resolving triple-plane intersections to canonical 3D rational vertices),
+canonical DCEL minimal-face triangulation so overlapping coplanar faces conform, and connected-patch
+Simulation-of-Simplicity `+X` ray casting. Singular curved crossings (such as equal-radius cylinders
+crossing on intersecting axes) and near-degenerate shifts stay watertight and deterministic. Normals,
+UVs, and vertex colors (when either operand has colors) are interpolated along the cuts (a subtracted
+solid's normals flip); tangents and skins are dropped. The result is flat-split (three vertices per
+triangle). Each operand takes at most `MAX_CSG_TRIANGLES` (12 000) triangles and internal arrangement
+budgets are bounded (`gen_too_large` on exhaustion). An open or inward-facing operand is
+`gen_invalid_input`; a larger one is `gen_too_large`. Adding the `Union` and `Difference` operations
+breaks an exhaustive `match` on `regia_gen::Op`. Triangulation uses O(n log n) sweep-line monotone
+decomposition for large rings up to `MAX_RING_POINTS` (65 536 points; 16 384 per ring in `gen.mesh`).
+The crate's texture synthesis helpers (noise, masks, wear) and heightfield tools are on
+[Procedural textures and heightfields](gen-textures.md) (ADR-7280).
 
 ## `gen.mesh`
 
@@ -73,7 +75,7 @@ The answer (the counts are illustrative):
 for a result of at most 16384 vertices. The method is read-only and needs no world, renderer or
 project. It is rate-limited as a heavy call.
 
-Limits (`RecipeLimits::default()`): 1024 points per ring and 4096 in all rings of one profile or
+Limits (`RecipeLimits::default()`): 16 384 points per ring and 65 536 in all rings of one profile or
 clip cap (`MAX_RING_POINTS`), 64 holes, 256 segments, 64 operations in
 all (nested `merge`, `union` and `difference` recipes included), merge nesting 4, 1 000 000 vertices.
 
@@ -84,7 +86,7 @@ all (nested `merge`, `union` and `difference` recipes included), merge nesting 4
 | `F0002` | `recipe` is missing or not an object, or `mesh` is not a boolean. |
 | `gen_invalid_recipe` | The recipe does not parse: an unknown shape or operation, an unknown field, a wrong type. The message names the field. |
 | `gen_invalid_input` | A value is out of range: a non-finite number, a ring with fewer than 3 points or zero area, a zero plane normal, a zero scale factor, a lathe radius below 0. |
-| `gen_bevel_too_wide` | The bevel inset turns an edge of the profile around. Use a smaller width. |
+| `gen_bevel_too_wide` | The bevel eliminates the entire profile (or hits a singular cusp). Use a smaller width. |
 | `gen_cap_not_closed` | A clip with `cap` cuts through an open mesh, so the cut edges do not close into loops. Clip a closed mesh or pass `cap: false`. |
 | `gen_too_large` | A limit above was passed, or `mesh: true` on more than 16384 vertices. |
 

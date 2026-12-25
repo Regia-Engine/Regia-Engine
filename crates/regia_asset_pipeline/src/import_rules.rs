@@ -34,6 +34,13 @@ thread_local! {
     /// used to read and parse the file about twice per source; the `(len, mtime)` stat stamp
     /// skips the read and the parse while the file is untouched and its stamp trusted, see
     /// [`RulesStamp`].
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static RULES_FILE_CACHE: RefCell<Option<CachedRulesFile>> = const { RefCell::new(None) };
 }
 
@@ -157,6 +164,13 @@ pub(crate) mod test_seam {
     use std::cell::{Cell, RefCell};
 
     thread_local! {
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
         static READS: Cell<u64> = const { Cell::new(0) };
         static AFTER_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     }
@@ -449,6 +463,13 @@ pub fn resolve_for_cook<'a>(
 
 thread_local! {
     /// The project of the cook running on this thread ([`with_cook_project`]).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COOK_PROJECT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 

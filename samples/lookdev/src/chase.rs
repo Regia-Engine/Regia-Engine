@@ -751,6 +751,7 @@ impl ChaseRun {
                 cpu_ms: s.cpu_ms,
                 gpu_ms: s.gpu.frame_ms,
                 counters: s.counters,
+                ..Default::default()
             })
             .collect();
         regia_render::HitchReport::new(&frames, regia_render::HitchTargets::SPEC)

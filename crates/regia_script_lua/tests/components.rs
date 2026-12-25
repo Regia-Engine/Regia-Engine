@@ -7,7 +7,9 @@ mod common;
 
 use common::{TestWorld, host, mod_files};
 use regia_core::math::Vec3;
-use regia_script_lua::{LuaComponent, LuaLimits, LuaMods, ModStatus, ModWorld, ScriptValue};
+#[cfg(feature = "ecs")]
+use regia_script_lua::LuaComponent;
+use regia_script_lua::{LuaLimits, LuaMods, ModStatus, ModWorld, ScriptValue};
 
 /// A mod whose `mover` component declares every property type.
 const MOVER: &str = r#"
@@ -575,6 +577,7 @@ fn a_declaration_error_disables_the_mod() {
 }
 
 /// End-to-end check: edited props survive a scene round trip, then a hot reload.
+#[cfg(feature = "ecs")]
 #[test]
 fn agent_methods_read_and_merge_component_props() {
     use regia_agent::extension::AgentExtension;
@@ -720,6 +723,7 @@ fn agent_methods_read_and_merge_component_props() {
 }
 
 /// End-to-end check: edited props survive a scene round trip, then a hot reload.
+#[cfg(feature = "ecs")]
 #[test]
 fn scene_round_trip_keeps_edited_props_then_reload_reconciles() {
     use regia_app::prelude::{App, Entity};

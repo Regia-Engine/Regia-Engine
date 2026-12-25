@@ -304,6 +304,7 @@ impl FrameRenderer {
         self.last_csm_far_planes.1 = recorded;
         self.last_csm_far_planes.0[..recorded].copy_from_slice(&csm_splits[..recorded]);
         let eye_v = regia_core::glam::Vec3::from_array(scene.eye);
+        let span = tracing::info_span!("shadow_caster_info").entered();
         let mut caster_info = self.scratch.caster_info.take();
         caster_info.extend(shadow_ix.iter().map(|&index| {
             let draw = &draws[index];
@@ -339,6 +340,7 @@ impl FrameRenderer {
                 None => (None, u8::MAX),
             }
         }));
+        drop(span);
         // The near sun tile is skipped entirely (no draw, no lookup) when no mesh lies within its
         // range of the eye (ADR-164). It is the last tile, so dropping it keeps every local
         // light's tile index.
@@ -519,6 +521,7 @@ impl FrameRenderer {
         // Each caster's light-space footprint (shadow-map UV min and max) per cascade,
         // projected once: the page cache and the per-page caster lists both use it.
         // A caster's light-space footprint (`scratch::Footprint`): shadow-map UV min and max.
+        let span = tracing::info_span!("shadow_footprints").entered();
         let mut cascade_uv_lists = self.scratch.cascade_uv.take();
         // One task per cascade instead of the loop below (ADR-2074): the same lists.
         let parallel_plan = scene.quality.frame_pipelining.effective().parallel_shadow_plan
@@ -546,6 +549,8 @@ impl FrameRenderer {
                 }));
         }
         let cascade_uv = cascade_uv_lists.lists();
+        drop(span);
+        let span = tracing::info_span!("shadow_caster_rows").entered();
         let mut casters = self.scratch.casters.take();
         // `caster_info` index of each entry of `casters`.
         let mut caster_slot = self.scratch.caster_slot.take();
@@ -602,6 +607,7 @@ impl FrameRenderer {
         // past `caster_info`, so its footprint is projected here rather than looked up. The
         // atlas cache stops short of these boxes: shared geometry draws into cascades only.
         let mesh_casters = casters.len();
+        drop(span);
         let mut shared_dynamic = 0u32;
         if paging && let Some(shared) = self.shared_draw.as_ref() {
             let box_cascades = shared.dynamic_shadow_box_cascades() & dynamic_policy.cascade_mask;
@@ -642,6 +648,7 @@ impl FrameRenderer {
         }
         // Dynamic caster overlay (ADR-10118): a mesh caster that moves leaves the static pages,
         // and its pages are rebuilt from the static layer with only the moving casters drawn.
+        let span = tracing::info_span!("shadow_overlay_classes").entered();
         let overlay_ok = paging
             && scene.directional_shadows
             && !self.caster_overlay_off
@@ -713,6 +720,8 @@ impl FrameRenderer {
         } else {
             (casters.as_slice(), caster_slot.as_slice())
         };
+        drop(span);
+        let span = tracing::info_span!("shadow_sun_pages").entered();
         let mut report = ShadowCacheReport {
             caster_overlay: engaged,
             overlay_casters: self.caster_overlay.cpu.len() as u32,
@@ -788,6 +797,8 @@ impl FrameRenderer {
             report.dynamic.dynamic_pages = update.dynamic_pages;
             self.had_unbounded_caster = unbounded;
         }
+        drop(span);
+        let span = tracing::info_span!("shadow_atlas_tiles").entered();
         let foliage_counts = self.foliage_drift.counts();
         report.dynamic.set_foliage(foliage_counts);
         report.dynamic.animated_casters += foliage_counts.moving;
@@ -818,6 +829,7 @@ impl FrameRenderer {
             report.dirty_atlas_tiles = tiles;
             report.dynamic.dynamic_atlas_tiles = dynamic_tiles;
         }
+        drop(span);
         self.weather.dirty = self.precip_tile_dirty(plan, &casters, unbounded, paging);
         self.bind_shared_precip_atlas();
         let samples = if scene.quality.msaa_samples >= 4 { 4 } else { 1 };
@@ -902,13 +914,42 @@ impl FrameRenderer {
                     })
             })
             .collect();
+        let span = tracing::info_span!("shadow_jobs").entered();
         let mut shadow_jobs = self.scratch.shadow_jobs.take();
         // Overlay jobs (ADR-10118), appended after every other job.
         let mut overlay_jobs = Vec::new();
-        let mut overlay_pages = Vec::new();
         let overlay = self.caster_overlay.engaged;
         // Under a traced sun, cascades nothing reads are not drawn (ADR-2310; all kept otherwise).
         let keep_sun = self.sun_map_keep_mask(scene, &plan.csm, draws);
+        // The live map's pages to rebuild per drawn cascade: the static layer's redrawn pages and
+        // the overlay casters' old and new footprints. Each cascade's round touches only its own
+        // state, so under the parallel shadow plan (ADR-2074) they are one pool task each.
+        let mut rounds = std::mem::take(&mut self.caster_overlay.rounds);
+        let mut round_count = 0;
+        if overlay && scene.directional_shadows {
+            for i in (0..cascade_count).filter(|&i| keep_sun & (1 << i) != 0) {
+                if rounds.len() == round_count {
+                    rounds.push(crate::paged_shadow::CascadeRound::default());
+                }
+                rounds[round_count].cascade = i;
+                rounds[round_count].full = mesh_full[i] || shared_changed[i];
+                round_count += 1;
+            }
+            let parallel = scene.quality.frame_pipelining.effective().parallel_shadow_plan
+                && crate::paged_shadow::worth_a_task_per_cascade(self.caster_overlay.cpu.len());
+            self.caster_overlay.cpu.set_light_vps(vps);
+            self.caster_overlay.cpu.cascades_pages(
+                &mut rounds[..round_count],
+                &report.static_dirty_pages,
+                self.sun_pages.pages_per_axis(),
+                parallel,
+                |cascade, caster| {
+                    cascade_uv
+                        .get(cascade)
+                        .and_then(|uv| uv.get(caster_slot.get(caster).copied()?).copied().flatten())
+                },
+            );
+        }
         if scene.directional_shadows {
             for i in 0..cascade_count {
                 if keep_sun & (1 << i) == 0 {
@@ -949,23 +990,9 @@ impl FrameRenderer {
                         report.cascades_skipped += 1;
                     }
                 }
-                if overlay {
-                    // The live map's pages to rebuild: the static layer's redrawn pages and the
-                    // overlay casters' old and new footprints.
+                if let Some(round) = rounds[..round_count].iter().find(|round| round.cascade == i) {
                     let pages_per_axis = self.sun_pages.pages_per_axis();
-                    self.caster_overlay.cpu.set_light_vps(vps);
-                    let whole = self.caster_overlay.cpu.cascade_pages(
-                        i,
-                        full,
-                        &report.static_dirty_pages,
-                        pages_per_axis,
-                        |caster| {
-                            cascade_uv
-                                .get(i)
-                                .and_then(|uv| uv.get(caster_slot.get(caster).copied()?).copied().flatten())
-                        },
-                        &mut overlay_pages,
-                    );
+                    let (whole, overlay_pages) = (round.whole, &round.pages);
                     if whole {
                         overlay_jobs.push(ShadowJob {
                             slot: i,
@@ -976,7 +1003,7 @@ impl FrameRenderer {
                             overlay: true,
                         });
                     }
-                    for &(x, y) in &overlay_pages {
+                    for &(x, y) in overlay_pages {
                         overlay_jobs.push(ShadowJob {
                             slot: i,
                             kind: i as u8,
@@ -995,6 +1022,7 @@ impl FrameRenderer {
                 }
             }
         }
+        self.caster_overlay.rounds = rounds;
         // The live map's changed pages: the static layer's and the overlay's.
         if !report.overlay_pages.is_empty() {
             report.dirty_pages.extend_from_slice(&report.overlay_pages);
@@ -1141,6 +1169,7 @@ impl FrameRenderer {
             }
             _ => ([0.0, 0.0], [1.0, 1.0]),
         };
+        drop(span);
         let caster_span = tracing::info_span!("shadow_caster_lists").entered();
         let caster_lists_started = std::time::Instant::now();
         let pages_per_axis = self.sun_pages.pages_per_axis().max(1) as f32;
@@ -1178,6 +1207,7 @@ impl FrameRenderer {
         let mut rebuilt = 0u32;
         // Shared lists: a cached page's list is handed out without a copy.
         shadow_jobs.append(&mut overlay_jobs);
+        let mut overlay_bins = self.scratch.overlay_bins.take();
         let job_casters: Vec<std::sync::Arc<[usize]>> = shadow_jobs
             .iter()
             .map(|job| -> std::sync::Arc<[usize]> {
@@ -1185,28 +1215,26 @@ impl FrameRenderer {
                     // The overlay casters over the rebuilt page (or the whole cascade). Few, and
                     // they move: built every frame, not cached.
                     let k = usize::from(job.kind);
-                    let (u0, v0, u1, v1) = match job.page {
-                        Some((x, y)) => (
-                            x as f32 / pages_per_axis,
-                            y as f32 / pages_per_axis,
-                            (x + 1) as f32 / pages_per_axis,
-                            (y + 1) as f32 / pages_per_axis,
-                        ),
-                        None => (0.0, 0.0, 1.0, 1.0),
-                    };
-                    return overlay_slots
+                    let mut casters = overlay_slots
                         .iter()
-                        .filter(|&&slot| {
-                            caster_info[slot].1 & (1u8 << k.min(7)) != 0
-                                && match cascade_uv.get(k).and_then(|uv| uv[slot]) {
-                                    Some((min, max)) => {
-                                        max[0] >= u0 && min[0] <= u1 && max[1] >= v0 && min[1] <= v1
-                                    }
-                                    None => true,
-                                }
-                        })
-                        .map(|&slot| shadow_ix[slot])
-                        .collect();
+                        .filter(|&&slot| caster_info[slot].1 & (1u8 << k.min(7)) != 0)
+                        .map(|&slot| (shadow_ix[slot], cascade_uv.get(k).and_then(|uv| uv[slot])));
+                    let Some((x, y)) = job.page else {
+                        return casters
+                            .filter(|(_, uv)| {
+                                uv.is_none_or(|(min, max)| {
+                                    max[0] >= 0.0 && min[0] <= 1.0 && max[1] >= 0.0 && min[1] <= 1.0
+                                })
+                            })
+                            .map(|(index, _)| index)
+                            .collect();
+                    };
+                    // A cascade's page jobs follow each other: one walk over its casters
+                    // serves them all.
+                    if overlay_bins.cascade() != Some(k) {
+                        overlay_bins.fill(k, pages_per_axis as u32, &mut casters);
+                    }
+                    return overlay_bins.page(x, y).into();
                 }
                 if job.kind >= 4 && Some(job.slot) == near_slot {
                     // The near sun tile draws the sun casters that reach cascade 0 and whose
@@ -1374,6 +1402,7 @@ impl FrameRenderer {
                 list
             })
             .collect();
+        self.scratch.overlay_bins.give(overlay_bins);
         report.caster_lists_rebuilt = rebuilt;
         for (job, list) in shadow_jobs.iter().zip(&job_casters) {
             let kind = usize::from(job.kind);

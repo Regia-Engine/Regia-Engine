@@ -114,7 +114,10 @@ world through the `PhysicsPrediction` resource: see
     "colliders": 22, "sensors": 0, "query_only_shapes": 0,
     "complex_query_shapes": 0, "joints": 0, "contact_pairs": 35,
     "steps": 1200, "last_step_ms": 0.08,
+    "step_times_ms": { "sync": 0.002, "broadphase": 0.01, "narrowphase": 0.03,
+      "solver": 0.02, "finalize": 0.01, "events": 0.001, "write_back": 0.004 },
     "non_finite_inputs": 0, "events_last_frame": 2,
+    "queries_last_frame": 600, "query_batches_last_frame": 1, "query_ms_last_frame": 0.21,
     "solver_iterations": 4, "ccd_substeps": 1,
     "digest": "9c1e0b7d44a2f310",
     "steps_last_frame": 1, "step_lengths_ms_last_frame": [16.666667],
@@ -134,9 +137,15 @@ world through the `PhysicsPrediction` resource: see
   a script, a deserialized scene or a networked value is writing NaN or infinity. Find
   the writer, fix it at the source — the guard keeps the world alive, it does not make
   the value meaningful.
-- `last_step_ms` is the wall time of the last rapier step alone. Sync and write-back are
-  not included; the frame profile has those. Use it to compare scene sizes, not as a
-  budget check.
+- `last_step_ms` is the wall time of the last backend step alone. The component sync before it
+  and the write-back after it are not included; the frame profile has those. Use it to compare
+  scene sizes, not as a budget check.
+- `step_times_ms` splits that step: `sync` (changes handed to the core), `broadphase` (pair
+  search, contact creation and removal), `narrowphase` (contact updates), `solver`, `finalize`
+  (final poses, continuous collision, sleeping) and `events`. `write_back` is the copy of poses
+  and velocities to the components after the step, on top of `last_step_ms`. The legacy
+  `rapier` backend fills only `write_back`. How to act on the split:
+  [Step execution](#step-execution-mode-and-workers).
 - `digest` is a 64-bit hash of every body's pose, velocities and sleep flag, bit-exact,
   in 16 hex digits. Two runs of the same build with the same inputs have the same digest
   at the same `steps`. To check that a scene replays deterministically, reset or reload
@@ -145,6 +154,10 @@ world through the `PhysicsPrediction` resource: see
   code.
 - `events_last_frame` counts the physics messages (every kind) the fixed steps of the last
   completed frame delivered. A frame that ran no fixed step reports 0.
+- `queries_last_frame` counts the scene queries (ray casts, shape casts, overlaps and the rest) of
+  the last completed frame. Each query of a batch counts, and `query_batches_last_frame` counts the
+  batch calls. `query_ms_last_frame` is the time callers spent in them. Many queries with few batches
+  is the sign to switch to batch calls: see [Queries for many units](many-unit-queries.md).
 - `solver_iterations` and `ccd_substeps` echo `PhysicsSettings`. Raise
   `solver_iterations` (default 4) for tall stacks, long chains and large mass ratios.
   Raise `ccd_substeps` (default 1) so a fast CCD body keeps the rest of its motion after
@@ -262,6 +275,34 @@ With the frame three times longer than a 16.7 ms step, `steps_last_frame` is 3 a
 `max_substeps` and `dropped_time_ms_total` grows. `physics.settings {}` reads the settings
 without changing them; `{ "step_policy": "fixed" }` goes back to the default.
 
+## Step execution: mode and workers
+
+`physics.settings` also reads and sets how one step executes (ADR-16071). None of these settings
+changes a step's result on one binary: `physics.stats` `digest` stays the same.
+
+- `mode`: `"strict"` (the default) steps on one thread and is bit-identical on every target.
+  `"fast"` may use worker threads and wider vectors, and is not promised to match across
+  targets. A lockstep build (`physics-cross-platform-determinism`) answers `UNSUPPORTED`
+  (`F0011`, reason `lockstep_requires_strict`) to `"fast"`.
+- `workers` (0 to 64): threads of a fast step, the calling thread included. 0 (the default)
+  picks automatically: the compute pool up to a fixed cap on desktop, 1 on phones and tablets.
+  Strict always uses 1. `resolved_workers` in the answer is what the step asks for.
+- `min_parallel_collisions` and `min_parallel_contacts`: the fewest awake contacts for which
+  contact updates use the workers, and the fewest solver contacts for which the solver does. A
+  smaller step runs that part inline, because waking workers costs more than it saves.
+
+```json
+physics.settings { "mode": "fast", "workers": 4 }
+→ { "step_policy": "fixed", "max_substeps": 5, "fixed_hz": 60.0, "lockstep": false,
+    "mode": "fast", "workers": 4, "resolved_workers": 4,
+    "min_parallel_collisions": 2048, "min_parallel_contacts": 4096 }
+```
+
+To speed up a slow step, read `step_times_ms` first. Workers help `narrowphase` and `solver`
+only. A large `narrowphase` with few contacts points at detailed static meshes: use simpler
+collision shapes. A large `finalize` points at many `ccd` bodies. Many `awake` bodies that should
+be at rest point at a pile that never settles. A call with one bad value changes nothing.
+
 ## Events: order across steps
 
 A slow frame runs several fixed steps (a 20 fps frame runs three 60 Hz steps). Every physics
@@ -333,6 +374,7 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 
 ```json
 physics.stats
+physics.settings { "mode": "fast", "workers": 4 }
 physics.settings { "step_policy": { "even_split": { "max_step_ms": 20 } }, "max_substeps": 4 }
 physics.events { "since_step": 0, "kinds": ["trigger_enter", "trigger_exit"] }
 physics.sleep_events { "since_step": 0 }

@@ -14,6 +14,7 @@ fn collab_agent_surface_is_registered() {
         "editor.collab_leave",
         "editor.collab_participants",
         "editor.collab_jump",
+        "editor.collab_follow",
     ] {
         assert!(extension.method(method).is_some(), "missing {method}");
     }
@@ -122,6 +123,45 @@ fn collab_two_worlds_converge_in_three_ticks_and_jump_preserves_selection() {
     step(&mut host, 3);
     assert!(selected_by(&host, h).is_empty());
     assert_eq!(host.resource::<Session>().participants().len(), 1);
+}
+
+#[test]
+fn collab_follow_copies_ten_host_updates_then_stops_on_escape() {
+    let (mut host, mut guest, _) = pair();
+    host.insert_resource(EditorCamera::default());
+    guest.insert_resource(EditorCamera::default());
+    admit(&mut host, &mut guest);
+    crate::agent_presence::collab_follow(&mut guest, &serde_json::json!({"participant": 1})).expect("follow");
+    for step_index in 0..10u64 {
+        let yaw = 0.1 * (step_index as f32 + 1.0);
+        host.resource_mut::<EditorCamera>().yaw = yaw;
+        step(&mut host, 10 + step_index);
+        step(&mut guest, 10 + step_index);
+        crate::agent_presence::tick(&mut guest);
+        assert_eq!(guest.resource::<EditorCamera>().yaw, yaw);
+    }
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    // run_ui allocates a font atlas. Clear it before drop; epaint panics if a delta is left.
+    ctx.run_ui(input, |ui| {
+        assert!(crate::agent_presence::take_escape(ui, &mut guest));
+    })
+    .textures_delta
+    .clear();
+    host.resource_mut::<EditorCamera>().yaw = 2.5;
+    step(&mut host, 30);
+    step(&mut guest, 30);
+    crate::agent_presence::tick(&mut guest);
+    assert_ne!(guest.resource::<EditorCamera>().yaw, 2.5);
 }
 
 #[test]

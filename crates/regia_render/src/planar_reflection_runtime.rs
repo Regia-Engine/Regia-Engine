@@ -33,7 +33,7 @@ const SLOT_RELEASE_FRAMES: u64 = 120;
 const HEADLESS_SIZE: [u32; 2] = [1920, 1080];
 
 /// How a reflective surface gets its reflection.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Reflect)]
 pub enum Reflection {
     /// Screen-space reflections only (the default for every surface).
     #[default]
@@ -48,6 +48,10 @@ pub enum Reflection {
         /// Meters the clip plane sits in front of the surface (hides seams where geometry
         /// crosses the surface).
         clip_plane_bias: f32,
+        /// Draws the reflection with fewer shadow cascades and a smaller shadow map.
+        reduced_quality: bool,
+        /// Extra blur of the reflection per unit of perceptual roughness (`0` is one tap).
+        roughness_blur: f32,
     },
 }
 
@@ -61,10 +65,14 @@ impl Reflection {
                 resolution_scale,
                 max_distance,
                 clip_plane_bias,
+                reduced_quality,
+                roughness_blur,
             } => Some(PlanarReflectionSettings {
                 resolution_scale,
                 max_distance,
                 clip_plane_bias,
+                reduced_quality,
+                roughness_blur,
             }),
         }
     }
@@ -76,6 +84,8 @@ impl From<PlanarReflectionSettings> for Reflection {
             resolution_scale: settings.resolution_scale,
             max_distance: settings.max_distance,
             clip_plane_bias: settings.clip_plane_bias,
+            reduced_quality: settings.reduced_quality,
+            roughness_blur: settings.roughness_blur,
         }
     }
 }
@@ -83,13 +93,20 @@ impl From<PlanarReflectionSettings> for Reflection {
 /// Marks an entity as a flat reflector (a lake surface, a floor mirror). Pair it with
 /// `regia_scene::Transform`/`GlobalTransform`: the plane passes through the entity's origin with
 /// its local +Y as the normal (the side the reflection is seen from).
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq)]
+#[reflect(Component, Default)]
 pub struct PlanarReflector {
     /// How the surface is reflected.
     pub reflection: Reflection,
     /// Half size of the surface's bounds in the entity's local space (the plane's extent in X
     /// and Z, and a small thickness in Y for waves).
     pub half_extents: Vec3,
+}
+
+impl Default for PlanarReflector {
+    fn default() -> Self {
+        Self::planar(PlanarReflectionSettings::default(), Vec3::new(1.0, 0.05, 1.0))
+    }
 }
 
 impl PlanarReflector {
@@ -146,6 +163,55 @@ pub enum PlanarBudgetSource {
     Preset,
     /// A customized profile: the platform's default preset's budget.
     PlatformDefault,
+}
+
+/// What the mirror composite draws over a planar reflection (ADR-15274).
+///
+/// `Off` composites mirror pixels only. `Texture` writes the reflection colour on every
+/// pixel that lies on a reflector, with no roughness test. `Corner` does that and also
+/// blits the first reflection into the top-left quarter of the frame.
+#[derive(Resource, Reflect, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[reflect(Resource, Default)]
+pub enum PlanarReflectionDebug {
+    /// Composite mirror pixels. The frame is unchanged where no mirror lies.
+    #[default]
+    Off,
+    /// The reflection colour on every pixel of a reflector.
+    Texture,
+    /// [`Self::Texture`], plus the first reflection in the top-left quarter.
+    Corner,
+}
+
+impl PlanarReflectionDebug {
+    /// The code the composite uniform carries (`0` off, `1` texture, `2` corner).
+    #[must_use]
+    pub const fn as_code(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Texture => 1,
+            Self::Corner => 2,
+        }
+    }
+
+    /// `Off` for any code other than `1` or `2`.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Texture,
+            2 => Self::Corner,
+            _ => Self::Off,
+        }
+    }
+
+    /// Stable lower-case name (`off`, `texture`, `corner`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Texture => "texture",
+            Self::Corner => "corner",
+        }
+    }
 }
 
 impl PlanarBudgetSource {
@@ -311,16 +377,30 @@ fn frame_budget(
     if let Some(budget) = resource {
         return (*budget, PlanarBudgetSource::Resource);
     }
-    match settings.and_then(RenderSettings::preset) {
-        Some(preset) => (
-            PlanarReflectionBudget::for_preset(preset),
-            PlanarBudgetSource::Preset,
-        ),
+    let (preset, source) = match settings.and_then(RenderSettings::preset) {
+        Some(preset) => (preset, PlanarBudgetSource::Preset),
         None => (
-            PlanarReflectionBudget::for_preset(crate::RenderProfilePreset::runtime_default()),
+            crate::RenderProfilePreset::runtime_default(),
             PlanarBudgetSource::PlatformDefault,
         ),
+    };
+    let mut budget = PlanarReflectionBudget::for_preset(preset);
+    // The profile field replaces the view cap of the preset row. Texels scale with the
+    // views so one view still costs one view's share. The source stays preset or
+    // platform_default; a resource is the only thing that replaces the whole budget.
+    if let Some(settings) = settings {
+        let views = settings.profile.max_planar_reflectors;
+        if views != budget.max_views {
+            let per_view = if budget.max_views > 0 {
+                budget.max_texels / u64::from(budget.max_views)
+            } else {
+                1920 * 1080
+            };
+            budget.max_views = views;
+            budget.max_texels = per_view.saturating_mul(u64::from(views));
+        }
     }
+    (budget, source)
 }
 
 /// The primary window view's size in pixels, as the window draw sizes it: the view's normalized
@@ -355,6 +435,7 @@ pub fn render_planar_reflections(
     runtime: Option<ResMut<RuntimeRenderer>>,
     settings: Option<Res<RenderSettings>>,
     budget: Option<Res<PlanarReflectionBudget>>,
+    debug: Option<Res<PlanarReflectionDebug>>,
     surfaces: Option<Res<crate::surface::WindowSurfaces>>,
     headless_draw: Option<Res<crate::headless_draw::HeadlessViewDraw>>,
     game_warm: Option<Res<crate::GameFrameWarm>>,
@@ -366,6 +447,9 @@ pub fn render_planar_reflections(
     let (Some(device), Some(extracted), Some(mut runtime)) = (device, extracted, runtime) else {
         return;
     };
+    if let Some(debug) = debug.as_deref() {
+        runtime.0.set_planar_reflection_debug(debug.as_code());
+    }
     if game_warm
         .as_deref()
         .is_some_and(crate::GameFrameWarm::holds_scene)
@@ -505,6 +589,7 @@ mod tests {
             resolution_scale: 0.5,
             max_distance: 120.0,
             clip_plane_bias: 0.05,
+            ..PlanarReflectionSettings::default()
         }
     }
 
@@ -554,6 +639,22 @@ mod tests {
             frame_budget(None, Some(&deck)),
             (PlanarReflectionBudget::OFF, PlanarBudgetSource::Preset)
         );
+    }
+
+    #[test]
+    fn the_profile_field_replaces_the_view_cap() {
+        let mut high = RenderSettings::from_profile(crate::RenderProfilePreset::DesktopHigh);
+        high.profile.max_planar_reflectors = 0;
+        let (budget, source) = frame_budget(None, Some(&high));
+        assert_eq!(source, PlanarBudgetSource::Preset);
+        assert_eq!(budget.max_views, 0);
+        assert_eq!(budget.max_texels, 0);
+        let mut mobile = RenderSettings::from_profile(crate::RenderProfilePreset::MobileHigh);
+        mobile.profile.max_planar_reflectors = 2;
+        let (budget, source) = frame_budget(None, Some(&mobile));
+        assert_eq!(source, PlanarBudgetSource::Preset);
+        assert_eq!(budget.max_views, 2);
+        assert_eq!(budget.max_texels, 2 * 1920 * 1080);
     }
 
     #[test]

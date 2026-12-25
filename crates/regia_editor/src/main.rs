@@ -126,6 +126,7 @@ fn is_user_input(event: &WindowEvent) -> bool {
             | WindowEvent::MouseWheel { .. }
             | WindowEvent::MouseInput { .. }
             | WindowEvent::Touch(_)
+            | WindowEvent::TouchpadPressure { .. }
             | WindowEvent::PinchGesture { .. }
             | WindowEvent::PanGesture { .. }
             | WindowEvent::RotationGesture { .. }
@@ -243,6 +244,9 @@ struct EditorState {
     window_title: String,
     /// The main window's state has not been recorded since it was created (ADR-7753).
     observe_pending: bool,
+    /// The window was created before a monitor was known, so the first configure applies the
+    /// logical size (ADR-16562).
+    launch_unplaced: bool,
     wgpu: Option<WgpuResources>,
     egui_ctx: egui::Context,
     egui_winit: Option<egui_winit::State>,
@@ -548,6 +552,7 @@ impl EditorState {
             window: None,
             window_title: String::new(),
             observe_pending: false,
+            launch_unplaced: false,
             wgpu: None,
             egui_ctx,
             egui_winit: None,
@@ -812,19 +817,23 @@ impl EditorState {
         let mut attributes = regia_editor::app_icon::with_app_identity(
             Window::default_attributes().with_title(&self.window_title),
         );
-        // The project's saved window state (ADR-7753): monitor, size, position, full screen; a
-        // monitor that is gone falls back to the primary display.
-        if let Some((placement, monitors)) = saved_placement(event_loop, &mut self.app) {
-            attributes = attributes
-                .with_inner_size(winit::dpi::PhysicalSize::new(placement.size.0, placement.size.1))
-                .with_maximized(placement.maximized);
-            if let Some((x, y)) = placement.position {
-                attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
-            }
-            if placement.fullscreen {
-                let monitor = placement.monitor.and_then(|i| monitors.get(i).cloned());
-                attributes = attributes.with_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor)));
-            }
+        // Logical inner size from the monitor the window opens on (ADR-16562). A saved record is
+        // physical pixels and is converted here; with none, the size is about 80% of that monitor.
+        let (geometry, monitors) = launch_placement(event_loop, &mut self.app);
+        self.launch_unplaced = geometry.monitor_unknown;
+        attributes = attributes
+            .with_inner_size(winit::dpi::LogicalSize::new(geometry.size.0, geometry.size.1))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(
+                geometry.min_inner.0,
+                geometry.min_inner.1,
+            ))
+            .with_maximized(geometry.maximized);
+        if let Some((x, y)) = geometry.position {
+            attributes = attributes.with_position(winit::dpi::LogicalPosition::new(x, y));
+        }
+        if geometry.fullscreen {
+            let monitor = geometry.monitor.and_then(|i| monitors.get(i).cloned());
+            attributes = attributes.with_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor)));
         }
         // The screen-reader adapter (ADR-7746): Windows and macOS subclass the window before it is
         // first shown, so it starts hidden there and shows once the adapter is attached.
@@ -2216,6 +2225,7 @@ impl ApplicationHandler<Wake> for EditorState {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             self.init_wgpu(event_loop);
+            regia_editor::launch_timing::note_ready(self.app.app.world_mut());
             // macOS: the editor's menus in the native menu bar, replacing winit's default menu,
             // whose Quit skipped the unsaved-changes prompt (ADR-10152). Nothing elsewhere.
             let wake = self
@@ -2246,8 +2256,10 @@ impl ApplicationHandler<Wake> for EditorState {
                 .sync(self.app.app.world_mut(), None, &mut platform);
             regia_editor::editor_prefs::persist_prefs(self.app.app.world_mut());
         }
-        // The view state's last changes (ADR-7275).
-        regia_editor::view_state::flush(self.app.app.world_mut());
+        // The view state's last changes (ADR-7275). A finished play-on-start run saves nothing.
+        if !regia_editor::launch_timing::suppresses_saves(self.app.app.world()) {
+            regia_editor::view_state::flush(self.app.app.world_mut());
+        }
         // The drop listener reads the window's Wayland connection: stop it while that is open.
         self.os_drop = None;
         // The pipelines this session compiled are kept for the next launch (ADR-8886; nothing is
@@ -2350,6 +2362,9 @@ impl ApplicationHandler<Wake> for EditorState {
         if response.repaint && is_user_input(&event) {
             self.settle_until = Some(std::time::Instant::now() + SETTLE);
             window.request_redraw();
+        }
+        if let Some(pose) = regia_editor::brush_stroke::pen_pose_from_winit(&event) {
+            self.app.app.world_mut().insert_resource(pose);
         }
         if let Some(device_id) = carried_in {
             let _ = egui_winit.on_window_event(window, &carried_release(device_id));
@@ -2498,6 +2513,7 @@ impl ApplicationHandler<Wake> for EditorState {
                     self.app.pie.as_mut(),
                 );
                 regia_editor::pie::sync_status(self.app.app.world_mut(), self.app.pie.as_ref());
+                let _ = regia_editor::launch_timing::observe(self.app.app.world_mut(), false);
                 // The separate play window follows play (opens, moves to a restarted world, closes).
                 self.sync_play_window(event_loop);
                 // Play input capture (specs/19 § 4): a click on the possessed play view grabs the
@@ -2552,6 +2568,8 @@ impl ApplicationHandler<Wake> for EditorState {
                     self.app.app.world_mut(),
                     self.app.pie.as_mut().map(|session| session.app.world_mut()),
                 );
+                // Judge open auto checklist items against the play world once.
+                regia_editor::playtest_checklist::pump(self.app.app.world_mut(), self.app.pie.as_mut());
                 // The edit world advances (agent requests, level lifecycle, propagation).
                 self.app.app.update();
                 let restart = self
@@ -2597,6 +2615,9 @@ impl ApplicationHandler<Wake> for EditorState {
                 self.render();
                 self.run_app_actions(event_loop);
                 self.render_play_window(event_loop);
+                if regia_editor::launch_timing::observe(self.app.app.world_mut(), true) {
+                    self.app.exit_requested = true;
+                }
                 // A first launch's pipelines reach the disk soon after the viewport first drew,
                 // off the frame path, not only at exit (ADR-8886, as ADR-5857 does for games).
                 if !self.cache_checkpointed
@@ -2622,6 +2643,9 @@ impl ApplicationHandler<Wake> for EditorState {
                     && sync_surface_size(&mut wgpu.config, size.width, size.height)
                 {
                     wgpu.surface.configure(&wgpu.device, &wgpu.config);
+                }
+                if self.launch_unplaced && place_on_known_monitor(event_loop, &mut self.app, &self.window) {
+                    self.launch_unplaced = false;
                 }
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -2670,6 +2694,7 @@ impl ApplicationHandler<Wake> for EditorState {
             .pie
             .as_ref()
             .is_some_and(|session| session.mode == PlayMode::Playing);
+        let measuring = regia_editor::launch_timing::wants_frames(self.app.app.world());
         let realtime = self
             .app
             .app
@@ -2688,7 +2713,7 @@ impl ApplicationHandler<Wake> for EditorState {
         let (egui_wake, wake) = commit_egui_wait(&self.egui_wake, now, keep_alive);
         let due = editor_redraw_due(
             self.occluded,
-            playing || realtime || settling(self.settle_until, now),
+            playing || realtime || settling(self.settle_until, now) || measuring,
             egui_wake.is_some_and(|at| at <= now),
             now.duration_since(self.last_redraw),
         );
@@ -2717,6 +2742,64 @@ struct Args {
     safe_mode: bool,
     /// Explicit normal restart after the recovery prompt.
     normal_mode: bool,
+    /// `--play-on-start`: open the default level and start play (ADR-16417).
+    play_on_start: bool,
+    /// `--exit-after-play-frames N`. `None` means 1 when play-on-start is set.
+    exit_after_play_frames: Option<u64>,
+    /// `--timing-stamp PATH`.
+    timing_stamp: Option<String>,
+    /// `--timing-cold`: the stamp records that the page cache was dropped.
+    timing_cold: bool,
+    /// `--evict-pages PATH`, repeatable. Advise the kernel to drop those pages, then exit.
+    evict_pages: Vec<String>,
+}
+
+/// The line `--version`/`-V` prints: `regia-editor <version> (<short commit>)`.
+fn version_line() -> String {
+    format!(
+        "regia-editor {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("REGIA_EDITOR_GIT_SHORT")
+    )
+}
+
+/// What `--help`/`-h` prints.
+fn help_text() -> String {
+    format!(
+        "{version}
+The Regia Engine editor.
+
+Usage: regia-editor [OPTIONS] [PROJECT]
+
+Arguments:
+  [PROJECT]                     A project folder or its manifest to open
+
+Options:
+  --project <DIR>               Open this project (wins over PROJECT)
+  --game <CRATE>                Host this game crate's library for hot reload
+  --headless                    Run without a window (agent protocol only)
+  --no-gpu                      Run without a render device
+  --exit-after-frames <N>       Quit after N frames
+  --exit-on-stdin-eof           Quit when standard input closes
+  --safe-mode                   Start with the defaults and the agent listener off
+  --normal-mode                 Start normally even after failed starts
+  {language} <CODE>      Use this interface language
+  -h, --help                    Print this help and exit
+  -V, --version                 Print the version and exit",
+        version = version_line(),
+        language = regia_editor::l10n::runtime::LANGUAGE_FLAG,
+    )
+}
+
+/// The text for an information flag among `args` (the command line without the program name):
+/// the version line for `--version`/`-V`, the help for `--help`/`-h`, `None` to start the editor.
+/// The first information flag wins.
+fn info_flag_output(args: impl IntoIterator<Item = String>) -> Option<String> {
+    args.into_iter().find_map(|arg| match arg.as_str() {
+        "--version" | "-V" => Some(version_line()),
+        "--help" | "-h" => Some(help_text()),
+        _ => None,
+    })
 }
 
 fn parse_args() -> Args {
@@ -2730,6 +2813,11 @@ fn parse_args() -> Args {
     let mut exit_on_stdin_eof = false;
     let mut safe_mode = false;
     let mut normal_mode = false;
+    let mut play_on_start = false;
+    let mut exit_after_play_frames = None;
+    let mut timing_stamp = None;
+    let mut timing_cold = false;
+    let mut evict_pages = Vec::new();
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--safe-mode" {
@@ -2759,6 +2847,31 @@ fn parse_args() -> Args {
         }
         if args[i] == "--exit-after-frames" && i + 1 < args.len() {
             exit_after = args[i + 1].parse::<u64>().ok();
+            i += 2;
+            continue;
+        }
+        if args[i] == "--play-on-start" {
+            play_on_start = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--exit-after-play-frames" && i + 1 < args.len() {
+            exit_after_play_frames = args[i + 1].parse::<u64>().ok();
+            i += 2;
+            continue;
+        }
+        if args[i] == "--timing-stamp" && i + 1 < args.len() {
+            timing_stamp = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if args[i] == "--timing-cold" {
+            timing_cold = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--evict-pages" && i + 1 < args.len() {
+            evict_pages.push(args[i + 1].clone());
             i += 2;
             continue;
         }
@@ -2795,7 +2908,26 @@ fn parse_args() -> Args {
         exit_on_stdin_eof,
         safe_mode,
         normal_mode,
+        play_on_start,
+        exit_after_play_frames,
+        timing_stamp,
+        timing_cold,
+        evict_pages,
     }
+}
+
+/// Insert the launch-timing resource when a measuring flag is set.
+fn install_launch_timing(app: &mut App, args: &Args) {
+    let Some(options) = regia_editor::launch_timing::options_from_flags(
+        args.play_on_start,
+        args.exit_after_play_frames,
+        args.timing_stamp.as_deref(),
+        args.timing_cold,
+        args.project.as_deref(),
+    ) else {
+        return;
+    };
+    regia_editor::launch_timing::install(app.world_mut(), options);
 }
 
 /// The edit world: minimal app + scene + agent protocol, with the editor's resources and the
@@ -2998,6 +3130,7 @@ fn edit_app(
     }
     // The save trigger of the asset validators (spec 32 § 4.5, ADR-2755): results arrive after the save.
     app.add_systems(Last, regia_editor::save_validation::tick_save_validation_system);
+    app.add_systems(Last, regia_editor::write_check::tick_write_check_worker_system);
     // Editor worker jobs end on the editor thread: Import settings Apply, navigation preview (ADR-7664).
     app.add_systems(Last, regia_editor::editor_jobs::tick_system);
     // Level audio heard from a viewport pane's camera in edit mode (ADR-12904).
@@ -3040,9 +3173,29 @@ fn keypad_digit(key: winit::keyboard::PhysicalKey) -> Option<u8> {
 /// Without `--game`, runs the editor on its own edit world. With `--game <crate>`, additionally
 /// hosts the game dylib for hot reload.
 fn main() {
+    // `--version` and `--help` print and exit before anything else: no log, lock, config or window.
+    if let Some(text) = info_flag_output(std::env::args().skip(1)) {
+        println!("{text}");
+        return;
+    }
     // First: the crash-monitor child exits here. Everywhere else this returns at once (ADR-3931).
     regia_framework::feedback::run_crash_monitor_if_requested();
     let mut args = parse_args();
+    // Page-cache drop for a cold measurement. No window and no device: the measured process is separate.
+    if !args.evict_pages.is_empty() {
+        let mut failed = false;
+        for path in &args.evict_pages {
+            if let Err(err) = regia_editor::launch_timing::evict_tree(std::path::Path::new(path)) {
+                eprintln!("{err}");
+                failed = true;
+            }
+        }
+        if failed {
+            eprintln!("evict_failed");
+            std::process::exit(1);
+        }
+        return;
+    }
     let _log = regia_editor::engine::core::log::init(regia_editor::engine::core::log::LogConfig {
         profiler: Some(regia::frame_profiler()),
         ..Default::default()
@@ -3116,6 +3269,7 @@ fn main() {
             .as_ref()
             .is_some_and(regia_editor::safe_mode::StartupAttempt::previous_unclean),
     );
+    install_launch_timing(&mut app, &args);
     if let Some(startup) = startup {
         app.insert_resource(startup);
     }
@@ -3235,6 +3389,7 @@ fn run_headless(
         regia_editor::safe_mode::clean_exit(startup);
         return HEADLESS_PROJECT_REFUSED;
     }
+    install_launch_timing(&mut app, args);
     regia_editor::headless::prepare(app.world_mut(), !args.no_gpu);
     let mut host = None;
     if !args.safe_mode
@@ -3276,34 +3431,15 @@ fn end_of_process<S>(state: S, finish: impl FnOnce()) {
 #[allow(dead_code)]
 type UnusedProxy = EventLoopProxy<Wake>;
 
-/// The open project's saved window placement and the monitors it indexes (ADR-7753).
-fn saved_placement(
+/// Logical geometry for the main window and the monitors it indexes (ADR-7753, ADR-16562).
+fn launch_placement(
     event_loop: &ActiveEventLoop,
     app: &mut AppState,
-) -> Option<(
-    regia_editor::window_state::Placement,
+) -> (
+    regia_editor::window_session::LaunchGeometry,
     Vec<winit::monitor::MonitorHandle>,
-)> {
-    let root = app.shell.project_root();
-    let saved = app
-        .app
-        .world()
-        .get_resource::<regia_editor::editor_prefs::EditorConfigPaths>()
-        .and_then(|paths| paths.dir.as_deref())
-        .and_then(|config| regia_editor::window_state::read_record(config, root.as_deref()?));
-    let override_requested = app.app.world().get_resource::<regia_editor::editor_prefs::EditorPreferences>()
-        .and_then(|prefs| prefs.get("window.start_monitor"))
-        .is_some_and(|value| matches!(value, regia_editor::editor_prefs::PrefValue::Text(value) if value != "last_used"));
-    let restore = saved.is_some() || override_requested;
-    let record = saved.unwrap_or(regia_editor::window_state::WindowRecord {
-        monitor: None,
-        position: None,
-        size: (1600, 900),
-        fullscreen: false,
-        maximized: false,
-        level: None,
-        asset_tabs: Vec::new(),
-    });
+) {
+    let saved = read_saved_record(app);
     let monitors: Vec<winit::monitor::MonitorHandle> = event_loop.available_monitors().collect();
     let primary = event_loop.primary_monitor();
     let infos: Vec<regia_editor::window_state::MonitorInfo> = monitors
@@ -3315,11 +3451,76 @@ fn saved_placement(
             primary: primary.as_ref() == Some(m),
         })
         .collect();
-    let placement = regia_editor::window_session::preferred_placement(app.app.world(), &record, &infos);
+    let scales: Vec<f64> = monitors.iter().map(|monitor| monitor.scale_factor()).collect();
+    let geometry =
+        regia_editor::window_session::initial_launch(app.app.world(), saved.as_ref(), &infos, &scales);
     app.app
         .world_mut()
         .insert_resource(regia_editor::window_session::AvailableMonitors { monitors: infos });
-    restore.then_some((placement, monitors))
+    (geometry, monitors)
+}
+
+fn read_saved_record(app: &AppState) -> Option<regia_editor::window_state::WindowRecord> {
+    let root = app.shell.project_root();
+    app.app
+        .world()
+        .get_resource::<regia_editor::editor_prefs::EditorConfigPaths>()
+        .and_then(|paths| paths.dir.as_deref())
+        .zip(root.as_deref())
+        .and_then(|(config, root)| regia_editor::window_state::read_record(config, root))
+}
+
+/// Applies the logical size once a monitor exists. Returns whether a monitor was known.
+fn place_on_known_monitor(
+    event_loop: &ActiveEventLoop,
+    app: &mut AppState,
+    window: &Option<Arc<Window>>,
+) -> bool {
+    let Some(window) = window else {
+        return false;
+    };
+    let Some(monitor) = window
+        .current_monitor()
+        .or_else(|| event_loop.primary_monitor())
+        .or_else(|| event_loop.available_monitors().next())
+    else {
+        return false;
+    };
+    let scale = monitor.scale_factor();
+    if !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
+    let saved = read_saved_record(app);
+    let info = regia_editor::window_state::MonitorInfo {
+        name: monitor.name(),
+        position: (monitor.position().x, monitor.position().y),
+        size: (monitor.size().width, monitor.size().height),
+        primary: event_loop.primary_monitor().as_ref() == Some(&monitor),
+    };
+    let geometry = regia_editor::window_session::initial_launch(
+        app.app.world(),
+        saved.as_ref(),
+        std::slice::from_ref(&info),
+        &[scale],
+    );
+    window.set_min_inner_size(Some(winit::dpi::LogicalSize::new(
+        geometry.min_inner.0,
+        geometry.min_inner.1,
+    )));
+    if geometry.fullscreen {
+        window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(Some(monitor))));
+    } else if geometry.maximized {
+        window.set_maximized(true);
+    } else {
+        let _ = window.request_inner_size(winit::dpi::LogicalSize::new(geometry.size.0, geometry.size.1));
+    }
+    if let Some((x, y)) = geometry.position {
+        window.set_outer_position(winit::dpi::LogicalPosition::new(x, y));
+    }
+    app.app
+        .world_mut()
+        .insert_resource(regia_editor::window_session::AvailableMonitors { monitors: vec![info] });
+    true
 }
 
 /// Records the main window's monitor, position, size and full-screen state for the exit's window
@@ -3341,12 +3542,47 @@ fn observe_main_window(window: &Window, world: &mut World) {
     if world.get_resource::<regia_editor::window_state::ObservedWindow>() != Some(&observed) {
         world.insert_resource(observed);
     }
+    let scale = window.scale_factor();
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let metrics = regia_editor::window_state::WindowMetrics {
+        scale,
+        logical_size: (
+            regia_editor::window_state::logical_extent(size.width, scale),
+            regia_editor::window_state::logical_extent(size.height, scale),
+        ),
+    };
+    if world.get_resource::<regia_editor::window_state::WindowMetrics>() != Some(&metrics) {
+        world.insert_resource(metrics);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[test]
+    fn information_flags_win_over_everything_else() {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        let version = super::version_line();
+        assert!(version.starts_with(&format!("regia-editor {} (", env!("CARGO_PKG_VERSION"))));
+        assert_eq!(
+            super::info_flag_output(args(&["--version"])),
+            Some(version.clone())
+        );
+        assert_eq!(
+            super::info_flag_output(args(&["--headless", "-V", "--help"])),
+            Some(version)
+        );
+        let help = super::info_flag_output(args(&["--project", "demo", "-h"])).expect("help");
+        assert!(help.contains("Usage: regia-editor"), "{help}");
+        assert_eq!(super::info_flag_output(args(&["--headless", "demo"])), None);
+        assert_eq!(super::info_flag_output(args(&[])), None);
+    }
 
     /// Surfaces on DX12 (Windows) and Metal (macOS) are usually
     /// `Bgra8UnormSrgb`; the copy buffer then holds B,G,R,A per pixel and the pack step must

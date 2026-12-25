@@ -24,6 +24,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Explicit-size task pools for the parallel propagation parity tests and benchmark.
+bevy_tasks = { workspace = true }
 regia_test_utils = { workspace = true }
 # registry_round_trip walks the full DefaultPlugins registry, data asset types included (ADR-7257).
 regia = { workspace = true }

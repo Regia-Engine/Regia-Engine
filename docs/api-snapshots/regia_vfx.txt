@@ -28,6 +28,15 @@ AmbientLifeSettings impl Debug	derive(Debug)
 AmbientLifeSettings impl Default	impl Default for AmbientLifeSettings
 AmbientLifeSettings impl PartialEq	derive(PartialEq)
 AmbientLifeSettings impl Resource	derive(Resource)
+ArtImage	pub struct ArtImage { .. }
+ArtImage impl Clone	derive(Clone)
+ArtImage impl Debug	derive(Debug)
+ArtImage impl PartialEq	derive(PartialEq)
+ArtImage::from_rgba8	pub fn from_rgba8(_: u32, _: u32, _: Vec<u8>) -> Result<Self, VfxArtError>
+ArtImage::height	pub fn height(&self) -> u32
+ArtImage::rgba	pub fn rgba(&self) -> &[u8]
+ArtImage::solid	pub fn solid(_: [u8; 4]) -> Self
+ArtImage::width	pub fn width(&self) -> u32
 BirdMode	pub enum BirdMode { Flock, Soaring }
 BirdMode impl Clone	derive(Clone)
 BirdMode impl Copy	derive(Copy)
@@ -371,7 +380,7 @@ EffectMetrics impl Clone	derive(Clone)
 EffectMetrics impl Copy	derive(Copy)
 EffectMetrics impl Debug	derive(Debug)
 EffectMetrics impl PartialEq	derive(PartialEq)
-EmitterGpu	pub struct EmitterGpu { pub gravity_drag: [f32; 4], pub curl: [f32; 4], pub vortex: [f32; 4], pub attractor: [f32; 4], pub kill: [f32; 4], pub curve_ids: [u32; 4], pub render: [f32; 4], pub flip: [f32; 4], pub stretch: [f32; 4], pub origin: [f32; 4], pub quality: [f32; 4], pub wind: [f32; 4], pub events: [u32; 4], pub kill_volume: [f32; 4], pub kill_axes: [[f32; 4]; 3] }
+EmitterGpu	pub struct EmitterGpu { pub gravity_drag: [f32; 4], pub curl: [f32; 4], pub vortex: [f32; 4], pub attractor: [f32; 4], pub kill: [f32; 4], pub curve_ids: [u32; 4], pub render: [f32; 4], pub flip: [f32; 4], pub stretch: [f32; 4], pub origin: [f32; 4], pub quality: [f32; 4], pub wind: [f32; 4], pub events: [u32; 4], pub kill_volume: [f32; 4], pub kill_axes: [[f32; 4]; 3], pub art: [u32; 4] }
 EmitterGpu impl Clone	derive(Clone)
 EmitterGpu impl Copy	derive(Copy)
 EmitterGpu impl Debug	derive(Debug)
@@ -580,6 +589,23 @@ ParticleReadback impl Clone	derive(Clone)
 ParticleReadback impl Copy	derive(Copy)
 ParticleReadback impl Debug	derive(Debug)
 ParticleReadback impl PartialEq	derive(PartialEq)
+ParticulateConfig	pub struct ParticulateConfig { pub dust: ParticulateLook, pub ash: ParticulateLook, pub custom: Vec<ParticulateLook> }
+ParticulateConfig impl Clone	derive(Clone)
+ParticulateConfig impl Debug	derive(Debug)
+ParticulateConfig impl Default	impl Default for ParticulateConfig
+ParticulateConfig impl Deserialize	derive(Deserialize)
+ParticulateConfig impl PartialEq	derive(PartialEq)
+ParticulateConfig impl Serialize	derive(Serialize)
+ParticulateLook	pub struct ParticulateLook { pub visibility_m: f32, pub tint: [f32; 3], pub fall_m_per_s: f32, pub size_mm: f32, pub opacity: f32 }
+ParticulateLook impl Clone	derive(Clone)
+ParticulateLook impl Copy	derive(Copy)
+ParticulateLook impl Debug	derive(Debug)
+ParticulateLook impl Default	impl Default for ParticulateLook
+ParticulateLook impl Deserialize	derive(Deserialize)
+ParticulateLook impl PartialEq	derive(PartialEq)
+ParticulateLook impl Serialize	derive(Serialize)
+ParticulateLook::ASH	pub const ASH: Self
+ParticulateLook::DUST	pub const DUST: Self
 PlaceDecal	pub struct PlaceDecal { pub position: Vec3, pub normal: Vec3, pub yaw: f32, pub prefab: String, pub lifetime: Option<f32> }
 PlaceDecal impl Clone	derive(Clone)
 PlaceDecal impl Debug	derive(Debug)
@@ -609,7 +635,7 @@ PrecipBudget impl Debug	derive(Debug)
 PrecipBudget impl PartialEq	derive(PartialEq)
 PrecipBudget::box_size	pub fn box_size(&self) -> [f32; 3]
 PrecipBudget::for_quality	pub fn for_quality(_: QualityTier) -> Self
-PrecipCounts	pub struct PrecipCounts { pub rain: f32, pub snow: f32, pub splashes: f32 }
+PrecipCounts	pub struct PrecipCounts { pub rain: f32, pub snow: f32, pub splashes: f32, pub particulate: f32 }
 PrecipCounts impl Clone	derive(Clone)
 PrecipCounts impl Copy	derive(Copy)
 PrecipCounts impl Debug	derive(Debug)
@@ -617,12 +643,13 @@ PrecipCounts impl Default	derive(Default)
 PrecipCounts impl PartialEq	derive(PartialEq)
 PrecipCounts::instances	pub fn instances(_: f32) -> u32
 PrecipCounts::of	pub fn of(_: &PrecipitationRates, _: &WeatherConfig, _: &PrecipitationSettings, _: &PrecipBudget) -> Self
-PrecipFrame	pub struct PrecipFrame { pub eye: [f64; 3], pub eye_velocity_m_per_s: [f32; 3], pub forward_xz: [f32; 2], pub clock_s: f64, pub rates: PrecipitationRates, pub wind_m_per_s: [f32; 3], pub rain_offsets_m: [f32; RAIN_CLASSES], pub rain_speeds_m_per_s: [f32; RAIN_CLASSES], pub rain_diameters_mm: [f32; RAIN_CLASSES], pub snow_offsets_m: [f32; SNOW_CLASSES], pub drift_m: [f32; 2], pub eye_mod_m: [f32; 3], pub counts: PrecipCounts, pub budget: PrecipBudget, pub streak_exposure_s: f32, pub quality: QualityTier }
+PrecipFrame	pub struct PrecipFrame { pub eye: [f64; 3], pub eye_velocity_m_per_s: [f32; 3], pub forward_xz: [f32; 2], pub clock_s: f64, pub rates: PrecipitationRates, pub wind_m_per_s: [f32; 3], pub rain_offsets_m: [f32; RAIN_CLASSES], pub rain_speeds_m_per_s: [f32; RAIN_CLASSES], pub rain_diameters_mm: [f32; RAIN_CLASSES], pub snow_offsets_m: [f32; SNOW_CLASSES], pub drift_m: [f32; 2], pub particulate_offset_m: f32, pub eye_mod_m: [f32; 3], pub counts: PrecipCounts, pub budget: PrecipBudget, pub streak_exposure_s: f32, pub quality: QualityTier }
 PrecipFrame impl Clone	derive(Clone)
 PrecipFrame impl Copy	derive(Copy)
 PrecipFrame impl Debug	derive(Debug)
 PrecipFrame impl PartialEq	derive(PartialEq)
 PrecipFrame::center_shift_m	pub fn center_shift_m(&self) -> [f32; 3]
+PrecipFrame::first_mote	pub fn first_mote(&self) -> u32
 PrecipFrame::is_empty	pub fn is_empty(&self) -> bool
 PrecipIntegrator	pub struct PrecipIntegrator { .. }
 PrecipIntegrator impl Clone	derive(Clone)
@@ -660,7 +687,7 @@ PrecipitationHandle	pub struct PrecipitationHandle { pub state: Arc<Mutex<Precip
 PrecipitationHandle impl Clone	derive(Clone)
 PrecipitationHandle impl Default	derive(Default)
 PrecipitationHandle impl Resource	derive(Resource)
-PrecipitationKind	pub enum PrecipitationKind { Auto, Rain, Snow, Sleet }
+PrecipitationKind	pub enum PrecipitationKind { Auto, Rain, Snow, Sleet, Dust, Ash, Custom(VfxHandle) }
 PrecipitationKind impl Clone	derive(Clone)
 PrecipitationKind impl Copy	derive(Copy)
 PrecipitationKind impl Debug	derive(Debug)
@@ -671,8 +698,10 @@ PrecipitationKind impl Hash	derive(Hash)
 PrecipitationKind impl PartialEq	derive(PartialEq)
 PrecipitationKind impl Serialize	derive(Serialize)
 PrecipitationKind::from_name	pub fn from_name(_: &str) -> Option<Self>
+PrecipitationKind::is_particulate	pub fn is_particulate(self) -> bool
+PrecipitationKind::label	pub fn label(self) -> String
 PrecipitationKind::name	pub fn name(self) -> &'static str
-PrecipitationRates	pub struct PrecipitationRates { pub snow_fraction: f32, pub rain_mm_per_h: f32, pub snow_we_mm_per_h: f32, pub snow_depth_mm_per_h: f32, pub drop_lambda_per_mm: f32, pub visibility_m: f32 }
+PrecipitationRates	pub struct PrecipitationRates { pub snow_fraction: f32, pub rain_mm_per_h: f32, pub snow_we_mm_per_h: f32, pub snow_depth_mm_per_h: f32, pub drop_lambda_per_mm: f32, pub visibility_m: f32, pub particulate: f32, pub particulate_look: ParticulateLook }
 PrecipitationRates impl Clone	derive(Clone)
 PrecipitationRates impl Copy	derive(Copy)
 PrecipitationRates impl Debug	derive(Debug)
@@ -682,7 +711,7 @@ PrecipitationRates::NONE	pub const NONE: Self
 PrecipitationRates::blend	pub fn blend(_: &Self, _: &Self, _: f32, _: &WeatherConfig) -> Self
 PrecipitationRates::extinction_per_m	pub fn extinction_per_m(&self) -> f32
 PrecipitationRates::is_none	pub fn is_none(&self) -> bool
-PrecipitationReport	pub struct PrecipitationReport { pub quality: QualityTier, pub rain_drawn: u32, pub snow_drawn: u32, pub splashes: u32, pub budget: PrecipBudget, pub occlusion: Option<PrecipOcclusionInfo> }
+PrecipitationReport	pub struct PrecipitationReport { pub quality: QualityTier, pub rain_drawn: u32, pub snow_drawn: u32, pub particulates_drawn: u32, pub splashes: u32, pub budget: PrecipBudget, pub occlusion: Option<PrecipOcclusionInfo> }
 PrecipitationReport impl Clone	derive(Clone)
 PrecipitationReport impl Copy	derive(Copy)
 PrecipitationReport impl Debug	derive(Debug)
@@ -760,6 +789,12 @@ TrailStyle impl Debug	derive(Debug)
 TrailStyle impl Default	impl Default for TrailStyle
 TrailStyle impl PartialEq	derive(PartialEq)
 VFX_FORMAT_VERSION	pub const VFX_FORMAT_VERSION: u32
+VfxArtError	pub enum VfxArtError { Missing(String), BadImage(String), BadLayers { layers: usize }, Full(String) }
+VfxArtError impl Clone	derive(Clone)
+VfxArtError impl Debug	derive(Debug)
+VfxArtError impl Error	derive(Error)
+VfxArtError impl PartialEq	derive(PartialEq)
+VfxArtError::code	pub fn code(&self) -> &'static str
 VfxAtmosphere	pub enum VfxAtmosphere { Earth, Mars, Airless }
 VfxAtmosphere impl Clone	derive(Clone)
 VfxAtmosphere impl Copy	derive(Copy)
@@ -777,6 +812,13 @@ VfxCamera impl Debug	derive(Debug)
 VfxCamera impl PartialEq	derive(PartialEq)
 VfxCamera::looking_at	pub fn looking_at(_: Vec3, _: Vec3) -> Self
 VfxCamera::matrices	pub fn matrices(&self, _: f32) -> (Mat4, Mat4, Mat4)
+VfxCrowdCaps	pub struct VfxCrowdCaps { pub enabled: bool, pub caps: Option<crate::significance::SignificanceCaps> }
+VfxCrowdCaps impl Clone	derive(Clone)
+VfxCrowdCaps impl Debug	derive(Debug)
+VfxCrowdCaps impl Default	impl Default for VfxCrowdCaps
+VfxCrowdCaps impl PartialEq	derive(PartialEq)
+VfxCrowdCaps impl Resource	derive(Resource)
+VfxCrowdCaps::resolve	pub fn resolve(&self, _: &VfxProfile) -> Option<crate::significance::SignificanceCaps>
 VfxError	pub enum VfxError { Shader(String), Capacity(u32), TextureSize { width: u32, height: u32, max: u32 } }
 VfxError impl Debug	derive(Debug)
 VfxError impl Error	derive(Error)
@@ -785,6 +827,9 @@ VfxFormatError impl Debug	derive(Debug)
 VfxFormatError impl Error	derive(Error)
 VfxGpu	pub struct VfxGpu { .. }
 VfxGpu::allocate_emitters	pub fn allocate_emitters(&mut self, _: u32) -> Option<u32>
+VfxGpu::art_layers_used	pub fn art_layers_used(&self) -> u32
+VfxGpu::art_rect_run	pub fn art_rect_run(&mut self, _: &[crate::format::UvRectDef]) -> Result<crate::art::RectRun, crate::art::VfxArtError>
+VfxGpu::art_texture_slot	pub fn art_texture_slot(&mut self, _: &str, _: &std::sync::Arc<crate::art::VfxTexture>) -> Result<crate::art::ArtSlot, crate::art::VfxArtError>
 VfxGpu::capacity	pub fn capacity(&self) -> u32
 VfxGpu::capture_pool	pub fn capture_pool(&self) -> VfxPoolCapture
 VfxGpu::child_capacity	pub fn child_capacity(&self) -> u32
@@ -813,6 +858,8 @@ VfxGpu::mesh_sort_keys	pub fn mesh_sort_keys(&self) -> u32
 VfxGpu::new	pub fn new(_: &RenderDevice, _: VfxProfile) -> Result<Self, VfxError>
 VfxGpu::new_warmed	pub fn new_warmed(_: &regia_render::RenderDevice, _: super::VfxProfile, _: &[wgpu::TextureFormat]) -> Result<Option<Self>, VfxError>
 VfxGpu::note_upload	pub fn note_upload(&mut self)
+VfxGpu::particle_graph_count	pub fn particle_graph_count(&self) -> usize
+VfxGpu::particle_graph_slot	pub fn particle_graph_slot(&mut self, _: &str, _: &std::sync::Arc<regia_matgraph::CookedParticleGraph>) -> Result<u32, graph_draw::GraphRefusal>
 VfxGpu::pending_shift	pub fn pending_shift(&self) -> Vec3
 VfxGpu::push_spawn_jobs	pub fn push_spawn_jobs(&mut self, _: u32, _: &[SpawnJob])
 VfxGpu::queued_spawn_jobs	pub fn queued_spawn_jobs(&self) -> usize
@@ -825,6 +872,7 @@ VfxGpu::read_render_mesh_draws	pub fn read_render_mesh_draws(&self) -> Vec<mesh_
 VfxGpu::read_stats	pub fn read_stats(&self) -> Option<[u32; 4]>
 VfxGpu::record_soft_pass	pub fn record_soft_pass(&mut self, _: &mut wgpu::CommandEncoder, _: u32, _: u32) -> Result<(), VfxError>
 VfxGpu::record_stats_copy	pub fn record_stats_copy(&self, _: &mut wgpu::CommandEncoder)
+VfxGpu::records_epoch	pub fn records_epoch(&self) -> u64
 VfxGpu::release_layer_warm_frames	pub fn release_layer_warm_frames(&mut self)
 VfxGpu::render_mesh_count	pub fn render_mesh_count(&self) -> u32
 VfxGpu::render_mesh_index_count	pub fn render_mesh_index_count(&self, _: u32) -> Option<u32>
@@ -833,6 +881,7 @@ VfxGpu::reset_pool	pub fn reset_pool(&mut self)
 VfxGpu::restart_idle_clock	pub fn restart_idle_clock(&mut self) -> bool
 VfxGpu::restore_pool	pub fn restore_pool(&mut self, _: VfxPoolCapture)
 VfxGpu::set_alpha_bound	pub fn set_alpha_bound(&mut self, _: u32)
+VfxGpu::set_art_blend_mode	pub fn set_art_blend_mode(&mut self, _: u32)
 VfxGpu::set_colour_format	pub fn set_colour_format(&mut self, _: wgpu::TextureFormat)
 VfxGpu::set_decal_texture_atlas	pub fn set_decal_texture_atlas(&mut self, _: std::sync::Arc<crate::decal_texture::DecalTextureAtlas>)
 VfxGpu::set_depth_view	pub fn set_depth_view(&mut self, _: Option<&wgpu::TextureView>)
@@ -857,6 +906,7 @@ VfxGpu::set_sort_algorithm	pub fn set_sort_algorithm(&mut self, _: SortAlgorithm
 VfxGpu::set_sun	pub fn set_sun(&mut self, _: [f32; 3], _: [f32; 3], _: f32, _: Option<f32>)
 VfxGpu::set_time_held	pub fn set_time_held(&mut self, _: bool)
 VfxGpu::set_volumetric_billboards	pub fn set_volumetric_billboards(&mut self, _: bool)
+VfxGpu::set_water_surface	pub fn set_water_surface(&mut self, _: Option<&regia_render::LayerWaterSurface>, _: bool, _: f32, _: f32)
 VfxGpu::shift_origin	pub fn shift_origin(&mut self, _: Vec3)
 VfxGpu::sim_clock	pub fn sim_clock(&self) -> f32
 VfxGpu::simulate	pub fn simulate(&mut self, _: &mut wgpu::CommandEncoder)
@@ -880,6 +930,16 @@ VfxGpu::write_decals_with	pub fn write_decals_with(&mut self, _: &[Decal], _: &[
 VfxGpu::write_emitter	pub fn write_emitter(&mut self, _: u32, _: EmitterGpu)
 VfxGpu::write_emitter_events	pub fn write_emitter_events(&mut self, _: u32, _: [EventLinkGpu; MAX_EVENTS_PER_EMITTER], _: ChildInitGpu)
 VfxGpu::write_trails	pub fn write_trails(&mut self, _: &[TrailVertex])
+VfxHandle	pub struct VfxHandle(pub u32);
+VfxHandle impl Clone	derive(Clone)
+VfxHandle impl Copy	derive(Copy)
+VfxHandle impl Debug	derive(Debug)
+VfxHandle impl Default	derive(Default)
+VfxHandle impl Deserialize	derive(Deserialize)
+VfxHandle impl Eq	derive(Eq)
+VfxHandle impl Hash	derive(Hash)
+VfxHandle impl PartialEq	derive(PartialEq)
+VfxHandle impl Serialize	derive(Serialize)
 VfxLook	pub struct VfxLook { pub heat_haze: bool, pub haze_scale: f32, pub fire_light: bool, pub fire_light_scale: f32, pub soft_particle_res: Option<crate::gpu::SoftParticleRes> }
 VfxLook impl Clone	derive(Clone)
 VfxLook impl Copy	derive(Copy)
@@ -934,13 +994,16 @@ VfxRuntimePlugin	pub struct VfxRuntimePlugin;
 VfxRuntimePlugin impl Plugin	impl Plugin for VfxRuntimePlugin
 VfxScene	pub struct VfxScene { .. }
 VfxScene impl Resource	derive(Resource)
+VfxScene::art_issues	pub fn art_issues(&self) -> &std::collections::BTreeMap<String, (&'static str, String)>
 VfxScene::budget_stats	pub fn budget_stats(&self) -> VfxBudgetStats
 VfxScene::capture_instances	pub fn capture_instances(&self) -> VfxSceneCapture
 VfxScene::container_sizes	pub fn container_sizes(&self) -> VfxSceneSizes
+VfxScene::cpu_times	pub fn cpu_times(&self) -> VfxCpuTimes
 VfxScene::estimated_live	pub fn estimated_live(&self) -> u32
 VfxScene::flash_window_frames	pub fn flash_window_frames(&self) -> Option<NonZeroU32>
 VfxScene::gather_lights	pub fn gather_lights(&self, _: &mut crate::lights::VfxFrameLights, _: u32)
 VfxScene::gpu_emitter_run	pub fn gpu_emitter_run(&self, _: u64) -> Option<(u32, u32)>
+VfxScene::graph_issues	pub fn graph_issues(&self) -> &std::collections::BTreeMap<String, (&'static str, String)>
 VfxScene::instance	pub fn instance(&self, _: u64) -> Option<&VfxInstance>
 VfxScene::instance_mut	pub fn instance_mut(&mut self, _: u64) -> Option<&mut VfxInstance>
 VfxScene::instances	pub fn instances(&self) -> impl Iterator<Item = &VfxInstance>
@@ -948,9 +1011,11 @@ VfxScene::instances_mut	pub fn instances_mut(&mut self) -> impl Iterator<Item = 
 VfxScene::last_scheduled	pub fn last_scheduled(&self) -> u32
 VfxScene::library	pub fn library(&self) -> &VfxLibrary
 VfxScene::library_mut	pub fn library_mut(&mut self) -> &mut VfxLibrary
+VfxScene::live_effects	pub fn live_effects(&self) -> usize
 VfxScene::live_instances	pub fn live_instances(&self) -> usize
 VfxScene::medium	pub fn medium(&self) -> crate::medium::VfxMedium
 VfxScene::new	pub fn new(_: VfxLibrary) -> Self
+VfxScene::note_lights_ms	pub fn note_lights_ms(&mut self, _: f32)
 VfxScene::remove	pub fn remove(&mut self, _: u64) -> bool
 VfxScene::render_mesh_issues	pub fn render_mesh_issues(&self) -> &std::collections::BTreeMap<String, (&'static str, String)>
 VfxScene::resolve	pub fn resolve(&self, _: &str) -> String
@@ -992,6 +1057,16 @@ VfxSystemDef::lod_scale	pub fn lod_scale(&self, _: f32) -> f32
 VfxSystemDef::migrate_to_latest	pub fn migrate_to_latest(&mut self) -> Result<u32, VfxFormatError>
 VfxSystemDef::to_ron	pub fn to_ron(&self) -> Result<String, VfxFormatError>
 VfxSystemDef::validate	pub fn validate(&self) -> Result<(), VfxFormatError>
+VfxTexture	pub struct VfxTexture { .. }
+VfxTexture impl Clone	derive(Clone)
+VfxTexture impl Debug	derive(Debug)
+VfxTexture impl PartialEq	derive(PartialEq)
+VfxTexture::array	pub fn array(_: Vec<ArtImage>) -> Result<Self, VfxArtError>
+VfxTexture::layer_count	pub fn layer_count(&self) -> u32
+VfxTexture::layer_mips	pub fn layer_mips(&self, _: usize) -> Vec<Vec<u8>>
+VfxTexture::layers	pub fn layers(&self) -> &[ArtImage]
+VfxTexture::single	pub fn single(_: ArtImage) -> Self
+VfxTexture::with_resample	pub fn with_resample(mut self, _: TextureFilter) -> Self
 VfxTrails	pub struct VfxTrails(pub Vec<TrailVertex>);
 VfxTrails impl Debug	derive(Debug)
 VfxTrails impl Default	derive(Default)
@@ -1043,6 +1118,9 @@ Weather::resume_clock	pub fn resume_clock(&mut self, _: WeatherClock)
 Weather::set_now	pub fn set_now(&mut self, _: WeatherState)
 Weather::set_volume_shares	pub fn set_volume_shares(&mut self, _: impl IntoIterator<Item = WeatherVolumeShare>)
 Weather::step	pub fn step(&mut self, _: f32)
+Weather::step_strikes	pub fn step_strikes(&mut self, _: f64)
+Weather::strike	pub fn strike(&mut self, _: Strike) -> Option<u64>
+Weather::strikes	pub fn strikes(&self) -> impl Iterator<Item = (u64, &Strike, f64)> + '_
 Weather::target	pub fn target(&self) -> WeatherState
 Weather::transition_to	pub fn transition_to(&mut self, _: WeatherState, _: f32)
 Weather::transitioning	pub fn transitioning(&self) -> bool
@@ -1053,7 +1131,7 @@ WeatherClock impl Copy	derive(Copy)
 WeatherClock impl Debug	derive(Debug)
 WeatherClock impl Default	derive(Default)
 WeatherClock impl PartialEq	derive(PartialEq)
-WeatherConfig	pub struct WeatherConfig { pub format_version: u32, pub presets: Vec<WeatherPresetDef>, pub effects: WeatherEffects, pub start: Option<String>, pub precipitation: PrecipitationConfig, pub wind: WindCoupling, pub surface: SurfaceConfig, pub visibility: VisibilityConfig }
+WeatherConfig	pub struct WeatherConfig { pub format_version: u32, pub presets: Vec<WeatherPresetDef>, pub effects: WeatherEffects, pub start: Option<String>, pub precipitation: PrecipitationConfig, pub wind: WindCoupling, pub surface: SurfaceConfig, pub visibility: VisibilityConfig, pub particulates: ParticulateConfig }
 WeatherConfig impl Clone	derive(Clone)
 WeatherConfig impl Debug	derive(Debug)
 WeatherConfig impl Default	impl Default for WeatherConfig
@@ -1064,6 +1142,7 @@ WeatherConfig impl Serialize	derive(Serialize)
 WeatherConfig::from_ron	pub fn from_ron(_: &str) -> Result<Self, WeatherConfigError>
 WeatherConfig::insert_preset	pub fn insert_preset(&mut self, _: WeatherPresetDef) -> Result<Option<WeatherPresetDef>, WeatherConfigError>
 WeatherConfig::load	pub fn load(_: &Vfs) -> Result<Option<Self>, WeatherConfigError>
+WeatherConfig::particulate_look	pub fn particulate_look(&self, _: PrecipitationKind) -> ParticulateLook
 WeatherConfig::preset	pub fn preset(&self, _: &str) -> Option<WeatherState>
 WeatherConfig::preset_names	pub fn preset_names(&self) -> Vec<String>
 WeatherConfig::to_ron	pub fn to_ron(&self) -> Result<String, WeatherConfigError>
@@ -1273,6 +1352,38 @@ angle_fade	pub fn angle_fade(_: f32, _: f32, _: f32) -> f32
 apply_orders	pub fn apply_orders(_: &mut EffectInputState, _: &[InputOrder]) -> Result<(), InputError>
 apply_param_overrides	pub fn apply_param_overrides(_: &VfxSystemDef, _: &std::collections::BTreeMap<String, f32>, _: &std::collections::BTreeMap<String, [f32; 4]>) -> VfxSystemDef
 apply_weapon_hit	pub fn apply_weapon_hit(_: &mut World, _: &WeaponHit) -> HitOutcome
+art	pub mod art
+art::ART_MAX_LAYERS	pub const ART_MAX_LAYERS: u32
+art::ART_MAX_RECTS	pub const ART_MAX_RECTS: usize
+art::ART_MAX_SOURCE_SIZE	pub const ART_MAX_SOURCE_SIZE: u32
+art::ART_MIP_LEVELS	pub const ART_MIP_LEVELS: u32
+art::ART_SIZE	pub const ART_SIZE: u32
+art::ArtImage	pub use ArtImage
+art::ArtSlot	pub struct ArtSlot { pub first_layer: u32, pub layers: u32 }
+art::ArtSlot impl Clone	derive(Clone)
+art::ArtSlot impl Copy	derive(Copy)
+art::ArtSlot impl Debug	derive(Debug)
+art::ArtSlot impl Eq	derive(Eq)
+art::ArtSlot impl PartialEq	derive(PartialEq)
+art::RectRun	pub struct RectRun { pub first: u32, pub count: u32 }
+art::RectRun impl Clone	derive(Clone)
+art::RectRun impl Copy	derive(Copy)
+art::RectRun impl Debug	derive(Debug)
+art::RectRun impl Eq	derive(Eq)
+art::RectRun impl PartialEq	derive(PartialEq)
+art::VfxArtError	pub use VfxArtError
+art::VfxTexture	pub use VfxTexture
+art::art_record	pub fn art_record(_: &RenderModule, _: Option<ArtSlot>, _: Option<ArtSlot>, _: Option<RectRun>) -> [u32; 4]
+art::flags	pub mod flags
+art::flags::ADDRESS_SHIFT	pub const ADDRESS_SHIFT: u32
+art::flags::LIT	pub const LIT: u32
+art::flags::MATERIAL	pub const MATERIAL: u32
+art::flags::NEAREST	pub const NEAREST: u32
+art::flags::NORMAL_MAP	pub const NORMAL_MAP: u32
+art::flags::NO_MIPS	pub const NO_MIPS: u32
+art::flags::PREMULTIPLIED	pub const PREMULTIPLIED: u32
+art::flags::RECTS	pub const RECTS: u32
+art::flags::TEXTURED	pub const TEXTURED: u32
 assert_effect_plausible	pub fn assert_effect_plausible(_: &str, _: &EffectMetrics)
 atlas	pub mod atlas
 atlas::ATLAS_HEIGHT	pub const ATLAS_HEIGHT: u32
@@ -1302,6 +1413,12 @@ atmos_presets::explosion_in	pub use showcase::explosion_in
 atmos_presets::smoke_in	pub use showcase::smoke_in
 atmos_presets::variants_in	pub use showcase::variants_in
 bin_decals	pub fn bin_decals(_: &[Decal], _: &[DecalSurface], _: Mat4, _: Vec3, _: u32, _: u32, _: u32) -> DecalBin
+blast	pub fn blast() -> VfxSystemDef
+blast_effects	pub fn blast_effects() -> Vec<VfxSystemDef>
+blasts	pub mod blasts
+blasts::blast	pub use blast
+blasts::blast_effects	pub use blast_effects
+blasts::ground_ring	pub use ground_ring
 bounds	pub mod bounds
 bounds::CUBE_CORNER	pub const CUBE_CORNER: f32
 bounds::CullingVolume	pub enum CullingVolume { Computed { center: Vec3, radius: f32 }, Fixed(Aabb) }
@@ -1949,7 +2066,7 @@ format::AttractorDef impl Debug	derive(Debug)
 format::AttractorDef impl Deserialize	derive(Deserialize)
 format::AttractorDef impl PartialEq	derive(PartialEq)
 format::AttractorDef impl Serialize	derive(Serialize)
-format::BlendMode	pub enum BlendMode { Additive, Alpha }
+format::BlendMode	pub enum BlendMode { Additive, Alpha, Premultiplied }
 format::BlendMode impl Clone	derive(Clone)
 format::BlendMode impl Copy	derive(Copy)
 format::BlendMode impl Debug	derive(Debug)
@@ -1958,6 +2075,7 @@ format::BlendMode impl Deserialize	derive(Deserialize)
 format::BlendMode impl Eq	derive(Eq)
 format::BlendMode impl PartialEq	derive(PartialEq)
 format::BlendMode impl Serialize	derive(Serialize)
+format::BlendMode::is_alpha_list	pub fn is_alpha_list(self) -> bool
 format::ColorKey	pub struct ColorKey { pub t: f32, pub color: String }
 format::ColorKey impl Clone	derive(Clone)
 format::ColorKey impl Debug	derive(Debug)
@@ -2010,6 +2128,13 @@ format::FloatKey impl Debug	derive(Debug)
 format::FloatKey impl Deserialize	derive(Deserialize)
 format::FloatKey impl PartialEq	derive(PartialEq)
 format::FloatKey impl Serialize	derive(Serialize)
+format::GroundFollowDef	pub struct GroundFollowDef { pub reach: f32, pub height: f32 }
+format::GroundFollowDef impl Clone	derive(Clone)
+format::GroundFollowDef impl Copy	derive(Copy)
+format::GroundFollowDef impl Debug	derive(Debug)
+format::GroundFollowDef impl Deserialize	derive(Deserialize)
+format::GroundFollowDef impl PartialEq	derive(PartialEq)
+format::GroundFollowDef impl Serialize	derive(Serialize)
 format::InitModule	pub struct InitModule { pub shape: ShapeDef, pub velocity: VelocityDef, pub size: RangeDef, pub rotation: RangeDef, pub spin: RangeDef, pub color: Vec<ColorKey> }
 format::InitModule impl Clone	derive(Clone)
 format::InitModule impl Debug	derive(Debug)
@@ -2044,17 +2169,40 @@ format::LodDef impl Debug	derive(Debug)
 format::LodDef impl Deserialize	derive(Deserialize)
 format::LodDef impl PartialEq	derive(PartialEq)
 format::LodDef impl Serialize	derive(Serialize)
+format::MAX_ART_GRID	pub const MAX_ART_GRID: u32
 format::MAX_EVENTS_PER_EMITTER	pub const MAX_EVENTS_PER_EMITTER: usize
 format::MAX_EVENT_COUNT	pub const MAX_EVENT_COUNT: u32
 format::MAX_EVENT_DEPTH	pub const MAX_EVENT_DEPTH: usize
 format::MAX_RIBBON_POINTS	pub const MAX_RIBBON_POINTS: u32
 format::MAX_SKINNED_SPAWNS_PER_FRAME	pub const MAX_SKINNED_SPAWNS_PER_FRAME: u32
+format::MAX_UV_RECTS	pub const MAX_UV_RECTS: usize
 format::ParticleLightDef	pub struct ParticleLightDef { pub color: String, pub intensity: f32, pub radius: f32 }
 format::ParticleLightDef impl Clone	derive(Clone)
 format::ParticleLightDef impl Debug	derive(Debug)
 format::ParticleLightDef impl Deserialize	derive(Deserialize)
 format::ParticleLightDef impl PartialEq	derive(PartialEq)
 format::ParticleLightDef impl Serialize	derive(Serialize)
+format::ParticleMaterialDef	pub struct ParticleMaterialDef { pub shading: ParticleShading, pub normal_map: Option<String> }
+format::ParticleMaterialDef impl Clone	derive(Clone)
+format::ParticleMaterialDef impl Debug	derive(Debug)
+format::ParticleMaterialDef impl Deserialize	derive(Deserialize)
+format::ParticleMaterialDef impl PartialEq	derive(PartialEq)
+format::ParticleMaterialDef impl Serialize	derive(Serialize)
+format::ParticleShading	pub enum ParticleShading { Unlit, Lit }
+format::ParticleShading impl Clone	derive(Clone)
+format::ParticleShading impl Copy	derive(Copy)
+format::ParticleShading impl Debug	derive(Debug)
+format::ParticleShading impl Default	derive(Default)
+format::ParticleShading impl Deserialize	derive(Deserialize)
+format::ParticleShading impl Eq	derive(Eq)
+format::ParticleShading impl PartialEq	derive(PartialEq)
+format::ParticleShading impl Serialize	derive(Serialize)
+format::ParticleTextureDef	pub struct ParticleTextureDef { pub name: String, pub filter: TextureFilter, pub address: TextureAddress, pub mipmaps: bool }
+format::ParticleTextureDef impl Clone	derive(Clone)
+format::ParticleTextureDef impl Debug	derive(Debug)
+format::ParticleTextureDef impl Deserialize	derive(Deserialize)
+format::ParticleTextureDef impl PartialEq	derive(PartialEq)
+format::ParticleTextureDef impl Serialize	derive(Serialize)
 format::RangeDef	pub struct RangeDef { pub min: f32, pub max: f32 }
 format::RangeDef impl Clone	derive(Clone)
 format::RangeDef impl Copy	derive(Copy)
@@ -2072,7 +2220,7 @@ format::RenderMode impl Deserialize	derive(Deserialize)
 format::RenderMode impl Eq	derive(Eq)
 format::RenderMode impl PartialEq	derive(PartialEq)
 format::RenderMode impl Serialize	derive(Serialize)
-format::RenderModule	pub struct RenderModule { pub mode: RenderMode, pub sprite: SpriteId, pub flipbook: Option<FlipbookDef>, pub blend: BlendMode, pub softness: f32, pub alpha_scale: f32, pub stretch: StretchDef, pub light: Option<ParticleLightDef>, pub emissive: f32, pub lit: bool, pub self_shadow: f32, pub screen_floor_px: f32, pub heat_haze: f32, pub ribbon: RibbonDef, pub mesh: Option<String> }
+format::RenderModule	pub struct RenderModule { pub mode: RenderMode, pub sprite: SpriteId, pub flipbook: Option<FlipbookDef>, pub blend: BlendMode, pub softness: f32, pub alpha_scale: f32, pub stretch: StretchDef, pub light: Option<ParticleLightDef>, pub emissive: f32, pub lit: bool, pub self_shadow: f32, pub screen_floor_px: f32, pub heat_haze: f32, pub ribbon: RibbonDef, pub mesh: Option<String>, pub texture: Option<ParticleTextureDef>, pub uv_rects: Vec<UvRectDef>, pub material: Option<ParticleMaterialDef>, pub graph: Option<String> }
 format::RenderModule impl Clone	derive(Clone)
 format::RenderModule impl Debug	derive(Debug)
 format::RenderModule impl Default	impl Default for RenderModule
@@ -2103,7 +2251,7 @@ format::RibbonTexture impl Default	derive(Default)
 format::RibbonTexture impl Deserialize	derive(Deserialize)
 format::RibbonTexture impl PartialEq	derive(PartialEq)
 format::RibbonTexture impl Serialize	derive(Serialize)
-format::ShapeDef	pub enum ShapeDef { Point, Sphere { radius: RangeDef, surface: bool }, Box { half_extents: (f32, f32, f32), surface: bool }, Cone { angle: f32, length: RangeDef }, MeshSurface { mesh: String }, SkinnedMesh { mesh: String, max_per_frame: u32 } }
+format::ShapeDef	pub enum ShapeDef { Point, Sphere { radius: RangeDef, surface: bool }, Box { half_extents: (f32, f32, f32), surface: bool }, Cone { angle: f32, length: RangeDef }, Ring { radius: RangeDef }, MeshSurface { mesh: String }, SkinnedMesh { mesh: String, max_per_frame: u32 } }
 format::ShapeDef impl Clone	derive(Clone)
 format::ShapeDef impl Debug	derive(Debug)
 format::ShapeDef impl Default	derive(Default)
@@ -2148,13 +2296,38 @@ format::SystemModule impl Default	impl Default for SystemModule
 format::SystemModule impl Deserialize	derive(Deserialize)
 format::SystemModule impl PartialEq	derive(PartialEq)
 format::SystemModule impl Serialize	derive(Serialize)
-format::UpdateModule	pub struct UpdateModule { pub gravity: (f32, f32, f32), pub drag: f32, pub curl: Option<(f32, f32, f32)>, pub vortex: Option<VortexDef>, pub attractor: Option<AttractorDef>, pub size_over_life: Vec<FloatKey>, pub color_over_life: Vec<ColorKey>, pub alpha_over_life: Vec<FloatKey>, pub rotation_over_life: Vec<FloatKey>, pub kill_below: Option<f32>, pub depth_collision: Option<DepthCollisionDef>, pub wind_response: f32, pub wind_drag: f32, pub events: Vec<EventSpawnDef>, pub kill_volume: Option<KillVolumeDef> }
+format::TextureAddress	pub enum TextureAddress { Clamp, Repeat, Mirror }
+format::TextureAddress impl Clone	derive(Clone)
+format::TextureAddress impl Copy	derive(Copy)
+format::TextureAddress impl Debug	derive(Debug)
+format::TextureAddress impl Default	derive(Default)
+format::TextureAddress impl Deserialize	derive(Deserialize)
+format::TextureAddress impl Eq	derive(Eq)
+format::TextureAddress impl PartialEq	derive(PartialEq)
+format::TextureAddress impl Serialize	derive(Serialize)
+format::TextureFilter	pub enum TextureFilter { Linear, Nearest }
+format::TextureFilter impl Clone	derive(Clone)
+format::TextureFilter impl Copy	derive(Copy)
+format::TextureFilter impl Debug	derive(Debug)
+format::TextureFilter impl Default	derive(Default)
+format::TextureFilter impl Deserialize	derive(Deserialize)
+format::TextureFilter impl Eq	derive(Eq)
+format::TextureFilter impl PartialEq	derive(PartialEq)
+format::TextureFilter impl Serialize	derive(Serialize)
+format::UpdateModule	pub struct UpdateModule { pub gravity: (f32, f32, f32), pub drag: f32, pub curl: Option<(f32, f32, f32)>, pub vortex: Option<VortexDef>, pub attractor: Option<AttractorDef>, pub size_over_life: Vec<FloatKey>, pub color_over_life: Vec<ColorKey>, pub alpha_over_life: Vec<FloatKey>, pub rotation_over_life: Vec<FloatKey>, pub kill_below: Option<f32>, pub depth_collision: Option<DepthCollisionDef>, pub wind_response: f32, pub wind_drag: f32, pub events: Vec<EventSpawnDef>, pub kill_volume: Option<KillVolumeDef>, pub ground_follow: Option<GroundFollowDef> }
 format::UpdateModule impl Clone	derive(Clone)
 format::UpdateModule impl Debug	derive(Debug)
 format::UpdateModule impl Default	impl Default for UpdateModule
 format::UpdateModule impl Deserialize	derive(Deserialize)
 format::UpdateModule impl PartialEq	derive(PartialEq)
 format::UpdateModule impl Serialize	derive(Serialize)
+format::UvRectDef	pub struct UvRectDef { pub u: f32, pub v: f32, pub w: f32, pub h: f32 }
+format::UvRectDef impl Clone	derive(Clone)
+format::UvRectDef impl Copy	derive(Copy)
+format::UvRectDef impl Debug	derive(Debug)
+format::UvRectDef impl Deserialize	derive(Deserialize)
+format::UvRectDef impl PartialEq	derive(PartialEq)
+format::UvRectDef impl Serialize	derive(Serialize)
 format::VFX_FORMAT_VERSION	pub use VFX_FORMAT_VERSION
 format::VelocityDef	pub struct VelocityDef { pub mode: VelocityMode, pub inherit: f32 }
 format::VelocityDef impl Clone	derive(Clone)
@@ -2329,6 +2502,13 @@ gpu::VfxPoolStats impl Eq	derive(Eq)
 gpu::VfxPoolStats impl PartialEq	derive(PartialEq)
 gpu::VfxProfile	pub use VfxProfile
 gpu::VfxWarmReport	pub use VfxWarmReport
+gpu::WaterSurfaceGpu	pub struct WaterSurfaceGpu { pub flags: [f32; 4], pub sigma_t: [f32; 4], pub volume: [f32; 4] }
+gpu::WaterSurfaceGpu impl Clone	derive(Clone)
+gpu::WaterSurfaceGpu impl Copy	derive(Copy)
+gpu::WaterSurfaceGpu impl Debug	derive(Debug)
+gpu::WaterSurfaceGpu impl Default	derive(Default)
+gpu::WaterSurfaceGpu impl Pod	derive(Pod)
+gpu::WaterSurfaceGpu impl Zeroable	derive(Zeroable)
 gpu::bounds	pub mod bounds
 gpu::bounds::BOUNDS_REDUCE	pub const BOUNDS_REDUCE: &str
 gpu::bounds::bounds_source	pub fn bounds_source() -> (String, String)
@@ -2337,6 +2517,18 @@ gpu::bounds::ordered_key	pub fn ordered_key(_: f32) -> u32
 gpu::check_texture_extent	pub fn check_texture_extent(_: u32, _: u32, _: u32) -> Result<(), VfxError>
 gpu::events	pub mod events
 gpu::events::PoolParticle	pub use PoolParticle
+gpu::graph_draw	pub mod graph_draw
+gpu::graph_draw::GRAPH_NONE	pub const GRAPH_NONE: u32
+gpu::graph_draw::GraphRefusal	pub enum GraphRefusal { Full }
+gpu::graph_draw::GraphRefusal impl Clone	derive(Clone)
+gpu::graph_draw::GraphRefusal impl Debug	derive(Debug)
+gpu::graph_draw::GraphRefusal impl Eq	derive(Eq)
+gpu::graph_draw::GraphRefusal impl Error	derive(Error)
+gpu::graph_draw::GraphRefusal impl PartialEq	derive(PartialEq)
+gpu::graph_draw::GraphRefusal::code	pub fn code(&self) -> &'static str
+gpu::graph_draw::MAX_PARTICLE_GRAPHS	pub const MAX_PARTICLE_GRAPHS: u32
+gpu::graph_draw::graph_billboard_source	pub fn graph_billboard_source(_: &CookedParticleGraph) -> String
+gpu::graph_draw::reference_graph_source	pub fn reference_graph_source() -> String
 gpu::layout	pub mod layout
 gpu::layout::COUNTER_ADDITIVE	pub use gpu::COUNTER_ADDITIVE
 gpu::layout::COUNTER_ALIVE	pub use gpu::COUNTER_ALIVE
@@ -2387,6 +2579,7 @@ gpu::layout::STATS_EVENT_FIRED	pub const STATS_EVENT_FIRED: u32
 gpu::layout::STATS_EVENT_OVERFLOW	pub const STATS_EVENT_OVERFLOW: u32
 gpu::layout::SpawnJobGpu	pub use gpu::SpawnJobGpu
 gpu::layout::TrailVertex	pub use gpu::TrailVertex
+gpu::layout::WaterSurfaceGpu	pub use gpu::WaterSurfaceGpu
 gpu::mesh_draw	pub mod mesh_draw
 gpu::mesh_draw::CUBE_VERTICES	pub const CUBE_VERTICES: u32
 gpu::mesh_draw::CubeDraw	pub struct CubeDraw { pub vertices: u32, pub instances: u32, pub bucketed: bool }
@@ -2429,6 +2622,7 @@ gpu::radix_sort::shader_sources	pub fn shader_sources() -> Vec<(String, String)>
 gpu::shader_sources	pub fn shader_sources() -> Vec<(String, String)>
 gpu::shaders	pub mod shaders
 gpu::shaders::BILLBOARD	pub const BILLBOARD: &str
+gpu::shaders::BILLBOARD_GRAPH	pub const BILLBOARD_GRAPH: &str
 gpu::shaders::COMMON	pub const COMMON: &str
 gpu::shaders::CUBE_VERT	pub const CUBE_VERT: &str
 gpu::shaders::DECAL	pub const DECAL: &str
@@ -2443,8 +2637,10 @@ gpu::shaders::SIM_BINDINGS	pub const SIM_BINDINGS: &str
 gpu::shaders::SIM_ENTRY	pub const SIM_ENTRY: &str
 gpu::shaders::SORT	pub const SORT: &str
 gpu::shaders::TRAIL	pub const TRAIL: &str
+gpu::shaders::WATER_SURFACE_BINDINGS	pub const WATER_SURFACE_BINDINGS: &str
 gpu::vfx_warm_job	pub use vfx_warm_job
 gpu::warm_shared	pub fn warm_shared(_: &Mutex<VfxGpu>, _: &[wgpu::TextureFormat]) -> Result<VfxWarmReport, VfxError>
+ground_ring	pub fn ground_ring() -> VfxSystemDef
 hover	pub mod hover
 hover::HOVER_REFERENCE_RADIUS	pub const HOVER_REFERENCE_RADIUS: f32
 hover::HoverSurface	pub use HoverSurface
@@ -2545,6 +2741,7 @@ lights::VfxFrameLights impl Debug	derive(Debug)
 lights::VfxFrameLights impl Default	derive(Default)
 lights::VfxFrameLights impl Resource	derive(Resource)
 lights::VfxFrameLights::gather	pub fn gather(&mut self, _: Vec<ParticleLight>, _: u32)
+lights::VfxFrameLights::offer	pub fn offer(&mut self, _: ParticleLight, _: u32)
 lights::VfxFrameLights::overflow	pub fn overflow(&self, _: usize) -> usize
 lights::VfxLightBudget	pub struct VfxLightBudget(pub u32);
 lights::VfxLightBudget impl Clone	derive(Clone)
@@ -2613,6 +2810,7 @@ mesh_shape::VfxMesh impl Clone	derive(Clone)
 mesh_shape::VfxMesh impl Debug	derive(Debug)
 mesh_shape::VfxMesh impl PartialEq	derive(PartialEq)
 mesh_shape::VfxMesh::area	pub fn area(&self) -> f32
+mesh_shape::VfxMesh::colors	pub fn colors(&self) -> Option<&[[f32; 4]]>
 mesh_shape::VfxMesh::corner_normals	pub fn corner_normals(&self) -> Vec<[Vec3; 3]>
 mesh_shape::VfxMesh::faceted	pub fn faceted(mut self) -> Self
 mesh_shape::VfxMesh::from_cpu_mesh	pub fn from_cpu_mesh(_: &regia_asset::CpuMesh) -> Result<Self, VfxMeshError>
@@ -2623,17 +2821,23 @@ mesh_shape::VfxMesh::positions	pub fn positions(&self) -> &[Vec3]
 mesh_shape::VfxMesh::radius	pub fn radius(&self) -> f32
 mesh_shape::VfxMesh::sample	pub fn sample(&self, _: &mut Rng) -> SurfaceSample
 mesh_shape::VfxMesh::sample_skinned	pub fn sample_skinned(&self, _: &mut Rng, _: &[Mat4]) -> SurfaceSample
+mesh_shape::VfxMesh::tangents	pub fn tangents(&self) -> Option<&[[f32; 4]]>
 mesh_shape::VfxMesh::triangle	pub fn triangle(&self, _: usize) -> Option<[Vec3; 3]>
 mesh_shape::VfxMesh::triangle_count	pub fn triangle_count(&self) -> usize
 mesh_shape::VfxMesh::triangles	pub fn triangles(&self) -> &[[u32; 3]]
+mesh_shape::VfxMesh::uvs	pub fn uvs(&self) -> Option<&[[f32; 2]]>
+mesh_shape::VfxMesh::with_colors	pub fn with_colors(mut self, _: &[[f32; 4]]) -> Result<Self, VfxMeshError>
 mesh_shape::VfxMesh::with_normals	pub fn with_normals(mut self, _: &[[f32; 3]]) -> Result<Self, VfxMeshError>
 mesh_shape::VfxMesh::with_skin	pub fn with_skin(mut self, _: &[[u32; 4]], _: &[[f32; 4]]) -> Result<Self, VfxMeshError>
-mesh_shape::VfxMeshError	pub enum VfxMeshError { Missing(String), Empty, ZeroArea, BadIndex { index: u32, vertices: usize }, NoSkin, BadNormals { normals: usize, vertices: usize } }
+mesh_shape::VfxMesh::with_tangents	pub fn with_tangents(mut self, _: &[[f32; 4]]) -> Result<Self, VfxMeshError>
+mesh_shape::VfxMesh::with_uvs	pub fn with_uvs(mut self, _: &[[f32; 2]]) -> Result<Self, VfxMeshError>
+mesh_shape::VfxMeshError	pub enum VfxMeshError { Missing(String), Empty, ZeroArea, BadIndex { index: u32, vertices: usize }, NoSkin, BadNormals { normals: usize, vertices: usize }, BadAttribute { attribute: &'static str, count: usize, vertices: usize } }
 mesh_shape::VfxMeshError impl Clone	derive(Clone)
 mesh_shape::VfxMeshError impl Debug	derive(Debug)
 mesh_shape::VfxMeshError impl Error	derive(Error)
 mesh_shape::VfxMeshError impl PartialEq	derive(PartialEq)
 mesh_shape::VfxMeshError::code	pub fn code(&self) -> &'static str
+migrate_weather_config_ron	pub fn migrate_weather_config_ron(_: &str) -> Result<String, String>
 offscreen	pub mod offscreen
 offscreen::HARNESS_FORMAT	pub const HARNESS_FORMAT: wgpu::TextureFormat
 offscreen::HARNESS_HDR_FORMAT	pub const HARNESS_HDR_FORMAT: wgpu::TextureFormat
@@ -2650,11 +2854,36 @@ offscreen::VfxHarness::set_capture_hdr	pub fn set_capture_hdr(&mut self, _: bool
 offscreen::VfxHarness::set_lighting	pub fn set_lighting(&mut self, _: VfxLighting)
 offscreen::VfxHarness::set_point_light	pub fn set_point_light(&mut self, _: Vec3, _: [f32; 3], _: f32)
 offscreen::VfxHarness::set_precipitation	pub fn set_precipitation(&mut self, _: &RenderDevice, _: Option<crate::precip::PrecipFrame>)
+parity	pub mod parity
+parity::CatalogEntry	pub struct CatalogEntry { pub effect: &'static str, pub path: &'static str, pub reference: &'static str, pub tolerance_m: f32, pub ground_height_tolerance_m: f32, pub tolerance_why: &'static str }
+parity::CatalogEntry impl Clone	derive(Clone)
+parity::CatalogEntry impl Copy	derive(Copy)
+parity::CatalogEntry impl Debug	derive(Debug)
+parity::CatalogEntry impl PartialEq	derive(PartialEq)
+parity::EmitterPath	pub struct EmitterPath { pub render: &'static str, pub path: &'static str, pub compared: bool }
+parity::EmitterPath impl Clone	derive(Clone)
+parity::EmitterPath impl Copy	derive(Copy)
+parity::EmitterPath impl Debug	derive(Debug)
+parity::EmitterPath impl Eq	derive(Eq)
+parity::EmitterPath impl PartialEq	derive(PartialEq)
+parity::GROUND_HEIGHT_TOLERANCE	pub const GROUND_HEIGHT_TOLERANCE: f32
+parity::PARITY_STEPS	pub const PARITY_STEPS: u32
+parity::ParityReport	pub struct ParityReport { pub effect: String, pub path: &'static str, pub reference: &'static str, pub tolerance_m: f32, pub ground_height_tolerance_m: f32, pub max_error_m: f32, pub max_height_error_m: f32, pub cpu_live: usize, pub gpu_live: usize, pub pass: bool }
+parity::ParityReport impl Clone	derive(Clone)
+parity::ParityReport impl Debug	derive(Debug)
+parity::ParityReport impl PartialEq	derive(PartialEq)
+parity::STATE_TOLERANCE	pub const STATE_TOLERANCE: f32
+parity::TOLERANCE_WHY	pub const TOLERANCE_WHY: &str
+parity::catalog	pub fn catalog() -> &'static[CatalogEntry]
+parity::check_def	pub fn check_def(_: &RenderDevice, _: &str, _: &VfxSystemDef, _: u32) -> Result<ParityReport, String>
+parity::check_named	pub fn check_named(_: &RenderDevice, _: &str, _: u32) -> Result<ParityReport, String>
+parity::emitter_path	pub fn emitter_path(_: RenderMode) -> EmitterPath
 particle_point_lights	pub fn particle_point_lights(_: &crate::lights::VfxFrameLights) -> Vec<LabLocalLight>
 particle_point_lights_scaled	pub fn particle_point_lights_scaled(_: &crate::lights::VfxFrameLights, _: f32) -> Vec<LabLocalLight>
 place_decal	pub fn place_decal(_: &mut World, _: &PlaceDecal) -> Option<DecalId>
 plugin	pub mod plugin
 plugin::SpawnEffect	pub use SpawnEffect
+plugin::VfxCrowdCaps	pub use VfxCrowdCaps
 plugin::VfxLook	pub use VfxLook
 plugin::VfxPlugin	pub use VfxPlugin
 plugin::VfxSettings	pub use VfxSettings
@@ -2716,6 +2945,7 @@ precip::SNOW_SWAY_M	pub const SNOW_SWAY_M: f32
 precip::SPLASH_LIFE_S	pub const SPLASH_LIFE_S: f32
 precip::SplashSample	pub use SplashSample
 precip::hash4	pub fn hash4(_: u32) -> [f32; 4]
+precip::particulate_mote	pub fn particulate_mote(_: u32, _: &PrecipFrame) -> DropSample
 precip::precip_shader_source	pub fn precip_shader_source() -> (String, String)
 precip::precipitation_tier	pub fn precipitation_tier(_: Option<&RenderSettings>) -> QualityTier
 precip::rain_base_alpha	pub fn rain_base_alpha(_: f32) -> f32
@@ -2767,6 +2997,7 @@ probe::probe_effect	pub fn probe_effect(_: &VfxSystemDef, _: Vec3, _: Vec3, _: P
 probe::probe_effect_moving	pub fn probe_effect_moving(_: &VfxSystemDef, _: ProbeSettings, _: &[f32], _: impl FnMut(f32) -> (Vec3, Vec3)) -> Vec<ProbeSnapshot>
 probe::probe_particles	pub fn probe_particles(_: &VfxSystemDef, _: Vec3, _: Vec3, _: ProbeSettings, _: &[f32]) -> Vec<(f32, Vec<ProbeParticle>)>
 probe::probe_steps	pub fn probe_steps(_: &VfxSystemDef, _: Vec3, _: Vec3, _: ProbeSettings, _: u32) -> (Vec<ProbeState>, ProbeEventStats)
+probe::probe_steps_with_forces	pub fn probe_steps_with_forces(_: &VfxSystemDef, _: Vec3, _: Vec3, _: ProbeSettings, _: u32) -> (Vec<ProbeState>, ProbeEventStats)
 project_pixel	pub fn project_pixel(_: &VfxCamera, _: u32, _: u32, _: Vec3) -> Option<(u32, u32)>
 push_particle_lights	pub fn push_particle_lights(_: Option<Res<crate::lights::VfxFrameLights>>, _: Option<Res<crate::plugin::VfxLook>>, _: Option<ResMut<ExtractedFrame>>)
 quality	pub mod quality
@@ -2797,6 +3028,7 @@ quality::alpha_sort_key	pub fn alpha_sort_key(_: f32, _: u32) -> u32
 quality::apply_exposure	pub fn apply_exposure(_: [f32; 3], _: f32) -> [f32; 3]
 quality::apply_screen_floor	pub fn apply_screen_floor(_: f32, _: f32, _: f32, _: f32, _: f32) -> f32
 quality::blackbody_rgb	pub fn blackbody_rgb(_: f32) -> [f32; 3]
+quality::crowd_caps	pub fn crowd_caps(_: &crate::gpu::VfxProfile) -> crate::significance::SignificanceCaps
 quality::desktop_high_display	pub fn desktop_high_display(_: [f32; 3], _: [f32; 3]) -> [f32; 3]
 quality::diffuse_transmission	pub fn diffuse_transmission(_: f32, _: f32) -> f32
 quality::flipbook_cursor	pub fn flipbook_cursor(_: f32, _: f32, _: u32, _: f32, _: f32, _: bool) -> FlipbookCursor
@@ -2873,11 +3105,18 @@ sample_quadratic	pub fn sample_quadratic(_: Vec3, _: Vec3, _: Vec3, _: u32) -> V
 sample_track	pub fn sample_track(_: &[InputTrackKey], _: f64) -> Option<VfxParamValue>
 saved_overrides	pub fn saved_overrides(_: &EffectInputState) -> EffectInputOverrides
 scene	pub mod scene
+scene::CPU_AVERAGE_FRAMES	pub const CPU_AVERAGE_FRAMES: f32
 scene::VfxBudgetStats	pub struct VfxBudgetStats { pub live: u32, pub live_alpha: u32, pub live_mesh: u32, pub last_scheduled: u32, pub pending_jobs: u32, pub instances: Vec<VfxInstanceStats> }
 scene::VfxBudgetStats impl Clone	derive(Clone)
 scene::VfxBudgetStats impl Debug	derive(Debug)
 scene::VfxBudgetStats impl Default	derive(Default)
 scene::VfxBudgetStats impl PartialEq	derive(PartialEq)
+scene::VfxCpuTimes	pub struct VfxCpuTimes { pub spawn_ms: f32, pub update_ms: f32, pub lights_ms: f32, pub upload_ms: f32, pub record_ms: f32, pub total_ms: f32, pub average_ms: f32, pub spawned: u32 }
+scene::VfxCpuTimes impl Clone	derive(Clone)
+scene::VfxCpuTimes impl Copy	derive(Copy)
+scene::VfxCpuTimes impl Debug	derive(Debug)
+scene::VfxCpuTimes impl Default	derive(Default)
+scene::VfxCpuTimes impl PartialEq	derive(PartialEq)
 scene::VfxInstanceStats	pub struct VfxInstanceStats { pub id: u64, pub effect: String, pub live: u32, pub budget: u32, pub active: bool, pub age: f32 }
 scene::VfxInstanceStats impl Clone	derive(Clone)
 scene::VfxInstanceStats impl Debug	derive(Debug)
@@ -2886,8 +3125,12 @@ scene::VfxLibrary	pub struct VfxLibrary { .. }
 scene::VfxLibrary impl Debug	derive(Debug)
 scene::VfxLibrary impl Default	derive(Default)
 scene::VfxLibrary::add	pub fn add(&mut self, _: VfxSystemDef) -> Result<u32, VfxFormatError>
+scene::VfxLibrary::add_cooked_image	pub fn add_cooked_image(&mut self, _: &str, _: &regia_asset::CookedImage) -> Result<(), crate::art::VfxArtError>
 scene::VfxLibrary::add_cpu_mesh	pub fn add_cpu_mesh(&mut self, _: &str, _: &regia_asset::CpuMesh) -> Result<(), VfxMeshError>
+scene::VfxLibrary::add_material_graph	pub fn add_material_graph(&mut self, _: &str, _: &regia_matgraph::MaterialGraph) -> Result<(), regia_matgraph::CookedParticleError>
 scene::VfxLibrary::add_mesh	pub fn add_mesh(&mut self, _: &str, _: VfxMesh)
+scene::VfxLibrary::add_particle_graph	pub fn add_particle_graph(&mut self, _: &str, _: regia_matgraph::CookedParticleGraph)
+scene::VfxLibrary::add_texture	pub fn add_texture(&mut self, _: &str, _: crate::art::VfxTexture)
 scene::VfxLibrary::bind_meshes	pub fn bind_meshes(&self, _: &mut VfxInstance)
 scene::VfxLibrary::def	pub fn def(&self, _: u32) -> &VfxSystemDef
 scene::VfxLibrary::defs	pub fn defs(&self) -> &[VfxSystemDef]
@@ -2897,7 +3140,9 @@ scene::VfxLibrary::lut	pub fn lut(&self) -> &CurveLut
 scene::VfxLibrary::max_lifetime	pub fn max_lifetime(&self) -> f32
 scene::VfxLibrary::mesh	pub fn mesh(&self, _: &str) -> Option<&Arc<VfxMesh>>
 scene::VfxLibrary::new	pub fn new() -> Self
+scene::VfxLibrary::particle_graph	pub fn particle_graph(&self, _: &str) -> Option<&Arc<regia_matgraph::CookedParticleGraph>>
 scene::VfxLibrary::shape_mesh	pub fn shape_mesh(&self, _: &crate::format::ShapeDef) -> Result<Option<&Arc<VfxMesh>>, VfxMeshError>
+scene::VfxLibrary::texture	pub fn texture(&self, _: &str) -> Option<&Arc<crate::art::VfxTexture>>
 scene::VfxLibrary::upsert	pub fn upsert(&mut self, _: VfxSystemDef) -> Result<u32, VfxFormatError>
 scene::VfxScene	pub use VfxScene
 scene::VfxSceneCapture	pub struct VfxSceneCapture { .. }
@@ -3001,13 +3246,17 @@ significance::VfxSignificance	pub struct VfxSignificance { .. }
 significance::VfxSignificance impl Clone	derive(Clone)
 significance::VfxSignificance impl Debug	derive(Debug)
 significance::VfxSignificance impl Default	derive(Default)
+significance::VfxSignificance::active_caps	pub fn active_caps(&self) -> &SignificanceCaps
 significance::VfxSignificance::caps	pub fn caps(&self) -> &SignificanceCaps
+significance::VfxSignificance::crowd_caps	pub fn crowd_caps(&self) -> Option<&SignificanceCaps>
+significance::VfxSignificance::crowd_engaged	pub fn crowd_engaged(&self) -> bool
 significance::VfxSignificance::entries	pub fn entries(&self) -> impl Iterator<Item = SignificanceEntry> + '_
 significance::VfxSignificance::instance_priorities	pub fn instance_priorities(&self) -> &[(u64, f32)]
 significance::VfxSignificance::instance_priority	pub fn instance_priority(&self, _: u64) -> Option<f32>
 significance::VfxSignificance::priority_of	pub fn priority_of(&self, _: u64, _: &str) -> f32
 significance::VfxSignificance::score_now	pub fn score_now(&self, _: &VfxInstance, _: &VfxSystemDef) -> (f32, f32, bool)
 significance::VfxSignificance::set_caps	pub fn set_caps(&mut self, _: SignificanceCaps)
+significance::VfxSignificance::set_crowd_caps	pub fn set_crowd_caps(&mut self, _: Option<SignificanceCaps>)
 significance::VfxSignificance::set_instance_priority	pub fn set_instance_priority(&mut self, _: u64, _: Option<f32>) -> bool
 significance::VfxSignificance::set_system_priority	pub fn set_system_priority(&mut self, _: &str, _: Option<f32>) -> bool
 significance::VfxSignificance::set_view	pub fn set_view(&mut self, _: Option<SignificanceView>)
@@ -3173,6 +3422,22 @@ weather::CloudLookOverride	pub use CloudLookOverride
 weather::GUST_BASE_RATE_PER_S	pub const GUST_BASE_RATE_PER_S: f32
 weather::GUST_MIN_MEAN_M_PER_S	pub const GUST_MIN_MEAN_M_PER_S: f32
 weather::GUST_SPAWN_UPWIND_M	pub const GUST_SPAWN_UPWIND_M: f32
+weather::LightningBolt	pub struct LightningBolt { pub strike: u64, pub light: bool }
+weather::LightningBolt impl Clone	derive(Clone)
+weather::LightningBolt impl Component	derive(Component)
+weather::LightningBolt impl Copy	derive(Copy)
+weather::LightningBolt impl Debug	derive(Debug)
+weather::LightningBolt impl Eq	derive(Eq)
+weather::LightningBolt impl PartialEq	derive(PartialEq)
+weather::LightningMeshes	pub struct LightningMeshes { .. }
+weather::LightningMeshes impl Default	derive(Default)
+weather::LightningMeshes impl Resource	derive(Resource)
+weather::MAX_BOLT_DETAIL	pub const MAX_BOLT_DETAIL: u32
+weather::MAX_BRANCHES	pub const MAX_BRANCHES: u32
+weather::MAX_LIVE_STRIKES	pub const MAX_LIVE_STRIKES: usize
+weather::MAX_STROKES	pub const MAX_STROKES: u32
+weather::ParticulateConfig	pub use ParticulateConfig
+weather::ParticulateLook	pub use ParticulateLook
 weather::PrecipitationConfig	pub struct PrecipitationConfig { pub max_rain_mm_per_h: f32, pub max_snow_we_mm_per_h: f32, pub snow_all_below_c: f32, pub rain_all_above_c: f32, pub snow_ratio: f32, pub visible_drop_mm: f32, pub density_scale: f32, pub streak_exposure_s: f32, pub splashes: bool }
 weather::PrecipitationConfig impl Clone	derive(Clone)
 weather::PrecipitationConfig impl Copy	derive(Copy)
@@ -3186,6 +3451,22 @@ weather::PrecipitationRates	pub use PrecipitationRates
 weather::RAIN_CLASSES	pub const RAIN_CLASSES: usize
 weather::SNOW_CLASSES	pub const SNOW_CLASSES: usize
 weather::SNOW_FALL_SPEEDS_M_PER_S	pub const SNOW_FALL_SPEEDS_M_PER_S: [f32; SNOW_CLASSES]
+weather::STRIKE_END_EPSILON_S	pub const STRIKE_END_EPSILON_S: f64
+weather::Strike	pub struct Strike { pub position: [f32; 3], pub intensity: f32, pub seed: u64, pub duration_s: f32, pub color: [f32; 3], pub cloud_base_m: f32, pub bolt_radius_m: f32, pub bolt_radiance: f32, pub detail: u32, pub jaggedness: f32, pub branches: u32, pub strokes: u32, pub light_lumens: f32, pub light_radius_m: f32 }
+weather::Strike impl Clone	derive(Clone)
+weather::Strike impl Copy	derive(Copy)
+weather::Strike impl Debug	derive(Debug)
+weather::Strike impl Default	impl Default for Strike
+weather::Strike impl PartialEq	derive(PartialEq)
+weather::Strike::bolt_light	pub fn bolt_light(&self, _: f32) -> PointLight
+weather::Strike::bolt_material	pub fn bolt_material(&self, _: f32) -> CpuMaterial
+weather::Strike::channel_top	pub fn channel_top(&self) -> [f32; 3]
+weather::Strike::duration	pub fn duration(&self) -> f64
+weather::Strike::envelope	pub fn envelope(&self, _: f64) -> f32
+weather::Strike::is_over	pub fn is_over(&self, _: f64) -> bool
+weather::Strike::light_position	pub fn light_position(&self) -> [f32; 3]
+weather::Strike::sky_radiance	pub fn sky_radiance(&self, _: f64) -> [f32; 3]
+weather::Strike::tint	pub fn tint(&self) -> [f32; 3]
 weather::SurfaceConfig	pub struct SurfaceConfig { pub wet_mm: f32, pub dry_time_s: f32, pub drain_mm_per_h: f32, pub puddle_mm: f32, pub puddle_dry_time_s: f32, pub full_cover_m: f32, pub melt_mm_per_c_day: f32, pub melt_scale: f32 }
 weather::SurfaceConfig impl Clone	derive(Clone)
 weather::SurfaceConfig impl Copy	derive(Copy)
@@ -3200,6 +3481,7 @@ weather::SurfaceInputs impl Copy	derive(Copy)
 weather::SurfaceInputs impl Debug	derive(Debug)
 weather::SurfaceInputs impl PartialEq	derive(PartialEq)
 weather::SurfaceInputs::drying_factor	pub fn drying_factor(&self) -> f32
+weather::VfxHandle	pub use VfxHandle
 weather::VisibilityConfig	pub struct VisibilityConfig { pub couple_fog: bool, pub rain_visibility_m: f32, pub snow_visibility_m: f32 }
 weather::VisibilityConfig impl Clone	derive(Clone)
 weather::VisibilityConfig impl Copy	derive(Copy)
@@ -3284,8 +3566,12 @@ weather::blast_fronts_to_wind_sources	pub fn blast_fronts_to_wind_sources(_: Opt
 weather::blend_weather_rates	pub fn blend_weather_rates(_: PrecipitationRates, _: &[WeatherVolumeShare], _: &WeatherConfig) -> PrecipitationRates
 weather::blend_weather_states	pub fn blend_weather_states(_: WeatherState, _: &[WeatherVolumeShare]) -> WeatherState
 weather::blend_weather_volumes	pub fn blend_weather_volumes(_: Query<(Entity, &WeatherVolume, &GlobalTransform)>, _: Query<(Entity, &Camera, &GlobalTransform)>, _: Option<ResMut<Weather>>, _: Option<ResMut<WeatherVolumeProbe>>, _: Local<Vec<(Entity, WeatherVolumeShare)>>)
+weather::bolt_channels	pub fn bolt_channels(_: &Strike) -> Vec<Vec<[f32; 3]>>
+weather::bolt_geometry_hash	pub fn bolt_geometry_hash(_: &Strike) -> u64
+weather::bolt_mesh	pub fn bolt_mesh(_: &Strike) -> CpuMesh
 weather::draw_gust_front	pub fn draw_gust_front(_: u64, _: u64, _: f32, _: [f32; 2], _: f32, _: [f32; 3]) -> Option<GustFront>
 weather::drive_cloud_weather	pub use drive_cloud_weather
+weather::drive_lightning	pub fn drive_lightning(_: Option<Res<Time>>, _: Option<ResMut<Weather>>, _: Option<ResMut<SkyFlash>>, _: Option<ResMut<LightningMeshes>>, _: BoltQuery<'_, '_>, _: Commands)
 weather::drive_scene_wind	pub fn drive_scene_wind(_: Option<Res<Weather>>, _: Option<Res<WeatherConfig>>, _: Option<Res<CloudSettings>>, _: Option<ResMut<SceneWind>>, _: Local<bool>, _: Commands)
 weather::drive_surface_weather	pub fn drive_surface_weather(_: Option<Res<Time>>, _: Option<Res<Weather>>, _: Option<Res<WeatherConfig>>, _: Option<Res<TimeOfDay>>, _: Option<Res<SceneWind>>, _: Option<Res<CloudSettings>>, _: Option<Res<LevelSettings>>, _: Option<ResMut<SurfaceWeather>>, _: Local<bool>, _: Commands)
 weather::drive_weather_air	pub fn drive_weather_air(_: Option<Res<Weather>>, _: Option<Res<WeatherConfig>>, _: Option<Res<PrecipitationSettings>>, _: Option<Res<LevelSettings>>, _: Option<ResMut<WeatherAir>>, _: Local<bool>, _: Commands)
@@ -3297,10 +3583,12 @@ weather::inner_blend_weight	pub fn inner_blend_weight(_: f32, _: f32) -> f32
 weather::level_clouds	pub use level_clouds
 weather::load_weather_config	pub fn load_weather_config(_: &mut World)
 weather::medium_is_airless	pub fn medium_is_airless(_: Option<&LevelSettings>) -> bool
+weather::migrate_weather_config_ron	pub use migrate_weather_config_ron
 weather::rain_class_diameters_mm	pub fn rain_class_diameters_mm(_: &PrecipitationRates, _: &WeatherConfig, _: &mut[f32; RAIN_CLASSES])
 weather::rain_count_factor	pub fn rain_count_factor(_: &PrecipitationRates, _: &WeatherConfig) -> f32
 weather::rain_fall_speed_m_per_s	pub fn rain_fall_speed_m_per_s(_: f32) -> f32
 weather::scene_wind_surface_mean	pub fn scene_wind_surface_mean(_: &Weather, _: Option<&CloudSettings>, _: &WeatherConfig) -> SceneWind
+weather::sky_flash	pub fn sky_flash(_: &Weather) -> SkyFlash
 weather::snow_count_factor	pub fn snow_count_factor(_: &PrecipitationRates, _: &WeatherConfig) -> f32
 weather::start_level_weather	pub fn start_level_weather(_: Option<Res<WeatherConfig>>, _: Option<Res<Weather>>, _: Option<Res<LevelSettings>>, _: Commands)
 weather::step_surface_weather	pub fn step_surface_weather(_: &mut SurfaceWeather, _: &SurfaceInputs, _: &SurfaceConfig, _: f32)

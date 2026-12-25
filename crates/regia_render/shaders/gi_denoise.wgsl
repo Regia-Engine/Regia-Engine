@@ -13,8 +13,9 @@
 //
 // Buffers (one `vec4<f32>` per slot, row-major pixels):
 //   frame_in: 3 per pixel  - noisy rgb, guide (normal xyz, depth), motion (xy).
-//   history:  3 per pixel  - colour rgb + history length, moments (m1, m2), previous guide.
-//   acc:      2 per pixel  - temporal colour rgb + length, (m1, m2, dz/dx, dz/dy).
+//   history:  3 per pixel  - colour rgb + history length, moments (m1, m2) + short (s0, s1),
+//                            previous guide.
+//   acc:      3 per pixel  - temporal colour rgb + length, (m1, m2, dz/dx, dz/dy), short (s0, s1).
 //   src, dst: 1 per pixel  - colour rgb + variance (the à-trous ping-pong).
 //   blocks:   1 per anti-lag square - the square's blend floor (x).
 // Entry points, dispatched in order: reproject, antilag, temporal, variance, atrous × N,
@@ -33,6 +34,9 @@ struct Params {
     extra: vec4<f32>,
     // antilag_sigma, square side, squares per row, squares per column.
     antilag: vec4<f32>,
+    // fast_frames (0 = off), fast_band, fast_floor, fast_restart: the short-average change
+    // detector (rule (a), Yang et al. 2009 / an EWMA control chart).
+    fast: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -148,8 +152,9 @@ fn reproject(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let i = pixel(p);
     let g = guide_at(i);
-    acc[2u * i] = vec4<f32>(0.0);
-    acc[2u * i + 1u] = vec4<f32>(0.0);
+    acc[3u * i] = vec4<f32>(0.0);
+    acc[3u * i + 1u] = vec4<f32>(0.0);
+    acc[3u * i + 2u] = vec4<f32>(0.0);
     if !has_surface(g.w) || (params.size.w & 1u) == 0u {
         return;
     }
@@ -161,6 +166,7 @@ fn reproject(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var hc = vec3<f32>(0.0);
     var hm = vec2<f32>(0.0);
+    var hs = vec2<f32>(0.0);
     var hl = 0.0;
     var ws = 0.0;
     let base = floor(q);
@@ -184,13 +190,15 @@ fn reproject(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         hc += wt * h_color.xyz;
         hm += wt * h_moments.xy;
+        hs += wt * h_moments.zw;
         hl += wt * h_color.w;
         ws += wt;
     }
     if ws >= MIN_HISTORY_WEIGHT {
         let inv = 1.0 / ws;
-        acc[2u * i] = vec4<f32>(hc * inv, hl * inv);
-        acc[2u * i + 1u] = vec4<f32>(hm * inv, 1.0, 0.0);
+        acc[3u * i] = vec4<f32>(hc * inv, hl * inv);
+        acc[3u * i + 1u] = vec4<f32>(hm * inv, 1.0, 0.0);
+        acc[3u * i + 2u] = vec4<f32>(hs * inv, 0.0, 0.0);
     }
 }
 
@@ -217,13 +225,13 @@ fn antilag(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
             let j = pixel(q);
-            if acc[2u * j + 1u].z <= 0.0 || !has_surface(guide_at(j).w) {
+            if acc[3u * j + 1u].z <= 0.0 || !has_surface(guide_at(j).w) {
                 continue;
             }
             let lc = luminance(input_color(j));
             sum_c += lc;
             sum_cc += lc * lc;
-            sum_h += luminance(acc[2u * j].xyz);
+            sum_h += luminance(acc[3u * j].xyz);
             count += 1u;
         }
     }
@@ -251,14 +259,25 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = pixel(p);
     let g = guide_at(i);
     if !has_surface(g.w) {
-        acc[2u * i] = vec4<f32>(0.0);
-        acc[2u * i + 1u] = vec4<f32>(0.0);
+        acc[3u * i] = vec4<f32>(0.0);
+        acc[3u * i + 1u] = vec4<f32>(0.0);
+        acc[3u * i + 2u] = vec4<f32>(0.0);
         return;
     }
     let c = input_color(i);
     let l = luminance(c);
-    let r0 = acc[2u * i];
-    let r1 = acc[2u * i + 1u];
+    let r0 = acc[3u * i];
+    let r1 = acc[3u * i + 1u];
+    // The short average (rule (a)): a fast exponential average of the input luminance beside the
+    // long history. A pixel with no history starts it at this frame's value.
+    let fast_on = params.fast.x > 0.0;
+    let fast_alpha = 1.0 / max(params.fast.x, 1.0);
+    var short = vec2<f32>(l, l * l);
+    if fast_on && r1.z > 0.0 {
+        let rs = acc[3u * i + 2u];
+        short = vec2<f32>(rs.x + (l - rs.x) * fast_alpha, rs.y + (l * l - rs.y) * fast_alpha);
+    }
+    acc[3u * i + 2u] = vec4<f32>(short, 0.0, 0.0);
     var color = c;
     var moments = vec2<f32>(l, l * l);
     var len = 1.0;
@@ -270,13 +289,32 @@ fn temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         if antilag_floor > 0.0 {
             len = min(len, max(1.0 / antilag_floor, 1.0));
         }
+        // Rule (a): the long history's luminance mean against the short mean. Where they are
+        // apart by more than `fast_band` standard errors of the short mean (the long history's
+        // steady-state standard deviation scaled by the short average's own averaging, an EWMA
+        // control chart) plus `fast_floor` of the value, the light changed and the history is cut.
+        // A history no longer than the short window is not tested: its long moments are as young
+        // as the short mean, so its variance estimate is too poor to set a band, and it cannot hold
+        // light older than the short average anyway. A cut also restarts the short average at this
+        // frame's value, so the next frames compare two fresh averages instead of a stale short
+        // mean against a one-sample long mean.
+        if fast_on && r0.w >= params.fast.x {
+            let long_var = max(r1.y - r1.x * r1.x, 0.0);
+            let short_se = sqrt(long_var) * sqrt(fast_alpha / (2.0 - fast_alpha));
+            let scale = max(abs(short.x), abs(r1.x));
+            let threshold = params.fast.y * short_se + params.fast.z * scale;
+            if abs(short.x - r1.x) > threshold {
+                len = min(len, params.fast.w);
+                acc[3u * i + 2u] = vec4<f32>(l, l * l, 0.0, 0.0);
+            }
+        }
         let a = max(max(1.0 / len, params.temporal.x), antilag_floor);
         let am = max(max(1.0 / len, params.temporal.y), antilag_floor);
         color = r0.xyz + (c - r0.xyz) * a;
         moments = vec2<f32>(r1.x + (l - r1.x) * am, r1.y + (l * l - r1.y) * am);
     }
-    acc[2u * i] = vec4<f32>(color, len);
-    acc[2u * i + 1u] = vec4<f32>(moments, depth_gradient(p, g.w));
+    acc[3u * i] = vec4<f32>(color, len);
+    acc[3u * i + 1u] = vec4<f32>(moments, depth_gradient(p, g.w));
 }
 
 @compute @workgroup_size(8, 8)
@@ -291,8 +329,8 @@ fn variance(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst[i] = vec4<f32>(0.0);
         return;
     }
-    let a0 = acc[2u * i];
-    let a1 = acc[2u * i + 1u];
+    let a0 = acc[3u * i];
+    let a1 = acc[3u * i + 1u];
     let len = a0.w;
     let temporal_variance = max(a1.y - a1.x * a1.x, 0.0);
     if len >= params.extra.y {
@@ -316,8 +354,8 @@ fn variance(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
             let w = geometry_weight(g, a1.zw, gq, vec2<f32>(f32(dx), f32(dy)));
-            let c0 = acc[2u * j];
-            let c1 = acc[2u * j + 1u];
+            let c0 = acc[3u * j];
+            let c1 = acc[3u * j + 1u];
             sc += w * c0.xyz;
             s1 += w * c1.x;
             s2 += w * c1.y;
@@ -346,7 +384,7 @@ fn atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst[i] = vec4<f32>(0.0);
         return;
     }
-    let grad = acc[2u * i + 1u].zw;
+    let grad = acc[3u * i + 1u].zw;
     let center = src[i];
     // 3×3 Gaussian of the variance over the neighbours on the same surface.
     var gv = 0.0;
@@ -410,12 +448,12 @@ fn store_history(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let i = pixel(p);
-    let a0 = acc[2u * i];
+    let a0 = acc[3u * i];
     var color = a0.xyz;
     if (params.size.w & 2u) != 0u {
         color = src[i].xyz;
     }
     history[3u * i] = vec4<f32>(color, a0.w);
-    history[3u * i + 1u] = vec4<f32>(acc[2u * i + 1u].xy, 0.0, 0.0);
+    history[3u * i + 1u] = vec4<f32>(acc[3u * i + 1u].xy, acc[3u * i + 2u].x, acc[3u * i + 2u].y);
     history[3u * i + 2u] = guide_at(i);
 }

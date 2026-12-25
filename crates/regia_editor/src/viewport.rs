@@ -396,7 +396,7 @@ impl GizmoMode {
 }
 
 /// The tool's name in the viewport's Tools menu.
-fn tool_label(mode: GizmoMode) -> String {
+pub(crate) fn tool_label(mode: GizmoMode) -> String {
     match mode {
         GizmoMode::Select => tr!("ed-viewport-tool-select", "Select"),
         GizmoMode::Translate => tr!("ed-viewport-tool-translate", "Move"),
@@ -942,6 +942,13 @@ pub fn pick_hit_in_view<I: crate::picking::IdLookup + ?Sized>(
 thread_local! {
     /// Id-buffer requests the viewport panes drawn on this thread made (one per pane frame that
     /// wanted ids; the hover pre-highlight never adds one, ADR-7769). A test probe.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static PANE_ID_REQUESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1277,6 +1284,7 @@ pub fn viewport_panel(
     world.insert_resource(view.layout);
     if view.camera != camera {
         world.insert_resource(view.camera);
+        crate::agent_presence::note_user_camera(world);
     }
 }
 
@@ -1635,6 +1643,9 @@ fn viewport_toolbar(
                     resolution_preview_toolbar(ui, world, instance);
                     // The active pane's view mode, exposure and screen percentage (ADR-7770).
                     pane_display_menus(ui, layout);
+                    world.insert_resource(regia_terrain::ScatterLodDebug {
+                        enabled: layout.display(active_pane).view_mode == crate::views::ViewMode::ScatterLod,
+                    });
                     // Theme, language and text picker for the viewed world's runtime UI (ADR-13377).
                     crate::ui_theme_preview::ui_preview_menu(ui, world);
                     ui.menu_button(tr!("ed-viewport-show", "Show"), |ui| {
@@ -1747,6 +1758,31 @@ fn viewport_toolbar(
             }
             // Rebuild while editing (ADR-13247): the `nav.auto_rebuild` preference and its state.
             crate::nav_auto_rebuild::show_menu_items(ui, world);
+            ui.separator();
+            // Agent changes outline (spec 146 § 7): not a ShowFlags bit.
+            let mut agent_changes = crate::agent_presence::highlight_menu_on(world);
+            if crate::agent_parity::action_toggle(
+                ui,
+                &crate::agent_parity::VIEW_SHOW_AGENT_CHANGES,
+                &mut agent_changes,
+            )
+            .changed()
+            {
+                crate::agent_presence::set_highlight_menu(world, agent_changes);
+            }
+            if crate::agent_presence::has_focus(world)
+                && crate::agent_parity::action_menu_item(ui, &crate::agent_parity::VIEW_FOLLOW).clicked()
+            {
+                let _ = crate::agent_presence::follow_agent(world);
+                ui.close();
+            }
+            if crate::agent_presence::is_following(world)
+                && crate::agent_parity::action_menu_item(ui, &crate::agent_parity::VIEW_STOP_FOLLOWING)
+                    .clicked()
+            {
+                crate::agent_presence::stop_following(world);
+                ui.close();
+            }
         });
                 }
                 Group::Tools => {
@@ -2225,6 +2261,17 @@ fn pane_display_menus(ui: &mut egui::Ui, layout: &mut ViewportLayout) {
                         n = i + 1
                     ),
                 );
+            }
+            ui.selectable_value(
+                &mut display.view_mode,
+                crate::views::ViewMode::ScatterLod,
+                tr!("ed-viewport-scatter-lod", "Scatter LOD"),
+            );
+            if display.view_mode == crate::views::ViewMode::ScatterLod {
+                ui.label(tr!(
+                    "ed-scatter-lod-legend",
+                    "Green mesh LOD 0, yellow LOD 1, orange LOD 2, red LOD 3+, magenta fading, cyan impostor"
+                ));
             }
             ui.menu_button(tr!("ed-viewport-buffer-views", "Buffer views"), |ui| {
                 for (name, label) in crate::views::BUFFER_VIEWS {
@@ -3175,6 +3222,7 @@ fn viewport_pane(
     // Terrain tool (perspective panes): brush outline + status, then its input. While it is
     // on, the left button sculpts instead of box-selecting or picking.
     if kind == crate::views::ViewKind::Perspective && !possessed && !kit_painting {
+        crate::terrain_corridor::paint_overlay(ui, world, &camera, response.rect);
         crate::terrain_tool::paint_overlay(ui, world, &camera, response.rect);
         crate::terrain_tool::viewport_input(ui, world, &response, &camera, size_vec);
         // The cloth panel's paint mode (spec 55 § 6): left-drag paints the sim mesh.
@@ -3838,8 +3886,10 @@ fn viewport_pane(
             && !secondary_down
             && ui.input(|i| i.key_pressed(egui::Key::M));
         let measuring_now = crate::measure_tool::MeasureTool::is_active(world);
-        let leave =
-            measuring_now && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let follow_stopped = crate::agent_presence::take_escape(ui, world);
+        let leave = !follow_stopped
+            && measuring_now
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut stamps = world.get_resource::<StepKeyFrame>().copied().unwrap_or_default();
         if (toggle || leave) && first_in_frame(&mut stamps.measure, ui.ctx().cumulative_frame_nr()) {
             world.insert_resource(stamps);

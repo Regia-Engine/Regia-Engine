@@ -229,7 +229,8 @@ pub(crate) fn bandwidth(world: &mut World, params: &Value) -> Result<Value, RpcE
     } else {
         regia_net::send::DEFAULT_TICK_HZ
     };
-    let second = (f64::from(tick(world).0) / hz) as u64;
+    let now = tick(world);
+    let second = (f64::from(now.0) / hz) as u64;
     let Some(interest) = world.get_resource::<NetInterest>() else {
         return Ok(json!({ "pipeline": false, "peers": [] }));
     };
@@ -274,6 +275,8 @@ pub(crate) fn bandwidth(world: &mut World, params: &Value) -> Result<Value, RpcE
             "resyncs": c.resyncs,
             "tier_held": c.tier_held,
             "tier_sent": { "near": c.tier_sent[0], "mid": c.tier_sent[1], "far": c.tier_sent[2] },
+            "carry": pi.send.carry,
+            "send_age": send_age(interest, pi, now),
             "by": by,
             "keys": keys,
         }));
@@ -290,6 +293,64 @@ pub(crate) fn bandwidth(world: &mut World, params: &Value) -> Result<Value, RpcE
             "band_radii_m": bands,
         },
     }))
+}
+
+/// The distance band of one held entity: the profile's rate tier when it has tiers, else the
+/// third of its spatial radius; a world-relevant or undistanced entity is near.
+fn age_band(profile: Option<&regia_net::profile::NetProfile>, distance: Option<f32>) -> usize {
+    let (Some(profile), Some(d)) = (profile, distance) else {
+        return 0;
+    };
+    if let Some(tiers) = profile.rate_tiers.as_ref() {
+        return tiers.tier(d) as usize;
+    }
+    match profile.relevance {
+        RelevanceShape::Spatial { radius, .. } if radius > 0.0 => ((3.0 * d / radius) as usize).min(2),
+        _ => 0,
+    }
+}
+
+/// Ticks since each held entity's last sent record, by distance band: `count`, `never` (held but
+/// never sent), and nearest-rank `p50`, `p95`, `max` over the sent ones. A still entity has
+/// nothing to send, so its age grows without the budget holding it back; read the bands next to
+/// `deferred` and `starved`.
+fn send_age(interest: &NetInterest, pi: &regia_net::relevance::PeerInterest, now: NetTick) -> Value {
+    let mut ages: [Vec<u32>; 3] = Default::default();
+    let mut never = [0u32; 3];
+    for ((id, st), (_, send)) in pi.entity_states().zip(pi.send_states()) {
+        let band = age_band(interest.profile_of(id).map(|(_, p)| p), st.distance);
+        match send.last_sent {
+            Some(t) => {
+                if let Some(v) = ages.get_mut(band) {
+                    v.push(now.0.saturating_sub(t.0));
+                }
+            }
+            None => {
+                if let Some(n) = never.get_mut(band) {
+                    *n += 1;
+                }
+            }
+        }
+    }
+    let rank = |v: &[u32], q: f64| -> u32 {
+        let at = ((q * v.len() as f64).ceil() as usize).saturating_sub(1);
+        v.get(at).copied().unwrap_or(0)
+    };
+    let mut out = serde_json::Map::new();
+    for ((name, mut v), never) in ["near", "mid", "far"].into_iter().zip(ages).zip(never) {
+        v.sort_unstable();
+        out.insert(
+            name.into(),
+            json!({
+                "count": v.len() as u32 + never,
+                "never": never,
+                "p50": rank(&v, 0.5),
+                "p95": rank(&v, 0.95),
+                "max": v.last().copied().unwrap_or(0),
+            }),
+        );
+    }
+    Value::Object(out)
 }
 
 /// `net.set_client_rate`: overrides one peer's rate (dev builds, spec 72).
@@ -569,6 +630,41 @@ mod tests {
         }
     }
 
+    /// `send_age` bands: rate tiers win over radius thirds; no profile or no distance is near.
+    #[test]
+    fn send_age_band_follows_tiers_then_radius_thirds() {
+        let spatial = NetProfile {
+            relevance: RelevanceShape::Spatial {
+                radius: 90.0,
+                hysteresis: 0.0,
+            },
+            ..NetProfile::default()
+        };
+        assert_eq!(age_band(Some(&spatial), Some(10.0)), 0);
+        assert_eq!(age_band(Some(&spatial), Some(45.0)), 1);
+        assert_eq!(age_band(Some(&spatial), Some(80.0)), 2);
+        // Lingering past the radius stays far.
+        assert_eq!(age_band(Some(&spatial), Some(400.0)), 2);
+        assert_eq!(age_band(Some(&spatial), None), 0);
+        assert_eq!(age_band(None, Some(80.0)), 0);
+        let tiered = NetProfile {
+            rate_tiers: Some(regia_net::profile::RateTiers {
+                near_m: 5.0,
+                mid_m: 20.0,
+                mid_every: 2,
+                far_hz: 1.0,
+            }),
+            ..spatial.clone()
+        };
+        assert_eq!(age_band(Some(&tiered), Some(10.0)), 1);
+        assert_eq!(age_band(Some(&tiered), Some(30.0)), 2);
+        let world = NetProfile {
+            relevance: RelevanceShape::World,
+            ..NetProfile::default()
+        };
+        assert_eq!(age_band(Some(&world), Some(1e6)), 0);
+    }
+
     /// Spec 72 § 13 test 13: every method round-trips; `why_not_relevant` names the stage; each
     /// error reason is produced.
     #[test]
@@ -633,6 +729,23 @@ mod tests {
                 .as_object()
                 .is_some_and(|k| k.contains_key("Hp"))
         );
+        // Both held entities were spawned on the client within the run: each band's count adds
+        // up to the held set, none is unsent, and no age exceeds the ticks run.
+        let age = &bw["peers"][0]["send_age"];
+        let held: u64 = ["near", "mid", "far"]
+            .iter()
+            .filter_map(|b| age[*b]["count"].as_u64())
+            .sum();
+        assert_eq!(held, 2, "{age}");
+        assert_eq!(age["near"]["never"], 0, "{age}");
+        assert!(age["near"]["count"].as_u64().is_some_and(|n| n >= 1), "{age}");
+        assert!(
+            ["near", "mid", "far"]
+                .iter()
+                .all(|b| age[*b]["max"].as_u64().is_some_and(|m| m <= 4)),
+            "{age}"
+        );
+        assert!(bw["peers"][0]["carry"].is_number());
         let bw = bandwidth(sv, &json!({ "by": "entity" })).expect("bandwidth by entity");
         assert_eq!(bw["peers"].as_array().map(Vec::len), Some(1));
         let rate = set_client_rate(sv, &json!({ "peer": p, "bytes_per_second": 8192 })).expect("rate");

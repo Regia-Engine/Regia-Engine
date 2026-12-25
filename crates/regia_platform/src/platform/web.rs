@@ -102,6 +102,18 @@ pub(crate) fn microphone_permission() -> crate::services::MicrophonePermission {
 
 pub(crate) fn request_microphone_permission() {}
 
+/// The system document picker is Android only.
+pub(crate) fn start_document_pick(_mimes: &str) -> Result<(), crate::services::ServiceError> {
+    Err(crate::services::ServiceError::Unsupported(
+        "pick_document: the system document picker is Android only",
+    ))
+}
+
+/// Never reached: [`start_document_pick`] always fails here.
+pub(crate) fn poll_document_pick() -> Option<crate::services::PickResult> {
+    None
+}
+
 /// Browser text input overlays are not installed yet.
 #[cfg(has_window)]
 pub(crate) fn set_soft_input_visible(_visible: bool) {}
@@ -122,6 +134,11 @@ pub struct GamepadDeviceInfo {
 /// Gamepad discovery is delegated to the input backend.
 pub fn enumerate_gamepads() -> Vec<GamepadDeviceInfo> {
     Vec::new()
+}
+
+/// `None` in the browser: controller axes belong to the input backend.
+pub fn native_pad_axes() -> Option<Vec<crate::NativePadAxes>> {
+    None
 }
 
 /// Rumble requires a browser input backend with actuator support.

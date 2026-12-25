@@ -977,11 +977,13 @@ pub enum ProfilerTab {
     Timeline,
     /// The deterministic tick profile per system and the det debug draw switch (ADR-8562).
     Lockstep,
+    /// Ranked causes from `profiler.advise` (ADR-16416).
+    Advise,
 }
 
 impl ProfilerTab {
     /// Every tab, in the window's order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Flame,
         Self::Timeline,
         Self::History,
@@ -989,6 +991,7 @@ impl ProfilerTab {
         Self::Memory,
         Self::Compare,
         Self::Lockstep,
+        Self::Advise,
     ];
 
     /// The tab's label.
@@ -1002,6 +1005,7 @@ impl ProfilerTab {
             Self::Compare => "Compare",
             Self::Timeline => "Timeline",
             Self::Lockstep => "Lockstep",
+            Self::Advise => "Advise",
         }
     }
 }

@@ -741,6 +741,28 @@ impl TerrainMap {
         central_normal([spacing_x, spacing_z], x, z, |x, z| self.sample_bilinear(x, z))
     }
 
+    /// Compass aspect (the downhill bearing) at world XZ, degrees clockwise from +Z (north), in
+    /// `[0, 360)`. The normal's horizontal part points downhill, so it is passed straight to
+    /// [`crate::aspect_degrees`]; flat ground has no bearing and reads 0.
+    pub fn aspect_at(&self, x: f32, z: f32) -> f32 {
+        let n = self.normal_at(x, z);
+        crate::aspect_degrees(n[0], n[2])
+    }
+
+    /// Ridge/hollow curvature at world XZ, measured over `radius_m`: +1 on a ridge, -1 in a
+    /// hollow, 0 on a plane or a constant slope. Reads the centre and its four axis neighbours at
+    /// `radius_m` through [`Self::sample_bilinear`], the same four neighbours the GPU path and
+    /// [`crate::curvature`] use.
+    pub fn curvature_at(&self, x: f32, z: f32, radius_m: f32) -> f32 {
+        let h = self.sample_bilinear(x, z);
+        let mean = 0.25
+            * (self.sample_bilinear(x - radius_m, z)
+                + self.sample_bilinear(x + radius_m, z)
+                + self.sample_bilinear(x, z - radius_m)
+                + self.sample_bilinear(x, z + radius_m));
+        crate::curvature(h, mean, radius_m)
+    }
+
     /// Bilinear height at sample `(col, row)` plus the fractions `(fu, fv)` in `[0, 1)`, with the
     /// same border clamp and the same arithmetic as [`TerrainMap::sample_bilinear_grid`]. The
     /// integer part never passes through `f32`, so two maps that hold the same samples at an

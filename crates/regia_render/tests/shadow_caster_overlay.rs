@@ -10,11 +10,15 @@
 //! frame its live cascades equal the other renderer's texel for texel and its pictures are the
 //! same bytes. A renderer that draws the final frame from scratch agrees too. When the box holds
 //! still for the rest period it rejoins the static pages, and the maps still agree.
+//!
+//! A crowd of movers large enough to put each cascade's overlay pages on its own task draws the
+//! same maps and pictures with the parallel shadow plan (ADR-2074) as without it.
 
 use regia_core::math::{Mat4, Vec3};
 use regia_render::{
-    DirectionalLightUniform, FogSettings, FrameMesh, FrameQuality, FrameRenderer, FrameScene, LabMaterial,
-    LabVertex, RenderDevice, RenderProfile, RenderProfilePreset, ShadowCacheReport, ShadowCast, box_mesh,
+    DirectionalLightUniform, FogSettings, FrameMesh, FramePipelining, FrameQuality, FrameRenderer,
+    FrameScene, LabMaterial, LabVertex, RenderDevice, RenderProfile, RenderProfilePreset, ShadowCacheReport,
+    ShadowCast, box_mesh,
 };
 
 /// One GPU test of this binary at a time: each test opens its own headless device, and concurrent
@@ -30,6 +34,8 @@ const CASCADES: usize = 2;
 const FIELD: usize = 8;
 /// Frames the moving box must hold still to rejoin the static pages (`OVERLAY_REST_FRAMES`).
 const REST_FRAMES: usize = 60;
+/// Movers in the crowd: past the 256 casters at which the overlay's cascades run one task each.
+const CROWD: usize = 300;
 
 struct Geometry {
     ground: (Vec<LabVertex>, Vec<u32>),
@@ -76,6 +82,19 @@ impl Geometry {
         }
     }
 
+    /// The ground, the static field, and a crowd of small boxes `step` strides along their paths.
+    fn crowd(&self, step: usize) -> Vec<FrameMesh<'_>> {
+        let mut out = self.meshes(-1.5);
+        for i in 0..CROWD {
+            let (col, row) = ((i % 20) as f32, (i / 20) as f32);
+            let stride = 0.03 + (i % 7) as f32 * 0.01;
+            let x = -2.8 + col * 0.28 + stride * step as f32;
+            let at = Vec3::new(x, 0.5 + (i % 5) as f32 * 0.15, -2.6 + row * 0.35);
+            out.push(self.mesh(1000 + i as u64, 4, &self.cube, at));
+        }
+        out
+    }
+
     /// The ground, the static field, and the moving box at `mover_x`.
     fn meshes(&self, mover_x: f32) -> Vec<FrameMesh<'_>> {
         let mut out = vec![self.mesh(1, 1, &self.ground, Vec3::new(0.0, -0.05, 0.0))];
@@ -90,8 +109,13 @@ impl Geometry {
 }
 
 fn quality() -> FrameQuality {
+    quality_with(FramePipelining::OFF)
+}
+
+fn quality_with(frame_pipelining: FramePipelining) -> FrameQuality {
     let base = FrameQuality::from_profile(&RenderProfile::from_preset(RenderProfilePreset::DesktopHigh));
     FrameQuality {
+        frame_pipelining,
         csm_cascade_count: CASCADES as u32,
         csm_resolution: 512,
         local_shadow_atlas_size: 512,
@@ -346,4 +370,41 @@ fn a_mover_that_holds_still_rejoins_the_static_pages() {
         !report.caster_overlay && report.overlay_static_bytes == 0,
         "{report:?}"
     );
+}
+
+#[test]
+fn a_crowd_draws_the_same_maps_with_the_parallel_shadow_plan() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let geometry = Geometry::new();
+    let mut serial = FrameRenderer::new();
+    let mut parallel = FrameRenderer::new();
+    let mut most_casters = 0;
+    let mut overlay_pages = 0;
+    for step in 0..8 {
+        let frame = |renderer: &mut FrameRenderer, pipelining| {
+            let mut scene = scene(geometry.crowd(step));
+            scene.quality = quality_with(pipelining);
+            renderer.render_offscreen(&device, &scene).expect("frame")
+        };
+        let a = frame(&mut serial, FramePipelining::OFF);
+        let b = frame(&mut parallel, FramePipelining::ON);
+        let apart = texels_apart(&maps(&device, &serial), &maps(&device, &parallel));
+        assert_eq!(apart, 0, "step {step}: {apart} cascade texels differ");
+        let pixels = bytes_apart(&a.pixels, &b.pixels);
+        assert_eq!(pixels, 0, "step {step}: {pixels} pixels differ");
+        let (one, other) = (serial.shadow_cache_report(), parallel.shadow_cache_report());
+        assert_eq!(one.overlay_pages, other.overlay_pages, "step {step}");
+        assert_eq!(one.dirty_pages, other.dirty_pages, "step {step}");
+        most_casters = most_casters.max(other.overlay_casters);
+        overlay_pages += other.overlay_pages.len();
+    }
+    assert!(parallel.frame_pipelining().parallel_shadow_plan);
+    assert!(
+        most_casters as usize >= 256,
+        "the crowd must reach the parallel overlay rounds ({most_casters} overlay casters)"
+    );
+    assert!(overlay_pages > 0, "the crowd must rebuild overlay pages");
 }

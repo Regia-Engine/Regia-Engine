@@ -260,11 +260,14 @@ impl WorldGeom {
             .sum::<usize>() as u64;
         let runtime = 0u64;
         #[cfg(feature = "stage_b")]
-        let (index, pyramid, axis) = (
-            (self.query_index.resident_bytes() + self.seg_index.resident_bytes()) as u64,
-            self.height_pyramid.resident_bytes() as u64,
-            0u64,
-        );
+        let (index, pyramid, axis) = {
+            let q = self.query_table_bytes();
+            (
+                q.query_index + q.column_directory + q.segment_tables,
+                q.height_pyramid,
+                0u64,
+            )
+        };
         #[cfg(not(feature = "stage_b"))]
         let (index, pyramid, axis) = (0, 0, 0);
         [counts, cooked_tris, runtime, index, pyramid, axis]
@@ -304,10 +307,7 @@ impl WorldGeom {
         let bytes = (size_of::<Self>() + tris + counts + overrides + cuts + c.tile_levels.capacity()) as u64
             + self.pages.heap_bytes();
         #[cfg(feature = "stage_b")]
-        let bytes = bytes
-            + self.query_index.resident_bytes() as u64
-            + self.seg_index.resident_bytes() as u64
-            + self.height_pyramid.resident_bytes() as u64;
+        let bytes = bytes + self.query_table_bytes().total();
         bytes
     }
 }
@@ -497,21 +497,69 @@ pub(crate) fn query_triangles(
     Ok((triangles, ids))
 }
 
-/// Bytes of the query index, the segment tables and the height pyramid. `sim_ground_bytes` adds
-/// these so the cook's estimate tracks [`WorldGeom::resident_bytes`] (ADR-10448). The ground
-/// coordinate table is not here: the load does not keep it.
+/// Resident bytes of the query tables a load builds beside the cooked section (feature `stage_b`,
+/// spec 121 § 11, ADR-16111). The loaded [`WorldGeom::query_table_bytes`] and the cook's
+/// [`QueryTableBytes::of_cooked`] read the same table sizes through one function, so the sim-ground
+/// estimate counts each table as the run time holds it. The ground-coordinate axis is not a table
+/// here: the load does not keep it (ADR-10448).
 #[cfg(feature = "stage_b")]
-#[must_use]
-pub(crate) fn stage_b_accounted_bytes(cooked: &WorldGeomCooked) -> u64 {
-    let Ok((triangles, ids)) = query_triangles(cooked) else {
-        return 0;
-    };
-    let index = crate::query_index::QueryIndex::build(&triangles, &ids, &cooked.settings)
-        .map(|index| index.resident_bytes())
-        .unwrap_or(0);
-    let seg = crate::query_seg_index::SegIndex::build(&triangles, &ids, cooked)
-        .map(|index| index.resident_bytes())
-        .unwrap_or(0);
-    let pyramid = crate::query_pyramid::HeightPyramid::build(cooked, None).resident_bytes();
-    (index + seg + pyramid) as u64
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryTableBytes {
+    /// The query index: column lists, wall lists and the canonical-rank table.
+    pub query_index: u64,
+    /// The fine column directory and its box table (ADR-8817), held by the query index.
+    pub column_directory: u64,
+    /// The segment and disc-push tables (ADR-8815).
+    pub segment_tables: u64,
+    /// The per-tile height pyramid.
+    pub height_pyramid: u64,
+}
+
+#[cfg(feature = "stage_b")]
+impl QueryTableBytes {
+    /// The sum of the four tables.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.query_index + self.column_directory + self.segment_tables + self.height_pyramid
+    }
+
+    /// The table sizes a load of `cooked` would hold: the same builders on the same triangle
+    /// list, run at cook time. The pyramid is built without the decoder's per-tile folds, which
+    /// change the build's speed but not the tables (`decoder_folds_build_the_same_pyramid`).
+    ///
+    /// # Errors
+    ///
+    /// The error the load returns for the same section when a table does not build.
+    pub fn of_cooked(cooked: &WorldGeomCooked) -> Result<Self, GeomLoadError> {
+        let (triangles, ids) = query_triangles(cooked)?;
+        let index = crate::query_index::QueryIndex::build(&triangles, &ids, &cooked.settings)?;
+        let seg = crate::query_seg_index::SegIndex::build(&triangles, &ids, cooked)?;
+        let pyramid = crate::query_pyramid::HeightPyramid::build(cooked, None);
+        Ok(Self::of_tables(&index, &seg, &pyramid))
+    }
+
+    /// The one size function both sides use.
+    pub(crate) fn of_tables(
+        index: &crate::query_index::QueryIndex,
+        seg: &crate::query_seg_index::SegIndex,
+        pyramid: &crate::query_pyramid::HeightPyramid,
+    ) -> Self {
+        let directory = index.fine.resident_bytes();
+        Self {
+            query_index: (index.resident_bytes() - directory) as u64,
+            column_directory: directory as u64,
+            segment_tables: seg.resident_bytes() as u64,
+            height_pyramid: pyramid.resident_bytes() as u64,
+        }
+    }
+}
+
+#[cfg(feature = "stage_b")]
+impl WorldGeom {
+    /// Resident bytes of the query tables this load holds, table by table. Their
+    /// [`QueryTableBytes::total`] is the query part of [`WorldGeom::resident_bytes`].
+    #[must_use]
+    pub fn query_table_bytes(&self) -> QueryTableBytes {
+        QueryTableBytes::of_tables(&self.query_index, &self.seg_index, &self.height_pyramid)
+    }
 }

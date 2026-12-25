@@ -437,6 +437,9 @@ impl AuditLog {
         if !assets.is_empty() {
             line["assets"] = json!(assets);
         }
+        if params.get("ignore_check").and_then(Value::as_bool) == Some(true) {
+            line["ignore_check"] = json!(true);
+        }
         if self.file.is_some() && self.written >= self.cap {
             self.rotate();
         }

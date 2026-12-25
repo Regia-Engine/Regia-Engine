@@ -4,8 +4,8 @@
 //! table and the renderer's count) and `material.set_shading` sets the skin, eye or standard
 //! model, its parameters and a fabric sheen lobe, or removes the component. The `emissive` model
 //! (ADR-10908) draws the material's emission only, exposed and fogged, with no light evaluated;
-//! both methods also report the material's `fog` and `sky_layer` switches and the renderer's
-//! sky-layer counts.
+//! both methods also report the material's `fog` and `sky_layer` switches, whether the entity
+//! draws as a sky mesh (`sky_mesh`, ADR-16538), and the renderer's sky-layer counts.
 //!
 //! The model belongs to the entity's material: entities that share its `Arc` draw with the first
 //! one's shading, and `material.shading` lists them under `shares_material_with`.
@@ -58,6 +58,11 @@ fn eye_json(e: &EyeShading) -> Value {
         "socket_occlusion": e.socket_occlusion,
         "occlusion_start": e.occlusion_start,
         "occlusion_end": e.occlusion_end,
+        "tear_roughness": e.tear_roughness,
+        "tear_weight": e.tear_weight,
+        "meniscus_strength": e.meniscus_strength,
+        "meniscus_v": e.meniscus_v,
+        "meniscus_width": e.meniscus_width,
     })
 }
 
@@ -119,6 +124,11 @@ fn entity_json(world: &World, entity: Entity) -> Value {
         // The material's own switches (ADR-10908): not edited here (the `Arc` is shared).
         map.insert("fog".into(), json!(material.fog));
         map.insert("sky_layer".into(), json!(material.sky_layer));
+        // A sky mesh (ADR-16538): the entity's `SkyMesh` marker or the material's own switch.
+        map.insert(
+            "sky_mesh".into(),
+            json!(material.sky_mesh || world.get::<regia_render::SkyMesh>(entity).is_some()),
+        );
         map.insert(
             "material_key".into(),
             json!(regia_render::shading_model::material_key(&material)),
@@ -245,6 +255,11 @@ fn edit_eye(mut e: EyeShading, o: &Map<String, Value>) -> Result<EyeShading, Rpc
     e.socket_occlusion = number(o, "socket_occlusion", e.socket_occlusion)?;
     e.occlusion_start = number(o, "occlusion_start", e.occlusion_start)?;
     e.occlusion_end = number(o, "occlusion_end", e.occlusion_end)?;
+    e.tear_roughness = number(o, "tear_roughness", e.tear_roughness)?;
+    e.tear_weight = number(o, "tear_weight", e.tear_weight)?;
+    e.meniscus_strength = number(o, "meniscus_strength", e.meniscus_strength)?;
+    e.meniscus_v = number(o, "meniscus_v", e.meniscus_v)?;
+    e.meniscus_width = number(o, "meniscus_width", e.meniscus_width)?;
     Ok(e)
 }
 
@@ -381,6 +396,8 @@ mod tests {
         assert_eq!(reply["before"]["model"], "skin");
         assert_eq!(reply["after"]["model"], "eye");
         assert_eq!(reply["after"]["eye"]["iris_depth"], 0.0);
+        assert_eq!(reply["after"]["eye"]["tear_weight"], 1.0);
+        assert_eq!(reply["after"]["eye"]["meniscus_strength"], 0.0);
         assert_eq!(
             reply["after"]["eye"]["iris_radius"].as_f64().map(|v| v as f32),
             Some(EyeShading::default().iris_radius)
@@ -395,6 +412,13 @@ mod tests {
         assert_eq!(reply["after"]["model"], "emissive");
         assert_eq!(reply["after"]["fog"], true);
         assert_eq!(reply["after"]["sky_layer"], false);
+        assert_eq!(reply["after"]["sky_mesh"], false);
+        // The `SkyMesh` marker (ADR-16538) shows on the entity, not on the shared material.
+        world.entity_mut(a).insert(regia_render::SkyMesh);
+        let sky = get(&mut world, &json!({ "entity": a.to_bits() })).expect("sky mesh");
+        assert_eq!(sky["sky_mesh"], true);
+        assert_eq!(sky["sky_layer"], false, "the shared material is not edited");
+        world.entity_mut(a).remove::<regia_render::SkyMesh>();
         // A model switch keeps the sheen lobe set above, as for the other models; an
         // emission-only draw evaluates no light, so the lobe has no effect until it switches back.
         let s = world.get::<MaterialShading>(a).copied().expect("component");
@@ -429,5 +453,80 @@ mod tests {
             world.get::<MaterialShading>(a).is_none(),
             "a rejected edit changes nothing"
         );
+    }
+
+    /// Every field the eye JSON reports is named by the `eye` parameter's schema and by the two
+    /// book pages, so an agent can find and edit all of them.
+    #[test]
+    fn the_schema_and_the_book_name_every_eye_field() {
+        let set_schema = crate::schema::METHODS
+            .iter()
+            .find(|m| m.name == "material.set_shading")
+            .expect("material.set_shading is in the schema"); // invariant: test-only (cfg(test))
+        let eye = set_schema
+            .params
+            .iter()
+            .find(|p| p.name == "eye")
+            .expect("material.set_shading takes an eye object"); // invariant: test-only (cfg(test))
+        let agent_page = include_str!("../../../book/agents/shading-models.md");
+        let user_guide = include_str!("../../../book/user-guide/shading-models.md");
+        let Value::Object(fields) = eye_json(&EyeShading::default()) else {
+            panic!("the eye JSON is an object")
+        };
+        for (name, _) in &fields {
+            assert!(
+                eye.description.contains(&format!("{name}?")),
+                "the eye parameter's schema lacks `{name}?`"
+            );
+            assert!(
+                agent_page.contains(&format!("`{name}`")),
+                "book/agents/shading-models.md lacks `{name}`"
+            );
+            assert!(
+                user_guide.contains(&format!("`{name}`")),
+                "book/user-guide/shading-models.md lacks `{name}`"
+            );
+        }
+    }
+
+    /// Each eye field edits its own value and reads back; the other fields keep their defaults.
+    /// The edited values are exact binary fractions, so the f32 on the component and the f64 of
+    /// the reply compare equal.
+    #[test]
+    fn every_eye_field_edits_and_reads_back() {
+        let Value::Object(defaults) = eye_json(&EyeShading::default()) else {
+            panic!("the eye JSON is an object")
+        };
+        assert!(defaults.len() >= 10, "{:?}", defaults.keys().collect::<Vec<_>>());
+        for (name, default) in &defaults {
+            let (mut world, a, _) = world_with_meshes();
+            let changed = if default.is_array() {
+                json!([0.25, 0.75])
+            } else {
+                json!(0.125)
+            };
+            let reply = set(
+                &mut world,
+                &json!({ "entity": a.to_bits(), "model": "eye", "eye": { name.clone(): changed.clone() } }),
+            )
+            .expect("eye edit");
+            assert_eq!(reply["after"]["model"], "eye", "`{name}`");
+            let after = &reply["after"]["eye"];
+            assert_eq!(after[name.as_str()], changed, "`{name}` did not take the edit");
+            for (other, other_default) in &defaults {
+                if other != name {
+                    assert_eq!(after[other.as_str()], *other_default, "`{name}` moved `{other}`");
+                }
+            }
+            let stored = world.get::<MaterialShading>(a).expect("component");
+            let ShadingModel::Eye(eye) = stored.model else {
+                panic!("not an eye: {}", stored.model.name())
+            };
+            assert_eq!(
+                eye_json(&eye)[name.as_str()],
+                changed,
+                "`{name}` on the component"
+            );
+        }
     }
 }

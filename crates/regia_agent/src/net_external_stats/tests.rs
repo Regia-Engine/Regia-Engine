@@ -84,13 +84,44 @@ impl ExternalSource<u32> for Walkers {
     }
 }
 
+#[test]
+fn live_join_work_is_distinct_from_packets_delivered_to_seats() {
+    let config = ExternalConfig {
+        send_every_ticks: 3,
+        classes: vec![ExternalClass {
+            relevance: RelevanceShape::World,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut rep = ExternalReplication::new(schema(), config).expect("world");
+    let sim = Walkers { count: 384, tick: 0 };
+    for key in 0..sim.count {
+        rep.upsert(key, sim.position(key), 0).expect("upsert");
+    }
+    for id in 1..=40 {
+        rep.add_client(PeerId(id)).expect("peer");
+    }
+    rep.charge_bytes(PeerId(40), 3_000).expect("charge");
+    rep.send_tick(NetTick(0), &sim, &mut Vec::new()).expect("send");
+    let mut published = NetExternalStats::default();
+    assert!(rep.publish_stats("world", NetTick(0), &mut published));
+    let row = super::entry_json("world", published.get("world").expect("published"));
+    assert_eq!(row["totals"]["full_packets"], 39);
+    assert_eq!(row["join_wave"]["joiners_pending"], 40);
+    assert_eq!(row["join_wave"]["full_snapshots_encoded"], 1);
+    assert_eq!(row["join_wave"]["pacing_delay_ticks"], 3);
+}
+
 /// A seeded run: 600 walkers, 5 clients, 180 ticks, a budget that binds, and a seeded quarter of
-/// the packets and acks lost (seeded), so the counters are not those of a clean link.
+/// the packets and acks lost (seeded), so the counters are not those of a clean link. Packets are
+/// capped below the budget and the odd clients take several datagrams per send (ADR-16291).
 fn seeded_run(seed: u64) -> ExternalReplication<u32> {
     let config = ExternalConfig {
         send_every_ticks: 2,
         rate: 12_000,
         cell_m: 100.0,
+        max_packet_bytes: 300,
         classes: vec![ExternalClass {
             relevance: RelevanceShape::Spatial {
                 radius: 700.0,
@@ -107,6 +138,7 @@ fn seeded_run(seed: u64) -> ExternalReplication<u32> {
     for c in 0..5u32 {
         let peer = PeerId(c + 1);
         rep.add_client(peer).expect("client");
+        rep.set_multi_datagram(peer, c % 2 == 0).expect("multi");
         let vp = Vec3::new(-1000.0 + 500.0 * c as f32, 0.0, -600.0 + 300.0 * (c % 2) as f32);
         rep.set_viewpoints(peer, &[vp]).expect("viewpoint");
         clients.push((
@@ -120,6 +152,13 @@ fn seeded_run(seed: u64) -> ExternalReplication<u32> {
         sim.tick = tick;
         for key in 0..sim.count {
             rep.upsert(key, sim.position(key), 0).expect("upsert");
+        }
+        // Bytes the game sends outside the replication (events): a small charge on most sends,
+        // and one past the debt clamp, so both charge counters move.
+        if tick.is_multiple_of(2) {
+            let peer = PeerId(1 + tick % 5);
+            let bytes = if tick == 90 { 50_000 } else { 40 };
+            rep.charge_bytes(peer, bytes).expect("charge");
         }
         packets.clear();
         rep.send_tick(NetTick(tick), &sim, &mut packets).expect("send");
@@ -190,12 +229,15 @@ fn net_external_stats_matches_stats_after_a_seeded_run() {
         json!({ "replication": "world" }),
     )
     .expect("one");
+    crate::contract::assert_result_named("net.external_stats", &one);
     let rows = one["replications"].as_array().expect("list");
     assert_eq!(rows.len(), 1);
     let row = rows[0].as_object().expect("object");
     assert_eq!(row["label"], "world");
     assert_eq!(row["tick"], 180);
     assert_eq!(row["publishes"], 1);
+    assert_eq!(row["join_wave"], json!(want.join_wave));
+    assert_eq!(row["join_wave"]["joiners_pending"], row["totals"]["joining"]);
     // The stats part is stats() exactly, every number.
     let Value::Object(stats) = serde_json::to_value(&want).expect("serde") else {
         panic!("ExternalStats serializes as an object");
@@ -217,6 +259,23 @@ fn net_external_stats_matches_stats_after_a_seeded_run() {
         assert_eq!(got["counters"]["omitted"], c.counters.omitted);
         assert_eq!(got["counters"]["acks"], c.counters.acks);
         assert_eq!(got["counters"]["tier_sent"], json!(c.counters.tier_sent));
+        assert_eq!(got["counters"]["charged_bytes"], c.counters.charged_bytes);
+        assert_eq!(
+            got["counters"]["charge_clamped_bytes"],
+            c.counters.charge_clamped_bytes
+        );
+        assert_eq!(got["counters"]["multi_sends"], c.counters.multi_sends);
+        assert_eq!(got["counters"]["merged_baselines"], c.counters.merged_baselines);
+
+        assert_eq!(got["counters"]["defer_sent"], json!(c.counters.defer_sent));
+        assert_eq!(got["join"]["joining"], c.join.joining);
+        assert_eq!(got["join"]["busiest_second_bytes"], c.join.busiest_second_bytes);
+        assert_eq!(got["join"]["first_state_ticks"], json!(c.join.first_state_ticks));
+        assert_eq!(got["join"]["packets"], c.join.packets);
+        assert_eq!(got["join"]["deflated_packets"], c.join.deflated_packets);
+        assert_eq!(got["join"]["raw_bytes"], c.join.raw_bytes);
+        assert_eq!(got["join"]["wire_bytes"], c.join.wire_bytes);
+        assert_eq!(got["join"]["deflate_ratio"], json!(c.join.deflate_ratio));
     }
     // Totals are the sums over the clients.
     let total = |f: fn(&regia_net::external_replication::ExternalClientCounters) -> u64| -> u64 {
@@ -234,8 +293,43 @@ fn net_external_stats_matches_stats_after_a_seeded_run() {
     assert_eq!(totals["acks"], total(|c| c.acks));
     assert_eq!(totals["stale_acks"], total(|c| c.stale_acks));
     assert_eq!(totals["relevant"], total(|c| u64::from(c.relevant)));
+    assert_eq!(totals["charged_bytes"], total(|c| c.charged_bytes));
+    assert_eq!(totals["charge_clamped_bytes"], total(|c| c.charge_clamped_bytes));
+    assert!(total(|c| c.charged_bytes) > 50_000);
+    assert!(total(|c| c.charge_clamped_bytes) > 0);
+    assert_eq!(totals["multi_sends"], total(|c| c.multi_sends));
+    assert_eq!(totals["merged_baselines"], total(|c| c.merged_baselines));
+    assert!(total(|c| c.multi_sends) > 0, "no send took several datagrams");
+    assert!(
+        total(|c| c.merged_baselines) > 0,
+        "no packet named a merged baseline"
+    );
+    // Join pacing (ADR-16369): every client joined in this run, and its joining packets went out
+    // deflated where that made them smaller.
+    let join = |f: fn(&regia_net::external_replication::ExternalJoinStats) -> u64| -> u64 {
+        want.clients.iter().map(|c| f(&c.join)).sum()
+    };
+    let joining = want.clients.iter().filter(|c| c.join.joining).count();
+    assert_eq!(totals["joining"], joining);
+    let busiest = want.clients.iter().map(|c| c.join.busiest_second_bytes).max();
+    assert_eq!(totals["join_busiest_second_bytes"], busiest.unwrap_or(0));
+    assert!(busiest.is_some_and(|b| b > 0));
+    assert_eq!(totals["join_packets"], join(|j| j.packets));
+    assert_eq!(totals["join_deflated_packets"], join(|j| j.deflated_packets));
+    assert_eq!(totals["join_raw_bytes"], join(|j| j.raw_bytes));
+    assert_eq!(totals["join_wire_bytes"], join(|j| j.wire_bytes));
+    assert!(join(|j| j.packets) > 0, "no joining packet");
+    assert!(join(|j| j.wire_bytes) <= join(|j| j.raw_bytes));
+    let ratio = join(|j| j.raw_bytes) as f64 / join(|j| j.wire_bytes) as f64;
+    assert_eq!(totals["join_deflate_ratio"], ratio);
+    assert_eq!(totals["hidden"], total(|c| u64::from(c.hidden)));
     let tier = |t: usize| want.clients.iter().map(|c| c.counters.tier_sent[t]).sum::<u64>();
     assert_eq!(totals["tier_sent"], json!([tier(0), tier(1), tier(2)]));
+    let defer = |t: usize| want.clients.iter().map(|c| c.counters.defer_sent[t]).sum::<u64>();
+    assert_eq!(
+        totals["defer_sent"],
+        json!([defer(0), defer(1), defer(2), defer(3), defer(4)])
+    );
 
     // The same seed reproduces the same numbers (the run is the evidence, not the clock).
     assert_eq!(seeded_run(0xe57a).stats(), want);

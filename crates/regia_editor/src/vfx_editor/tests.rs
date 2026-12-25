@@ -1394,3 +1394,36 @@ fn open_effect_steps_survive_the_shared_history_flush() {
     assert_eq!(update(&world), (-6.0, 0.5), "back to the file");
     assert!(!undo(&mut world));
 }
+
+#[test]
+fn the_render_graph_row_sets_saves_and_clears_the_graph() {
+    let (mut world, file) = project(HAND);
+    call(&mut world, "editor.vfx_open", json!({ "path": REL })).expect("open");
+    let set = |world: &mut World, param: &str, value: Value| {
+        call(
+            world,
+            "editor.vfx_edit",
+            json!({ "op": "set_param", "emitter": "fountain", "module": "render", "param": param, "value": value }),
+        )
+    };
+    set(&mut world, "graph", json!("fx/spark_age_ramp")).expect("set graph");
+    assert_eq!(
+        def_of(&world).emitters[0].render.graph.as_deref(),
+        Some("fx/spark_age_ramp")
+    );
+    call(&mut world, "editor.vfx_edit", json!({ "op": "save" })).expect("save");
+    assert!(
+        read(&file).contains(r#"graph: Some("fx/spark_age_ramp")"#),
+        "{}",
+        read(&file)
+    );
+    // A graph billboard draws premultiplied output itself, so the validator refuses the blend.
+    assert!(set(&mut world, "blend", json!("premultiplied")).is_err());
+    assert_eq!(
+        def_of(&world).emitters[0].render.graph.as_deref(),
+        Some("fx/spark_age_ramp"),
+        "the refused edit left the graph"
+    );
+    set(&mut world, "graph", json!("")).expect("clear graph");
+    assert_eq!(def_of(&world).emitters[0].render.graph, None);
+}

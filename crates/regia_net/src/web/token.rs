@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 
+use crate::addr_block::SYNTHETIC_PEER_PREFIX;
+
 /// The port every [`peer_token`] carries. Tokens never leave the process: no packet is ever sent
 /// to one by the operating system.
 pub const WEB_PEER_TOKEN_PORT: u16 = 1;
@@ -11,7 +13,12 @@ pub const WEB_PEER_TOKEN_PORT: u16 = 1;
 /// The /64 prefix of peer tokens: a unique-local (RFC 4193, `fd00::/8`) prefix spelling "Regia"
 /// (`fd52:6567:6961:5765::/64`). Not loopback, not link-local, not unspecified, so
 /// [`crate::CryptoMode::Auto`] requires encryption for every token.
-const PEER_PREFIX: [u16; 4] = [0xfd52, 0x6567, 0x6961, 0x5765];
+const PEER_PREFIX: [u16; 4] = [
+    SYNTHETIC_PEER_PREFIX[0],
+    SYNTHETIC_PEER_PREFIX[1],
+    SYNTHETIC_PEER_PREFIX[2],
+    0x5765,
+];
 
 /// The address a browser `NetClient` dials: the server behind the gateway, as one token in a
 /// separate /64 of the same unique-local prefix. The real server address is never in a package.

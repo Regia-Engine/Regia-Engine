@@ -1357,7 +1357,7 @@ SpringBones::setup	pub fn setup(&self) -> &SpringBoneSetup
 SpringBones::setup_mut	pub fn setup_mut(&mut self) -> &mut SpringBoneSetup
 SpringBones::steps_last_frame	pub fn steps_last_frame(&self) -> u32
 SpringBones::update	pub fn update(&mut self, _: &Skeleton, _: &mut Pose, _: &Transform, _: f32, _: Option<f32>)
-SpringChain	pub struct SpringChain { pub name: String, pub joints: Vec<String>, pub stiffness: f32, pub damping: f32, pub gravity_dir: Vec3, pub gravity_power: f32, pub hit_radius: f32, pub colliders: Vec<String>, pub enabled: bool }
+SpringChain	pub struct SpringChain { pub name: String, pub joints: Vec<String>, pub stiffness: f32, pub damping: f32, pub gravity_dir: Vec3, pub gravity_power: f32, pub hit_radius: f32, pub colliders: Vec<String>, pub enabled: bool, pub joint_limits: Vec<SpringJointLimit> }
 SpringChain impl Clone	derive(Clone)
 SpringChain impl Debug	derive(Debug)
 SpringChain impl Default	impl Default for SpringChain
@@ -1373,6 +1373,13 @@ SpringCollider impl Serialize	derive(Serialize)
 SpringError	pub enum SpringError { Ron(ron::error::SpannedError), RonWrite(ron::Error), UnknownVersion(u32), Invalid(String) }
 SpringError impl Debug	derive(Debug)
 SpringError impl Error	derive(Error)
+SpringJointLimit	pub struct SpringJointLimit { pub joint: String, pub cone_half_angle: Option<f32>, pub twist_min: Option<f32>, pub twist_max: Option<f32> }
+SpringJointLimit impl Clone	derive(Clone)
+SpringJointLimit impl Debug	derive(Debug)
+SpringJointLimit impl Default	derive(Default)
+SpringJointLimit impl Deserialize	derive(Deserialize)
+SpringJointLimit impl PartialEq	derive(PartialEq)
+SpringJointLimit impl Serialize	derive(Serialize)
 SpringLod	pub struct SpringLod { pub reduced_distance: f32, pub reduced_step_hz: f32, pub freeze_distance: f32 }
 SpringLod impl Clone	derive(Clone)
 SpringLod impl Copy	derive(Copy)
@@ -3344,6 +3351,7 @@ live::FeedPoseBuffer	pub use FeedPoseBuffer
 live::FeedPoseTarget	pub use FeedPoseTarget
 live::apply_feed_pose_targets	pub fn apply_feed_pose_targets(_: Option<ResMut<FeedPoseBuffer>>, _: Query<(&SkinnedMesh, &FeedPoseTarget, Option<&mut Animator>)>, _: Query<&mut Transform, Without<SkinnedMesh>>)
 migrate_retarget	pub fn migrate_retarget(_: &str) -> Result<String, RetargetSetupError>
+migrate_spring	pub fn migrate_spring(_: &str) -> Result<String, SpringError>
 montage	pub mod montage
 montage::ClipSpan	pub struct ClipSpan { pub clip: Arc<AnimationClip>, pub from: f32, pub to: f32, pub entered: bool }
 montage::ClipSpan impl Clone	derive(Clone)
@@ -3702,9 +3710,22 @@ motion_matching::CostParts impl Copy	derive(Copy)
 motion_matching::CostParts impl Debug	derive(Debug)
 motion_matching::CostParts impl Default	derive(Default)
 motion_matching::CostParts impl PartialEq	derive(PartialEq)
+motion_matching::CustomFeatureChannel	pub struct CustomFeatureChannel { pub name: String, pub value: CustomFeatureValue, pub weight: f32 }
+motion_matching::CustomFeatureChannel impl Clone	derive(Clone)
+motion_matching::CustomFeatureChannel impl Debug	derive(Debug)
+motion_matching::CustomFeatureChannel impl Deserialize	derive(Deserialize)
+motion_matching::CustomFeatureChannel impl PartialEq	derive(PartialEq)
+motion_matching::CustomFeatureChannel impl Serialize	derive(Serialize)
+motion_matching::CustomFeatureValue	pub enum CustomFeatureValue { Scalar(f32), Vector(Vec<f32>) }
+motion_matching::CustomFeatureValue impl Clone	derive(Clone)
+motion_matching::CustomFeatureValue impl Debug	derive(Debug)
+motion_matching::CustomFeatureValue impl Deserialize	derive(Deserialize)
+motion_matching::CustomFeatureValue impl PartialEq	derive(PartialEq)
+motion_matching::CustomFeatureValue impl Serialize	derive(Serialize)
+motion_matching::CustomFeatureValue::dimensions	pub fn dimensions(&self) -> usize
 motion_matching::DEFAULT_SAMPLE_RATE	pub const DEFAULT_SAMPLE_RATE: f32
 motion_matching::DEFAULT_TRAJECTORY_TIMES	pub const DEFAULT_TRAJECTORY_TIMES: [f32; 3]
-motion_matching::EntrySource	pub struct EntrySource { pub clip: String, pub looping: bool, pub tags: Vec<String>, pub mirrored: bool, pub trim: (f32, f32), pub spans: Vec<SpanSource>, pub distance_matched: bool }
+motion_matching::EntrySource	pub struct EntrySource { pub clip: String, pub looping: bool, pub tags: Vec<String>, pub mirrored: bool, pub trim: (f32, f32), pub spans: Vec<SpanSource>, pub distance_matched: bool, pub custom_features: Vec<CustomFeatureChannel> }
 motion_matching::EntrySource impl Clone	derive(Clone)
 motion_matching::EntrySource impl Debug	derive(Debug)
 motion_matching::EntrySource impl Deserialize	derive(Deserialize)
@@ -3870,6 +3891,7 @@ motion_matching::LoadedMotionDatabase impl Debug	derive(Debug)
 motion_matching::LoadedMotionDatabase::built	pub fn built(_: MotionDatabase, _: Skeleton, _: Vec<AnimationClip>) -> Self
 motion_matching::LoadedMotionDatabase::player	pub fn player(&self) -> Option<MotionMatchPlayer>
 motion_matching::MAX_BIAS	pub const MAX_BIAS: f32
+motion_matching::MAX_CUSTOM_FEATURE_DIMS	pub const MAX_CUSTOM_FEATURE_DIMS: usize
 motion_matching::MAX_DIMENSIONS	pub const MAX_DIMENSIONS: usize
 motion_matching::MAX_GROUP_WEIGHT	pub const MAX_GROUP_WEIGHT: f32
 motion_matching::MAX_HISTORY_SAMPLES	pub const MAX_HISTORY_SAMPLES: usize
@@ -4007,6 +4029,7 @@ motion_matching::MotionDatabaseSource::build	pub fn build<'c>(&self, _: &Skeleto
 motion_matching::MotionDatabaseSource::from_ron_str	pub fn from_ron_str(_: &str) -> Result<Self, MotionMatchError>
 motion_matching::MotionDatabaseSource::resolve_schema	pub fn resolve_schema(&self, _: &Skeleton) -> Result<FeatureSchema, MotionMatchError>
 motion_matching::MotionDatabaseSource::to_ron_string	pub fn to_ron_string(&self) -> Result<String, MotionMatchError>
+motion_matching::MotionDatabaseSource::validate_custom_features	pub fn validate_custom_features(&self) -> Result<(), MotionMatchError>
 motion_matching::MotionDatabases	pub struct MotionDatabases { .. }
 motion_matching::MotionDatabases impl Debug	derive(Debug)
 motion_matching::MotionDatabases impl Default	derive(Default)
@@ -4366,7 +4389,10 @@ motion_matching::animator::drive_animators_from_motion_matching	pub use motion_m
 motion_matching::apply_stage	pub fn apply_stage(_: &mut Animator, _: &MotionMatchPlayer, _: f32, _: bool, _: Option<&mut RootMotionOutput>)
 motion_matching::asset	pub mod asset
 motion_matching::asset::COOKED_MOTIONDB_VERSION	pub use motion_matching::COOKED_MOTIONDB_VERSION
+motion_matching::asset::CustomFeatureChannel	pub use motion_matching::CustomFeatureChannel
+motion_matching::asset::CustomFeatureValue	pub use motion_matching::CustomFeatureValue
 motion_matching::asset::EntrySource	pub use motion_matching::EntrySource
+motion_matching::asset::MAX_CUSTOM_FEATURE_DIMS	pub use motion_matching::MAX_CUSTOM_FEATURE_DIMS
 motion_matching::asset::MOTIONDB_FORMAT_VERSION	pub use motion_matching::MOTIONDB_FORMAT_VERSION
 motion_matching::asset::MotionDatabaseSource	pub use motion_matching::MotionDatabaseSource
 motion_matching::asset::NormalizationSource	pub use motion_matching::NormalizationSource
@@ -5525,7 +5551,9 @@ spring::SpringBones	pub use SpringBones
 spring::SpringChain	pub use SpringChain
 spring::SpringCollider	pub use SpringCollider
 spring::SpringError	pub use SpringError
+spring::SpringJointLimit	pub use SpringJointLimit
 spring::SpringLod	pub use SpringLod
+spring::migrate_spring	pub use migrate_spring
 spring::spring_migration_sources	pub use spring_migration_sources
 spring::spring_schema_fingerprint	pub use spring_schema_fingerprint
 spring_migration_sources	pub fn spring_migration_sources() -> Vec<u32>

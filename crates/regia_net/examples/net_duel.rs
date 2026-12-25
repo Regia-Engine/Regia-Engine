@@ -159,6 +159,14 @@ fn server_step<S: DatagramSocket>(
             } => {
                 println!("server: wrong password from {addr} (attempt {attempts}, wait {retry_after_ms} ms)")
             }
+            ServerEvent::AbuseBanned {
+                addr, reason, ban_s, ..
+            } => {
+                println!(
+                    "server: banned {addr} for {ban_s} s after repeated {}",
+                    reason.as_str()
+                )
+            }
         }
     }
     let interval = send_interval_ticks(clock.tick_rate_hz(), 15);

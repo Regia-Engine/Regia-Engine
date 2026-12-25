@@ -1828,6 +1828,12 @@ pub(crate) fn extra_engine_modules() -> Vec<ExtraModule> {
             "fog_of_war_overlay.wgsl",
             include_str!("../shaders/fog_of_war_overlay.wgsl").to_string(),
         ),
+        // Far-field canopy density clipmap compute passes (ADR-16450).
+        plain(
+            "canopy_medium.wgsl",
+            include_str!("../shaders/canopy_medium.wgsl").to_string(),
+        ),
+        composed("lab_forward.wgsl", forward, &["CANOPY_MEDIUM"]),
         plain("ddgi_trace.wgsl", crate::ddgi_gpu::trace_source()),
         plain("ddgi_blend.wgsl", crate::ddgi_gpu::blend_source()),
         plain("ddgi_screen.wgsl", crate::ddgi_gpu::screen_source()),

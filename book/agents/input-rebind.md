@@ -61,8 +61,8 @@ copy in `user://input_profiles/<name>.ron`. `input.rebind_load { profile }` repl
 bindings come back, the profile merges over them, and it becomes the active set, so it survives a restart. A missing or
 corrupt file changes nothing.
 
-`input_overrides.ron` is at `format_version` 2. Version 1 (no version field) is a subset and reads as it stands; the next
-save writes version 2. A file from a newer build is moved aside at start-up like a damaged one (above).
+`input_overrides.ron` is at `format_version` 4. Versions 1 (no version field) to 3 are subsets and read as they stand; the
+next save writes version 4. A file from a newer build is moved aside at start-up like a damaged one (above).
 
 ## Methods
 

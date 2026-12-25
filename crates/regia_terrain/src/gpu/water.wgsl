@@ -47,7 +47,7 @@ struct Water {
     deep: vec4<f32>,
     foam: vec4<f32>,
     wave_params: vec4<f32>,  // foam_width, max_depth, alpha, wave_amp
-    freq_pad: vec4<f32>,     // wave_freq, refraction (1 = scene_color/scene_depth bound), pad
+    freq_pad: vec4<f32>,     // wave_freq, refraction (1 = scene_color/scene_depth bound), contact map (1 = on), half extent (m)
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -58,6 +58,10 @@ struct Water {
 // (display-linear) and its depth, read-only. 1x1 stand-ins when `freq_pad.y` is 0.
 @group(1) @binding(4) var scene_color: texture_2d<f32>;
 @group(1) @binding(5) var scene_depth: texture_depth_2d;
+// Contact-ripple slopes (ADR-16548): rg is (dh/dx, dh/dz). Sampled only when freq_pad.z > 0.5.
+// Ported from Wicked Engine (https://github.com/turanszkij/WickedEngine) commit d801e9eab2.
+// The ring is procedural; the source image is not used. z stays 0 until a map is bound live.
+@group(1) @binding(6) var contact_tex: texture_2d<f32>;
 
 // Manual bilinear height lookup; see terrain.wgsl.
 fn height_at(s: vec2<f32>) -> f32 {
@@ -180,6 +184,29 @@ const WAVE_GAIN: vec2<f32> = vec2<f32>(1.0, 0.6);
 
 fn wave_phases(xz: vec2<f32>, t: f32) -> vec2<f32> {
     return vec2<f32>(dot(xz, WAVE_DIR_0), dot(xz, WAVE_DIR_1)) * water.freq_pad.x + t * WAVE_SPEED;
+}
+
+// Adds the contact-ripple slope when freq_pad.z is on. Off, or a zero texel, returns `n` unchanged.
+fn contact_normal(n: vec3<f32>, xz: vec2<f32>) -> vec3<f32> {
+    if (water.freq_pad.z <= 0.5) {
+        return n;
+    }
+    let half = max(water.freq_pad.w, 1.0);
+    let uv = (xz - frame.camera_pos_time.xz) / (half * 2.0) + vec2<f32>(0.5);
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) {
+        return n;
+    }
+    let dims = vec2<f32>(textureDimensions(contact_tex));
+    let cs = textureLoad(contact_tex, vec2<i32>(uv * dims), 0).xy;
+    if (cs.x == 0.0 && cs.y == 0.0) {
+        return n;
+    }
+    let bumped = vec3<f32>(n.x - cs.x, n.y, n.z - cs.y);
+    let len = length(bumped);
+    if (len == 0.0) {
+        return n;
+    }
+    return bumped / len;
 }
 
 // Analytic normal of the full rippled surface (both ripples, whatever the grid resolves).
@@ -324,7 +351,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     }
 
     let t = frame.camera_pos_time.w;
-    let n = ripple_normal(in.world.xz, t);
+    let n = contact_normal(ripple_normal(in.world.xz, t), in.world.xz);
     let to_eye = frame.camera_pos_time.xyz - in.world;
     let eye_distance = length(to_eye);
     let view_dir = to_eye / max(eye_distance, 1.0e-4);
@@ -370,7 +397,10 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     var lit = surface / max(coverage, 1.0e-4);
 
     let fp = frame.fog_params;
-    if (fp.w > 0.5 && fp.x > 0.0) {
+    if (fp.w > 3.5) {
+        let uw_t = exp(-max(fp.xyz, vec3<f32>(0.0)) * max(eye_distance, 0.0));
+        lit = mix(frame.fog_color.rgb, lit, uw_t);
+    } else if (fp.w > 0.5 && fp.x > 0.0) {
         let fog_t = fog_amount(eye_distance, in.world.y, fp);
         lit = mix(lit, frame.fog_color.rgb, fog_t);
     }
@@ -391,11 +421,178 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 
 // Fog amount over `distance` to a point at height `world_y` (mirrors `regia_render::fog_factor`):
 // exponential height fog `1 - exp(-tau)`, or the linear band `clamp((d - start) / (end - start))`
-// when `params.w > 1.5` (`FogMode::Linear`, params = (1 / (end - start), start, 0, 2); ADR-11442).
+// when `1.5 < params.w < 3.5` (`FogMode::Linear`, ADR-11442 / ADR-14253).
 fn fog_amount(distance: f32, world_y: f32, params: vec4<f32>) -> f32 {
-    if (params.w > 1.5) {
+    if (params.w > 1.5 && params.w < 3.5) {
         return clamp((distance - params.y) * params.x, 0.0, 1.0);
     }
     let height_density = params.x * exp(-params.y * (world_y - params.z));
     return 1.0 - exp(-max(distance, 0.0) * max(height_density, 0.0));
+}
+
+// ---- Sub-pixel sun glitter (Cox–Munk 1954 + Deliot–Belcour 2023) ----
+// Mirror of `regia_terrain::water_body::glitter`: the wind-driven slope distribution spreads the
+// sun's reflection into the long glitter path far off, and Poisson sparks over world-space cells
+// give it the discrete shimmer near the camera. The constants and functions match the Rust side;
+// the test `glitter_mirrors_the_wgsl` keeps them identical.
+const SUN_DISC_RADIUS: f32 = 0.00465;
+const SPARK_DENSITY: f32 = 10000.0;
+const SPARK_FACET: f32 = 0.01;
+const SPARK_CHANGES: f32 = 10.0;
+
+// The total Cox–Munk mean-square slope, both axes: `0.003 + 0.00508 u`.
+fn glitter_mss_total(wind: f32) -> f32 {
+    return 0.003 + 0.00508 * max(wind, 0.0);
+}
+
+// The slope covariance `(σx², σz², σxz)` in world `(x, z)` space, for wind `speed` m/s toward
+// `dir` (unit). Upwind `0.00316 u` and crosswind `0.003 + 0.00192 u` are rotated onto the world
+// axes, so the glitter path is longer along the wind.
+fn glitter_spread(speed: f32, dir: vec2<f32>) -> vec3<f32> {
+    let u = 0.00316 * max(speed, 0.0);
+    let c = 0.003 + 0.00192 * max(speed, 0.0);
+    let cx = dir.x;
+    let cz = dir.y;
+    return vec3<f32>(u * cx * cx + c * cz * cz, u * cz * cz + c * cx * cx, (u - c) * cx * cz);
+}
+
+// The share of the sun's light reflected toward `to_eye` (unit) per unit sun irradiance per
+// steradian, for a resolved normal `normal` and slope covariance `spread`. `(share, reach)`;
+// `reach` is the squared Mahalanobis distance of the needed slope.
+fn glitter_share(to_eye: vec3<f32>, to_sun: vec3<f32>, normal: vec3<f32>, spread: vec3<f32>) -> vec2<f32> {
+    var h = to_eye + to_sun;
+    let hlen = length(h);
+    if (!(hlen > 1e-6) || normal.y < 0.05) {
+        return vec2<f32>(0.0, 1.0e30);
+    }
+    h = h / hlen;
+    let cos_view = dot(to_eye, normal);
+    let cos_tilt = dot(h, normal);
+    let det = spread.x * spread.y - spread.z * spread.z;
+    if (h.y < 0.02 || cos_view <= 0.0 || cos_tilt <= 0.0 || !(det > 1e-12)) {
+        return vec2<f32>(0.0, 1.0e30);
+    }
+    let sx = normal.x / normal.y - h.x / h.y;
+    let sz = normal.z / normal.y - h.z / h.y;
+    let reach = (spread.y * sx * sx - 2.0 * spread.z * sx * sz + spread.x * sz * sz) / det;
+    let density = exp(-0.5 * reach) / (6.28318531 * sqrt(det));
+    let share = density / (4.0 * max(cos_view, 0.05) * cos_tilt * cos_tilt * cos_tilt * cos_tilt);
+    return vec2<f32>(share, reach);
+}
+
+// The share of facets whose half vector falls inside the sun's disc, `disc_radius` radians, from
+// the glitter's `share`: the slope density there times the disc's slope area, capped at 1.
+fn glitter_catching(share: f32, to_eye: vec3<f32>, to_sun: vec3<f32>, normal: vec3<f32>, disc_radius: f32) -> f32 {
+    if (!(share > 0.0)) {
+        return 0.0;
+    }
+    let hv = to_eye + to_sun;
+    let hlen = length(hv);
+    if (!(hlen > 1e-6)) {
+        return 0.0;
+    }
+    let h = hv / hlen;
+    let cos_view = dot(to_eye, normal);
+    let cos_tilt = dot(h, normal);
+    let caught = share * max(cos_view, 0.05) * cos_tilt * 3.14159265 * disc_radius * disc_radius;
+    return min(caught, 1.0);
+}
+
+// A deterministic hash of three whole numbers to `[0, 1)` (the PCG output function).
+fn glitter_hash(a: u32, b: u32, c: u32) -> f32 {
+    var v = a * 747796405u + 2891336453u;
+    v = v ^ (b * 2654435769u);
+    v = v * 747796405u + 2891336453u;
+    v = v ^ (c * 3266489917u);
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    v = (v >> 22u) ^ v;
+    return f32(v >> 8u) * (1.0 / 16777216.0);
+}
+
+// A Poisson-distributed count of mean `mean`, divided by the mean (1 on average), from two uniform
+// samples. Small means are counted out exactly; large ones by the normal approximation.
+fn glitter_poisson(mean: f32, u1: f32, u2: f32) -> f32 {
+    if (!(mean > 0.0)) {
+        return 0.0;
+    }
+    if (mean > 32.0) {
+        let z = sqrt(-2.0 * log(max(u1, 1.0e-7))) * cos(6.28318531 * u2);
+        return max(1.0 + z / sqrt(mean), 0.0);
+    }
+    var term = exp(-mean);
+    var sum = term;
+    var k = 0.0;
+    for (var i = 0; i < 80; i = i + 1) {
+        if (u1 <= sum) {
+            break;
+        }
+        k = k + 1.0;
+        term = term * mean / k;
+        sum = sum + term;
+    }
+    return k / mean;
+}
+
+// A spark's soft round dot inside its cell; over the cell it averages 1.
+fn glitter_dot(in_cell: vec2<f32>, ix: u32, iz: u32, seed: u32) -> f32 {
+    let radius = 0.35 + 0.15 * glitter_hash(ix, iz, seed + 2u);
+    let room = 1.0 - 2.0 * radius;
+    let dx = in_cell.x - (radius + room * glitter_hash(ix, iz, seed + 3u));
+    let dz = in_cell.y - (radius + room * glitter_hash(iz, ix, seed + 4u));
+    var edge = (sqrt(dx * dx + dz * dz) / radius - 0.7) * (1.0 / 0.3);
+    edge = clamp(edge, 0.0, 1.0);
+    return (1.0 - edge * edge * (3.0 - 2.0 * edge)) / (0.727 * 3.14159265 * radius * radius);
+}
+
+// How round a cell's sparks are drawn for a pixel `footprint` metres across.
+fn glitter_round(cell: f32, footprint: f32) -> f32 {
+    return clamp(cell / footprint - 2.0, 0.0, 1.0);
+}
+
+// The sun-glitter multiplier at `position`: the Poisson counts of the world-space cells over the
+// numbers expected. `level` is the cell size's exponent (for the hash).
+fn glitter_level(position: vec2<f32>, cell: f32, level: i32, per_area: f32, time: f32, round: f32) -> f32 {
+    let cx = floor(position.x / cell);
+    let cz = floor(position.y / cell);
+    let ix = bitcast<u32>(i32(cx));
+    let iz = bitcast<u32>(i32(cz));
+    let il = bitcast<u32>(level + 64);
+    let mean = per_area * cell * cell;
+    let turns = time * SPARK_CHANGES + glitter_hash(ix, iz, il ^ 0x9e3779b9u);
+    let whole = floor(turns);
+    var fade = turns - whole;
+    fade = fade * fade * (3.0 - 2.0 * fade);
+    let t0 = u32(whole);
+    let t1 = t0 + 1u;
+    var a = glitter_poisson(mean, glitter_hash(ix, iz, il * 131u + t0 * 7919u), glitter_hash(iz, ix, il * 137u + t0 * 7919u + 1u));
+    var b = glitter_poisson(mean, glitter_hash(ix, iz, il * 131u + t1 * 7919u), glitter_hash(iz, ix, il * 137u + t1 * 7919u + 1u));
+    if (round > 0.0) {
+        let in_cell = vec2<f32>(position.x / cell - cx, position.y / cell - cz);
+        if (a > 0.0) {
+            a = a * (1.0 + round * (glitter_dot(in_cell, ix, iz, il * 139u + t0 * 7919u) - 1.0));
+        }
+        if (b > 0.0) {
+            b = b * (1.0 + round * (glitter_dot(in_cell, ix, iz, il * 139u + t1 * 7919u) - 1.0));
+        }
+    }
+    return a + (b - a) * fade;
+}
+
+// The sun-glitter multiplier at `position` for a pixel `footprint` metres across, where a share
+// `catching` of the facets catch the sun: two cell sizes a power of two apart are blended, never
+// smaller than a facet, capped at `most`.
+fn glitter_spark(position: vec2<f32>, footprint: f32, catching: f32, time: f32, most: f32) -> f32 {
+    let per_area = SPARK_DENSITY * catching;
+    if (!(per_area > 0.0) || !(footprint > 0.0)) {
+        return 1.0;
+    }
+    let size = log2(max(footprint, SPARK_FACET));
+    let lower = floor(size);
+    let blend = size - lower;
+    let level = i32(lower);
+    let cell_a = exp2(lower);
+    let cell_b = exp2(lower + 1.0);
+    let a = glitter_level(position, cell_a, level, per_area, time, glitter_round(cell_a, footprint));
+    let b = glitter_level(position, cell_b, level + 1, per_area, time, glitter_round(cell_b, footprint));
+    return min(a + (b - a) * blend, most);
 }

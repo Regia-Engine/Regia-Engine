@@ -31,6 +31,8 @@ mod world;
 mod agent_gaps;
 // The entropy-coded state frame (spec 72 § 18, ADR-3315).
 mod net_entropy;
+// The compressed game payload (ADR-16964).
+mod net_payload;
 // Prefab variants, the physical camera and profile captures (spec 83, ADR-2323).
 mod variants;
 // IES LM-63 photometric profiles, text and cooked (ADR-2592).
@@ -109,6 +111,12 @@ mod ragdoll_v2;
 mod state_container;
 // Physics capture files: `.physrec` v1 (ADR-15324).
 mod physrec;
+// Lockstep session scripts and the small peer records no other net target decodes (ADR-16183).
+mod net_wire_fuzz;
+// Live dial overlay: `.tune.ron` v1 (ADR-16389).
+mod tune;
+// Host hand-off announcements and rosters with a relay route (ADR-16153).
+mod handoff_route;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -235,6 +243,10 @@ pub fn targets() -> &'static [FuzzTarget] {
         all.extend(state_container::targets());
         all.extend(ragdoll_v2::targets());
         all.extend(physrec::targets());
+        all.extend(net_wire_fuzz::targets());
+        all.extend(tune::targets());
+        all.extend(net_payload::targets());
+        all.extend(handoff_route::targets());
         all
     })
 }

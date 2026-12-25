@@ -223,6 +223,17 @@ divergence, 2 on bad input.
 | `--context N` | Ticks of log on either side of the divergence (default 5) |
 | `--json` | Print one JSON object (`regia.net.desync_bisect/1`), or `ok: false` and `error: { code, message }` |
 
+### `regia net telemetry-summary FOLDER`
+
+Read every `.rgnt` playtest telemetry file under a folder (four levels deep: server, relay and client recorders) and
+print the runs, the five worst minutes of each metric, the disconnect, kick and refusal reasons, and one row per minute
+([Collecting data from a playtest](../agents/net-playtest-telemetry.md)). Files that do not read are listed and
+skipped. Exit code 0 when the folder read, 1 when it did not (`telemetry_folder_unreadable`).
+
+| Option | Meaning |
+|---|---|
+| `--json` | Print one JSON object: `ok: true` and `summary`, or `ok: false` and `error: { code, message }` |
+
 ### `regia steam upload`
 
 Upload the packaged Steam depots with `steamcmd` ([Steam](../user-guide/steam.md)). Credentials

@@ -24,6 +24,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/threads.rs"]
+mod threads;
+
 use regia_phys_core::det_math::PinnedLibm;
 use regia_phys_core::hash::{Mix, StateHash};
 use regia_phys_core::joint::JointProfile;
@@ -78,6 +81,7 @@ fn check_legs(scene: &str, run: fn(Mode, ExecConfig) -> LegResult, pin: Digest, 
         worker_count: 1,
         simd_width: SimdWidth::Scalar4,
         force_scalar_sat: false,
+        ..ExecConfig::default()
     };
     let native = ExecConfig {
         simd_width: SimdWidth::Auto,
@@ -132,6 +136,7 @@ fn check_legs(scene: &str, run: fn(Mode, ExecConfig) -> LegResult, pin: Digest, 
 
 /// Builds a world in `mode` with a ground half-space, no sleep until the scene says otherwise.
 fn world_with_ground(mode: Mode, exec: ExecConfig, enable_sleep: bool) -> World {
+    threads::register();
     let mut world = World::new(WorldDef {
         mode,
         enable_sleep,

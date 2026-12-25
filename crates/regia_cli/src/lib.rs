@@ -4,8 +4,9 @@
 //! The binary in `src/main.rs` parses arguments and dispatches. Only [`new_project`] lives
 //! here, with [`distribution`] (spec 94), [`session`] (the multi-process session harness),
 //! [`dcc_feed`] (the reference client, which its conformance tests read), [`key_track`]
-//! (the key-track format), [`play_install`] (a fresh-home install and a physical-key driver)
-//! and [`contact_sheet`] (labeled JPEG sheets, ADR-8036); the other commands stay in the binary.
+//! (the key-track format), [`play_install`] (a fresh-home install and a physical-key driver),
+//! [`contact_sheet`] (labeled JPEG sheets, ADR-8036) and [`test_fleet`] (`regia test fleet`).
+//! The other commands stay in the binary.
 //! The editor keeps its own copy of this scaffolding (`regia_editor::scaffold`): both crates are
 //! the Tools layer, so neither may depend on the other.
 
@@ -31,3 +32,5 @@ pub mod play_physical;
 pub mod web_package;
 // Shared project upgrade inspection and migrators (ADR-11497).
 pub use regia_project_upgrade::upgrade_project;
+// `regia test fleet --copies N` (spec 41 § 14.5, ADR-16414).
+pub mod test_fleet;

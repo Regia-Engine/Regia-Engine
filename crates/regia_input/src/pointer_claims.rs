@@ -231,7 +231,8 @@ impl PointerClaims {
     /// `mouse` as the game reads it, or `None` when nothing is claimed (ADR-7976, ADR-10680):
     /// every claimed button up (no held bit, no edge), the motion zero while a claimed button is
     /// held (a slider or list drag does not also turn the camera), and the wheel zero while the UI
-    /// has it. The action evaluation reads this copy instead of the device.
+    /// has it. The wheel notches of a claimed frame never pulse: they are dropped from the queue
+    /// before the evaluation. The action evaluation reads this copy instead of the device.
     pub(crate) fn masked(&self, mouse: &Mouse) -> Option<Mouse> {
         if !self.masks_mouse() {
             return None;
@@ -247,6 +248,7 @@ impl PointerClaims {
         }
         if self.wheel_claimed() {
             masked.wheel = Vec2::ZERO;
+            masked.wheel_step = Vec2::ZERO;
         }
         Some(masked)
     }

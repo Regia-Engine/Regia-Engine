@@ -328,6 +328,68 @@ fn joint_kind(joints: GizmoLineJoint) -> Option<(Kind, u32)> {
 }
 
 impl GizmoRenderer {
+    /// Builds every pipeline a gizmo frame drawn into `format` can ask for: the three line styles
+    /// and the three joint shapes, each with and without perspective width, and the label
+    /// pipeline, all for the depth sample count `multisampled_depth`. Gizmos usually appear
+    /// after the warm (a debug toggle, a selection), and each first style otherwise compiled on
+    /// the frame thread. Returns how many pipelines that is (built now, or already built).
+    pub(crate) fn prewarm(
+        &mut self,
+        device: &TrackedDevice,
+        format: wgpu::TextureFormat,
+        multisampled_depth: bool,
+    ) -> Result<usize, RenderError> {
+        let _span = tracing::info_span!("gizmo_prewarm").entered();
+        const STROKES: [Kind; 6] = [
+            Kind::Solid,
+            Kind::Dotted,
+            Kind::Dashed,
+            Kind::Bevel,
+            Kind::Miter,
+            Kind::Round,
+        ];
+        let mut count = 0;
+        for perspective in [false, true] {
+            for kind in STROKES {
+                self.pipeline(
+                    device,
+                    PipelineKey {
+                        format,
+                        kind,
+                        perspective,
+                        multisampled_depth,
+                    },
+                )?;
+                count += 1;
+            }
+        }
+        self.pipeline(
+            device,
+            PipelineKey {
+                format,
+                kind: Kind::Label,
+                perspective: false,
+                multisampled_depth,
+            },
+        )?;
+        Ok(count + 1)
+    }
+
+    /// Takes the layouts, shader modules and pipelines of `other` (a warm copy's gizmo pass)
+    /// when this pass has built none yet. A pass that has its own layouts keeps them: its bind
+    /// groups were made against them. Returns whether anything moved.
+    pub(crate) fn adopt_pipelines(&mut self, other: &mut GizmoRenderer) -> bool {
+        if self.layouts.is_some() || other.layouts.is_none() {
+            return false;
+        }
+        self.layouts = other.layouts.take();
+        self.modules = std::mem::take(&mut other.modules);
+        self.pipelines = std::mem::take(&mut other.pipelines);
+        self.view_group = None;
+        self.batch_group = None;
+        true
+    }
+
     /// Copies every batch's instances into the scratch `Vec`s, keeping their capacity.
     fn gather_instances(&mut self, batches: &[&GizmoBatch]) {
         let segments = batches.iter().map(|batch| batch.segments.len()).sum();

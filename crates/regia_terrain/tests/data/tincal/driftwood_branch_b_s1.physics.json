@@ -1,0 +1,60 @@
+{
+  "bodies": {
+    "driftwood_branch_b_s1": {
+      "center_of_mass": [
+        -0.06721058010315056,
+        0.0862398547001949,
+        0.015187573762427282
+      ],
+      "density": 500.0,
+      "hulls": [
+        {
+          "node": "collision_driftwood_branch_b_s1_0",
+          "triangles": 68,
+          "vertices": 36,
+          "volume": 0.0008130974353824349
+        },
+        {
+          "node": "collision_driftwood_branch_b_s1_1",
+          "triangles": 12,
+          "vertices": 8,
+          "volume": 0.004775354003055095
+        }
+      ],
+      "inertia": {
+        "xx": 0.001189604999912317,
+        "xy": -0.004027899818831497,
+        "xz": 0.0011406809835672138,
+        "yy": 0.09548958192745727,
+        "yz": -0.0001112919430196208,
+        "zz": 0.09593760338077933
+      },
+      "inertia_frame": [
+        0.20683446304173325,
+        0.010254144611600107,
+        0.019594775619394218,
+        0.9781259643752168
+      ],
+      "mass": 1.1092737888828388,
+      "mass_source": "density",
+      "material": "wood",
+      "motion": "dynamic",
+      "principal_inertia": [
+        0.0010043037396294805,
+        0.09559053444815288,
+        0.0960219521203666
+      ],
+      "slot": "wood",
+      "volume": 0.0022185475777656777,
+      "volume_source": "mesh"
+    }
+  },
+  "format": "tincal-physics/1",
+  "fracture": null,
+  "frame": "glTF: +Y up, right-handed, meters; each body's values are in its node's local frame",
+  "materials": {},
+  "units": {
+    "length": "m",
+    "mass": "kg"
+  }
+}

@@ -10,6 +10,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::sync::Arc;
+
+use regia_phys_core::geom::compound::{Compound, CompoundChild};
+use regia_phys_core::geom::mesh::{Mesh, MeshData};
+use regia_phys_core::linalg::Transform;
 use regia_phys_core::narrow::{Capsule, Sphere};
 use regia_phys_core::{
     BodyDef, BodyType, ExecConfig, Mode, Quaternion, SerialExecutor, Shape, ShapeDef, SimdWidth, StateHash,
@@ -291,6 +296,7 @@ fn fast_world(build: impl Fn(WorldDef) -> World, worker_count: usize, simd_width
         worker_count,
         simd_width,
         force_scalar_sat: false,
+        ..ExecConfig::default()
     });
     world
 }
@@ -347,6 +353,7 @@ fn strict_never_invokes_task_executor() {
         worker_count: 16,
         simd_width: SimdWidth::W8,
         force_scalar_sat: false,
+        ..ExecConfig::default()
     });
     for _ in 0..30 {
         world.step_with(DT, &PanickingExecutor);
@@ -378,12 +385,14 @@ fn strict_ignores_exec_config() {
             worker_count: 8,
             simd_width: SimdWidth::W8,
             force_scalar_sat: true,
+            ..ExecConfig::default()
         },
         ExecConfig {
             wide_solver: true,
             worker_count: 4,
             simd_width: SimdWidth::Scalar4,
             force_scalar_sat: false,
+            ..ExecConfig::default()
         },
     ] {
         assert_eq!(run(exec), default, "Strict hash moved with {exec:?}");
@@ -412,6 +421,7 @@ fn exec_config_is_not_state() {
         worker_count: 8,
         simd_width: SimdWidth::W4,
         force_scalar_sat: false,
+        ..ExecConfig::default()
     };
     b.set_exec_config(exec);
     assert_eq!(b.exec_config(), exec);
@@ -432,6 +442,126 @@ fn exec_config_is_not_state() {
     );
     let (_, restored) = World::restore_with_mode(&bytes_b, Mode::Fast).unwrap();
     assert_eq!(restored.exec_config(), ExecConfig::default());
+}
+
+/// Two- and three-part compounds and single boxes sliding over a wave mesh into static boxes, so the
+/// steps create and drop child contacts, refresh mesh caches and sweep fast bodies.
+fn build_terrain_scene(def: WorldDef) -> World {
+    let mut world = World::new(def);
+    let ground = MeshData::create_wave(24, 24, 1.0, 0.4, 0.11, 0.17).expect("wave mesh");
+    world
+        .create_body(&BodyDef::new(
+            BodyType::Static,
+            Vec3::ZERO,
+            ShapeDef::new(Shape::mesh(Mesh::from_data(Arc::new(ground)))),
+        ))
+        .unwrap();
+    for i in 0..6 {
+        world
+            .create_body(&BodyDef::new(
+                BodyType::Static,
+                Vec3::new(-7.5 + 3.0 * i as f32, 0.6, 1.5),
+                ShapeDef::new(Shape::cuboid(0.4, 1.2, 0.4)),
+            ))
+            .unwrap();
+    }
+    for i in 0..36 {
+        let (column, row) = (i % 6, i / 6);
+        let part = |x: f32, y: f32| {
+            CompoundChild::new(
+                Shape::cuboid(0.3, 0.2, 0.3),
+                Transform::from_translation(Vec3::new(x, y, 0.0)),
+            )
+        };
+        let shape = match i % 3 {
+            0 => Shape::cuboid(0.35, 0.25, 0.45),
+            1 => Shape::compound(Compound::new(vec![part(-0.3, 0.0), part(0.3, 0.0)]).expect("two parts")),
+            _ => Shape::compound(
+                Compound::new(vec![part(-0.3, 0.0), part(0.3, 0.0), part(0.0, 0.35)]).expect("three parts"),
+            ),
+        };
+        let mut def = BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(
+                -6.0 + 1.4 * column as f32,
+                1.2 + 0.1 * row as f32,
+                -6.0 + 1.3 * row as f32,
+            ),
+            ShapeDef::new(shape),
+        );
+        def.linear_velocity = Vec3::new(1.5 - 0.5 * column as f32, 0.0, 6.0 + row as f32);
+        world.create_body(&def).unwrap();
+    }
+    world
+}
+
+/// With both thresholds at one contact every stage goes to the workers even in a small scene. Each
+/// worker count gives the Strict hash at every step.
+#[test]
+fn low_thresholds_match_strict_at_every_worker_count() {
+    for (name, build) in [
+        ("terrain", build_terrain_scene as fn(WorldDef) -> World),
+        ("mixed_scene", build_mixed_scene),
+    ] {
+        let mut strict = build(WorldDef {
+            mode: Mode::Strict,
+            ..WorldDef::default()
+        });
+        let start = strict.state_hash();
+        let mut reference = Vec::with_capacity(240);
+        for _ in 0..240 {
+            strict.step(DT);
+            reference.push(strict.state_hash());
+        }
+        assert!(strict.touching_contact_count() > 0);
+        assert_ne!(reference[239], start);
+        for workers in [1, 2, 4, 8] {
+            let pool = ScopedExecutor { max_workers: workers };
+            let mut world = build(WorldDef {
+                mode: Mode::Fast,
+                ..WorldDef::default()
+            });
+            world.set_exec_config(ExecConfig {
+                worker_count: workers,
+                min_parallel_collisions: 1,
+                min_parallel_contacts: 1,
+                ..ExecConfig::default()
+            });
+            for (step, &expected) in reference.iter().enumerate() {
+                world.step_with(DT, &pool);
+                assert_eq!(
+                    world.state_hash(),
+                    expected,
+                    "{name}: {workers} workers diverged from Strict at step {}",
+                    step + 1
+                );
+            }
+        }
+    }
+}
+
+/// Reading a clock between the stages fills [`World::stage_times`] and changes neither the state
+/// hash nor the snapshot bytes.
+#[test]
+fn stage_clock_is_not_state() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+    fn ticks() -> u64 {
+        TICKS.fetch_add(1, Ordering::Relaxed)
+    }
+    let mut plain = build_terrain_scene(WorldDef::default());
+    let mut timed = build_terrain_scene(WorldDef::default());
+    timed.set_stage_clock(Some(ticks));
+    for _ in 0..30 {
+        plain.step(DT);
+        timed.step(DT);
+    }
+    let times = timed.stage_times();
+    assert!(times.broadphase > 0 && times.narrowphase > 0 && times.solver > 0);
+    assert!(times.finalize > 0 && times.events > 0);
+    assert_eq!(plain.stage_times(), Default::default());
+    assert_eq!(plain.state_hash(), timed.state_hash());
+    assert_eq!(plain.save_snapshot().unwrap(), timed.save_snapshot().unwrap());
 }
 
 #[test]
@@ -596,29 +726,47 @@ fn oversubscribed_workers_match_reference_and_progress() {
     );
 }
 
+/// The 16-thread executor `World::step` uses once this test binary registers it.
+#[cfg(feature = "parallel")]
+static DEFAULT_THREADS: ScopedExecutor = ScopedExecutor { max_workers: 16 };
+
+/// A scene name, the builder that makes it, and how many steps the hash run takes.
+#[cfg(feature = "parallel")]
+type NamedScene = (&'static str, fn(WorldDef) -> World, usize);
+
 #[cfg(feature = "parallel")]
 #[test]
-fn bevy_task_pool_matches_reference_at_1_2_4_8_16_workers() {
-    let pool = bevy_tasks::TaskPoolBuilder::new().num_threads(16).build();
-    let exec = regia_phys_core::BevyTaskExecutor::new(&pool);
-    let h1 = assert_matrix_matches_reference(
-        "mixed_scene_bevy_tasks",
-        build_mixed_scene,
-        240,
-        &[SimdWidth::W4, SimdWidth::W8, SimdWidth::Auto],
-        &WORKER_COUNTS,
-        &exec,
-    );
-    let h2 = assert_matrix_matches_reference(
-        "box_pile_200_bevy_tasks",
-        build_box_pile_200,
-        120,
-        &[SimdWidth::W4, SimdWidth::W8, SimdWidth::Auto],
-        &WORKER_COUNTS,
-        &exec,
-    );
+fn registered_default_executor_matches_reference_at_1_2_4_8_16_workers() {
+    // Every other test here passes its executor to `step_with`, so this is the binary's only
+    // registration and `World::step` runs its stages on `DEFAULT_THREADS`.
+    assert!(regia_phys_core::set_default_executor(&DEFAULT_THREADS));
+    let mut hashes = [0u64; 2];
+    let scenes: [NamedScene; 2] = [
+        ("mixed_scene_default_executor", build_mixed_scene, 240),
+        ("box_pile_200_default_executor", build_box_pile_200, 120),
+    ];
+    for (slot, (scene_name, build, steps)) in hashes.iter_mut().zip(scenes) {
+        let reference = record_reference_hashes(fast_world(build, 1, SimdWidth::Scalar4), steps);
+        for simd_width in [SimdWidth::W4, SimdWidth::W8, SimdWidth::Auto] {
+            for worker_count in WORKER_COUNTS {
+                let mut fast = fast_world(build, worker_count, simd_width);
+                for (step, &expected) in reference.iter().enumerate() {
+                    fast.step(DT);
+                    assert_eq!(
+                        fast.state_hash(),
+                        expected,
+                        "{scene_name}: World::step ({simd_width:?}, {worker_count} workers) diverged from the one-worker Scalar4 run at step {}",
+                        step + 1
+                    );
+                }
+                fast.validate().unwrap();
+            }
+        }
+        *slot = *reference.last().unwrap();
+    }
     println!(
-        "PLATFORM LEGS: bevy_task_pool_matches_reference_at_1_2_4_8_16_workers mixed={h1:#018x} pile={h2:#018x}"
+        "PLATFORM LEGS: registered_default_executor_matches_reference_at_1_2_4_8_16_workers mixed={:#018x} pile={:#018x}",
+        hashes[0], hashes[1]
     );
 }
 
@@ -725,6 +873,14 @@ fn resting_columns(nx: usize, nz: usize) -> World {
 #[test]
 fn small_contact_batches_stay_on_the_caller() {
     let mut world = resting_columns(40, 25);
+    // About 2000 contacts: below both thresholds when they are 4096, so neither the contact update
+    // nor the solver may hand work to the executor.
+    world.set_exec_config(ExecConfig {
+        worker_count: 4,
+        min_parallel_collisions: 4096,
+        min_parallel_contacts: 4096,
+        ..ExecConfig::default()
+    });
     let pool = CountingExecutor::default();
     world.step_with(DT, &pool);
     assert_eq!(world.last_solve_stats().wide_rows, 2_000);
@@ -890,5 +1046,153 @@ fn compact_velocity_inputs_match_per_substep_forces_damping_and_gyro() {
             w.step(DT);
         }
         assert_eq!(staged.state_hash(), reference.state_hash(), "tick {tick}");
+    }
+}
+
+/// Multi-island stacks (`>= 64` stack islands, `< 4096` contacts) exercise the unified parallel
+/// support (`OP_SUPPORT_CLEAR`, `OP_SUPPORT_ISLANDS` hold/solve/rest-capture), `OP_INIT_STATES_VEL`,
+/// wide substeps, `OP_FINALIZE`, and parallel `collide` path, staying bit-identical to `Mode::Strict`
+/// at every thread count and across snapshot restore.
+#[test]
+fn multi_island_stacks_support_hold_and_capture_match_strict_across_threads() {
+    let build = |mode: Mode, workers: usize| {
+        let mut world = World::new(WorldDef {
+            mode,
+            enable_sleep: false,
+            ..WorldDef::default()
+        });
+        world.set_exec_config(ExecConfig {
+            worker_count: workers,
+            ..ExecConfig::default()
+        });
+        let mut ground = ShapeDef::new(Shape::half_space(Vec3::Y, 0.0));
+        ground.material.friction = 0.7;
+        world
+            .create_body(&BodyDef::new(BodyType::Static, Vec3::ZERO, ground))
+            .unwrap();
+        let mut box_shape = ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5));
+        box_shape.material.friction = 0.6;
+        for gx in 0..9usize {
+            for gz in 0..8usize {
+                let cx = gx as f32 * 3.0;
+                let cz = gz as f32 * 3.0;
+                for y in 0..5usize {
+                    let shift = if y.is_multiple_of(2) { 0.0 } else { 0.06 };
+                    world
+                        .create_body(&BodyDef::new(
+                            BodyType::Dynamic,
+                            Vec3::new(cx + shift, 0.5 + y as f32 * 1.005, cz),
+                            box_shape.clone(),
+                        ))
+                        .unwrap();
+                }
+            }
+        }
+        world
+    };
+
+    let mut strict = build(Mode::Strict, 1);
+    let mut strict_hashes = Vec::new();
+    let mut strict_held = Vec::new();
+    for _ in 0..90 {
+        strict.step(DT);
+        strict_hashes.push(strict.state_hash());
+        strict_held.push(strict.last_solve_stats().held_islands);
+    }
+    assert!(
+        *strict_held.last().unwrap() > 0,
+        "expected settled stacks to enter hold path"
+    );
+
+    let exec = ScopedExecutor { max_workers: 16 };
+    for workers in WORKER_COUNTS {
+        let mut fast = build(Mode::Fast, workers);
+        for step in 0..90 {
+            fast.step_with(DT, &exec);
+            assert_eq!(
+                fast.state_hash(),
+                strict_hashes[step],
+                "multi-island stack hash diverged at workers={workers} step={step}"
+            );
+            assert_eq!(
+                fast.last_solve_stats().held_islands,
+                strict_held[step],
+                "held_islands count diverged at workers={workers} step={step}"
+            );
+        }
+        let snap = fast.save_snapshot().unwrap();
+        let mut restored = World::new(WorldDef::default());
+        restored.restore_snapshot(&snap).unwrap();
+        restored.set_mode(Mode::Fast);
+        restored.set_exec_config(ExecConfig {
+            worker_count: workers,
+            ..ExecConfig::default()
+        });
+        assert_eq!(restored.state_hash(), strict.state_hash());
+    }
+}
+
+/// A dense single-island cluster (`>= 2,048` touching contacts) exercises intra-island parallel
+/// giant-island support (`OP_GIANT_FREE_BODIES`, `OP_GIANT_FREE_CONTACTS`, `OP_GIANT_CONTACT_ROWS`)
+/// and matches `Mode::Strict` bit-for-bit at every thread count.
+#[test]
+fn giant_island_intra_island_support_matches_strict_across_threads() {
+    let build = |mode: Mode, workers: usize| {
+        let mut world = World::new(WorldDef {
+            mode,
+            enable_sleep: false,
+            ..WorldDef::default()
+        });
+        world.set_exec_config(ExecConfig {
+            worker_count: workers,
+            ..ExecConfig::default()
+        });
+        let mut ground = ShapeDef::new(Shape::half_space(Vec3::Y, 0.0));
+        ground.material.friction = 0.6;
+        world
+            .create_body(&BodyDef::new(BodyType::Static, Vec3::ZERO, ground))
+            .unwrap();
+        let mut box_shape = ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5));
+        box_shape.material.friction = 0.5;
+        // 12 x 12 x 7 = 1,008 tightly packed touching boxes -> 1 giant island with > 2,500 contacts.
+        for y in 0..7usize {
+            for z in 0..12usize {
+                for x in 0..12usize {
+                    world
+                        .create_body(&BodyDef::new(
+                            BodyType::Dynamic,
+                            Vec3::new(x as f32 * 0.99, 0.495 + y as f32 * 0.99, z as f32 * 0.99),
+                            box_shape.clone(),
+                        ))
+                        .unwrap();
+                }
+            }
+        }
+        world
+    };
+
+    let mut strict = build(Mode::Strict, 1);
+    let mut strict_hashes = Vec::new();
+    for _ in 0..6 {
+        strict.step(DT);
+        strict_hashes.push(strict.state_hash());
+    }
+    assert!(
+        strict.touching_contact_count() >= 2_048,
+        "expected >= 2048 touching contacts to trigger giant-island path, got {}",
+        strict.touching_contact_count()
+    );
+
+    let exec = ScopedExecutor { max_workers: 8 };
+    for workers in [1usize, 2, 4, 8] {
+        let mut fast = build(Mode::Fast, workers);
+        for (step, &expected_hash) in strict_hashes.iter().enumerate() {
+            fast.step_with(DT, &exec);
+            assert_eq!(
+                fast.state_hash(),
+                expected_hash,
+                "giant-island hash diverged at workers={workers} step={step}"
+            );
+        }
     }
 }

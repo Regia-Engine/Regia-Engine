@@ -137,6 +137,9 @@ mod save_tests;
 // The lockstep multiplayer pause end to end (spec 124 § 8; ADR-11575).
 #[cfg(test)]
 mod pause_tests;
+// Seeded round-trip and mutation properties of the payload codecs (ADR-16183).
+#[cfg(test)]
+mod wire_props;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

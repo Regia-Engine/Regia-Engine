@@ -18,7 +18,7 @@ const WORKGROUP: u32 = 8;
 /// `vec4<f32>` slots per pixel in the frame input, history and temporal buffers.
 const INPUT_SLOTS: u64 = 3;
 const HISTORY_SLOTS: u64 = 3;
-const ACC_SLOTS: u64 = 2;
+const ACC_SLOTS: u64 = 3;
 const VEC4: u64 = 16;
 /// Parameter slots: one for the reproject, anti-lag, temporal, variance and store passes, one
 /// per à-trous pass.
@@ -35,6 +35,7 @@ struct ParamsGpu {
     edge: [f32; 4],
     extra: [f32; 4],
     antilag: [f32; 4],
+    fast: [f32; 4],
 }
 
 struct Buffers {
@@ -317,6 +318,7 @@ impl GiDenoiseGpu {
                 width.div_ceil(side) as f32,
                 height.div_ceil(side) as f32,
             ],
+            fast: [s.fast_frames, s.fast_band, s.fast_floor, s.fast_restart],
         }
     }
 
@@ -460,7 +462,7 @@ impl GiDenoiseGpu {
         staging.unmap();
         let (color_part, acc_part) = floats.split_at(pixels * 4);
         let (color_px, _) = color_part.as_chunks::<4>();
-        let (acc_px, _) = acc_part.as_chunks::<8>();
+        let (acc_px, _) = acc_part.as_chunks::<12>();
         let out = GiDenoiseOutput {
             color: color_px.iter().map(|v| [v[0], v[1], v[2]]).collect(),
             variance: color_px.iter().map(|v| v[3]).collect(),
@@ -472,7 +474,7 @@ impl GiDenoiseGpu {
     }
 
     /// Buffer bytes the denoiser holds on the GPU at a `width × height` frame: input,
-    /// history, temporal and the two ping-pong buffers (160 bytes per pixel) plus the anti-lag
+    /// history, temporal and the two ping-pong buffers (176 bytes per pixel) plus the anti-lag
     /// squares (16 bytes per 2×2 pixels).
     #[must_use]
     pub fn gpu_bytes(width: u32, height: u32) -> u64 {
@@ -491,7 +493,8 @@ pub(crate) fn contract_rows() -> Vec<crate::ContractRow> {
             temporal,
             edge,
             extra,
-            antilag
+            antilag,
+            fast
         }
     )]
 }
@@ -502,10 +505,10 @@ mod tests {
 
     #[test]
     fn params_match_the_shader_layout() {
-        // Five vec4s; the uniform slot stride rounds up to the offset alignment.
-        assert_eq!(size_of::<ParamsGpu>(), 80);
-        // Input 3, history 3, temporal 2 and the ping-pong pair: 10 vec4s per pixel.
-        assert_eq!(GiDenoiseGpu::gpu_bytes(64, 48), 64 * 48 * 160 + 32 * 24 * 16);
+        // Six vec4s; the uniform slot stride rounds up to the offset alignment.
+        assert_eq!(size_of::<ParamsGpu>(), 96);
+        // Input 3, history 3, temporal 3 and the ping-pong pair: 11 vec4s per pixel.
+        assert_eq!(GiDenoiseGpu::gpu_bytes(64, 48), 64 * 48 * 176 + 32 * 24 * 16);
     }
 
     #[test]

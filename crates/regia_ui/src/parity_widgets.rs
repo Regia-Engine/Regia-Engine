@@ -1073,6 +1073,13 @@ pub fn search_results(items: &[String], query: &str, limit: usize) -> Vec<usize>
 // How many times `sync_search_boxes` actually ranked. A caret blink must not move it.
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SEARCH_RANKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

@@ -68,6 +68,7 @@ fn settings(spp: u32, max_bounces: u32) -> PtSettings {
         rr_start: max_bounces,
         jitter: true,
         samples_per_submit: 16,
+        pick_light: Default::default(),
     }
 }
 
@@ -165,6 +166,17 @@ fn henyey_greenstein(cos_t: f64, g: f64) -> f64 {
     (1.0 - g * g) / (4.0 * std::f64::consts::PI * d * d.sqrt())
 }
 
+fn draine(cos_t: f64, g: f64, alpha: f64) -> f64 {
+    henyey_greenstein(cos_t, g) * (1.0 + alpha * cos_t * cos_t) / (1.0 + alpha * (1.0 + 2.0 * g * g) / 3.0)
+}
+
+/// The cloud phase in the same terms the tracer samples, at the scattering cosine `cos_t`.
+fn cloud_phase_value(phase: PtCloudPhase, cos_t: f64) -> f64 {
+    let w = f64::from(phase.forward_weight);
+    w * henyey_greenstein(cos_t, f64::from(phase.forward_g))
+        + (1.0 - w) * draine(cos_t, f64::from(phase.back_g), f64::from(phase.draine_alpha))
+}
+
 /// One path vertex is single scattering. Seen straight up through a uniform slab, in closed form:
 /// `E · p(θ) · σ · ∫₀ᴴ e^(−σ s) e^(−σ (H − s) / μ) ds`.
 #[test]
@@ -177,6 +189,7 @@ fn single_scattering_of_a_uniform_shell_has_its_closed_form() {
         (0.4_f32, PtCloudPhase::DROPLET),
         (1.5, PtCloudPhase::DROPLET),
         (1.5, PtCloudPhase::RASTER_DUAL_LOBE),
+        (1.5, PtCloudPhase::mie(20.0)),
     ] {
         let mut scene = PtScene::new(up_camera(89.9f32.to_radians(), 8));
         scene.sun = Some(sun);
@@ -188,8 +201,7 @@ fn single_scattering_of_a_uniform_shell_has_its_closed_form() {
         let sigma = f64::from(tau) / h;
         // The sun's light travels down its ray, the eye's light straight down: cos θ = μ.
         let cos_t = mu;
-        let p = f64::from(phase.forward_weight) * henyey_greenstein(cos_t, f64::from(phase.forward_g))
-            + (1.0 - f64::from(phase.forward_weight)) * henyey_greenstein(cos_t, f64::from(phase.back_g));
+        let p = cloud_phase_value(phase, cos_t);
         let a = sigma * (1.0 - 1.0 / mu);
         let closed = 100_000.0 * p * sigma * (-sigma * h / mu).exp() * ((-a * h).exp() - 1.0) / -a;
         assert!(

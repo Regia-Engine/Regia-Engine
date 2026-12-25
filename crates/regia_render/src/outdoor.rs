@@ -37,7 +37,7 @@ pub use table_air_plate::{HorizonPlate, HorizonPlateImage, HorizonWeather, rende
 
 const FROXEL_X: u32 = 40;
 const FROXEL_Y: u32 = 24;
-const FROXEL_Z: u32 = 16;
+const FROXEL_Z: u32 = crate::volumetrics::FROXEL_SLICE_COUNT;
 const SHADOW_SIZE: u32 = 256;
 /// How far the camera may drift in height from the height the live atmosphere tables were
 /// built for before a rebuild is worth its bake plus the on-frame LUT/IBL upload
@@ -122,6 +122,11 @@ pub struct OutdoorParams {
     pub surface_weather: crate::surface_weather::SurfaceWeatherFrame,
     /// The precipitation's constant extinction, 1/m (spec 99 § 3.2).
     pub precip_extinction_per_m: f32,
+    /// A lightning flash lighting the sky this frame ([`regia_scene::weather::SkyFlash`]): its
+    /// radiance brightens the sky background (strongest toward the source), the cloud and fog
+    /// ambient light, and the shadowless fill light (`fill_light`).
+    /// [`regia_scene::weather::SkyFlash::NONE`] (the default) is no flash.
+    pub sky_flash: regia_scene::weather::SkyFlash,
     /// The scene wind for foliage (spec 99 § 3.3): `None` without a
     /// `regia_scene::weather::SceneWind`; with one, what the renderer's foliage wind is set to
     /// (`Some(None)`: off, or no air).
@@ -384,15 +389,19 @@ pub(crate) struct SkyInputs<'a> {
     pub(crate) linear_fog: [[f32; 4]; 3],
 }
 
-/// The sky background's rows for a linear distance fog band ([`crate::FogMode::Linear`],
-/// ADR-11442). The forward pass keeps the band on under the LUT sky and fogs every surface by
-/// its distance; the LUT sky replaces the forward `fs_sky`, which applies the band to the
-/// analytic sky, so `fs_sky_hdr` applies it the same way: the amount at the far plane, toward
-/// the colour `weather_inscatter` gives a surface there. Rows: fog colour (rgb) and the amount
-/// (w, 0 = off); toward the sun (xyz) and the scene's exposure multiplier (w); the sun's colour ×
-/// illuminance (rgb) and, for [`crate::FogSettings::sky_inscatter`], the sky scale (w, 0 = the
-/// flat colour). All zero for an exponential or disabled fog, and where the forward shader is
-/// trimmed (`FORWARD_TRIM`, ADR-12073), which draws no linear band.
+/// The sky background's rows for linear distance fog ([`crate::FogMode::Linear`], ADR-11442) and
+/// the underwater water column ([`crate::UnderwaterFog`], ADR-14253).
+///
+/// - Underwater (`fog.underwater.enabled`): row 0 holds the sanitized underwater in-scatter colour
+///   with `w = -1.0` (the sentinel that selects per-channel transmittance in `outdoor_sky.wgsl`),
+///   row 1 holds the per-channel Beer–Lambert transmittance at `far` (`exp(-extinction * far)`) and
+///   the scene's exposure multiplier (`w`), and row 2 is zero.
+/// - Airless (`fog.airless` without underwater): returns all zero so the sky above the horizon
+///   (space, stars, planets) remains unfogged.
+/// - Linear (`FogMode::Linear` when enabled and not airless): row 0 holds fog colour (rgb) and
+///   amount at `far` (`w > 0`); row 1 holds `to_sun` (xyz) and the exposure multiplier (`w`);
+///   row 2 holds sun colour × illuminance (rgb) and sky scale (`w`, 0 = flat colour).
+/// - Exponential, disabled, or `FORWARD_TRIM` (ADR-12073): all zero.
 pub(crate) fn linear_fog_sky_rows(
     fog: &crate::FogSettings,
     far: f32,
@@ -400,7 +409,19 @@ pub(crate) fn linear_fog_sky_rows(
     directional: &crate::DirectionalLightUniform,
 ) -> [[f32; 4]; 3] {
     let off = [[0.0; 4]; 3];
-    if !fog.enabled || fog.mode.linear_band().is_none() || crate::shader_workarounds::sun_shadow_pcf_only() {
+    if crate::shader_workarounds::sun_shadow_pcf_only() {
+        return off;
+    }
+    if fog.underwater.enabled {
+        let [r, g, b] = fog.underwater.sanitized_color();
+        let [tr, tg, tb] = fog.underwater.transmittance(far);
+        return [
+            [r, g, b, -1.0],
+            [tr, tg, tb, crate::post::exposure_from_ev100(exposure_ev)],
+            [0.0; 4],
+        ];
+    }
+    if !fog.enabled || fog.airless || fog.mode.linear_band().is_none() {
         return off;
     }
     let amount = crate::fog::linear_fog_amount_packed(far, fog.params_vec4());
@@ -439,9 +460,14 @@ pub(crate) fn linear_fog_sky_rows(
 /// One frame's atmosphere bindings, shared across its early background and late aerial draws.
 pub(crate) struct SkyPass {
     bind: wgpu::BindGroup,
+    bind_inline: wgpu::BindGroup,
     background: wgpu::RenderPipeline,
+    background_inline: wgpu::RenderPipeline,
     aerial: Option<wgpu::RenderPipeline>,
 }
+
+/// Entry index for the depth-tested inline sky background pipeline (`fs_sky_hdr_inline`).
+const SKY_HDR_INLINE_ENTRY: u32 = 7;
 
 impl SkyPass {
     /// Fills clear-depth pixels after opaque draws and before any transparent mesh (ADR-7963).
@@ -456,6 +482,14 @@ impl SkyPass {
         );
     }
 
+    /// Draws the physical sky inside an active single-sample forward render pass using hardware
+    /// `Equal` depth testing at `z = 1.0`, avoiding a flush/reload round-trip of HDR and depth.
+    pub(crate) fn draw_background_inline(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.counted_set_pipeline(&self.background_inline);
+        pass.counted_set_bind_group(0, &self.bind_inline, &[]);
+        pass.counted_draw(0..3, 0..1);
+    }
+
     /// Applies aerial perspective without replacing clear-sky pixels a transparent draw touched.
     fn draw_aerial(&self, encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView) {
         if let Some(aerial) = &self.aerial {
@@ -468,6 +502,12 @@ impl SkyPass {
                 false,
             );
         }
+    }
+
+    /// Returns `(pipeline, bind_group)` for aerial perspective when enabled, for merged HDR
+    /// compositing.
+    fn aerial_draw(&self) -> Option<(wgpu::RenderPipeline, wgpu::BindGroup)> {
+        self.aerial.as_ref().map(|pipe| (pipe.clone(), self.bind.clone()))
     }
 }
 
@@ -515,7 +555,9 @@ struct SkyGpu {
     /// zero leaves every entry as before.
     cloud: [f32; 4],
     /// x = the overcast factor the sky's share of the ground light takes under the layer
-    /// (ADR-321's rule; 0 leaves it). yzw unused. Read only under `cloud.w`.
+    /// (ADR-321's rule; 0 leaves it), read only under `cloud.w`. y = the moonlit air's horizon
+    /// luminance (cd/m², [`night_air_luminance`]; 0 = none), z = 1 when that light is the sky
+    /// body. w unused.
     cloud_air: [f32; 4],
     /// The light on flat ground under a clear sky ([`crate::ground_light`]): the sun's share
     /// (rgb, irradiance / π), which the air's multiple scattering loses where the layer shadows
@@ -526,6 +568,10 @@ struct SkyGpu {
     /// A linear distance fog band over the sky background ([`linear_fog_sky_rows`]). All zero
     /// leaves the sky unfogged.
     linear_fog: [[f32; 4]; 3],
+    /// A lightning flash over the sky background ([`sky_flash_rows`]): radiance (rgb, cd/m²) and
+    /// the lobe weight (w), then toward the source (xyz) and the lobe power (w). All zero adds
+    /// nothing.
+    flash: [[f32; 4]; 2],
 }
 
 #[repr(C)]
@@ -547,6 +593,8 @@ struct FogGpu {
     /// Four local lights, three rows each: position (xyz) and radius (w); colour (rgb) and
     /// candela (w); the cone row ([`FogLight::gpu_cone`]).
     lights: [[f32; 4]; 12],
+    /// Sky ambient irradiance (rgb); `w` is 1 while the scene moves ([`FogSceneMotion`]), which
+    /// lets the integrate pass reject history that disagrees with the current frame.
     ambient: [f32; 4],
     interiors: [[f32; 4]; 8],
     /// Cloud transmittance map (`cloud_shadow.wgsl`): extent, layer base and top, 1 when the
@@ -556,6 +604,45 @@ struct FogGpu {
     light_shadow: [[f32; 4]; 24],
     /// Valley mist rows ([`crate::ValleyMist::gpu_rows`]); row 2's `w` of zero leaves it off.
     mist: [[f32; 4]; 4],
+    /// x = [`VolumetricFogSettings::max_distance_m`]. `0` spans slices to the camera far plane.
+    range: [f32; 4],
+}
+
+/// Frames the fog counts as "moving" after its last light or sun change.
+const FOG_MOVING_FRAMES: u32 = 30;
+
+/// The fog's light sources as the integrate pass sees them: the local lights, the interior slots,
+/// the sun direction and illuminance, and the sun color.
+type FogLightKey = ([[f32; 4]; 12], [[f32; 4]; 8], [f32; 4], [f32; 3]);
+
+/// Tracks whether the fog's light sources changed in the last [`FOG_MOVING_FRAMES`] frames.
+///
+/// While they do, the integrate pass may raise the current frame's share where the history's
+/// luminance is far outside its same-slice 3×3 neighborhood spread (a z-score test), so a lamp moving
+/// through fog does not leave a trail. In a still scene that test stays off: the slow blend then
+/// averages the per-frame noise, and the neighborhood clamp alone keeps the history in range.
+/// Fog and volume edits drop the history outright ([`OutdoorRenderer::set_params`]).
+#[derive(Default)]
+struct FogSceneMotion {
+    /// The light sources last frame.
+    key: Option<FogLightKey>,
+    /// Frames since the key last changed.
+    still_frames: u32,
+}
+
+impl FogSceneMotion {
+    /// Records this frame's uniform; true while the scene counts as moving.
+    fn observe(&mut self, uniform: &FogGpu) -> bool {
+        let sun = [uniform.sun_color[0], uniform.sun_color[1], uniform.sun_color[2]];
+        let key = (uniform.lights, uniform.interiors, uniform.sun_travel, sun);
+        if self.key.is_some_and(|prev| prev == key) {
+            self.still_frames = self.still_frames.saturating_add(1);
+        } else {
+            self.still_frames = 0;
+            self.key = Some(key);
+        }
+        self.still_frames < FOG_MOVING_FRAMES
+    }
 }
 
 #[repr(C)]
@@ -609,11 +696,14 @@ struct CloudGpu {
     cirrus_crisp: [f32; 4],
     /// [`crate::cloud_fix_row`]: x = the delta-scaled shadow's depth scale, 0 when off (ADR-3252).
     fix: [f32; 4],
+    /// [`crate::cloud_mie_row`]: the four parameters of the approximate Mie droplet phase
+    /// (ADR-16293).
+    mie: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<SkyGpu>() == 544);
-const _: () = assert!(std::mem::size_of::<FogGpu>() == 1264);
-const _: () = assert!(std::mem::size_of::<CloudGpu>() == 640);
+const _: () = assert!(std::mem::size_of::<SkyGpu>() == 576);
+const _: () = assert!(std::mem::size_of::<FogGpu>() == 1280);
+const _: () = assert!(std::mem::size_of::<CloudGpu>() == 656);
 
 struct Tex {
     texture: wgpu::Texture,
@@ -865,6 +955,8 @@ pub struct OutdoorState {
     prev_eye: [f32; 3],
     have_history: bool,
     history_slot: u32,
+    /// Whether the fog's lights or sun moved recently: drives the history z-score rejection.
+    fog_motion: FogSceneMotion,
     cloud_frame: u32,
     /// The reconstructed clouds the next frame reprojects, `None` after a camera cut.
     cloud_history: Option<CloudHistory>,
@@ -1034,6 +1126,19 @@ impl OutdoorState {
             && self.luts.as_ref().is_some_and(|luts| !luts.params.is_airless())
     }
 
+    /// Returns `(pipeline, bind_group)` for the weather veil pass, recording its counter.
+    fn prepare_weather_veil_hdr(
+        &mut self,
+        device: &wgpu::Device,
+        frame: &OutdoorComposite<'_>,
+    ) -> Option<(wgpu::RenderPipeline, wgpu::BindGroup)> {
+        let gpu = self.gpu.as_mut()?;
+        let bg = gpu.sky_bind(device, frame.depth, self.sky_cloud_air);
+        let pipe = gpu.sky_pipe(device, frame.format, VEIL_ENTRY);
+        self.weather_veils += 1;
+        Some((pipe, bg))
+    }
+
     /// The precipitation's extinction over the whole image (`fs_weather_veil`): draws into the
     /// HDR target with the sky uniform `draw_sky` wrote this frame.
     fn draw_weather_veil(
@@ -1042,13 +1147,9 @@ impl OutdoorState {
         encoder: &mut wgpu::CommandEncoder,
         frame: &OutdoorComposite<'_>,
     ) {
-        let Some(gpu) = self.gpu.as_mut() else {
-            return;
-        };
-        let bg = gpu.sky_bind(device, frame.depth, self.sky_cloud_air);
-        let pipe = gpu.sky_pipe(device, frame.format, VEIL_ENTRY);
-        draw_pass(encoder, &pipe, &bg, frame.hdr, "weather veil", false);
-        self.weather_veils += 1;
+        if let Some((pipe, bg)) = self.prepare_weather_veil_hdr(device, frame) {
+            draw_pass(encoder, &pipe, &bg, frame.hdr, "weather veil", false);
+        }
     }
     /// Whether the aerial composite takes the interior volumes' air out of the in-scatter (ADR-4757; on by
     /// default). Off, it draws the air as before ADR-4757 (the before plates of a look comparison).
@@ -1248,8 +1349,23 @@ impl OutdoorState {
     /// `[toward the body, tint (unit luminance) · lux]`, or `None` without a sky body or
     /// with no light. The illuminance is the body's authored `fill_lux`, else the physical
     /// phase-dependent value for the planet's sun (`SkyBody::planet_shine_lux`).
+    ///
+    /// A lit [`OutdoorParams::sky_flash`] adds its hemisphere: `π × radiance` lux from the flash
+    /// source, seen from `eye`. With both lights the direction is their illuminance-weighted mean
+    /// and the colors add (one shadowless fill carries both).
     #[must_use]
-    pub fn fill_light(&self, sun_travel: [f32; 3]) -> Option<[[f32; 3]; 2]> {
+    pub fn fill_light(&self, sun_travel: [f32; 3], eye: [f32; 3]) -> Option<[[f32; 3]; 2]> {
+        let body = self.body_fill_light(sun_travel);
+        let flash = sky_flash_fill(&self.params.sky_flash, eye);
+        match (body, flash) {
+            (None, None) => None,
+            (Some(light), None) | (None, Some(light)) => Some(light),
+            (Some(a), Some(b)) => Some(combine_fill(a, b)),
+        }
+    }
+
+    /// The sky body's share of [`Self::fill_light`].
+    fn body_fill_light(&self, sun_travel: [f32; 3]) -> Option<[[f32; 3]; 2]> {
         let body = self.params.sky_body?;
         let to_sun = [-sun_travel[0], -sun_travel[1], -sun_travel[2]];
         let lux = body.fill_illuminance(self.params.planet.sun_illuminance, to_sun);
@@ -1385,6 +1501,25 @@ impl OutdoorState {
         shared: &std::sync::Arc<crate::device_pipelines::DevicePipelines>,
         encoder: &mut wgpu::CommandEncoder,
         frame: &OutdoorComposite<'_>,
+        stamp: impl FnMut(&mut wgpu::CommandEncoder, &'static str, bool),
+    ) -> Result<(), RenderError> {
+        self.composite_inner(device, queue, shared, encoder, frame, false, stamp)
+    }
+
+    /// Same as [`Self::composite`], merging the HDR blend draws (aerial perspective, weather
+    /// veil, clouds, volumetric fog) into a single render pass on `frame.hdr` when `merge_hdr`
+    /// is true (used when per-subpass GPU timestamps are off). Eliminates redundant full-res HDR
+    /// load/store round-trips on tile-based GPUs while preserving exact draw order and blending.
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip_all)]
+    pub(crate) fn composite_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &crate::device::TrackedQueue,
+        shared: &std::sync::Arc<crate::device_pipelines::DevicePipelines>,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &OutdoorComposite<'_>,
+        merge_hdr: bool,
         mut stamp: impl FnMut(&mut wgpu::CommandEncoder, &'static str, bool),
     ) -> Result<(), RenderError> {
         self.ensure_gpu(device, shared)?;
@@ -1392,6 +1527,43 @@ impl OutdoorState {
         // ADR-3294: the weather veil goes over the sky, the clouds and the ground, last of the
         // two, inside that pass's stamps.
         let veil = frame.atmosphere && self.veil_this_frame();
+        let fog = frame.fog && self.wants_fog();
+        if merge_hdr && (!frame.atmosphere || frame.prepared_sky.is_some()) {
+            // Run offscreen cloud march/reconstruct and froxel scatter/integrate first; none of
+            // them reads `frame.hdr`, so all HDR composites can share one Load/Store pass.
+            let mut hdr_draws: Vec<(wgpu::RenderPipeline, wgpu::BindGroup)> = Vec::with_capacity(6);
+            if frame.atmosphere
+                && let Some(sky) = frame.prepared_sky
+                && let Some(draw) = sky.aerial_draw()
+            {
+                hdr_draws.push(draw);
+            }
+            if veil
+                && !clouds
+                && let Some(draw) = self.prepare_weather_veil_hdr(device, frame)
+            {
+                hdr_draws.push(draw);
+            }
+            if clouds {
+                let cloud_draws = self.draw_clouds_prepare(device, queue, encoder, frame)?;
+                hdr_draws.extend(cloud_draws);
+                if veil && let Some(draw) = self.prepare_weather_veil_hdr(device, frame) {
+                    hdr_draws.push(draw);
+                }
+            }
+            if fog {
+                let fog_draw = self.draw_fog_prepare(device, queue, encoder, frame, None)?;
+                if let Some(draw) = fog_draw {
+                    hdr_draws.push(draw);
+                }
+            }
+            if !hdr_draws.is_empty() {
+                stamp(encoder, "atmosphere", false);
+                draw_pass_multi(encoder, &hdr_draws, frame.hdr, "outdoor composite");
+                stamp(encoder, "atmosphere", true);
+            }
+            return Ok(());
+        }
         if frame.atmosphere {
             stamp(encoder, "atmosphere", false);
             if let Some(sky) = frame.prepared_sky {
@@ -1412,7 +1584,7 @@ impl OutdoorState {
             }
             stamp(encoder, "clouds", true);
         }
-        if frame.fog && self.wants_fog() {
+        if fog {
             stamp(encoder, "fog", false);
             self.draw_fog(device, queue, encoder, frame, None)?;
             stamp(encoder, "fog", true);
@@ -2035,6 +2207,7 @@ impl OutdoorState {
         );
         let mut bytes = bytes;
         bytes.linear_fog = frame.linear_fog;
+        bytes.flash = sky_flash_rows(&self.params.sky_flash, frame.eye);
         if self.star_flux {
             bytes.body_tex[3] = star_flux_gain(frame.height);
             bytes.stars[1] = pixel_angle_chord(frame.inv_view_proj, frame.height);
@@ -2058,19 +2231,24 @@ impl OutdoorState {
         }
         if let Some((sun, sky)) = ground_light {
             bytes.cloud = cloud;
-            bytes.cloud_air = [overcast, 0.0, 0.0, 0.0];
+            bytes.cloud_air[0] = overcast;
             bytes.cloud_ground_sun = [sun[0], sun[1], sun[2], 0.0];
             bytes.cloud_ground_sky = [sky[0], sky[1], sky[2], 0.0];
         }
         let (sky_entry, aerial_entry) = table_air.sky_entries();
         queue.write_buffer(&gpu.sky_buf, 0, bytemuck::bytes_of(&bytes));
         let bg = gpu.sky_bind(device, frame.depth, cloud_air);
+        let dummy_depth = gpu.dummy_depth.view.clone();
+        let bind_inline = gpu.sky_bind(device, &dummy_depth, cloud_air);
         let pipe = gpu.sky_pipe(device, frame.format, sky_entry);
+        let background_inline = gpu.sky_pipe(device, frame.format, SKY_HDR_INLINE_ENTRY);
         // No air, no aerial perspective: the far ice is as crisp as the near ice.
         let aerial = (!airless).then(|| gpu.sky_pipe(device, frame.format, aerial_entry));
         Some(SkyPass {
             bind: bg,
+            bind_inline,
             background: pipe,
+            background_inline,
             aerial,
         })
     }
@@ -2084,6 +2262,22 @@ impl OutdoorState {
         frame: &OutdoorComposite<'_>,
         ldr: Option<&wgpu::TextureView>,
     ) -> Result<(), RenderError> {
+        if let Some((pipe, bg)) = self.draw_fog_prepare(device, queue, encoder, frame, ldr)? {
+            draw_pass(encoder, &pipe, &bg, frame.hdr, "volumetric fog", false);
+        }
+        Ok(())
+    }
+
+    /// Runs froxel scatter and integrate, drawing directly to `ldr` when given or returning the
+    /// HDR blend `(pipeline, bind_group)` for the caller to record on `frame.hdr`.
+    fn draw_fog_prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &crate::device::TrackedQueue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &OutdoorComposite<'_>,
+        ldr: Option<&wgpu::TextureView>,
+    ) -> Result<Option<(wgpu::RenderPipeline, wgpu::BindGroup)>, RenderError> {
         let write_slot = if self.have_history {
             1 - self.history_slot
         } else {
@@ -2112,6 +2306,8 @@ impl OutdoorState {
             .map_or([60.0, 75.0, 100.0], crate::ambient_irradiance_table);
         // Under an overcast the sky the fog sees greys and dims like the IBL (ADR-321).
         let ambient = overcast_sky(ambient, self.overcast);
+        // A lightning flash adds its sky radiance to the air's in-scatter.
+        let ambient = add_sky_flash(ambient, &params.sky_flash);
         // Sunlit air reads the cloud transmittance map: god rays through gaps (ADR-320).
         let fog_cloud =
             cloud_shadow_params(&params.clouds, self.cloud_map_live && params.clouds.fog_coupling);
@@ -2119,6 +2315,11 @@ impl OutdoorState {
         gpu.ensure_fog_targets(device);
         gpu.ensure_mist_grid(device, queue, mist_grid.as_deref());
         let mut uniform = fog_uniform(frame, params, have_history, prev_eye, ambient);
+        uniform.ambient[3] = if self.fog_motion.observe(&uniform) {
+            1.0
+        } else {
+            0.0
+        };
         uniform.cloud = fog_cloud;
         uniform.mist = mist_rows;
         queue.write_buffer(&gpu.fog_buf, 0, bytemuck::bytes_of(&uniform));
@@ -2171,15 +2372,16 @@ impl OutdoorState {
         let bg_int = gpu.fog_bind(device, shadows, &scatter, &dummy, &history, &depth);
         let integrate = gpu.fog_pipe(device, wgpu::TextureFormat::Rgba16Float, 1);
         draw_pass(encoder, &integrate, &bg_int, &target, "froxel integrate", true);
-        if let Some(ldr_view) = ldr {
+        let hdr_draw = if let Some(ldr_view) = ldr {
             let bg = gpu.fog_bind(device, shadows, &scatter, &target, &history, &depth);
             let pipe = gpu.fog_pipe(device, wgpu::TextureFormat::Rgba8Unorm, 3);
             draw_pass(encoder, &pipe, &bg, ldr_view, "volumetric fog ldr", true);
+            None
         } else {
             let bg = gpu.fog_bind(device, shadows, &scatter, &target, &history, &depth);
             let blend = gpu.fog_pipe(device, frame.format, 2);
-            draw_pass(encoder, &blend, &bg, frame.hdr, "volumetric fog", false);
-        }
+            Some((blend, bg))
+        };
         // A camera cut draws without the history (the stand-in bound, slot 0 written), and a cut
         // to another view range can sample another sun cascade (`fog_cascade_index`). A frame
         // that built a fog group (the warm-up, or a view replaced) builds those variants too, so
@@ -2211,7 +2413,7 @@ impl OutdoorState {
         self.history_slot = write_slot;
         self.prev_eye = frame.eye;
         self.have_history = true;
-        Ok(())
+        Ok(hdr_draw)
     }
 
     /// Cloud shadow on opaque pixels, the reduced-resolution clouds, then a nearest-depth
@@ -2228,8 +2430,34 @@ impl OutdoorState {
         encoder: &mut wgpu::CommandEncoder,
         frame: &OutdoorComposite<'_>,
     ) -> Result<(), RenderError> {
+        let draws = self.draw_clouds_prepare(device, queue, encoder, frame)?;
+        if !draws.is_empty() {
+            draw_pass_multi(encoder, &draws, frame.hdr, "volumetric clouds");
+        }
+        Ok(())
+    }
+
+    /// Runs the offscreen cloud march/reconstruct passes and returns the HDR composite draws
+    /// (optional screen shadow, cloud composite, optional debug overlay) in order.
+    fn draw_clouds_prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &crate::device::TrackedQueue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &OutdoorComposite<'_>,
+    ) -> Result<Vec<(wgpu::RenderPipeline, wgpu::BindGroup)>, RenderError> {
         let settings = self.params.clouds;
         let ambient = self.luts.as_ref().map(cloud_ambient);
+        // A lightning flash lights the deck from inside: its radiance adds to both ambient rows.
+        let ambient = if self.params.sky_flash.is_lit() {
+            let (top, bottom) = ambient.unwrap_or(CLOUD_FALLBACK_AMBIENT);
+            Some((
+                add_sky_flash(top, &self.params.sky_flash),
+                add_sky_flash(bottom, &self.params.sky_flash),
+            ))
+        } else {
+            ambient
+        };
         // The sun transmitted to the layer base and top, when the sun comes from the tables
         // (a time of day) rather than an authored light.
         let sun_at_layer = self
@@ -2320,9 +2548,10 @@ impl OutdoorState {
         queue.write_buffer(&gpu.cloud_buf, 0, bytemuck::bytes_of(&bytes));
         let dummy = gpu.cloud_placeholder();
         let bg_march = gpu.cloud_bind(device, &weather, frame.depth, [&dummy, &dummy, &dummy, &dummy]);
+        let mut hdr_draws = Vec::with_capacity(3);
         if screen_shadow {
             let shadow = gpu.cloud_pipe(device, frame.format, 3);
-            draw_pass(encoder, &shadow, &bg_march, frame.hdr, "cloud shadow", false);
+            hdr_draws.push((shadow, bg_march.clone()));
         }
         if history.is_some() {
             let fresh_pipe = gpu.cloud_pipe(device, wgpu::TextureFormat::Rgba16Float, 5);
@@ -2360,14 +2589,7 @@ impl OutdoorState {
             [&out_color, &out_dist, &dummy, &dummy],
         );
         let composite = gpu.cloud_pipe(device, frame.format, 4);
-        draw_pass(
-            encoder,
-            &composite,
-            &bg_comp,
-            frame.hdr,
-            "volumetric clouds",
-            false,
-        );
+        hdr_draws.push((composite, bg_comp));
         // The `cloud_shadow_map` debug view over the composite (ADR-320).
         let debug_view = if debug_map {
             gpu.cloud_map.as_ref().map(|(_, tex)| tex.view.clone())
@@ -2377,14 +2599,7 @@ impl OutdoorState {
         if let Some(map) = debug_view {
             let bg_debug = gpu.cloud_bind(device, &weather, frame.depth, [&map, &dummy, &dummy, &dummy]);
             let pipe = gpu.cloud_pipe(device, frame.format, 8);
-            draw_pass(
-                encoder,
-                &pipe,
-                &bg_debug,
-                frame.hdr,
-                "cloud shadow map debug",
-                false,
-            );
+            hdr_draws.push((pipe, bg_debug));
         }
         // A full march (no history) marched every texel with this frame's weather.
         let now = settings.weather_sample();
@@ -2398,7 +2613,7 @@ impl OutdoorState {
             low,
             weather,
         });
-        Ok(())
+        Ok(hdr_draws)
     }
 }
 
@@ -2568,6 +2783,31 @@ impl OutdoorState {
             self.cloud_map_live && self.params.clouds.shadow_map,
         )
     }
+
+    /// The physical-atmosphere aerial-perspective LUT (`Rgba16Float`, 16 slices × 2 km) once the
+    /// atmosphere tables have been uploaded, or `None` before (ADR-15783).
+    pub(crate) fn aerial_lut_view(&self) -> Option<&wgpu::TextureView> {
+        self.gpu
+            .as_ref()
+            .and_then(|gpu| gpu.aerial_lut.as_ref())
+            .map(|tex| &tex.view)
+    }
+
+    /// The accumulated froxel volumetric-fog atlas written by the most recent fog composite
+    /// (`Rgba16Float`, `(FROXEL_X * FROXEL_Z) × FROXEL_Y`), or `None` before (ADR-15783).
+    pub(crate) fn froxel_fog_view(&self) -> Option<&wgpu::TextureView> {
+        let slot = (self.history_slot as usize).min(1);
+        self.gpu
+            .as_ref()
+            .and_then(|gpu| gpu.integrated[slot].as_ref())
+            .map(|tex| &tex.view)
+    }
+
+    /// Froxel volumetric-fog grid dimensions `(x, y, z)` (ADR-15783).
+    #[must_use]
+    pub(crate) fn froxel_grid(&self) -> [u32; 3] {
+        [FROXEL_X, FROXEL_Y, FROXEL_Z]
+    }
 }
 
 /// The two-stream sky switch and the ground albedo it reads, for the overcast cache key
@@ -2652,6 +2892,8 @@ fn cloud_map_uniform(
     gpu.look = settings.look.look_row();
     // The delta-scaled shadow switch (ADR-3252; 0 when off).
     gpu.fix = crate::clouds::cloud_fix_row(settings);
+    // The approximate Mie droplet phase's four parameters (ADR-16293).
+    gpu.mie = crate::clouds::cloud_mie_row(settings);
     if cone_light {
         gpu.light = [
             CLOUD_CURL_STRENGTH * settings.detail_scale_m.max(1.0),
@@ -2662,6 +2904,80 @@ fn cloud_map_uniform(
     }
     gpu
 }
+
+/// Fraction of a sky flash's radiance that lies in its lobe toward the source on the sky
+/// background (`SkyGpu::flash`): the dome reads brightest where the bolt lit the cloud.
+const SKY_FLASH_LOBE: f32 = 3.0;
+
+/// Sharpness of that lobe: `max(cos θ, 0)` to this power.
+const SKY_FLASH_LOBE_POWER: f32 = 4.0;
+
+/// The unit direction from `eye` toward a flash's source, straight up when they coincide.
+fn sky_flash_direction(flash: &regia_scene::weather::SkyFlash, eye: [f32; 3]) -> [f32; 3] {
+    let d = [
+        flash.source[0] - eye[0],
+        flash.source[1] - eye[1],
+        flash.source[2] - eye[2],
+    ];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if !len.is_finite() || len < 1.0e-3 {
+        return [0.0, 1.0, 0.0];
+    }
+    [d[0] / len, d[1] / len, d[2] / len]
+}
+
+/// A lit sky flash as a fill light seen from `eye`: `[toward the source, radiance × π]` (the
+/// illuminance of a hemisphere of that radiance), or `None` without light.
+fn sky_flash_fill(flash: &regia_scene::weather::SkyFlash, eye: [f32; 3]) -> Option<[[f32; 3]; 2]> {
+    if !flash.is_lit() {
+        return None;
+    }
+    let r = flash.sanitized_radiance();
+    let pi = std::f32::consts::PI;
+    Some([sky_flash_direction(flash, eye), [r[0] * pi, r[1] * pi, r[2] * pi]])
+}
+
+/// Two fill lights as one: the illuminance-weighted mean direction and the summed color.
+fn combine_fill(a: [[f32; 3]; 2], b: [[f32; 3]; 2]) -> [[f32; 3]; 2] {
+    let luma = |c: [f32; 3]| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).max(0.0);
+    let (wa, wb) = (luma(a[1]), luma(b[1]));
+    let d = [
+        a[0][0] * wa + b[0][0] * wb,
+        a[0][1] * wa + b[0][1] * wb,
+        a[0][2] * wa + b[0][2] * wb,
+    ];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let dir = if len > 1.0e-6 && len.is_finite() {
+        [d[0] / len, d[1] / len, d[2] / len]
+    } else {
+        a[0]
+    };
+    [dir, [a[1][0] + b[1][0], a[1][1] + b[1][1], a[1][2] + b[1][2]]]
+}
+
+/// `ambient` (rgb radiance) plus a sky flash's radiance.
+fn add_sky_flash(ambient: [f32; 3], flash: &regia_scene::weather::SkyFlash) -> [f32; 3] {
+    let r = flash.sanitized_radiance();
+    [ambient[0] + r[0], ambient[1] + r[1], ambient[2] + r[2]]
+}
+
+/// The `SkyGpu::flash` rows of a sky flash seen from `eye`: radiance (rgb) and the lobe's
+/// weight (w), then the direction toward the source (xyz) and the lobe's power (w). All zero
+/// without light, so the sky entries add nothing.
+fn sky_flash_rows(flash: &regia_scene::weather::SkyFlash, eye: [f32; 3]) -> [[f32; 4]; 2] {
+    if !flash.is_lit() {
+        return [[0.0; 4]; 2];
+    }
+    let r = flash.sanitized_radiance();
+    let d = sky_flash_direction(flash, eye);
+    [
+        [r[0], r[1], r[2], SKY_FLASH_LOBE],
+        [d[0], d[1], d[2], SKY_FLASH_LOBE_POWER],
+    ]
+}
+
+/// The cloud ambient (top, bottom) when there are no atmosphere tables (tests): a fixed sky.
+const CLOUD_FALLBACK_AMBIENT: ([f32; 3], [f32; 3]) = ([3000.0, 4500.0, 7000.0], [1500.0, 1700.0, 2000.0]);
 
 /// Ambient radiance at the cloud tops (the sky dome) and bases (sky plus ground bounce).
 fn cloud_ambient(luts: &AtmosphereLuts) -> ([f32; 3], [f32; 3]) {
@@ -2789,6 +3105,16 @@ fn fog_uniform(
         cloud: [0.0; 4],
         light_shadow: light_shadow_rows(frame, params),
         mist: [[0.0; 4]; 4],
+        range: [fog_range_m(fog.max_distance_m), 0.0, 0.0, 0.0],
+    }
+}
+
+/// `range.x` of the fog uniform. Non-positive or non-finite is 0, which means the camera far.
+fn fog_range_m(max_distance_m: f32) -> f32 {
+    if max_distance_m.is_finite() && max_distance_m > 0.0 {
+        max_distance_m
+    } else {
+        0.0
     }
 }
 
@@ -2855,7 +3181,7 @@ fn cloud_uniform(
     ambient: Option<([f32; 3], [f32; 3])>,
 ) -> CloudGpu {
     let toward = unit([-frame.sun_travel[0], -frame.sun_travel[1], -frame.sun_travel[2]]);
-    let (top, bottom) = ambient.unwrap_or(([3000.0, 4500.0, 7000.0], [1500.0, 1700.0, 2000.0]));
+    let (top, bottom) = ambient.unwrap_or(CLOUD_FALLBACK_AMBIENT);
     let lux = frame.sun_illuminance.max(0.0);
     let sun_rad = [
         frame.sun_color[0] * lux,
@@ -2940,6 +3266,7 @@ fn cloud_uniform(
         cirrus_shear: settings.look.cirrus_shear_row(),
         cirrus_crisp: settings.look.cirrus_crisp_row(),
         fix: crate::clouds::cloud_fix_row(settings),
+        mie: crate::clouds::cloud_mie_row(settings),
     }
 }
 
@@ -3766,6 +4093,7 @@ fn sky_entry(entry: u32) -> &'static str {
         4 => "fs_aerial_tables",
         5 => "fs_aerial_tables_lite",
         6 => "fs_weather_veil",
+        SKY_HDR_INLINE_ENTRY => "fs_sky_hdr_inline",
         _ => "fs_aerial",
     }
 }
@@ -3866,6 +4194,7 @@ fn build_pipe(
         write_mask: wgpu::ColorWrites::ALL,
     };
     let march_mrt = kind == 2 && matches!(entry, 2 | 5 | 6);
+    let inline_sky = kind == 0 && entry == SKY_HDR_INLINE_ENTRY;
     let one = [Some(primary.clone())];
     let two = [Some(primary), Some(distance)];
     let targets: &[Option<wgpu::ColorTargetState>] = if march_mrt { &two } else { &one };
@@ -3874,12 +4203,24 @@ fn build_pipe(
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module,
-            entry_point: Some("vs_fullscreen"),
+            entry_point: Some(if inline_sky {
+                "vs_fullscreen_far"
+            } else {
+                "vs_fullscreen"
+            }),
             buffers: &[],
             compilation_options: Default::default(),
         },
         primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
+        depth_stencil: inline_sky.then_some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(false),
+            // Depth is in [0, 1] and cleared to 1.0, so `1.0 <= depth` passes only on
+            // untouched sky pixels while avoiding Equal-without-invariant validation warnings.
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module,
@@ -3971,6 +4312,37 @@ fn draw_march(
     pass.counted_set_bind_group(0, bg, &[]);
     pass.counted_set_pipeline(pipeline);
     pass.counted_draw(0..3, 0..1);
+}
+
+/// One fullscreen render pass issuing a sequence of `(pipeline, bind_group)` draws onto `view`
+/// with `LoadOp::Load` and `StoreOp::Store`.
+fn draw_pass_multi(
+    encoder: &mut wgpu::CommandEncoder,
+    draws: &[(wgpu::RenderPipeline, wgpu::BindGroup)],
+    view: &wgpu::TextureView,
+    label: &str,
+) {
+    let _span = tracing::info_span!("outdoor_pass", pass = label).entered();
+    let mut pass = encoder.counted_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        ..Default::default()
+    });
+    for (pipeline, bg) in draws {
+        pass.counted_set_pipeline(pipeline);
+        pass.counted_set_bind_group(0, bg, &[]);
+        pass.counted_draw(0..3, 0..1);
+    }
 }
 
 /// [`draw_pass`] with one full-screen draw per present pipeline, in order, in one pass.
@@ -4656,6 +5028,11 @@ fn sky_uniform(
         SkyMode::Hdr { .. } => (true, 0.0, false),
         SkyMode::Ldr { physical, exposure } => (physical, exposure, true),
     };
+    let night_air = if luts.is_some() {
+        night_air_luminance(body, &params, [sun[0], sun[1], sun[2]])
+    } else {
+        0.0
+    };
     let (body_dir, body_color) = match body {
         Some(body) if body.angular_diameter_deg > 0.0 => {
             let d = unit(body.direction);
@@ -4744,10 +5121,44 @@ fn sky_uniform(
         table_ground: [0.0; 4],
         interiors: [[0.0; 4]; 8],
         cloud: [0.0; 4],
-        cloud_air: [0.0; 4],
+        cloud_air: [
+            0.0,
+            night_air,
+            if night_air > 0.0 && body_dir[3] > 0.0 {
+                1.0
+            } else {
+                0.0
+            },
+            0.0,
+        ],
         cloud_ground_sun: [0.0; 4],
         cloud_ground_sky: [0.0; 4],
         linear_fog: [[0.0; 4]; 3],
+        flash: [[0.0; 4]; 2],
+    }
+}
+
+/// The moonlit air's horizon luminance over the irradiance its light gives a surface facing it,
+/// divided by π (sr⁻¹ · π): the ratio of a daylit clear sky's horizon to the sun's `E/π`. Rayleigh
+/// and Mie scattering are linear in the source, so moonlight lights the air like a sun of the
+/// moon's illuminance (Krisciunas & Schaefer 1991). The Earth tables give 0.21 to 0.27 for a
+/// source 15° to 60° up; 0.24 sits inside that range (`night_air_ratio_is_the_tables_daylit_horizon`).
+pub const NIGHT_AIR_HORIZON: f32 = 0.24;
+
+/// The moonlit air's horizon luminance (cd/m²) for `body` under the atmosphere `params` with the sun
+/// toward `to_sun`: [`NIGHT_AIR_HORIZON`] times the body's fill illuminance over π. 0 without a body,
+/// on an airless world, or when the body gives no light.
+#[must_use]
+pub fn night_air_luminance(body: Option<SkyBody>, params: &AtmosphereParameters, to_sun: [f32; 3]) -> f32 {
+    let Some(body) = body else { return 0.0 };
+    if params.is_airless() {
+        return 0.0;
+    }
+    let lux = body.fill_illuminance(params.sun_illuminance, to_sun);
+    if lux.is_finite() && lux > 0.0 {
+        NIGHT_AIR_HORIZON * lux / std::f32::consts::PI
+    } else {
+        0.0
     }
 }
 
@@ -5226,6 +5637,275 @@ pub fn render_uniform_fog_inscatter(
     Ok([half(0), half(1), half(2)])
 }
 
+/// One froxel integrate pass run on given inputs: what the GPU history filter made of them.
+pub struct FogIntegrateStep {
+    /// Grid size (columns, rows, depth slices).
+    pub size: [u32; 3],
+    /// Length (m) of each depth slice, nearest first, by the shader's slice formula.
+    pub slice_lengths: Vec<f32>,
+    /// The scatter grid as uploaded (rounded to half floats).
+    pub scatter: Vec<[f32; 4]>,
+    /// The history grid as uploaded (rounded to half floats).
+    pub history: Vec<[f32; 4]>,
+    /// The pass's output (in-scatter rgb, transmittance a), indexed `x + y * gx + slice * gx * gy`.
+    pub output: Vec<[f32; 4]>,
+    /// Whether each froxel's center lies inside last frame's view, so the pass reads its history.
+    /// Near the screen's corners the first slice's centers sit in front of the near plane and the
+    /// pass keeps this frame's value.
+    pub history_in_view: Vec<bool>,
+}
+
+/// Runs the froxel integrate pass alone over a given scatter grid (in-scatter rgb per metre,
+/// extinction a) and a given history grid, both indexed `x + y * gx + slice * gx * gy` and
+/// rounded to half floats on upload. The camera holds still, so each froxel reads its own
+/// history cell. `history_weight` is the history's share; `scene_moving` turns on the z-score
+/// rejection (ADR-16236). Tests compare the output with the CPU mirror
+/// ([`crate::soften_froxel`], [`crate::filter_fog_history`]).
+#[tracing::instrument(skip_all)]
+pub fn render_fog_integrate_step(
+    device: &RenderDevice,
+    scatter: &[[f32; 4]],
+    history: &[[f32; 4]],
+    history_weight: f32,
+    scene_moving: bool,
+) -> Result<FogIntegrateStep, RenderError> {
+    let (gx, gy, gz) = (FROXEL_X, FROXEL_Y, FROXEL_Z);
+    let cells = (gx * gy * gz) as usize;
+    if scatter.len() != cells || history.len() != cells {
+        return Err(RenderError::Readback(format!(
+            "froxel grids must hold {cells} cells (scatter {}, history {})",
+            scatter.len(),
+            history.len()
+        )));
+    }
+    let (near, far) = (0.5_f32, 60.0_f32);
+    let look = look(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 1.0, -1.0),
+        Vec3::Y,
+        0.9,
+        gx as f32 / gy as f32,
+        near,
+        far,
+    );
+    let mut state = OutdoorState::default();
+    state.ensure_gpu(&device.device, device.shared_pipelines())?;
+    let width = gx * gz;
+    let atlas_bytes = |grid: &[[f32; 4]]| {
+        let mut bytes = Vec::with_capacity((width * gy * 8) as usize);
+        for y in 0..gy {
+            for s in 0..gz {
+                for x in 0..gx {
+                    for c in grid[(x + y * gx + s * gx * gy) as usize] {
+                        bytes.extend_from_slice(&regia_asset::f32_to_f16_round(c).to_le_bytes());
+                    }
+                }
+            }
+        }
+        bytes
+    };
+    let upload = |grid: &[[f32; 4]], label: &str| {
+        let tex = rgba_tex(
+            &device.device,
+            width,
+            gy,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            label,
+        );
+        device.queue.write_texture(
+            tex.texture.as_image_copy(),
+            &atlas_bytes(grid),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 8),
+                rows_per_image: Some(gy),
+            },
+            extent(width, gy),
+        );
+        tex
+    };
+    let scatter_tex = upload(scatter, "integrate step scatter");
+    let history_tex = upload(history, "integrate step history");
+    let target = rgba_tex(
+        &device.device,
+        width,
+        gy,
+        wgpu::TextureFormat::Rgba16Float,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        "integrate step output",
+    );
+    let depth = depth_tex(&device.device, 8, 8, "integrate step depth");
+    let hdr = rgba_tex(
+        &device.device,
+        8,
+        8,
+        wgpu::TextureFormat::Rgba16Float,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        "integrate step hdr",
+    );
+    let shot = OutdoorComposite {
+        prepared_sky: None,
+        depth_is_scene: false,
+        pre_exposure: 1.0,
+        hdr: &hdr.view,
+        depth: &depth.view,
+        shadow: None,
+        width: 8,
+        height: 8,
+        format: wgpu::TextureFormat::Rgba16Float,
+        inv_view_proj: look.inv_view_proj,
+        unjittered_inv_view_proj: look.inv_view_proj,
+        prev_view_proj: look.view_proj,
+        eye: look.eye,
+        near,
+        far,
+        sun_travel: [0.0, -1.0, 0.0],
+        sun_color: [1.0, 1.0, 1.0],
+        sun_illuminance: 0.0,
+        light_vp: look.view_proj,
+        shadow_size: 0.0,
+        atmosphere: false,
+        fog: true,
+        clouds: false,
+        unjittered_view_proj: look.view_proj,
+        cloud_reprojection: false,
+        cloud_step_percent: 100,
+        cloud_cone_light: false,
+        cloud_march: crate::CloudMarch::REALTIME,
+        local_shadow: None,
+        fog_light_shadows: [[[0.0; 4]; 6]; 4],
+    };
+    let mut uniform = fog_uniform(&shot, &state.params, true, look.eye, [0.0; 3]);
+    uniform.albedo[3] = history_weight;
+    uniform.ambient[3] = if scene_moving { 1.0 } else { 0.0 };
+    let (near_u, far_u) = (uniform.camera[3].max(0.05), uniform.prev_camera[3]);
+    let far_u = far_u.max(near_u + 0.05);
+    let slice_lengths = (0..gz)
+        .map(|s| {
+            let at = |k: u32| near_u * (far_u / near_u).powf(k as f32 / gz as f32);
+            (at(s + 1) - at(s)).max(0.01)
+        })
+        .collect();
+    // The shader's `ray_at` and `history_uvw` on each froxel's center, with last frame's camera
+    // equal to this frame's.
+    let inv_view_proj = Mat4::from_cols_array_2d(&look.inv_view_proj);
+    let view_proj = Mat4::from_cols_array_2d(&look.view_proj);
+    let eye = Vec3::from_array(look.eye);
+    let mut history_in_view = Vec::with_capacity(cells);
+    for s in 0..gz {
+        let center = near_u * (far_u / near_u).powf((s as f32 + 0.5) / gz as f32);
+        for y in 0..gy {
+            for x in 0..gx {
+                let ndc_x = (x as f32 + 0.5) / gx as f32 * 2.0 - 1.0;
+                let ndc_y = 1.0 - (y as f32 + 0.5) / gy as f32 * 2.0;
+                let far_p = inv_view_proj.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
+                let near_p = inv_view_proj.project_point3(Vec3::new(ndc_x, ndc_y, 0.0));
+                let world = eye + (far_p - near_p).normalize() * center;
+                let clip = view_proj * world.extend(1.0);
+                let ndc = clip.truncate() / clip.w;
+                history_in_view.push(
+                    clip.w.abs() >= 1.0e-4
+                        && (-1.0..=1.0).contains(&ndc.x)
+                        && (-1.0..=1.0).contains(&ndc.y)
+                        && (0.0..=1.0).contains(&ndc.z),
+                );
+            }
+        }
+    }
+    let gpu = state
+        .gpu
+        .as_mut()
+        .ok_or_else(|| RenderError::Readback("outdoor gpu".into()))?;
+    device
+        .queue
+        .write_buffer(&gpu.fog_buf, 0, bytemuck::bytes_of(&uniform));
+    let dummy_depth = gpu.dummy_depth.view.clone();
+    let dummy = gpu.dummy_rgba.view.clone();
+    let bg = gpu.fog_bind(
+        &device.device,
+        [&dummy_depth, &dummy_depth],
+        &scatter_tex.view,
+        &dummy,
+        &history_tex.view,
+        &depth.view,
+    );
+    let pipe = gpu.fog_pipe(&device.device, wgpu::TextureFormat::Rgba16Float, 1);
+    let mut encoder = device
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("integrate step"),
+        });
+    draw_pass(
+        &mut encoder,
+        &pipe,
+        &bg,
+        &target.view,
+        "froxel integrate step",
+        true,
+    );
+    let row = width * 8;
+    let buffer = device.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("integrate step readback"),
+        size: u64::from(row * gy),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        target.texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(gy),
+            },
+        },
+        extent(width, gy),
+    );
+    submit(device, encoder)?;
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(RenderError::Poll)?;
+    rx.recv()
+        .map_err(|e| RenderError::Readback(e.to_string()))?
+        .map_err(|e| RenderError::Readback(e.to_string()))?;
+    let data = slice
+        .get_mapped_range()
+        .map_err(|e| RenderError::Readback(e.to_string()))?
+        .to_vec();
+    let mut output = vec![[0.0; 4]; cells];
+    for y in 0..gy {
+        for s in 0..gz {
+            for x in 0..gx {
+                let at = (y * row + (x + s * gx) * 8) as usize;
+                let half =
+                    |i: usize| f16_to_f32(u16::from_le_bytes([data[at + 2 * i], data[at + 2 * i + 1]]));
+                output[(x + y * gx + s * gx * gy) as usize] = [half(0), half(1), half(2), half(3)];
+            }
+        }
+    }
+    let rounded = |grid: &[[f32; 4]]| -> Vec<[f32; 4]> {
+        grid.iter()
+            .map(|c| c.map(|v| regia_asset::f16_bits_to_f32(regia_asset::f32_to_f16_round(v))))
+            .collect()
+    };
+    Ok(FogIntegrateStep {
+        size: [gx, gy, gz],
+        slice_lengths,
+        scatter: rounded(scatter),
+        history: rounded(history),
+        output,
+        history_in_view,
+    })
+}
+
 /// IEEE half to single precision (normal, subnormal, zero, inf/NaN).
 fn f16_to_f32(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
@@ -5453,6 +6133,7 @@ pub(crate) fn contract_rows() -> Vec<crate::ContractRow> {
                 ("cloud_ground_sun", std::mem::offset_of!(SkyGpu, cloud_ground_sun)),
                 ("cloud_ground_sky", std::mem::offset_of!(SkyGpu, cloud_ground_sky)),
                 ("linear_fog", std::mem::offset_of!(SkyGpu, linear_fog)),
+                ("flash", std::mem::offset_of!(SkyGpu, flash)),
             ],
         ),
         crate::contract_row!(
@@ -5460,7 +6141,8 @@ pub(crate) fn contract_rows() -> Vec<crate::ContractRow> {
             "FogGpu",
             FogGpu {
                 inv_view_proj, light_vp, prev_view_proj, camera, prev_camera, sun_travel, sun_color, grid, media, albedo,
-                misc, screen, volumes, lights, ambient, interiors, cloud, light_shadow, valley => mist
+                misc, screen, volumes, lights, ambient, interiors, cloud, light_shadow, valley => mist,
+                range
             }
         ),
         crate::contract_row!(
@@ -5470,7 +6152,7 @@ pub(crate) fn contract_rows() -> Vec<crate::ContractRow> {
                 inv_view_proj, sun, sun_color, layer, wind, shape, camera, ambient_top, ambient_bottom, draw,
                 targets => target, hdr, ray_from_clip, history_view_proj, temporal, reproject, sun_bottom, sun_top,
                 light, stale, look, cirrus, cirrus_sun, cirrus_dir, cirrus_fiber, cirrus_shear, cirrus_crisp,
-                fix
+                fix, mie
             }
         ),
     ]
@@ -6422,6 +7104,39 @@ mod tests {
         assert!(idle.luts.is_none(), "the analytic path does not build tables");
     }
 
+    /// The fog counts as moving for 30 frames after a lamp or the sun changes, and only then;
+    /// the camera moving alone (eye, matrices) never counts.
+    #[test]
+    fn fog_scene_motion_follows_lights_and_sun_not_the_camera() {
+        let mut motion = FogSceneMotion::default();
+        let mut uniform: FogGpu = bytemuck::Zeroable::zeroed();
+        uniform.lights[0] = [1.0, 2.0, 3.0, 10.0];
+        let mut moving = Vec::new();
+        for frame in 0..40 {
+            uniform.camera = [frame as f32, 0.0, 0.0, 0.1];
+            uniform.prev_view_proj[3][0] = frame as f32;
+            moving.push(motion.observe(&uniform));
+        }
+        assert!(moving[..30].iter().all(|m| *m), "{moving:?}");
+        assert!(moving[30..].iter().all(|m| !*m), "{moving:?}");
+        uniform.lights[0][0] += 0.25;
+        assert!(motion.observe(&uniform), "a lamp step restarts the moving window");
+        for _ in 0..29 {
+            assert!(motion.observe(&uniform));
+        }
+        assert!(!motion.observe(&uniform), "30 still frames end it");
+        uniform.sun_travel = [0.0, 1.0, 0.0, 1000.0];
+        assert!(motion.observe(&uniform), "the sun moving counts");
+        for _ in 0..30 {
+            motion.observe(&uniform);
+        }
+        uniform.sun_color[3] = 0.5;
+        assert!(
+            !motion.observe(&uniform),
+            "the cascade bias in sun_color.w is not a light change"
+        );
+    }
+
     /// ADR-7975: the packed interior slots. Up to four volumes they are the list's, slot for slot,
     /// whatever the eye (the packing before ADR-7975, byte for byte); past four they hold the
     /// four nearest the eye in list order, so the passage the eye stands in is always bound.
@@ -6472,6 +7187,68 @@ mod tests {
             "the farthest passage is not bound"
         );
     }
+
+    /// The moon of the Earth: about half a degree across, grey regolith, lit by the sun (no
+    /// authored fill), 35° up in the east.
+    fn earth_moon() -> crate::SkyBody {
+        crate::SkyBody {
+            direction: [0.82, 0.57, 0.0],
+            angular_diameter_deg: 0.52,
+            tint: [0.12, 0.12, 0.12],
+            bands: 0.0,
+            fill_lux: None,
+        }
+    }
+
+    /// `NIGHT_AIR_HORIZON` is a daylit clear sky's horizon luminance over `E/π` of the light
+    /// that makes it: the tables give that ratio for Earth air with the sun 15° to 60° up.
+    #[test]
+    fn night_air_ratio_is_the_tables_daylit_horizon() {
+        let mut ratios = Vec::new();
+        for elevation_deg in [15.0_f32, 30.0, 45.0, 60.0] {
+            let e = elevation_deg.to_radians();
+            let luts = crate::atmosphere::build_atmosphere_luts([0.0, e.sin(), e.cos()], 2.0);
+            let unit = luts.params.sun_illuminance / std::f32::consts::PI;
+            let mut sum = 0.0;
+            let azimuths = 16;
+            for k in 0..azimuths {
+                let a = k as f32 * std::f32::consts::TAU / azimuths as f32;
+                let view = [a.sin() * 0.9988, 0.05, a.cos() * 0.9988];
+                let l = super::sample_sky_table(&luts, view);
+                sum += 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2];
+            }
+            let ratio = sum / azimuths as f32 / unit;
+            eprintln!("sun {elevation_deg}° up: horizon luminance / (E/π) = {ratio:.4}");
+            ratios.push(ratio);
+        }
+        let lo = ratios.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = ratios.iter().copied().fold(0.0_f32, f32::max);
+        let ratio = super::NIGHT_AIR_HORIZON;
+        assert!(
+            (lo..=hi).contains(&ratio),
+            "NIGHT_AIR_HORIZON {ratio} is outside the tables' {lo:.4} to {hi:.4}"
+        );
+    }
+
+    /// Without a light-giving body, or without air, there is no moonlit air; the Earth's moon
+    /// gives a dim, finite horizon (a full moon's air is a few hundredths of a cd/m²).
+    #[test]
+    fn night_air_follows_the_sky_body() {
+        use super::night_air_luminance;
+        let earth = super::AtmosphereParameters::earth();
+        let sun_below = [-0.82, -0.57, 0.0];
+        assert_eq!(night_air_luminance(None, &earth, sun_below), 0.0);
+        let airless = super::AtmosphereParameters::from_preset(super::AtmospherePreset::Airless);
+        assert_eq!(night_air_luminance(Some(earth_moon()), &airless, sun_below), 0.0);
+        let full = night_air_luminance(Some(earth_moon()), &earth, sun_below);
+        assert!(
+            full.is_finite() && full > 1e-3 && full < 0.2,
+            "full moon air {full} cd/m²"
+        );
+        // A new moon (the body toward the sun) gives less than a full one.
+        let new = night_air_luminance(Some(earth_moon()), &earth, [0.82, 0.57, 0.0]);
+        assert!(new < full * 0.1, "new moon air {new} vs full {full}");
+    }
 }
 
 #[cfg(test)]
@@ -6520,5 +7297,81 @@ mod linear_fog_sky_tests {
             off,
             "exponential fog"
         );
+    }
+
+    #[test]
+    fn airless_leaves_lut_sky_unfogged_and_underwater_packs_far_transmittance() {
+        let off = [[0.0; 4]; 3];
+        let airless = crate::FogSettings::linear_airless(50.0, 150.0, [0.8, 0.3, 0.1]);
+        assert_eq!(
+            linear_fog_sky_rows(&airless, 300.0, 8.0, &sun()),
+            off,
+            "airless linear fog must leave the LUT sky unfogged"
+        );
+        let uw = crate::FogSettings::underwater([0.45, 0.08, 0.04], [0.02, 0.14, 0.24]);
+        let rows = linear_fog_sky_rows(&uw, 10.0, 8.0, &sun());
+        assert_eq!(rows[0], [0.02, 0.14, 0.24, -1.0]);
+        let expected_t = uw.underwater.transmittance(10.0);
+        for c in 0..3 {
+            assert!((rows[1][c] - expected_t[c]).abs() < 1e-6);
+        }
+        assert!((rows[1][3] - crate::post::exposure_from_ev100(8.0)).abs() < 1e-12);
+        assert_eq!(rows[2], [0.0; 4]);
+    }
+}
+
+#[cfg(test)]
+mod sky_flash_tests {
+    use super::{add_sky_flash, combine_fill, sky_flash_fill, sky_flash_rows};
+    use regia_scene::weather::SkyFlash;
+
+    fn flash() -> SkyFlash {
+        SkyFlash {
+            radiance: [10.0, 12.0, 14.0],
+            source: [0.0, 1003.0, 0.0],
+        }
+    }
+
+    /// No flash adds nothing: zero sky rows, no fill, unchanged ambient.
+    #[test]
+    fn no_flash_adds_nothing() {
+        let eye = [0.0, 3.0, 0.0];
+        assert_eq!(sky_flash_rows(&SkyFlash::NONE, eye), [[0.0; 4]; 2]);
+        assert_eq!(sky_flash_fill(&SkyFlash::NONE, eye), None);
+        assert_eq!(add_sky_flash([1.0, 2.0, 3.0], &SkyFlash::NONE), [1.0, 2.0, 3.0]);
+    }
+
+    /// A lit flash: the sky rows carry its radiance and the direction toward the source, the fill
+    /// light is π × radiance from there, and the ambient rises by the radiance.
+    #[test]
+    fn a_flash_lights_the_sky_rows_the_fill_and_the_ambient() {
+        let eye = [0.0, 3.0, 0.0];
+        let rows = sky_flash_rows(&flash(), eye);
+        assert_eq!(&rows[0][..3], &[10.0, 12.0, 14.0]);
+        assert!(rows[0][3] > 0.0 && rows[1][3] >= 1.0);
+        assert_eq!(&rows[1][..3], &[0.0, 1.0, 0.0]);
+        let [dir, lux] = sky_flash_fill(&flash(), eye).expect("fill");
+        assert_eq!(dir, [0.0, 1.0, 0.0]);
+        let pi = std::f32::consts::PI;
+        assert_eq!(lux, [10.0 * pi, 12.0 * pi, 14.0 * pi]);
+        assert_eq!(add_sky_flash([1.0, 2.0, 3.0], &flash()), [11.0, 14.0, 17.0]);
+        // A non-finite radiance reads as none.
+        let bad = SkyFlash {
+            radiance: [f32::NAN, f32::INFINITY, -1.0],
+            ..flash()
+        };
+        assert_eq!(add_sky_flash([1.0, 2.0, 3.0], &bad), [1.0, 2.0, 3.0]);
+    }
+
+    /// Two fills combine into one: the colors add and the direction leans to the brighter one.
+    #[test]
+    fn fills_combine_by_illuminance() {
+        let body = [[1.0, 0.0, 0.0], [0.1, 0.1, 0.1]];
+        let flash = [[0.0, 1.0, 0.0], [10.0, 10.0, 10.0]];
+        let [dir, color] = combine_fill(body, flash);
+        assert!((color[0] - 10.1).abs() < 1.0e-5);
+        assert!(dir[1] > 0.99 && dir[0] > 0.0);
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        assert!((len - 1.0).abs() < 1.0e-5);
     }
 }

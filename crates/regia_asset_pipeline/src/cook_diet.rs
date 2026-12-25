@@ -796,6 +796,13 @@ pub fn mesh_may_drop(mesh: &CookedMesh) -> bool {
 // Texture caps in the cook.
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TEXTURE_CAP: Cell<Option<u32>> = const { Cell::new(None) };
 }
 

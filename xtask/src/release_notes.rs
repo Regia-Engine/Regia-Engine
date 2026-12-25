@@ -2432,7 +2432,7 @@ mod v080_guide_truth {
         let source = fs::read_to_string(root.join("src/check_formats.rs")).expect("read check_formats.rs");
         assert!(source.contains(&format!("const V080_BASELINE: &str = \"{UNTIL}\";")));
         let patch = "docs/formats/format-hashes-v0.8.1.ron";
-        assert!(source.contains(&format!("const RELEASE_BASELINE: &str = \"{patch}\";")));
+        assert!(source.contains(&format!("const V081_BASELINE: &str = \"{patch}\";")));
         let notes = "docs/releases/v0.8.1.md";
         let text = fs::read_to_string(root.join("..").join(notes)).expect("read patch release notes");
         let errors = guide_errors_in(
@@ -2447,5 +2447,181 @@ mod v080_guide_truth {
             guide().contains("v0.7.2"),
             "{GUIDE} does not say it upgrades from v0.7.2"
         );
+    }
+}
+
+/// Truth checks for the weekly upgrade guide (`docs/guide/upgrade-weekly.md`, ADR-17238), which covers the move from
+/// v0.9.1 to the first dated weekly tag:
+///
+/// - every format whose version in the live table (`docs/formats/format-hashes.ron`, which `cargo xtask check-formats`
+///   holds equal to the code) moved past the frozen v0.9.1 table has a guide table row stating the step, and every
+///   format v0.9.1 did not have is named (same rules as `v070_guide_truth`);
+/// - every `docs/api-snapshots/BREAKING.md` row v0.9.1 did not carry has its item, in backticks, in the guide's
+///   section for the row's crate.
+///
+/// The guide records one move. When the first weekly is tagged, its frozen table replaces the live one here and its row
+/// counts bound the breaking changes, so that later changes belong to a later guide.
+#[cfg(test)]
+mod weekly_guide_truth {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::v050_note_truth::{section, version_table};
+    use super::v070_guide_truth::guide_errors_in;
+
+    const GUIDE: &str = "docs/guide/upgrade-weekly.md";
+    const SINCE: &str = "docs/formats/format-hashes-v0.9.1.ron";
+    const LIVE: &str = "docs/formats/format-hashes.ron";
+
+    /// How many breaking-change rows v0.9.1 carried per version cell. Rows are only ever appended, and `cargo xtask
+    /// api-snapshot --rotate` moves them in order, so the rows of a version past its count are newer than v0.9.1. A
+    /// version not listed had none.
+    const SHIPPED_ROWS: &[(&str, usize)] = &[
+        ("0.2.10", 2443),
+        ("0.2.11", 24),
+        ("0.2.12", 4),
+        ("0.2.13", 24),
+        ("0.2.14", 88),
+        ("0.2.15", 104),
+        ("0.2.16", 66),
+        ("0.2.17", 5),
+        ("0.2.18", 22),
+        ("0.2.19", 34),
+        ("0.2.20", 33),
+        ("0.2.22", 5),
+        ("0.2.23", 6108),
+        ("0.5.0", 808),
+        ("0.6.0", 67),
+        ("0.6.1", 37),
+        ("0.7.0", 159),
+        ("0.7.2", 2),
+        ("0.8.0", 74),
+        ("0.8.1", 21),
+        ("0.8.2", 92),
+        ("0.8.3", 99),
+        ("0.9.0", 6),
+    ];
+
+    fn root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+    }
+
+    fn guide() -> String {
+        fs::read_to_string(root().join(GUIDE)).expect("read the weekly upgrade guide")
+    }
+
+    /// The version, crate and item cells of every breaking-change row of `text`, in file order.
+    fn rows(text: &str) -> Vec<(String, String, String)> {
+        text.lines()
+            .filter_map(|line| {
+                let mut cells = line.strip_prefix("| ")?.split(" | ");
+                let version = cells.next()?.trim();
+                if !version.starts_with(|c: char| c.is_ascii_digit()) {
+                    return None;
+                }
+                let krate = cells.next()?.trim();
+                let item = cells.nth(1)?.trim().trim_matches('`');
+                Some((version.to_owned(), krate.to_owned(), item.to_owned()))
+            })
+            .collect()
+    }
+
+    /// The `(crate, item)` pairs of the rows past each version's `shipped` count.
+    fn new_breaks(
+        rows: &[(String, String, String)],
+        shipped: &[(&str, usize)],
+    ) -> BTreeSet<(String, String)> {
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut out = BTreeSet::new();
+        for (version, krate, item) in rows {
+            let count = seen.entry(version).or_default();
+            *count += 1;
+            let old = shipped.iter().find(|(v, _)| v == version).map_or(0, |r| r.1);
+            if *count > old {
+                out.insert((krate.clone(), item.clone()));
+            }
+        }
+        out
+    }
+
+    /// Every pair of `breaks` the guide does not name in its crate's `### <crate>` section.
+    fn break_errors(guide: &str, breaks: &BTreeSet<(String, String)>) -> Vec<String> {
+        breaks
+            .iter()
+            .filter_map(|(krate, item)| {
+                if !guide.lines().any(|l| l == format!("### {krate}")) {
+                    return Some(format!("{krate} {item}: {GUIDE} has no `### {krate}` section"));
+                }
+                (!section(guide, 3, krate).contains(&format!("`{item}`"))).then(|| {
+                    format!(
+                        "{krate} {item}: broke after v0.9.1, but {GUIDE} does not name `{item}` under {krate}"
+                    )
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_weekly_guide_lists_every_format_change_since_v091() {
+        let errors = guide_errors_in(
+            GUIDE,
+            "v0.9.1",
+            &guide(),
+            &version_table(SINCE),
+            &version_table(LIVE),
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    #[test]
+    fn the_weekly_guide_names_every_breaking_change_since_v091() {
+        let dir = root().join("docs/api-snapshots");
+        let mut text = String::new();
+        let mut archives: Vec<PathBuf> = fs::read_dir(dir.join("breaking"))
+            .expect("list the rotated breaking-change files")
+            .map(|entry| entry.expect("read a directory entry").path())
+            .collect();
+        archives.sort();
+        archives.push(dir.join("BREAKING.md"));
+        for path in archives {
+            text.push_str(&fs::read_to_string(&path).expect("read a breaking-change file"));
+            text.push('\n');
+        }
+        let rows = rows(&text);
+        for &(version, count) in SHIPPED_ROWS {
+            let now = rows.iter().filter(|r| r.0 == version).count();
+            assert!(
+                now >= count,
+                "{version}: {now} rows, v0.9.1 had {count}; rows are never deleted"
+            );
+        }
+        let errors = break_errors(&guide(), &new_breaks(&rows, SHIPPED_ROWS));
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// The checks fire: a row past the shipped count is new whatever its version cell says, and an item missing from
+    /// its own crate's section is reported even when another crate's section names it.
+    #[test]
+    fn new_rows_missing_from_the_guide_are_reported() {
+        let table = "| Version | Crate | Kind | Item | Why |\n|---|---|---|---|---|\n\
+                     | 0.8.3 | regia_net | changed | `Old` | a |\n\
+                     | 0.8.3 | regia_net | changed | `Late` | a \\| b |\n\
+                     | 0.9.2 | regia_vfx | removed | `Gone::new` | c |\n";
+        let breaks = new_breaks(&rows(table), &[("0.8.3", 1)]);
+        let pair = |krate: &str, item: &str| (krate.to_owned(), item.to_owned());
+        assert_eq!(
+            breaks,
+            BTreeSet::from([pair("regia_net", "Late"), pair("regia_vfx", "Gone::new")])
+        );
+        let good = "# G\n\n### regia_net\n\n`Late` text\n\n### regia_vfx\n\n`Gone::new` text\n";
+        assert!(break_errors(good, &breaks).is_empty());
+        let wrong_crate = good
+            .replace("`Late` text", "text")
+            .replace("`Gone::new`", "`Gone::new` `Late`");
+        assert_eq!(break_errors(&wrong_crate, &breaks).len(), 1);
+        assert!(break_errors(&wrong_crate, &breaks)[0].starts_with("regia_net Late:"));
+        let no_section = good.replace("### regia_vfx", "regia_vfx");
+        assert!(break_errors(&no_section, &breaks)[0].starts_with("regia_vfx Gone::new:"));
     }
 }

@@ -41,9 +41,26 @@ pub const PROFILE_FILE: &str = "embedded.mobileprovision";
 /// The Bonjour service the device agent listener advertises (spec 140 § 6.5).
 pub const BONJOUR_SERVICE: &str = "_regia-agent._tcp";
 
+/// The Bonjour service the companion handoff desktop server advertises (spec 146 § 7, ADR-16560).
+pub const HANDOFF_BONJOUR_SERVICE: &str = "_regia-handoff._tcp";
+
+/// Uniform Type Identifier exported by every Regia game for share-sheet bundle imports (ADR-16560).
+pub const BUNDLE_UTTYPE: &str = "org.regiaengine.bundle";
+
+/// Filename extension associated with [`BUNDLE_UTTYPE`] (without the leading dot).
+pub const BUNDLE_EXTENSION: &str = "regiabundle";
+
 /// `NSLocalNetworkUsageDescription` when `[platforms.ios] local_network_usage` names none.
 pub const DEFAULT_LOCAL_NETWORK_USAGE: &str =
     "Development builds accept the Regia Engine agent connection from your Mac on the local network.";
+
+/// `NSLocalNetworkUsageDescription` when companion handoff is enabled and no custom text is set.
+pub const DEFAULT_HANDOFF_LOCAL_NETWORK_USAGE: &str =
+    "Connect to your computer on the local network to transfer player-owned game bundles.";
+
+/// `NSCameraUsageDescription` when companion handoff QR scanning is enabled and no custom text is set.
+pub const DEFAULT_CAMERA_USAGE: &str =
+    "Scan a pairing QR code on your computer to transfer player-owned game bundles over the local network.";
 
 /// `PkgInfo`: the package type and creator code.
 pub const PKG_INFO: &[u8] = b"APPL????";
@@ -472,6 +489,31 @@ pub struct BundleInfo {
     pub local_network_usage: Option<String>,
     /// `NSMicrophoneUsageDescription`, present only when the game enables voice chat.
     pub microphone_usage: Option<String>,
+    /// `NSCameraUsageDescription`, present when companion handoff QR scanning is enabled.
+    pub camera_usage: Option<String>,
+    /// Include [`HANDOFF_BONJOUR_SERVICE`] in `NSBonjourServices` alongside (or instead of) the
+    /// agent service when `local_network_usage` is present.
+    pub handoff_bonjour: bool,
+    /// Include [`BONJOUR_SERVICE`] (`_regia-agent._tcp`) in `NSBonjourServices` when
+    /// `local_network_usage` is present. Defaults to `true` when `handoff_bonjour` is `false`.
+    pub agent_bonjour: bool,
+}
+
+/// Whether companion handoff (`regia_handoff`) is enabled for an iOS project: honors an explicit
+/// `[platforms.ios] handoff` flag, else detects a `regia_handoff` dependency in `Cargo.toml` or
+/// `launcher/Cargo.toml`.
+#[must_use]
+pub fn handoff_enabled(project_dir: &Path, configured: Option<bool>) -> bool {
+    if let Some(explicit) = configured {
+        return explicit;
+    }
+    [
+        project_dir.join("Cargo.toml"),
+        project_dir.join("launcher").join("Cargo.toml"),
+    ]
+    .iter()
+    .filter_map(|path| std::fs::read_to_string(path).ok())
+    .any(|text| text.contains("regia_handoff"))
 }
 
 fn strings(items: &[&str]) -> PlistValue {
@@ -551,7 +593,29 @@ pub fn info_plist(info: &BundleInfo) -> Result<String> {
         ),
         ("CADisableMinimumFrameDurationOnPhone", PlistValue::Bool(true)),
         ("LSRequiresIPhoneOS", PlistValue::Bool(true)),
+        ("LSSupportsOpeningDocumentsInPlace", PlistValue::Bool(false)),
         ("MinimumOSVersion", text(MIN_IOS)),
+        (
+            "CFBundleDocumentTypes",
+            PlistValue::Array(vec![dict(vec![
+                ("CFBundleTypeName", text("Regia Game Bundle")),
+                ("CFBundleTypeRole", text("Viewer")),
+                ("LSHandlerRank", text("Owner")),
+                ("LSItemContentTypes", strings(&[BUNDLE_UTTYPE])),
+            ])]),
+        ),
+        (
+            "UTExportedTypeDeclarations",
+            PlistValue::Array(vec![dict(vec![
+                ("UTTypeConformsTo", strings(&["public.data"])),
+                ("UTTypeDescription", text("Regia Game Bundle")),
+                ("UTTypeIdentifier", text(BUNDLE_UTTYPE)),
+                (
+                    "UTTypeTagSpecification",
+                    dict(vec![("public.filename-extension", strings(&[BUNDLE_EXTENSION]))]),
+                ),
+            ])]),
+        ),
         ("UIApplicationSupportsIndirectInputEvents", PlistValue::Bool(true)),
         ("UIDeviceFamily", PlistValue::Array(families)),
         ("UILaunchScreen", PlistValue::Dict(BTreeMap::new())),
@@ -597,7 +661,17 @@ pub fn info_plist(info: &BundleInfo) -> Result<String> {
     }
     if let Some(usage) = &info.local_network_usage {
         keys.push(("NSLocalNetworkUsageDescription", text(usage)));
-        keys.push(("NSBonjourServices", strings(&[BONJOUR_SERVICE])));
+        let mut services: Vec<&str> = Vec::new();
+        if info.agent_bonjour || !info.handoff_bonjour {
+            services.push(BONJOUR_SERVICE);
+        }
+        if info.handoff_bonjour {
+            services.push(HANDOFF_BONJOUR_SERVICE);
+        }
+        keys.push(("NSBonjourServices", strings(&services)));
+    }
+    if let Some(usage) = &info.camera_usage {
+        keys.push(("NSCameraUsageDescription", text(usage)));
     }
     if let Some(usage) = &info.microphone_usage {
         keys.push(("NSMicrophoneUsageDescription", text(usage)));
@@ -1409,7 +1483,11 @@ pub fn read_ipa(bytes: &[u8]) -> Result<Vec<IpaEntry>> {
         if le32(bytes, at) != Some(ZIP_CENTRAL) {
             return Err(corrupt());
         }
+        let version_needed = le16(bytes, at + 6).ok_or_else(corrupt)?;
+        let flags = le16(bytes, at + 8).ok_or_else(corrupt)?;
         let method = le16(bytes, at + 10).ok_or_else(corrupt)?;
+        let time = le16(bytes, at + 12).ok_or_else(corrupt)?;
+        let date = le16(bytes, at + 14).ok_or_else(corrupt)?;
         let crc = le32(bytes, at + 16).ok_or_else(corrupt)?;
         let compressed = le32(bytes, at + 20).ok_or_else(corrupt)? as usize;
         let size = le32(bytes, at + 24).ok_or_else(corrupt)? as usize;
@@ -1426,6 +1504,19 @@ pub fn read_ipa(bytes: &[u8]) -> Result<Vec<IpaEntry>> {
         }
         let local_name = usize::from(le16(bytes, local + 26).ok_or_else(corrupt)?);
         let local_extra = usize::from(le16(bytes, local + 28).ok_or_else(corrupt)?);
+        if le16(bytes, local + 4) != Some(version_needed)
+            || le16(bytes, local + 6) != Some(flags)
+            || le16(bytes, local + 8) != Some(method)
+            || le16(bytes, local + 10) != Some(time)
+            || le16(bytes, local + 12) != Some(date)
+            || le32(bytes, local + 14) != Some(crc)
+            || le32(bytes, local + 18) != Some(u32::try_from(compressed).unwrap_or(u32::MAX))
+            || le32(bytes, local + 22) != Some(u32::try_from(size).unwrap_or(u32::MAX))
+            || local_name != name_len
+            || bytes.get(local + 30..local + 30 + local_name) != Some(name)
+        {
+            return Err(corrupt());
+        }
         let start = local + 30 + local_name + local_extra;
         let body = bytes.get(start..start + compressed).ok_or_else(corrupt)?;
         let data = match method {

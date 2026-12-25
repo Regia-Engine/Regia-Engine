@@ -446,6 +446,7 @@ async fn mcp_resources_list_and_read_forward_to_the_protocol() {
     let uris: Vec<String> = listed.resources.iter().map(|r| r.uri.clone()).collect();
     for expected in [
         "regia://project",
+        "regia://project/brief",
         "regia://scene/current",
         "regia://logs/recent",
         "regia://protocol/schema.json",

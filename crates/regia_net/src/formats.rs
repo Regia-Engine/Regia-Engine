@@ -43,6 +43,8 @@ pub fn net_settings_schema_fingerprint() -> String {
         serde_field_names::<crate::cc::RateSettings>(),
         enum_list::<crate::crypto::CryptoMode>(),
         serde_field_names::<PredictionSettings>(),
+        serde_field_names::<crate::input_delay::InputDelayPolicy>(),
+        serde_field_names::<crate::settings::TieredPredictionSettings>(),
         serde_field_names::<LagCompSettings>(),
         serde_field_names::<crate::lobby::LobbySettings>(),
         enum_list::<crate::lobby::LobbyVisibility>(),
@@ -51,11 +53,15 @@ pub fn net_settings_schema_fingerprint() -> String {
 }
 
 /// `config/net.ron` v1 → v2 (ADR-4854), v2 → v3 (ADR-7950), v3 → v4 (ADR-10200, the
-/// `session.rate_control.first_flight` key) and v4 → v5 (ADR-10900, the
-/// `prediction.max_correction_speed_mps` key): [`crate::settings::migrate_net_settings`].
+/// `session.rate_control.first_flight` key), v4 → v5 (ADR-10900, the
+/// `prediction.max_correction_speed_mps` key) and v5 → v6 (ADR-16447, `prediction.input_delay`,
+/// with `prediction.tiered` from ADR-16727, `session.predict_on_rules_mismatch` from ADR-17195,
+/// and `session.rules_transfer_max_bytes` from ADR-17231 folded into the unreleased v6 under
+/// ADR-7724, ADR-17213 and ADR-17220):
+/// [`crate::settings::migrate_net_settings`].
 #[must_use]
 pub fn net_settings_migration_sources() -> Vec<u32> {
-    vec![1, 2, 3, 4]
+    vec![1, 2, 3, 4, 5]
 }
 
 /// `.netprofile.ron` (`NetProfile`, `docs/formats/netprofile-ron.md`). Net profiles are ECS assets
@@ -140,6 +146,8 @@ pub const SERVER_TOML_KEYS: &[&str] = &[
     "net.timeout_ms",
     "net.start_grace_ms",
     "net.mtu_probing",
+    // v5 (ADR-15967).
+    "net.port_mapping",
     // `[lockstep]`, folded into the unreleased v4 (ADR-8558 under ADR-7724).
     "lockstep.enabled",
     "lockstep.max_seats",
@@ -175,11 +183,11 @@ pub fn server_toml_schema_fingerprint() -> String {
     ])
 }
 
-/// `server.toml` v1/v2 → v3 (ADR-4854) and v3 → v4 (`levels.playlist`, ADR-8345):
-/// `server_host::config::migrate_server_toml`.
+/// `server.toml` v1/v2 → v3 (ADR-4854), v3 → v4 (`levels.playlist`, ADR-8345) and v4 → v5
+/// (`net.port_mapping`, ADR-15967): `server_host::config::migrate_server_toml`.
 #[must_use]
 pub fn server_toml_migration_sources() -> Vec<u32> {
-    vec![1, 2, 3]
+    vec![1, 2, 3, 4]
 }
 
 /// `.playlist.ron` version this build writes (v2, ADR-10064; v1 was ADR-8345). v2 has v1's shape;
@@ -461,6 +469,38 @@ pub fn version_probe_migration_sources() -> Vec<u32> {
     Vec::new()
 }
 
+/// The keyed byte-range delta wire layout (`docs/formats/range-delta.md`, ADR-16100): a binary layout
+/// described line by line, so the fingerprint is the layout text.
+#[must_use]
+pub fn range_delta_schema_fingerprint() -> String {
+    join_field_lists(&[crate::range_delta::RANGE_DELTA_LAYOUT
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect()])
+}
+
+/// The range delta layout is at its first version: no migration steps.
+#[must_use]
+pub fn range_delta_migration_sources() -> Vec<u32> {
+    Vec::new()
+}
+
+/// The compressed payload wire layout (`docs/formats/compressed-payload.md`, ADR-16964): a binary
+/// layout described line by line, so the fingerprint is the layout text.
+#[must_use]
+pub fn compressed_payload_schema_fingerprint() -> String {
+    join_field_lists(&[crate::payload_compress::COMPRESSED_PAYLOAD_LAYOUT
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect()])
+}
+
+/// The compressed payload layout is at its first version: no migration steps.
+#[must_use]
+pub fn compressed_payload_migration_sources() -> Vec<u32> {
+    Vec::new()
+}
+
 /// `*.desync.ron` (`DesyncBundle`, `docs/formats/desync-ron.md`, spec 120 § 7.6; ADR-8455): the root
 /// and every struct and enum it reaches.
 #[must_use]
@@ -539,6 +579,34 @@ mod tests {
         assert!(version_probe_migration_sources().is_empty());
     }
 
+    /// The range-delta v1 layout fingerprint, as `docs/formats/format-hashes.ron` records it for
+    /// `range-delta`: a layout change needs a version bump and a migration, never a new hash for v1.
+    #[test]
+    fn the_range_delta_fingerprint_is_pinned() {
+        let hash = blake3::hash(range_delta_schema_fingerprint().as_bytes())
+            .to_hex()
+            .to_string();
+        assert_eq!(
+            hash,
+            "f5d224d69400aee46667db08a44d8c5cb9c4870ea8dac21b078f3dfd0784c408"
+        );
+        assert!(range_delta_migration_sources().is_empty());
+    }
+
+    /// The compressed-payload v1 layout fingerprint, as `docs/formats/format-hashes.ron` records it for
+    /// `compressed-payload`: a layout change needs a new version, never a new hash for v1.
+    #[test]
+    fn the_compressed_payload_fingerprint_is_pinned() {
+        let hash = blake3::hash(compressed_payload_schema_fingerprint().as_bytes())
+            .to_hex()
+            .to_string();
+        assert_eq!(
+            hash,
+            "2a12bf6c8fc2736585f933e4eed3c0d5a6572f5154f401691f2968941167c070"
+        );
+        assert!(compressed_payload_migration_sources().is_empty());
+    }
+
     /// A `server.toml` that sets every listed key to a valid value.
     fn every_key_file() -> String {
         let mut sections: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
@@ -575,7 +643,7 @@ mod tests {
                 "bots.aim_error_radians" | "bots.perception_radius" => "1.0".to_owned(),
                 "net.entropy" => "\"off\"".to_owned(),
                 "net.interrupt_ms" | "net.timeout_ms" | "net.start_grace_ms" => "30000".to_owned(),
-                "net.mtu_probing" => "true".to_owned(),
+                "net.mtu_probing" | "net.port_mapping" => "true".to_owned(),
                 "lockstep.enabled" | "lockstep.observer" => "true".to_owned(),
                 "lockstep.max_seats" | "lockstep.input_delay_ticks" => "2".to_owned(),
                 "lockstep.checkpoint_ticks" | "lockstep.observer_max_lag_ticks" => "30".to_owned(),
@@ -677,7 +745,7 @@ mod tests {
                 "keep_log_files" => "logs.keep_files".to_owned(),
                 "rotation" | "playlist" | "start_index" | "match_end_delay_s" => format!("levels.{field}"),
                 "client_rate_bytes" | "server_rate_bytes" | "send_every_ticks" | "encryption"
-                | "identity_file" | "entropy" | "mtu_probing" => {
+                | "identity_file" | "entropy" | "mtu_probing" | "port_mapping" => {
                     format!("net.{field}")
                 }
                 "format_version" => "format_version".to_owned(),
@@ -884,7 +952,12 @@ mod tests {
             hash,
             "cbd7117a18ef4de0d1fb58add3e6a54484d5471c059d9f694eb410856f24bf60"
         );
-        assert_eq!(server_toml_migration_sources(), vec![1, 2, 3], "no version 5");
+        assert!(settings.port_mapping, "v4 defaults net.port_mapping to true");
+        assert!(
+            SERVER_TOML_KEYS.contains(&"net.port_mapping"),
+            "v5 key listed in SERVER_TOML_KEYS"
+        );
+        assert_eq!(server_toml_migration_sources(), vec![1, 2, 3, 4]);
     }
 
     /// A newer `.playlist.ron` whose body is no longer the current shape still names its version

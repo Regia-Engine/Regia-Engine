@@ -254,7 +254,12 @@ pub fn add_component_picker(ui: &mut egui::Ui, world: &mut World, entities: &[En
         .get_resource_or_insert_with(AddComponentPicker::default)
         .clone();
     let before = state.clone();
-    let opened = crate::agent_parity::action_button(ui, &crate::agent_parity::INSPECTOR_ADD_COMPONENT);
+    let opened = crate::agent_parity::action_button_styled(
+        ui,
+        &crate::agent_parity::INSPECTOR_ADD_COMPONENT,
+        crate::controls::ButtonKind::Primary,
+        Some(crate::icons::Icon::Plus),
+    );
     if opened.clicked() {
         state.open = !state.open;
         state.focus = state.open;

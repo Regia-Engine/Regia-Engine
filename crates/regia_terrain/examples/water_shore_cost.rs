@@ -12,12 +12,17 @@
 //!
 //! ```text
 //! cargo run --release -p regia_terrain --example water_shore_cost -- [--size 640x360] [--frames 16]
+//! cargo run --release -p regia_terrain --example water_shore_cost -- --shots <dir> [--size 1920x1080]
 //! ```
+//!
+//! `--shots` writes one Ultra frame of the beach with `shore_refraction` off and one with it on
+//! (`<dir>/off/shore.png`, `<dir>/on/shore.png`) plus `<dir>/montage.png`, and skips the cost table.
 
 #[path = "../tests/water_scene/mod.rs"]
 mod water_scene;
 
 use std::error::Error;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -49,12 +54,15 @@ fn bed(x: f32, _z: f32) -> f32 {
 struct Args {
     size: (u32, u32),
     frames: u32,
+    /// Directory for the off/on shore-refraction frames. None runs the cost table.
+    shots: Option<PathBuf>,
 }
 
 fn args() -> Result<Args, Box<dyn Error>> {
     let mut out = Args {
         size: (640, 360),
         frames: 16,
+        shots: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -65,10 +73,104 @@ fn args() -> Result<Args, Box<dyn Error>> {
                 out.size = (w.parse()?, h.parse()?);
             }
             "--frames" => out.frames = it.next().ok_or("--frames needs a count")?.parse()?,
+            "--shots" => {
+                out.shots = Some(PathBuf::from(it.next().ok_or("--shots needs a directory")?));
+            }
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
     Ok(out)
+}
+
+fn write_png(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<(), Box<dyn Error>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("png.tmp");
+    {
+        let file = std::fs::File::create(&tmp)?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(pixels)?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Left and right frames in one image, same height, no gap.
+fn side_by_side(width: u32, height: u32, left: &[u8], right: &[u8]) -> Vec<u8> {
+    let row = (width * 4) as usize;
+    let mut out = vec![0u8; row * 2 * height as usize];
+    for y in 0..height as usize {
+        let src = y * row;
+        let dst = y * row * 2;
+        out[dst..dst + row].copy_from_slice(&left[src..src + row]);
+        out[dst + row..dst + 2 * row].copy_from_slice(&right[src..src + row]);
+    }
+    out
+}
+
+/// One Ultra frame of the beach swell with shore refraction off, and one with it on.
+fn shore_shots(args: &Args, dir: &Path) -> Result<(), Box<dyn Error>> {
+    let field = ShoreField::bake(
+        &ShoreBakeDesc {
+            level: LEVEL,
+            min: [-200.0, -200.0],
+            max: [200.0, 200.0],
+            cell: 1.0,
+            period: 8.0,
+        },
+        bed,
+    )?;
+    let field = Arc::new(field);
+    let device = RenderDevice::headless()?;
+    println!(
+        "adapter: {}, {}x{}, shore refraction off/on",
+        device.adapter.get_info().name,
+        args.size.0,
+        args.size.1
+    );
+    let scene = stream_scene();
+    let body = sea();
+    let post = post();
+    let mut pair = Vec::with_capacity(2);
+    for (name, on) in [("off", false), ("on", true)] {
+        let mut renderer = FrameRenderer::new();
+        renderer.set_studio_sky(&device, Some(STUDIO_SKY));
+        let water = WaterRenderer::new(&device);
+        water.set_tier(WaterTier::Ultra);
+        water.set_bodies(&[&body]);
+        water.set_shores(&[Some(Arc::clone(&field))]);
+        water.set_shore_refraction(on);
+        water.set_ambient_lux(18_000.0);
+        water.set_clock(WaterClock {
+            tick: 600,
+            ..WaterClock::default()
+        });
+        renderer.set_translucent_layers(vec![water.layer()]);
+        let pixels = renderer
+            .render_offscreen(
+                &device,
+                &frame(&scene, VIEW, args.size.0, args.size.1, &post, SUN),
+            )?
+            .pixels;
+        write_png(
+            &dir.join(name).join("shore.png"),
+            args.size.0,
+            args.size.1,
+            &pixels,
+        )?;
+        println!(
+            "{name}: shore_fields {}, waves {}",
+            water.stats().shore_fields,
+            water.stats().swell_waves
+        );
+        pair.push(pixels);
+    }
+    let montage = side_by_side(args.size.0, args.size.1, &pair[0], &pair[1]);
+    write_png(&dir.join("montage.png"), args.size.0 * 2, args.size.1, &montage)?;
+    Ok(())
 }
 
 /// Mean wall ms and `post_ms` per frame.
@@ -119,6 +221,9 @@ fn measure(
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = args()?;
+    if let Some(dir) = &args.shots {
+        return shore_shots(&args, dir);
+    }
     // The bake: a 1024² field over 400 m.
     let start = Instant::now();
     let field = ShoreField::bake(
@@ -127,6 +232,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             min: [-200.0, -200.0],
             max: [200.0, 200.0],
             cell: 0.25,
+            period: 8.0,
         },
         bed,
     )?;

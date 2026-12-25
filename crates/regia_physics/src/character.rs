@@ -25,7 +25,7 @@ use rapier3d::pipeline::QueryFilter;
 use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::*;
 
-use crate::components::CharacterBody;
+use crate::components::{CharacterBody, RigidBodyHandle};
 use crate::convert::{from_rapier_vec3, to_rapier_pose, to_rapier_vec3};
 use crate::world::PhysicsWorld;
 
@@ -75,6 +75,13 @@ struct MoveScratch {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MOVE_SCRATCH: std::cell::RefCell<MoveScratch> = const {
         std::cell::RefCell::new(MoveScratch {
             collisions: Vec::new(),
@@ -135,6 +142,7 @@ pub fn move_character(
             carry_dt,
             true,
             pose.0,
+            &[],
             &mut slot.borrow_mut(),
         )
     })
@@ -180,9 +188,83 @@ pub fn move_anchored_character(
             carry_dt,
             false,
             pose.0,
+            &[],
             &mut slot.borrow_mut(),
         )
     })
+}
+
+/// [`move_character`] (`anchored == false`) or [`move_anchored_character`] (`anchored == true`)
+/// that leaves the bodies in `unpushed` without an impulse, because the caller pushes them itself.
+/// They still block, carry and are reported like any other body, and every other body is pushed as
+/// usual. With an empty `unpushed` the move and its impulses are exactly the plain function's.
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip_all, target = "regia_physics")]
+pub fn move_character_unpushed(
+    world: &mut PhysicsWorld,
+    settings: &CharacterBody,
+    radius: f32,
+    half_height: f32,
+    pose: (Vec3, Quat),
+    desired_translation: Vec3,
+    max_slope_climb_angle: f32,
+    step_height: f32,
+    snap_to_ground: f32,
+    exclude_body: Option<rapier3d::dynamics::RigidBodyHandle>,
+    dt: f32,
+    carry_dt: f32,
+    anchored: bool,
+    unpushed: &[RigidBodyHandle],
+) -> CharacterMove {
+    MOVE_SCRATCH.with(|slot| {
+        sweep_character(
+            world,
+            settings,
+            radius,
+            half_height,
+            pose,
+            desired_translation,
+            max_slope_climb_angle,
+            step_height,
+            snap_to_ground,
+            exclude_body,
+            dt,
+            carry_dt,
+            !anchored,
+            pose.0,
+            unpushed,
+            &mut slot.borrow_mut(),
+        )
+    })
+}
+
+/// Pushes the dynamic bodies in `collisions` (impulse ∝ character mass), except `unpushed`.
+#[allow(clippy::too_many_arguments)]
+fn push_bodies(
+    world: &mut PhysicsWorld,
+    controller: &KinematicCharacterController,
+    filter: QueryFilter<'_>,
+    shape: &rapier3d::parry::shape::Capsule,
+    mass: f32,
+    dt: f32,
+    collisions: &[CharacterCollision],
+    unpushed: &[RigidBodyHandle],
+) {
+    if mass <= 0.0 || collisions.is_empty() {
+        return;
+    }
+    let pushed = |_: rapier3d::geometry::ColliderHandle, collider: &rapier3d::geometry::Collider| {
+        collider
+            .parent()
+            .is_none_or(|body| unpushed.iter().all(|own| own.to_handle() != body))
+    };
+    let filter = if unpushed.is_empty() {
+        filter
+    } else {
+        filter.predicate(&pushed)
+    };
+    let mut qp_mut = world.query_pipeline_mut(filter);
+    controller.solve_character_collision_impulses(dt, &mut qp_mut, shape, mass, collisions.iter());
 }
 
 /// The sweep behind [`move_character`] (`carried_by_ground`) and [`move_anchored_character`].
@@ -204,6 +286,7 @@ fn sweep_character(
     carry_dt: f32,
     carried_by_ground: bool,
     velocity_at: Vec3,
+    unpushed: &[RigidBodyHandle],
     scratch: &mut MoveScratch,
 ) -> CharacterMove {
     let shape = rapier3d::parry::shape::Capsule::new_y(half_height, radius);
@@ -230,6 +313,7 @@ fn sweep_character(
             limits,
             dt,
             carry_dt,
+            unpushed,
             &mut scratch.collisions,
         );
         if let Some(with_ground) = with_ground {
@@ -248,6 +332,7 @@ fn sweep_character(
                 carry_dt,
                 false,
                 velocity_at,
+                unpushed,
                 scratch,
             );
             result.translation += with_ground.translation;
@@ -442,17 +527,17 @@ fn sweep_character(
         ground_yaw_rate = ground_yaw(world, handle);
     }
 
-    // 6. Push the dynamic bodies the character ran into (impulse ∝ character mass).
-    if settings.mass > 0.0 && !collisions.is_empty() {
-        let mut qp_mut = world.query_pipeline_mut(filter);
-        controller.solve_character_collision_impulses(
-            dt,
-            &mut qp_mut,
-            &shape,
-            settings.mass,
-            collisions.iter(),
-        );
-    }
+    // 6. Push the dynamic bodies the character ran into.
+    push_bodies(
+        world,
+        &controller,
+        filter,
+        &shape,
+        settings.mass,
+        dt,
+        collisions,
+        unpushed,
+    );
 
     CharacterMove {
         translation: from_rapier_vec3(movement.translation) + Vec3::Y * lift,
@@ -500,6 +585,7 @@ fn carry_with_kinematic_ground(
     (max_slope_climb_angle, min_slope_slide_angle): (f32, f32),
     dt: f32,
     carry_dt: f32,
+    unpushed: &[RigidBodyHandle],
     collisions: &mut Vec<CharacterCollision>,
 ) -> Option<GroundCarry> {
     let rapier_pose = to_rapier_pose(pose.0, pose.1);
@@ -564,16 +650,16 @@ fn carry_with_kinematic_ground(
         }
     }
     // The ground pushes the dynamic bodies it carries the character into.
-    if settings.mass > 0.0 && !collisions.is_empty() {
-        let mut qp_mut = world.query_pipeline_mut(filter);
-        controller.solve_character_collision_impulses(
-            dt,
-            &mut qp_mut,
-            shape,
-            settings.mass,
-            collisions.iter(),
-        );
-    }
+    push_bodies(
+        world,
+        &controller,
+        filter,
+        shape,
+        settings.mass,
+        dt,
+        collisions,
+        unpushed,
+    );
     Some(GroundCarry {
         translation: from_rapier_vec3(moved.translation),
         hits,

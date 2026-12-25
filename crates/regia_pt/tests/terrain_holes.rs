@@ -71,6 +71,7 @@ fn camera_rays_pass_through_the_mouth() {
             rr_start: 3,
             jitter: false,
             samples_per_submit: 16,
+            pick_light: Default::default(),
         };
         tracer().render(&scene, &settings).expect("render")
     };

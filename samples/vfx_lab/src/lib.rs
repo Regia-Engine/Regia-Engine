@@ -499,6 +499,7 @@ mod tests {
                     ShapeDef::Sphere { .. } => "Sphere",
                     ShapeDef::Box { .. } => "Box",
                     ShapeDef::Cone { .. } => "Cone",
+                    ShapeDef::Ring { .. } => "Ring",
                     ShapeDef::MeshSurface { .. } => "MeshSurface",
                     ShapeDef::SkinnedMesh { .. } => "SkinnedMesh",
                 });

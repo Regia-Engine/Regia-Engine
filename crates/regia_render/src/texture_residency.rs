@@ -534,8 +534,29 @@ struct DynamicPending {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static DYNAMIC_CLONE_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static DYNAMIC_LOCKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static DYNAMIC_LAST_UPLOAD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -991,7 +1012,8 @@ struct ResidentGpu {
     slot: &'static str,
     material_key: u64,
     name: Option<std::sync::Arc<str>>,
-    last_used: u64,
+    /// The last frame that drew it. Atomic, so threads that share the cache can stamp it.
+    last_used: std::sync::atomic::AtomicU64,
     /// The allocation `key` names. Held so that address cannot be recycled, and compared
     /// with the caller before the cached view is returned.
     owner: Owner,
@@ -1023,7 +1045,7 @@ impl ResidentTextures {
         if let Some(gpu) = self.shares.get_mut(&key) {
             if Arc::ptr_eq(&gpu.owner, owner) {
                 gpu.users = gpu.users.saturating_add(1);
-                gpu.last_used = env.now;
+                *gpu.last_used.get_mut() = env.now;
                 return gpu.view.clone();
             }
             tracing::warn!(
@@ -1046,7 +1068,7 @@ impl ResidentTextures {
                 slot,
                 material_key: env.material_key,
                 name: env.name.cloned(),
-                last_used: env.now,
+                last_used: env.now.into(),
                 owner: owner.clone(),
                 content_serial: 0,
             },
@@ -1062,7 +1084,7 @@ impl ResidentTextures {
             return None;
         }
         gpu.users = gpu.users.saturating_add(1);
-        gpu.last_used = now;
+        *gpu.last_used.get_mut() = now;
         Some(gpu.view.clone())
     }
 
@@ -1094,7 +1116,7 @@ impl ResidentTextures {
                 slot: "texture view",
                 material_key: env.material_key,
                 name: env.name.cloned(),
-                last_used: env.now,
+                last_used: env.now.into(),
                 owner,
                 content_serial: serial,
             },
@@ -1172,10 +1194,10 @@ impl ResidentTextures {
     }
 
     /// The material that shares `keys` was drawn this frame.
-    pub(crate) fn touch(&mut self, keys: &[ShareKey], now: u64) {
+    pub(crate) fn touch(&self, keys: &[ShareKey], now: u64) {
         for key in keys {
-            if let Some(gpu) = self.shares.get_mut(key) {
-                gpu.last_used = now;
+            if let Some(gpu) = self.shares.get(key) {
+                gpu.last_used.store(now, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -1202,7 +1224,7 @@ impl ResidentTextures {
                     gpu.texture.mip_level_count(),
                 ),
                 cpu_bytes: 0,
-                last_seen_frame: gpu.last_used,
+                last_seen_frame: gpu.last_used.load(std::sync::atomic::Ordering::Relaxed),
             });
         }
     }
@@ -1583,8 +1605,13 @@ pub(crate) fn flush_material_dynamics(
             flush_one(tex);
         }
     }
-    if let Some(graph) = mat.surface_graph.as_deref() {
-        for slot in &graph.textures {
+    {
+        let graph_slots = mat
+            .surface_graph
+            .as_ref()
+            .into_iter()
+            .flat_map(|g| g.textures.iter());
+        for slot in graph_slots.chain([&mat.card_maps.strand, &mat.card_maps.flow]) {
             if let Some(tex) = slot
                 && let Some(dynamic) = &tex.dynamic
             {
@@ -1610,7 +1637,11 @@ pub(crate) fn counted_stamp(mat: &crate::LabMaterial) -> u64 {
         MaterialImage::Shared(_) | MaterialImage::Dynamic(_) => None,
     });
     let mut stamp = 0u64;
-    for asset in standard.chain(graph) {
+    let cards = [&mat.card_maps.strand, &mat.card_maps.flow]
+        .into_iter()
+        .flatten()
+        .filter_map(|tex| tex.asset.as_ref());
+    for asset in standard.chain(graph).chain(cards) {
         // FNV-1a style fold of (identity, serial); `| 1` keeps a counted material off 0.
         for word in [asset.identity() as u64, asset.serial().unwrap_or(0)] {
             stamp = (stamp ^ word).wrapping_mul(0x0000_0100_0000_01B3);
@@ -1642,8 +1673,13 @@ pub(crate) fn pin_material(mat: &crate::LabMaterial) -> Vec<Owner> {
     for image in mat.images.iter() {
         pins.push(image.owner());
     }
-    if let Some(graph) = mat.surface_graph.as_deref() {
-        for slot in &graph.textures {
+    {
+        let graph_slots = mat
+            .surface_graph
+            .as_ref()
+            .into_iter()
+            .flat_map(|g| g.textures.iter());
+        for slot in graph_slots.chain([&mat.card_maps.strand, &mat.card_maps.flow]) {
             let Some(tex) = slot else { continue };
             if let Some(shared) = &tex.shared {
                 pins.push(shared.owner());

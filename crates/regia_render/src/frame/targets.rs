@@ -307,10 +307,11 @@ pub(super) fn depth_target_samples(
     label: &str,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-    // [`read_scene_depth`] copies the single-sample scene depth. A multisampled
-    // attachment cannot be a copy source.
+    // [`read_scene_depth`] copies the single-sample scene depth, and the sun caster overlay
+    // copies static depth pages into live cascades via `copy_texture_to_texture`. A multisampled
+    // attachment cannot be a copy source or destination.
     if samples <= 1 {
-        usage |= wgpu::TextureUsages::COPY_SRC;
+        usage |= wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
     }
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
@@ -574,6 +575,7 @@ impl FrameRenderer {
         entry
     }
 
+    #[tracing::instrument(skip_all)]
     pub(super) fn ensure_frame_buffers(
         &mut self,
         d: &wgpu::Device,
@@ -771,11 +773,13 @@ pub(super) fn scene_color_format(
     }
 }
 
+#[tracing::instrument(skip_all)]
 pub(super) fn frame_targets(
     fields: FrameTargetFields<'_>,
     d: &crate::TrackedDevice,
     inputs: &FrameTargetInputs<'_>,
 ) -> FrameTargets {
+    let _span = tracing::info_span!("bind_targets").entered();
     let FrameTargetFields {
         targets,
         bind_epoch,

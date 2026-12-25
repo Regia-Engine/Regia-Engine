@@ -22,9 +22,12 @@ method answers on the frame it is called.
 | `cursor_grab_fallback` | Fallback code when the effective mode came from a platform fallback for the current request (`locked_fallback_confined` or `confined_fallback_locked`), else `null`. A failed request whose mode equals `cursor_grab_effective` reports `null`. |
 | `cursor_grab_error` | Typed error object `{ code, requested, attempted, backend, message }` when the last grab attempt failed (`cursor_grab_not_supported`, `cursor_grab_os_error`, `cursor_grab_ignored`), else `null`. |
 | `cursor_grab_held` | `true` while `CursorRelease` (for example a system overlay) holds the cursor free regardless of `cursor_grab`. |
+| `cursor_image` | The custom cursor image set on `Window::cursor_image`, as `{ width, height, hotspot_x, hotspot_y }` in pixels, or `null` for the system's default arrow. Read-only here; a game sets it in Rust ([Input: custom cursor image](../user-guide/input.md#custom-cursor-image)). |
 | `ime_enabled` | IME text input. |
 | `app_id` | The desktop's application id (`null` = `regia.<executable name>`). Set at window creation only. |
 | `physical_width`, `physical_height`, `scale_factor` | The current surface, kept up to date by the platform layer. |
+| `occluded` | The OS last reported the window hidden from view: minimized, on another virtual desktop, or covered where the OS tells. macOS, iOS, X11 and the web report it; Windows, Wayland and Android send no occlusion reports, so it stays `false` there. |
+| `render_frames_skipped` | Frames that skipped acquire and present while the window was occluded or minimized (ADR-16437). `0` until a frame is skipped. Simulation and fixed steps keep running. |
 | `extra_windows` | Every other `Window` entity, in entity order: `{ entity, title, os_window, refused }`. See [Extra windows](#extra-windows). |
 
 ### Cursor grab fallback (ADR-11565)
@@ -51,7 +54,7 @@ is not reported.
 
 ```json
 { "method": "window.get", "params": {} }
-→ { "title": "Regia Engine", "width": 1280.0, "height": 720.0, "mode": "windowed", "monitor": null, "fullscreen_monitor": null, "fullscreen_monitor_name": null, "present_mode": "vsync", "resizable": true, "decorations": true, "cursor_visible": false, "cursor_grab": "locked", "cursor_grab_effective": "confined", "cursor_grab_backend": "x11", "cursor_grab_fallback": "locked_fallback_confined", "cursor_grab_error": null, "cursor_grab_held": false, "ime_enabled": false, "app_id": null, "physical_width": 1280, "physical_height": 720, "scale_factor": 1.0 }
+→ { "title": "Regia Engine", "width": 1280.0, "height": 720.0, "mode": "windowed", "monitor": null, "fullscreen_monitor": null, "fullscreen_monitor_name": null, "present_mode": "vsync", "resizable": true, "decorations": true, "cursor_visible": false, "cursor_grab": "locked", "cursor_grab_effective": "confined", "cursor_grab_backend": "x11", "cursor_grab_fallback": "locked_fallback_confined", "cursor_grab_error": null, "cursor_grab_held": false, "cursor_image": null, "ime_enabled": false, "app_id": null, "physical_width": 1280, "physical_height": 720, "scale_factor": 1.0, "occluded": false, "render_frames_skipped": 0 }
 ```
 
 `window.set` takes any of `title` (at most 4096 bytes), `width`, `height` (logical pixels, 1 through 16384), `mode`,
@@ -137,10 +140,39 @@ under the allowed roots of [Safety](safety.md) (the project, the temp directory,
 
 ## Rust
 
-`regia_platform::{Window, PrimaryWindow, CursorGrab, CursorGrabState, CursorGrabBackend, CursorGrabApplied,
-CursorGrabError, CursorGrabErrorKind, CursorGrabPlan, CursorRelease, plan_cursor_grab, resolve_cursor_grab,
-apply_cursor_grab, Vfs, VfsPath, MountPoint, VfsError, install_pak_mount_opener, pak_mounts_available}` and
-`regia_asset::{PakVfsMount, install_vfs_pak_mounts}`.
+`regia_platform::{Window, PrimaryWindow, WindowOcclusion, CursorGrab, CursorGrabState, CursorGrabBackend,
+CursorGrabApplied, CursorGrabError, CursorGrabErrorKind, CursorGrabPlan, CursorRelease, plan_cursor_grab,
+resolve_cursor_grab, apply_cursor_grab, Vfs, VfsPath, MountPoint, VfsError, install_pak_mount_opener,
+pak_mounts_available}` and `regia_asset::{PakVfsMount, install_vfs_pak_mounts}`.
+
+A game reads `WindowOccluded { window, occluded }`, written once per change of the OS's occlusion report (the
+`occluded` field above), to pause work nobody can see. It writes `FocusWindow { window }` to ask the OS to bring the
+window to the front with keyboard focus; the OS may refuse (Windows lets only the foreground process take focus and
+flashes the taskbar entry instead; Wayland ignores it), and a `WindowFocused` follows when it is granted.
+
+```rust
+use regia_app::prelude::*;
+use regia_platform::{FocusWindow, PrimaryWindow, WindowOccluded};
+
+fn raise_on_match_found(primary: Query<Entity, With<PrimaryWindow>>, mut focus: MessageWriter<FocusWindow>) {
+    for window in &primary {
+        focus.write(FocusWindow { window });
+    }
+}
+
+/// Game-side flag that skips cosmetic work while the window cannot be seen.
+#[derive(Resource, Default)]
+struct HiddenFromView(bool);
+
+fn track_occlusion(mut occluded: MessageReader<WindowOccluded>, mut hidden: ResMut<HiddenFromView>) {
+    for change in occluded.read() {
+        hidden.0 = change.occluded;
+    }
+}
+```
+
+On Windows a new window also takes the executable's icon group 1 (title bar, taskbar and Alt-Tab), when the exe
+carries one and the window has no icon yet; there is no API for it, the exe's resource is the source.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

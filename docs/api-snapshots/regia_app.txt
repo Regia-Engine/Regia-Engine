@@ -50,6 +50,36 @@ AppExit impl Message	derive(Message)
 AppExit impl PartialEq	derive(PartialEq)
 DEFAULT_THROTTLED_FPS	pub const DEFAULT_THROTTLED_FPS: f32
 DISCONTINUITY_GAP	pub const DISCONTINUITY_GAP: Duration
+DetJobReport	pub struct DetJobReport { pub schedule: String, pub name: String, pub work_ns: u64, pub wait_ns: u64, pub pooled: bool }
+DetJobReport impl Clone	derive(Clone)
+DetJobReport impl Debug	derive(Debug)
+DetJobReport impl Eq	derive(Eq)
+DetJobReport impl PartialEq	derive(PartialEq)
+DetMode	pub enum DetMode { Pending, Parallel, SerialConditions, SerialUnknownSystem, SerialStepping }
+DetMode impl Clone	derive(Clone)
+DetMode impl Copy	derive(Copy)
+DetMode impl Debug	derive(Debug)
+DetMode impl Default	derive(Default)
+DetMode impl Eq	derive(Eq)
+DetMode impl PartialEq	derive(PartialEq)
+DetMode::as_str	pub fn as_str(self) -> &'static str
+DetRejection	pub struct DetRejection { pub schedule: String, pub reason: String, pub pairs: Vec<(String, String)> }
+DetRejection impl Clone	derive(Clone)
+DetRejection impl Debug	derive(Debug)
+DetRejection impl Eq	derive(Eq)
+DetRejection impl PartialEq	derive(PartialEq)
+DetScheduleReport	pub struct DetScheduleReport { pub schedule: String, pub status: DetStatus }
+DetScheduleReport impl Clone	derive(Clone)
+DetScheduleReport impl Debug	derive(Debug)
+DetScheduleReport impl Eq	derive(Eq)
+DetScheduleReport impl PartialEq	derive(PartialEq)
+DetStatus	pub struct DetStatus { pub mode: DetMode, pub systems: usize, pub waves: usize, pub widest_wave: usize, pub pool_systems: usize, pub work_ns: u64, pub wait_ns: u64, pub commit_ns: u64, pub parallel_jobs: u32 }
+DetStatus impl Clone	derive(Clone)
+DetStatus impl Copy	derive(Copy)
+DetStatus impl Debug	derive(Debug)
+DetStatus impl Default	derive(Default)
+DetStatus impl Eq	derive(Eq)
+DetStatus impl PartialEq	derive(PartialEq)
 Diagnostics	pub struct Diagnostics { .. }
 Diagnostics impl Clone	derive(Clone)
 Diagnostics impl Debug	derive(Debug)
@@ -90,6 +120,14 @@ First impl Eq	derive(Eq)
 First impl Hash	derive(Hash)
 First impl PartialEq	derive(PartialEq)
 First impl ScheduleLabel	derive(ScheduleLabel)
+FixedAnchor	pub enum FixedAnchor { Steer, MarkStream, ShiftVfx, ShiftPhysics, Animate, ShiftNet, StreamTeleports, Target, Fire, Publish, Deliver, Sounds, Effects }
+FixedAnchor impl Clone	derive(Clone)
+FixedAnchor impl Copy	derive(Copy)
+FixedAnchor impl Debug	derive(Debug)
+FixedAnchor impl Eq	derive(Eq)
+FixedAnchor impl Hash	derive(Hash)
+FixedAnchor impl PartialEq	derive(PartialEq)
+FixedAnchor impl SystemSet	derive(SystemSet)
 FixedTime	pub struct FixedTime { .. }
 FixedTime impl Clone	derive(Clone)
 FixedTime impl Debug	derive(Debug)
@@ -154,6 +192,14 @@ Last impl Eq	derive(Eq)
 Last impl Hash	derive(Hash)
 Last impl PartialEq	derive(PartialEq)
 Last impl ScheduleLabel	derive(ScheduleLabel)
+LastAnchor	pub enum LastAnchor { ClosePhysicsEvents, SyncStatePacing, UpdateDiagnostics, UpdateLoopControl }
+LastAnchor impl Clone	derive(Clone)
+LastAnchor impl Copy	derive(Copy)
+LastAnchor impl Debug	derive(Debug)
+LastAnchor impl Eq	derive(Eq)
+LastAnchor impl Hash	derive(Hash)
+LastAnchor impl PartialEq	derive(PartialEq)
+LastAnchor impl SystemSet	derive(SystemSet)
 Lifecycle	pub struct Lifecycle;
 Lifecycle impl Clone	derive(Clone)
 Lifecycle impl Copy	derive(Copy)
@@ -267,6 +313,14 @@ Plugin::name	fn name(&self) -> &str { .. }
 PluginWrapper	pub type PluginWrapper = Box<dyn FnOnce(Box<dyn Plugin>) -> Box<dyn Plugin> + Send + Sync>
 Plugins	pub trait Plugins { fn add_to(self, _: &mut App); .. }
 Plugins impl Plugins	impl<P: Plugin> Plugins for P
+PostAnchor	pub enum PostAnchor { WarnParented, CollectDebug, AmbientSpot, AmbienceBed, PatchBinding, AmbienceFile, AmbienceCleanup, AudioSession, AudioPropagation, AudioSync, SendMusicBeats, AudioOutputGate, AudioStall, AudioResume, GroundHaptics }
+PostAnchor impl Clone	derive(Clone)
+PostAnchor impl Copy	derive(Copy)
+PostAnchor impl Debug	derive(Debug)
+PostAnchor impl Eq	derive(Eq)
+PostAnchor impl Hash	derive(Hash)
+PostAnchor impl PartialEq	derive(PartialEq)
+PostAnchor impl SystemSet	derive(SystemSet)
 PostUpdate	pub struct PostUpdate;
 PostUpdate impl Clone	derive(Clone)
 PostUpdate impl Copy	derive(Copy)
@@ -284,6 +338,14 @@ PostUpdateSet impl Hash	derive(Hash)
 PostUpdateSet impl PartialEq	derive(PartialEq)
 PostUpdateSet impl SystemSet	derive(SystemSet)
 PostUpdateSet::ORDER	pub const ORDER: [PostUpdateSet; 7]
+PreAnchor	pub enum PreAnchor { TakeOrders, AttachMesh, ApplyNetProfile, AttachAuthored, ApplyStepPolicy, ApplyMaterials, Levels }
+PreAnchor impl Clone	derive(Clone)
+PreAnchor impl Copy	derive(Copy)
+PreAnchor impl Debug	derive(Debug)
+PreAnchor impl Eq	derive(Eq)
+PreAnchor impl Hash	derive(Hash)
+PreAnchor impl PartialEq	derive(PartialEq)
+PreAnchor impl SystemSet	derive(SystemSet)
 PreUpdate	pub struct PreUpdate;
 PreUpdate impl Clone	derive(Clone)
 PreUpdate impl Copy	derive(Copy)
@@ -333,11 +395,13 @@ RunnerState impl Resource	derive(Resource)
 RunnerState.focused	pub focused: bool
 RunnerState.occluded	pub occluded: bool
 RunnerState.stalled	pub stalled: bool
+RunnerState.surface_access	pub surface_access: SurfaceAccess
 RunnerState.surface_refused	pub surface_refused: bool
 RunnerState.throttle_ms	pub throttle_ms: f32
 RunnerState::new	pub const fn new(_: bool, _: bool, _: bool, _: bool, _: f32) -> Self
+SCHEDULE_EXECUTOR_ENV	pub const SCHEDULE_EXECUTOR_ENV: &str
 SPIN_THRESHOLD	pub const SPIN_THRESHOLD: Duration
-ScheduleExecutor	pub enum ScheduleExecutor { MultiThreaded, SingleThreaded }
+ScheduleExecutor	pub enum ScheduleExecutor { MultiThreaded, SingleThreaded, DeterministicParallel }
 ScheduleExecutor impl Clone	derive(Clone)
 ScheduleExecutor impl Copy	derive(Copy)
 ScheduleExecutor impl Debug	derive(Debug)
@@ -346,16 +410,25 @@ ScheduleExecutor impl Hash	derive(Hash)
 ScheduleExecutor impl PartialEq	derive(PartialEq)
 ScheduleExecutor::as_str	pub const fn as_str(self) -> &'static str
 ScheduleExecutor::default_for	pub const fn default_for(_: bool) -> Self
+ScheduleExecutor::desktop_deterministic_threads	pub fn desktop_deterministic_threads() -> usize
 ScheduleExecutor::parse	pub fn parse(_: &str) -> Option<Self>
 ScheduleExecutor::platform_default	pub const fn platform_default() -> Self
+ScheduleExecutor::resolve_platform	pub fn resolve_platform(_: Option<&str>, _: bool, _: bool) -> Self
+ScheduleExecutor::resolved_default	pub fn resolved_default() -> Self
 ScheduleExecutorSetting	pub struct ScheduleExecutorSetting { .. }
 ScheduleExecutorSetting impl Clone	derive(Clone)
 ScheduleExecutorSetting impl Debug	derive(Debug)
 ScheduleExecutorSetting impl Default	impl Default for ScheduleExecutorSetting
 ScheduleExecutorSetting impl Resource	derive(Resource)
+ScheduleExecutorSetting.deterministic_threads	pub deterministic_threads: usize
 ScheduleExecutorSetting.requested	pub requested: ScheduleExecutor
 ScheduleExecutorSetting::applied	pub fn applied(&self) -> ScheduleExecutor
+ScheduleExecutorSetting::applied_deterministic_threads	pub fn applied_deterministic_threads(&self) -> usize
+ScheduleExecutorSetting::deterministic_jobs	pub fn deterministic_jobs(&self) -> Vec<DetJobReport>
+ScheduleExecutorSetting::deterministic_rejections	pub fn deterministic_rejections(&self) -> Vec<DetRejection>
+ScheduleExecutorSetting::deterministic_schedules	pub fn deterministic_schedules(&self) -> Vec<DetScheduleReport>
 ScheduleExecutorSetting::new	pub fn new(_: ScheduleExecutor) -> Self
+ScheduleExecutorSetting::pending	pub fn pending(&self) -> bool
 ScheduleExecutorSetting::switched_schedules	pub fn switched_schedules(&self) -> usize
 ScheduleExecutorSetting::switches	pub fn switches(&self) -> u32
 SimStep	pub struct SimStep(pub Duration);
@@ -373,6 +446,14 @@ Startup impl Eq	derive(Eq)
 Startup impl Hash	derive(Hash)
 Startup impl PartialEq	derive(PartialEq)
 Startup impl ScheduleLabel	derive(ScheduleLabel)
+StartupAnchor	pub enum StartupAnchor { LoadNetProfile, LoadDecalLibrary, InitDecalPool, LoadPendingMods, SpawnBattle, ShareRows, InsertEmptyScene, InitVfxScene, IngestStaticDecals, LoadWeather }
+StartupAnchor impl Clone	derive(Clone)
+StartupAnchor impl Copy	derive(Copy)
+StartupAnchor impl Debug	derive(Debug)
+StartupAnchor impl Eq	derive(Eq)
+StartupAnchor impl Hash	derive(Hash)
+StartupAnchor impl PartialEq	derive(PartialEq)
+StartupAnchor impl SystemSet	derive(SystemSet)
 StepPolicy	pub enum StepPolicy { Fixed, EvenSplit { max_step: Duration } }
 StepPolicy impl Clone	derive(Clone)
 StepPolicy impl Copy	derive(Copy)
@@ -380,6 +461,15 @@ StepPolicy impl Debug	derive(Debug)
 StepPolicy impl Default	derive(Default)
 StepPolicy impl Eq	derive(Eq)
 StepPolicy impl PartialEq	derive(PartialEq)
+SurfaceAccess	pub enum SurfaceAccess { Normal, Poll, Skip }
+SurfaceAccess impl Clone	derive(Clone)
+SurfaceAccess impl Copy	derive(Copy)
+SurfaceAccess impl Debug	derive(Debug)
+SurfaceAccess impl Default	derive(Default)
+SurfaceAccess impl Eq	derive(Eq)
+SurfaceAccess impl PartialEq	derive(PartialEq)
+SurfaceAccess::acquire	pub fn acquire<T>(self, _: impl FnOnce() -> bool, _: impl FnOnce() -> T) -> Option<T>
+SurfaceAccess::name	pub fn name(self) -> &'static str
 SystemPacingClock	pub struct SystemPacingClock;
 SystemPacingClock impl Clone	derive(Clone)
 SystemPacingClock impl Copy	derive(Copy)
@@ -422,6 +512,14 @@ Update impl Eq	derive(Eq)
 Update impl Hash	derive(Hash)
 Update impl PartialEq	derive(PartialEq)
 Update impl ScheduleLabel	derive(ScheduleLabel)
+UpdateAnchor	pub enum UpdateAnchor { TickCameraShake, SyncVfxMedium, GatherVfxLights, ReloadSoundFiles, AttachMediaFeeds, DriveFireLights, DrainOneShots, StartLevelWeather, UpdateDecals, FollowAnchoredDecals, ReloadVfxFiles, ApplyEffectRequests, DriveHoverWashes, DriveThrusterPlumes, DriveCrashSequences, PublishBlastGusts, SyncVfxSignificance, ApplyDecalRequests, ApplyShakeRequests, CollectHiddenDecals, RegisterGlassEffects, TickVfxScene, GlassLevelEffects, ApplyGlassBreach, ExpireBreachSounds, BlendWeatherVolumes, DriveCloudWeather, DriveSceneWind, DriveSurfaceWeather, DriveWeatherAir, StepPrecipitation, StepAmbientLife, StepAmbientBirds, FollowAmbientBirds }
+UpdateAnchor impl Clone	derive(Clone)
+UpdateAnchor impl Copy	derive(Copy)
+UpdateAnchor impl Debug	derive(Debug)
+UpdateAnchor impl Eq	derive(Eq)
+UpdateAnchor impl Hash	derive(Hash)
+UpdateAnchor impl PartialEq	derive(PartialEq)
+UpdateAnchor impl SystemSet	derive(SystemSet)
 caption	pub mod caption
 caption::CaptionCueEvent	pub struct CaptionCueEvent { pub name: String, pub at_us: u64 }
 caption::CaptionCueEvent impl Clone	derive(Clone)
@@ -504,6 +602,13 @@ caption::CaptionTime impl PartialEq	derive(PartialEq)
 caption::LocKey	pub type LocKey = String
 caption::Locale	pub type Locale = String
 caption::SpeakerId	pub type SpeakerId = String
+det_order	pub mod det_order
+det_order::FixedAnchor	pub use FixedAnchor
+det_order::LastAnchor	pub use LastAnchor
+det_order::PostAnchor	pub use PostAnchor
+det_order::PreAnchor	pub use PreAnchor
+det_order::StartupAnchor	pub use StartupAnchor
+det_order::UpdateAnchor	pub use UpdateAnchor
 enable_fixed_step	pub fn enable_fixed_step(_: &mut crate::App, _: f64)
 note_resource_name	pub fn note_resource_name<R: 'static>()
 prelude	pub mod prelude

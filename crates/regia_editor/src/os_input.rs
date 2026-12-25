@@ -988,20 +988,79 @@ pub fn native_menu_enabled(
     menus: &[NativeMenu],
     items: &[crate::menus::MenuItem],
 ) -> Vec<bool> {
-    menus
-        .iter()
-        .flat_map(|menu| menu.items.iter())
-        .map(|entry| {
-            if entry.path.starts_with("app:") {
-                true
-            } else {
-                items
-                    .iter()
-                    .find(|item| item.path() == entry.path)
-                    .is_some_and(|item| crate::menus::item_enabled(world, item))
-            }
-        })
-        .collect()
+    let mut flags = Vec::new();
+    NativeMenuStates::new(menus, items.to_vec()).fill(world, &mut flags);
+    flags
+}
+
+/// Where one native menu entry's enabled state comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeSource {
+    /// An app-menu item (`app:*`): always enabled.
+    App,
+    /// The editor item at this index of [`NativeMenuStates`]' items.
+    Item(usize),
+    /// No editor item has the entry's path: shown disabled.
+    Missing,
+}
+
+/// The enabled-state lookup of a native menu bar, resolved once from its menus: each entry, in the
+/// flat tag order of `os_input_macos::install`, knows the editor item it mirrors, so a refresh
+/// compares no paths and allocates nothing. The menu bar is refreshed every frame, and matching
+/// entries to items by their formatted `Menu/Label` paths each time costs one `String` per
+/// comparison, quadratic in the menu size.
+#[derive(Debug, Clone)]
+pub struct NativeMenuStates {
+    items: Vec<crate::menus::MenuItem>,
+    sources: Vec<NativeSource>,
+}
+
+impl NativeMenuStates {
+    /// Resolves every entry of `menus` against `items` (the menu tree `menus` was built from).
+    /// When two items share a path, the first one wins.
+    #[must_use]
+    pub fn new(menus: &[NativeMenu], items: Vec<crate::menus::MenuItem>) -> Self {
+        let mut by_path = std::collections::HashMap::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            by_path.entry(item.path()).or_insert(index);
+        }
+        let sources = menus
+            .iter()
+            .flat_map(|menu| menu.items.iter())
+            .map(|entry| {
+                if entry.path.starts_with("app:") {
+                    NativeSource::App
+                } else {
+                    by_path
+                        .get(entry.path.as_str())
+                        .map_or(NativeSource::Missing, |&index| NativeSource::Item(index))
+                }
+            })
+            .collect();
+        Self { items, sources }
+    }
+
+    /// The number of native menu entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.sources.len()
+    }
+
+    /// Whether the menus have no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty()
+    }
+
+    /// Replaces `flags` with each entry's enabled state in `world`, reusing its storage.
+    pub fn fill(&self, world: &World, flags: &mut Vec<bool>) {
+        flags.clear();
+        flags.extend(self.sources.iter().map(|source| match *source {
+            NativeSource::App => true,
+            NativeSource::Item(index) => crate::menus::item_enabled(world, &self.items[index]),
+            NativeSource::Missing => false,
+        }));
+    }
 }
 
 /// Refreshes the native macOS menu bar's enabled/greyed state from `world` (`NSMenuItemValidation`,
@@ -1011,31 +1070,18 @@ pub fn sync_native_menu_enabled(world: &World) {
     {
         use std::cell::RefCell;
         use std::sync::OnceLock;
-        static ITEMS: OnceLock<(Vec<NativeMenu>, Vec<crate::menus::MenuItem>)> = OnceLock::new();
+        static STATES: OnceLock<NativeMenuStates> = OnceLock::new();
         thread_local! {
             static BUF: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
         }
-        let (menus, items) = ITEMS.get_or_init(|| {
+        let states = STATES.get_or_init(|| {
             let items = crate::menus::menu_tree();
             let menus = native_menus(&items, KeyOs::Mac, "Regia Engine");
-            (menus, items)
+            NativeMenuStates::new(&menus, items)
         });
         BUF.with(|buf| {
             let mut flags = buf.borrow_mut();
-            flags.clear();
-            for menu in menus {
-                for entry in &menu.items {
-                    let on = if entry.path.starts_with("app:") {
-                        true
-                    } else {
-                        items
-                            .iter()
-                            .find(|item| item.path() == entry.path)
-                            .is_some_and(|item| crate::menus::item_enabled(world, item))
-                    };
-                    flags.push(on);
-                }
-            }
+            states.fill(world, &mut flags);
             crate::os_input_macos::set_enabled(&flags);
         });
     }

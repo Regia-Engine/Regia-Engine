@@ -57,8 +57,12 @@ pub const NAT_SESSION_KEY_BYTES: usize = 16;
 /// Least bytes of a check request: its answer (the request's fields plus the mapped address) is
 /// smaller, so a forged source never gets more back than it sent.
 pub const NAT_CHECK_REQUEST_BYTES: usize = 64;
-/// A session of a host that never nominated a pair ends after this long, milliseconds.
+/// A session of a host that never nominated a pair ends after this long without valid check
+/// activity, milliseconds.
 pub const NAT_SESSION_LIFETIME_MS: u64 = 10_000;
+/// Hard ceiling on any host connectivity-check session even while checks keep arriving,
+/// milliseconds (prevents an un-nominated session from living forever).
+pub const NAT_SESSION_MAX_LIFETIME_MS: u64 = 30_000;
 /// Sessions a host runs at once; the oldest ends when another starts.
 pub const NAT_MAX_SESSIONS: usize = 64;
 
@@ -197,13 +201,36 @@ pub fn host_candidate_addrs(base: SocketAddr, toward: SocketAddr) -> Vec<SocketA
     }
 }
 
-/// Gathers the candidates of a game socket bound at `base` from `sources`, deduplicated by
-/// address (the first kind wins), at most [`NAT_MAX_CANDIDATES`], highest priority first.
+/// Whether `candidate` is a valid direct connectivity-check candidate (spec 120 § 10.7,
+/// RFC 8445 § 5.1.1): rejects relayed entries, port 0, unspecified (`0.0.0.0` / `::`), multicast,
+/// IPv4 limited broadcast (`255.255.255.255`), and loopback when `allow_loopback` is `false`.
+#[must_use]
+pub fn is_valid_candidate(candidate: &Candidate, allow_loopback: bool) -> bool {
+    if candidate.kind == CandidateKind::Relayed || candidate.addr.port() == 0 {
+        return false;
+    }
+    let ip = candidate.addr.ip();
+    if ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    if matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()) {
+        return false;
+    }
+    if ip.is_loopback() && !allow_loopback {
+        return false;
+    }
+    true
+}
+
+/// Gathers the candidates of a game socket bound at `base` from `sources`, validated with
+/// [`is_valid_candidate`], deduplicated by address (the first kind wins), at most
+/// [`NAT_MAX_CANDIDATES`], highest priority first.
 pub fn gather(sources: &mut [Box<dyn CandidateSource>], base: SocketAddr, now_ms: u64) -> Vec<Candidate> {
+    let allow_loopback = base.ip().is_loopback() || base.ip().is_unspecified();
     let mut out: Vec<Candidate> = Vec::new();
     for source in sources.iter_mut() {
         for c in source.candidates(base, now_ms) {
-            if !out.iter().any(|o| o.addr == c.addr) {
+            if is_valid_candidate(&c, allow_loopback) && !out.iter().any(|o| o.addr == c.addr) {
                 out.push(c);
             }
         }
@@ -419,13 +446,16 @@ pub struct CheckAgent {
     /// A pair the other side nominated (controlled) or this side nominated (controlling).
     nominated: Option<SocketAddr>,
     started_ms: u64,
+    last_activity_ms: u64,
+    allow_loopback: bool,
     counts: CheckCounts,
 }
 
 impl CheckAgent {
     /// An agent for `session` checking `remote` (the other side's candidates), started at
     /// `now_ms`. `local` is this side's candidate list (only its best priority is used: the
-    /// pairs share one base).
+    /// pairs share one base). Remote loopback candidates are filtered unless `local` is empty or
+    /// includes a loopback address.
     pub fn new(
         role: Role,
         session: [u8; NAT_SESSION_KEY_BYTES],
@@ -439,6 +469,7 @@ impl CheckAgent {
             .map(|c| c.priority)
             .max()
             .unwrap_or((CandidateKind::Host.type_preference() << 24) + (65_534 << 8) + 255);
+        let allow_loopback = local.is_empty() || local.iter().any(|c| c.addr.ip().is_loopback());
         let mut agent = Self {
             role,
             session,
@@ -449,6 +480,8 @@ impl CheckAgent {
             mapped: None,
             nominated: None,
             started_ms: now_ms,
+            last_activity_ms: now_ms,
+            allow_loopback,
             counts: CheckCounts::default(),
         };
         for c in remote {
@@ -465,6 +498,33 @@ impl CheckAgent {
     /// When the session started.
     pub fn started_ms(&self) -> u64 {
         self.started_ms
+    }
+
+    /// When the session last saw a valid check request, check response, or nomination.
+    pub fn last_activity_ms(&self) -> u64 {
+        self.last_activity_ms
+    }
+
+    /// Whether the session has expired at `now_ms`: either idle for `idle_ms` since the last valid
+    /// check activity, or alive for `max_ms` since [`Self::started_ms`].
+    pub fn is_expired(&self, now_ms: u64, idle_ms: u64, max_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_activity_ms) >= idle_ms
+            || now_ms.saturating_sub(self.started_ms) >= max_ms
+    }
+
+    /// Marks the pair toward `remote` as [`PairState::Failed`] (for example when a previously
+    /// succeeded candidate goes stale) so [`Self::best_valid`] falls back to the next valid pair.
+    /// Returns `true` when a matching pair existed.
+    pub fn invalidate_pair(&mut self, remote: SocketAddr) -> bool {
+        let Some(p) = self.pairs.iter_mut().find(|p| p.remote.addr == remote) else {
+            return false;
+        };
+        p.state = PairState::Failed;
+        p.triggered = false;
+        if self.nominated == Some(remote) {
+            self.nominated = None;
+        }
+        true
     }
 
     /// The pairs, highest priority first.
@@ -507,7 +567,7 @@ impl CheckAgent {
     /// Adds a remote candidate (an announced one, or a peer-reflexive one with `triggered`).
     /// Returns whether it is new. At most [`NAT_MAX_REMOTE_CANDIDATES`].
     fn add_remote(&mut self, c: Candidate, triggered: bool, now_ms: u64) -> bool {
-        if c.kind == CandidateKind::Relayed || c.addr.port() == 0 || c.addr.ip().is_unspecified() {
+        if !is_valid_candidate(&c, self.allow_loopback) {
             return false;
         }
         if let Some(p) = self.pairs.iter_mut().find(|p| p.remote.addr == c.addr) {
@@ -554,6 +614,7 @@ impl CheckAgent {
                     self.counts.dropped += 1;
                     return None;
                 }
+                self.last_activity_ms = self.last_activity_ms.max(now_ms);
                 // A source nobody announced is a peer-reflexive candidate: check it back at once
                 // (a triggered check, RFC 8445 § 7.3.1.4); a known one gets a triggered check too.
                 let prflx = Candidate {
@@ -603,6 +664,7 @@ impl CheckAgent {
                 p.state = PairState::Succeeded;
                 p.triggered = false;
                 self.counts.responses += 1;
+                self.last_activity_ms = self.last_activity_ms.max(now_ms);
                 self.mapped = Some(mapped);
                 None
             }
@@ -615,6 +677,7 @@ impl CheckAgent {
         if self.nominated == Some(remote) {
             return;
         }
+        self.last_activity_ms = self.last_activity_ms.max(now_ms);
         self.nominated = Some(remote);
         if let Some(p) = self.pairs.iter_mut().find(|p| p.remote.addr == remote) {
             p.triggered = true;
@@ -914,5 +977,51 @@ mod tests {
         let (nom, _) = client.poll(100).expect("the nominating check");
         host.on_check(&decode_check(&nom).expect("check"), client_seen, 100);
         assert_eq!(host.nominated(), Some(client_seen));
+    }
+
+    #[test]
+    fn kib_net_nat_config_candidate_validation_filters_invalid_and_multicast() {
+        struct MixedSource(Vec<Candidate>);
+        impl CandidateSource for MixedSource {
+            fn candidates(&mut self, _base: SocketAddr, _now_ms: u64) -> Vec<Candidate> {
+                self.0.clone()
+            }
+        }
+        let valid = Candidate::new(CandidateKind::Host, a(5, 7777));
+        let mut sources: Vec<Box<dyn CandidateSource>> = vec![Box::new(MixedSource(vec![
+            Candidate::new(CandidateKind::Host, SocketAddr::from(([224, 0, 0, 1], 7777))),
+            Candidate::new(
+                CandidateKind::Host,
+                SocketAddr::from(([255, 255, 255, 255], 7777)),
+            ),
+            Candidate::new(CandidateKind::Host, SocketAddr::from(([0, 0, 0, 0], 7777))),
+            Candidate::new(CandidateKind::Host, SocketAddr::from(([198, 51, 100, 5], 0))),
+            Candidate::new(CandidateKind::Relayed, a(6, 7777)),
+            valid,
+        ]))];
+        let gathered = gather(&mut sources, a(5, 7777), 0);
+        assert_eq!(gathered, vec![valid], "only the valid direct candidate survives");
+
+        let agent = CheckAgent::new(
+            Role::Controlling,
+            [9u8; NAT_SESSION_KEY_BYTES],
+            &[valid],
+            &[
+                Candidate::new(CandidateKind::Host, SocketAddr::from(([224, 0, 0, 2], 7777))),
+                Candidate::new(
+                    CandidateKind::Host,
+                    SocketAddr::from(([255, 255, 255, 255], 7777)),
+                ),
+                Candidate::new(CandidateKind::Host, SocketAddr::from(([127, 0, 0, 1], 7777))),
+                Candidate::new(CandidateKind::ServerReflexive, a(8, 7777)),
+            ],
+            0,
+        );
+        let addrs: Vec<SocketAddr> = agent.pairs().iter().map(|p| p.remote.addr).collect();
+        assert_eq!(
+            addrs,
+            vec![a(8, 7777)],
+            "invalid and non-local loopback candidates filtered"
+        );
     }
 }

@@ -181,6 +181,39 @@ pub struct ExecConfig {
     /// Use the scalar hull SAT in Fast mode while retaining the selected solver lanes and workers.
     /// Default `false`; Strict always uses the bit-identical wide SAT and ignores this setting.
     pub force_scalar_sat: bool,
+    /// Fewest awake contacts for which a [`Mode::Fast`] step hands contact updates (narrowphase) to
+    /// the workers (default [`MIN_PARALLEL_COLLISIONS`]). Smaller steps update them inline.
+    pub min_parallel_collisions: usize,
+    /// Fewest solver contacts for which a [`Mode::Fast`] step hands the solver stages to the workers
+    /// (default [`MIN_PARALLEL_CONTACTS`]). Smaller steps solve inline.
+    pub min_parallel_contacts: usize,
+}
+
+/// Default of [`ExecConfig::min_parallel_collisions`]. Splitting contact updates over four or
+/// eight workers lost time or stayed within noise below about 1500 contacts and gained from about
+/// 3000 on both measured desktop CPUs (see ADR-16071).
+pub const MIN_PARALLEL_COLLISIONS: usize = 2048;
+
+/// Default of [`ExecConfig::min_parallel_contacts`]. A solver contact costs far less than a contact
+/// update, and splitting the solver gave no consistent gain at any measured size up to about 3500
+/// solver contacts (see ADR-16071).
+pub const MIN_PARALLEL_CONTACTS: usize = 4096;
+
+/// Time spent in each stage of the last [`World::step`], in the unit of the clock given to
+/// [`World::set_stage_clock`]. All zero without a clock. Local output: absent from simulation
+/// state, snapshots and [`StateHash`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageTimes {
+    /// Broadphase: proxy updates, pair search, contact creation and removal.
+    pub broadphase: u64,
+    /// Narrowphase: contact updates and their begin and end transitions.
+    pub narrowphase: u64,
+    /// Constraint solver: island split, constraint preparation, substeps and impulse storage.
+    pub solver: u64,
+    /// Final poses and bounds, hit events, continuous collision and sleeping.
+    pub finalize: u64,
+    /// Sensor overlaps and event buffers.
+    pub events: u64,
 }
 
 impl Default for ExecConfig {
@@ -190,6 +223,8 @@ impl Default for ExecConfig {
             worker_count: 1,
             simd_width: SimdWidth::Auto,
             force_scalar_sat: false,
+            min_parallel_collisions: MIN_PARALLEL_COLLISIONS,
+            min_parallel_contacts: MIN_PARALLEL_CONTACTS,
         }
     }
 }
@@ -712,6 +747,195 @@ fn component_mul(a: Vec3, b: Vec3) -> Vec3 {
 /// Canonical key for a contact between `(body_a, child_a)` and `(body_b, child_b)`.
 pub(crate) type PairKey = (i32, i32, i32, i32);
 
+#[inline(always)]
+const fn hash_pair_key_slot(key: PairKey, shift: u32) -> usize {
+    let a = ((key.0 as u32 as u64) << 32) | (key.1 as u32 as u64);
+    let b = ((key.2 as u32 as u64) << 32) | (key.3 as u32 as u64);
+    let mixed = a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (mixed.wrapping_mul(0x94D0_49BB_1331_11EB) >> shift) as usize
+}
+
+/// Deterministic flat open-addressed set of live contact [`PairKey`]s (backward-shift linear
+/// probing, zero per-insert allocations, sorted order materialized into a reusable scratch buffer
+/// for [`StateHash`] and snapshots).
+#[derive(Default)]
+pub(crate) struct PairKeySet {
+    keys: Vec<PairKey>,
+    slots: Vec<u32>,
+    shift: u32,
+    /// Reusable buffer for [`Self::with_sorted_keys`] so repeated snapshots and hashes never
+    /// allocate after warmup (derived, never saved or hashed).
+    sorted_scratch: std::sync::Mutex<Vec<PairKey>>,
+}
+
+impl Clone for PairKeySet {
+    fn clone(&self) -> Self {
+        Self {
+            keys: self.keys.clone(),
+            slots: self.slots.clone(),
+            shift: self.shift,
+            sorted_scratch: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl core::fmt::Debug for PairKeySet {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PairKeySet")
+            .field("len", &self.keys.len())
+            .finish()
+    }
+}
+
+impl PairKeySet {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        let mut out = Self::default();
+        if cap > 0 {
+            out.reserve(cap);
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, key: &PairKey) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = hash_pair_key_slot(*key, self.shift);
+        loop {
+            let val = self.slots[slot];
+            if val == 0 {
+                return false;
+            }
+            if self.keys[(val - 1) as usize] == *key {
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self, min_keys: usize) {
+        let new_slots = min_keys.saturating_mul(2).max(16).next_power_of_two();
+        self.slots.clear();
+        self.slots.resize(new_slots, 0);
+        self.shift = 64 - new_slots.trailing_zeros();
+        let mask = new_slots - 1;
+        for (idx, &key) in self.keys.iter().enumerate() {
+            let mut slot = hash_pair_key_slot(key, self.shift);
+            while self.slots[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.slots[slot] = (idx + 1) as u32;
+        }
+    }
+
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        let needed = self.keys.len().saturating_add(additional);
+        self.keys.reserve(additional);
+        if needed.saturating_mul(2) > self.slots.len() {
+            self.grow(needed);
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: PairKey) -> bool {
+        if (self.keys.len() + 1).saturating_mul(2) > self.slots.len() {
+            self.grow(self.keys.len() + 1);
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = hash_pair_key_slot(key, self.shift);
+        loop {
+            let val = self.slots[slot];
+            if val == 0 {
+                break;
+            }
+            if self.keys[(val - 1) as usize] == key {
+                return false;
+            }
+            slot = (slot + 1) & mask;
+        }
+        let idx = self.keys.len() as u32;
+        self.keys.push(key);
+        self.slots[slot] = idx + 1;
+        true
+    }
+
+    pub(crate) fn remove(&mut self, key: &PairKey) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = hash_pair_key_slot(*key, self.shift);
+        let idx = loop {
+            let val = self.slots[slot];
+            if val == 0 {
+                return false;
+            }
+            let cand = (val - 1) as usize;
+            if self.keys[cand] == *key {
+                break cand;
+            }
+            slot = (slot + 1) & mask;
+        };
+
+        // Backward-shift delete in `slots` before `swap_remove` changes `keys`.
+        let mut hole = slot;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let val = self.slots[cur];
+            if val == 0 {
+                self.slots[hole] = 0;
+                break;
+            }
+            let home = hash_pair_key_slot(self.keys[(val - 1) as usize], self.shift);
+            let dist_cur = cur.wrapping_sub(home) & mask;
+            let dist_hole = hole.wrapping_sub(home) & mask;
+            if dist_hole < dist_cur {
+                self.slots[hole] = val;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+
+        let last = self.keys.len() - 1;
+        self.keys.swap_remove(idx);
+        if idx < last {
+            let moved = self.keys[idx];
+            let old_val = (last + 1) as u32;
+            let mut s = hash_pair_key_slot(moved, self.shift);
+            while self.slots[s] != old_val {
+                s = (s + 1) & mask;
+            }
+            self.slots[s] = (idx + 1) as u32;
+        }
+        true
+    }
+
+    pub(crate) fn with_sorted_keys(&self, mut visit: impl FnMut(&[PairKey])) {
+        if self.keys.is_empty() {
+            visit(&[]);
+            return;
+        }
+        let mut scratch = match self.sorted_scratch.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        scratch.clear();
+        scratch.extend_from_slice(&self.keys);
+        scratch.sort_unstable();
+        visit(&scratch);
+    }
+}
+
 pub(crate) fn pair_key(body_a: i32, child_a: i32, body_b: i32, child_b: i32) -> PairKey {
     if (body_a, child_a) < (body_b, child_b) {
         (body_a, child_a, body_b, child_b)
@@ -747,6 +971,15 @@ fn resolve_contact_side<'a>(
     (contact_shape(body), None, body.shape.fat_aabb)
 }
 
+/// The world overlap box [`resolve_contact_side`] gives for the same side.
+fn contact_side_aabb(body: &Body, child_index: i32) -> crate::linalg::Aabb {
+    if child_index == NULL {
+        body.shape.fat_aabb
+    } else {
+        resolve_contact_side(body, child_index).2
+    }
+}
+
 /// Returns the resolved [`crate::geom::ShapeKind`] of `(body, child_index)`.
 fn resolved_shape_kind(body: &Body, child_index: i32) -> crate::geom::ShapeKind {
     if child_index != NULL
@@ -766,6 +999,8 @@ pub(crate) struct StepScratch {
     pub proxies_synced: bool,
     pub pairs: Vec<(i32, i32)>,
     pub child_pairs: Vec<(i32, i32, i32, i32)>,
+    pub children_a: Vec<usize>,
+    pub children_b: Vec<usize>,
     pub awake_bits: BitSet,
     pub fast_non_bullets: Vec<i32>,
     pub bullet_bodies: Vec<i32>,
@@ -774,6 +1009,8 @@ pub(crate) struct StepScratch {
     pub split_ranks: Vec<u32>,
     pub split_counts: Vec<u32>,
     pub split_root_map: Vec<i32>,
+    /// Continuous-collision candidate lists, rebuilt in place on each step that has a fast body.
+    pub ccd_targets: ContinuousTargets,
     pub pair_cache_synced: bool,
     pub height_field_count: usize,
     pub compound_body_count: usize,
@@ -807,14 +1044,107 @@ impl StepScratch {
     }
 }
 
-struct FinalizeContext<'a> {
-    bodies: &'a mut [Body],
-    islands: &'a [Island],
-    body_move: &'a mut Vec<BodyMoveEvent>,
+/// Read-only per-step settings shared across body finalization workers.
+pub(crate) struct FinalizeShared<'a> {
+    pub islands: &'a [Island],
+    pub ctx: &'a StepContext,
+    pub enable_sleep: bool,
+    pub enable_continuous: bool,
+    pub proxies_synced: bool,
+}
+
+/// Per-block side outputs collected during parallel body finalization and merged in block order.
+#[derive(Default)]
+pub(crate) struct FinalizeBlockOut {
+    pub fast_bodies: usize,
+    pub fast_non_bullets: Vec<i32>,
+    pub bullet_bodies: Vec<i32>,
+    pub dirty_proxies: Vec<i32>,
+    pub awake_island_locals: Vec<i32>,
+    pub split: (i32, f32),
+}
+
+impl FinalizeBlockOut {
+    pub(crate) fn clear(&mut self) {
+        self.fast_bodies = 0;
+        self.fast_non_bullets.clear();
+        self.bullet_bodies.clear();
+        self.dirty_proxies.clear();
+        self.awake_island_locals.clear();
+        self.split = (NULL, 0.0);
+    }
+}
+
+trait FinalizeSink {
+    fn record_fast(&mut self, body_id: i32, is_bullet: bool);
+    fn record_dirty_proxy(&mut self, body_id: i32);
+    fn record_awake_island(&mut self, local_index: i32);
+    fn record_split(&mut self, island_id: i32, sleep_time: f32);
+}
+
+struct SerialFinalizeSink<'a> {
     fast_bodies: &'a mut usize,
-    enable_sleep: bool,
-    enable_continuous: bool,
-    scratch: FinalizeScratch,
+    scratch: &'a mut FinalizeScratch,
+}
+
+impl FinalizeSink for SerialFinalizeSink<'_> {
+    #[inline(always)]
+    fn record_fast(&mut self, body_id: i32, is_bullet: bool) {
+        *self.fast_bodies += 1;
+        if is_bullet {
+            self.scratch.bullet_bodies.push(body_id);
+        } else {
+            self.scratch.fast_non_bullets.push(body_id);
+        }
+    }
+
+    #[inline(always)]
+    fn record_dirty_proxy(&mut self, body_id: i32) {
+        self.scratch.dirty_proxies.push(body_id);
+    }
+
+    #[inline(always)]
+    fn record_awake_island(&mut self, local_index: i32) {
+        self.scratch.awake_bits.set(local_index);
+    }
+
+    #[inline(always)]
+    fn record_split(&mut self, island_id: i32, sleep_time: f32) {
+        if sleep_time > self.scratch.split.1
+            || (sleep_time == self.scratch.split.1 && island_id > self.scratch.split.0)
+        {
+            self.scratch.split = (island_id, sleep_time);
+        }
+    }
+}
+
+impl FinalizeSink for FinalizeBlockOut {
+    #[inline(always)]
+    fn record_fast(&mut self, body_id: i32, is_bullet: bool) {
+        self.fast_bodies += 1;
+        if is_bullet {
+            self.bullet_bodies.push(body_id);
+        } else {
+            self.fast_non_bullets.push(body_id);
+        }
+    }
+
+    #[inline(always)]
+    fn record_dirty_proxy(&mut self, body_id: i32) {
+        self.dirty_proxies.push(body_id);
+    }
+
+    #[inline(always)]
+    fn record_awake_island(&mut self, local_index: i32) {
+        self.awake_island_locals.push(local_index);
+    }
+
+    #[inline(always)]
+    fn record_split(&mut self, island_id: i32, sleep_time: f32) {
+        if sleep_time > self.split.1 || (sleep_time == self.split.1 && island_id > self.split.0) {
+            self.split = (island_id, sleep_time);
+        }
+    }
 }
 
 struct FinalizeScratch {
@@ -823,7 +1153,6 @@ struct FinalizeScratch {
     fast_non_bullets: Vec<i32>,
     bullet_bodies: Vec<i32>,
     dirty_proxies: Vec<i32>,
-    proxies_synced: bool,
 }
 
 /// A physics world of rigid bodies, contacts, sensors and events.
@@ -834,8 +1163,8 @@ pub struct World {
     pub(crate) body_ids: IdPool,
     pub(crate) contacts: Vec<Contact>,
     pub(crate) contact_ids: IdPool,
-    /// Pair keys of every live contact, sorted in ascending key order (saved and hashed).
-    pub(crate) pairs: BTreeSet<PairKey>,
+    /// Pair keys of every live contact (sorted in ascending key order for hashing and snapshots).
+    pub(crate) pairs: PairKeySet,
     /// Joint store: joints in creation order under stable ids.
     pub(crate) joints: JointSet,
     /// Per-joint `(island_id, island_joint_index)` mirror for O(1) island unlinking.
@@ -870,6 +1199,10 @@ pub struct World {
     pub(crate) broad: TreeBroadPhase,
     /// Local execution settings for Fast steps (not state: never saved or hashed).
     pub(crate) exec: ExecConfig,
+    /// Clock read between stages to fill `stage_times` (local: never saved or hashed).
+    pub(crate) stage_clock: Option<fn() -> u64>,
+    /// Stage durations of the last step (local output: never saved or hashed).
+    pub(crate) stage_times: StageTimes,
     /// Reusable solver scratch buffers; `states` holds the last solve's awake-body states for
     /// finalize (cache, not state).
     pub(crate) solver_scratch: SolverScratch,
@@ -930,7 +1263,7 @@ impl World {
             body_ids: IdPool::default(),
             contacts: Vec::new(),
             contact_ids: IdPool::default(),
-            pairs: BTreeSet::new(),
+            pairs: PairKeySet::new(),
             joints: JointSet::default(),
             joint_islands: Vec::new(),
             no_collide_pairs: BTreeSet::new(),
@@ -959,6 +1292,8 @@ impl World {
             capture: crate::capture::CaptureSlot::default(),
             broad: TreeBroadPhase::new(),
             exec: ExecConfig::default(),
+            stage_clock: None,
+            stage_times: StageTimes::default(),
             solver_scratch: SolverScratch::default(),
             step_scratch: StepScratch::default(),
             sensor_candidates: Vec::new(),
@@ -996,6 +1331,24 @@ impl World {
     /// (see [`ExecConfig`]).
     pub fn set_exec_config(&mut self, exec: ExecConfig) {
         self.exec = exec;
+    }
+
+    /// Sets the clock a step reads between its stages to fill [`World::stage_times`], or removes it.
+    /// The clock returns a monotonic time in a unit the host chooses; its value never reaches
+    /// simulation state. Restoring a snapshot into this world keeps the clock.
+    pub fn set_stage_clock(&mut self, clock: Option<fn() -> u64>) {
+        self.stage_clock = clock;
+        self.stage_times = StageTimes::default();
+    }
+
+    /// Where the last step spent its time (all zero without a [`World::set_stage_clock`] clock).
+    pub fn stage_times(&self) -> StageTimes {
+        self.stage_times
+    }
+
+    /// The stage clock's time, or 0 without a clock.
+    fn stage_now(&self) -> u64 {
+        self.stage_clock.map_or(0, |clock| clock())
     }
 
     /// Approach speed threshold (m/s) above which contact hit events fire.
@@ -1263,9 +1616,10 @@ impl World {
     ///
     /// Tick numbering saturates at `u64::MAX - 1`, the snapshot counter ceiling.
     ///
-    /// [`Mode::Strict`] runs single-threaded. [`Mode::Fast`] runs its parallel stages on
-    /// `bevy_tasks::ComputeTaskPool` when [`ExecConfig::worker_count`] is above 1 and the `parallel`
-    /// feature is enabled; the result is the same bits for every worker count and SIMD width.
+    /// [`Mode::Strict`] runs single-threaded. [`Mode::Fast`] runs its parallel stages on the executor
+    /// the host registered with [`crate::set_default_executor`] when [`ExecConfig::worker_count`] is
+    /// above 1 and the `parallel` feature is enabled, and on the calling thread otherwise; the result
+    /// is the same bits for every worker count, executor and SIMD width.
     pub fn step(&mut self, dt: f32) {
         self.step_on_executor(
             dt,
@@ -1322,6 +1676,25 @@ impl World {
             None,
             executor,
             solver::BulletSpeed::WorldLimit,
+            None,
+        );
+    }
+
+    /// Advance only the dynamic bodies marked `true` in `active_bodies` by `dt` seconds, skipping
+    /// narrow-phase, support solving, constraint solving and integration for all other dynamic
+    /// bodies (ADR-16727).
+    ///
+    /// Static and kinematic bodies remain active as collision obstacles. Skipped dynamic bodies
+    /// keep their transforms, velocities and sleep states untouched, while `World::step_count`
+    /// still increments by one. Isolated active islands match full [`World::step`] bit for bit.
+    pub fn step_body_subset(&mut self, dt: f32, active_bodies: &[bool]) {
+        self.step_internal(
+            dt,
+            solver::SolverMath::Sync(&PinnedLibm),
+            None,
+            &SerialExecutor,
+            solver::BulletSpeed::WorldLimit,
+            Some(active_bodies),
         );
     }
 
@@ -1335,11 +1708,11 @@ impl World {
         bullet_speed: solver::BulletSpeed,
     ) {
         match self.def.mode {
-            Mode::Strict => self.step_internal(dt, math, hook, &SerialExecutor, bullet_speed),
+            Mode::Strict => self.step_internal(dt, math, hook, &SerialExecutor, bullet_speed, None),
             Mode::Fast => {
                 let workers = self.exec.worker_count;
                 with_fast_executor(workers, |executor| {
-                    self.step_internal(dt, math, hook, executor, bullet_speed)
+                    self.step_internal(dt, math, hook, executor, bullet_speed, None)
                 });
             }
         }
@@ -1352,20 +1725,31 @@ impl World {
         hook: Option<&mut dyn solver::SubstepConstraintHook>,
         executor: &dyn TaskExecutor,
         bullet_speed: solver::BulletSpeed,
+        active_filter: Option<&[bool]>,
     ) {
         let _span = tracing::trace_span!("phys_core.step").entered();
         let _fp_report = self.def.mode.enter_step();
+        let start = self.stage_now();
         self.apply_displacements();
         self.events.begin_step();
-        self.update_pairs();
+        self.update_pairs(executor);
         self.join_start_asleep();
-        self.collide(executor);
+        let paired = self.stage_now();
+        self.collide(executor, active_filter);
         self.recolor_priorities();
+        let collided = self.stage_now();
+        self.stage_times = StageTimes {
+            broadphase: paired.saturating_sub(start),
+            narrowphase: collided.saturating_sub(paired),
+            ..StageTimes::default()
+        };
         if dt > 0.0 {
-            self.solve(dt, math, hook, executor, bullet_speed);
+            self.solve(dt, math, hook, executor, bullet_speed, active_filter);
         }
+        let solved = self.stage_now();
         self.update_sensors();
         self.events.finish_step();
+        self.stage_times.events = self.stage_now().saturating_sub(solved);
         self.step_count = self.step_count.saturating_add(1).min(u64::MAX - 1);
         if self.frame.is_enabled() {
             // Taken out for the read of the step's buffers; `FrameEvents::default` allocates nothing.
@@ -1560,19 +1944,65 @@ impl World {
         }
     }
 
-    /// Small contact batches cost less to process inline than to hand off to a worker pool.
+    /// Workers for a stage over `count` contacts: 1 below `min_contacts`, because a small batch
+    /// costs less to process inline than to hand off to a worker pool.
     pub(crate) fn contact_workers(
         &self,
         executor: &dyn TaskExecutor,
+        min_contacts: usize,
         count: impl FnOnce() -> usize,
     ) -> usize {
-        const MIN_PARALLEL_CONTACTS: usize = 4096;
+        // An empty stage never starts the pool, whatever the setting.
+        let min_contacts = min_contacts.max(1);
         // The contact arena bounds every stage. Small worlds can skip counting their graph colors.
-        if self.contacts.len() < MIN_PARALLEL_CONTACTS
+        if self.contacts.len() < min_contacts
             || self.def.mode == Mode::Strict
             || self.exec.worker_count <= 1
-            || count() < MIN_PARALLEL_CONTACTS
+            || count() < min_contacts
         {
+            return 1;
+        }
+        self.exec
+            .worker_count
+            .clamp(1, executor.max_concurrency().clamp(1, MAX_WORKERS))
+    }
+
+    /// Worker count for the unified support/solve/finalize session.
+    ///
+    /// Activates either when wide colored contacts reach the parallel floor or when enough
+    /// independent stack islands exist for per-island support and body work to amortize a single
+    /// worker session.
+    pub(crate) fn solve_workers(&self, executor: &dyn TaskExecutor) -> usize {
+        const MIN_PARALLEL_STACK_ISLANDS: usize = 64;
+        if self.def.mode == Mode::Strict || self.exec.worker_count <= 1 {
+            return 1;
+        }
+        let min_contacts = self.exec.min_parallel_contacts.max(1);
+        let wide_contacts: usize = if self.contacts.len() >= min_contacts {
+            self.graph.colors[..OVERFLOW_INDEX]
+                .iter()
+                .map(|color| color.contacts.len())
+                .sum()
+        } else {
+            0
+        };
+        let enough_work = wide_contacts >= min_contacts || {
+            let mut stack_islands = 0usize;
+            for &island_id in &self.sets[AWAKE_SET as usize].islands {
+                let island = &self.islands[island_id as usize];
+                if !island.contacts.is_empty()
+                    && island.bodies.len() >= crate::solver::support::STACK_MIN_BODIES
+                    && island.joints.is_empty()
+                {
+                    stack_islands += 1;
+                    if stack_islands >= MIN_PARALLEL_STACK_ISLANDS {
+                        break;
+                    }
+                }
+            }
+            stack_islands >= MIN_PARALLEL_STACK_ISLANDS
+        };
+        if !enough_work {
             return 1;
         }
         self.exec
@@ -1617,8 +2047,19 @@ impl World {
     }
 
     /// Box3D's `b3UpdateBroadPhasePairs`: create a contact for every new candidate pair, in pair order.
-    fn update_pairs(&mut self) {
+    fn update_pairs(&mut self, executor: &dyn TaskExecutor) {
         let _span = tracing::trace_span!("phys_core.pairs").entered();
+        let bp_workers = if self.def.mode == Mode::Strict
+            || self.exec.worker_count <= 1
+            || self.pre_solve.is_some()
+            || (self.bodies.len() < 8192 && self.broad.inner().pair_count() < 16_384)
+        {
+            1
+        } else {
+            self.exec
+                .worker_count
+                .clamp(1, executor.max_concurrency().clamp(1, MAX_WORKERS))
+        };
         let mut proxies = core::mem::take(&mut self.step_scratch.proxies);
         let full_scan = !self.step_scratch.pair_cache_synced
             || self.custom_filter.is_some()
@@ -1648,8 +2089,9 @@ impl World {
                     );
                 }
             }
-            self.broad
-                .update_dirty_and_find_pairs(&proxies, &dirty, full_scan, &mut pairs);
+            self.broad.update_dirty_and_find_pairs_with(
+                &proxies, &dirty, full_scan, executor, bp_workers, &mut pairs,
+            );
             dirty.clear();
             self.step_scratch.dirty_proxies = dirty;
         } else {
@@ -1659,7 +2101,8 @@ impl World {
             for (index, b) in self.bodies.iter().enumerate() {
                 proxies.push(Self::proxy_for_body(b, index, pending_asleep));
             }
-            self.broad.update_and_find_pairs(&proxies, full_scan, &mut pairs);
+            self.broad
+                .update_and_find_pairs_with(&proxies, full_scan, executor, bp_workers, &mut pairs);
             self.step_scratch.dirty_proxies.clear();
             self.step_scratch.proxies_synced = self.pending_asleep.is_empty();
         }
@@ -1693,12 +2136,13 @@ impl World {
             } else {
                 let mut tree_all = core::mem::take(&mut self.step_scratch.debug_tree_pairs);
                 tree_all.clear();
-                for key in self.broad.inner().pairs() {
+                self.broad.inner().visit_pairs(|key| {
                     let (a, b) = crate::pairs::pair_ids(key);
                     if crate::broad::can_pair(&proxies[a as usize], &proxies[b as usize]) {
                         tree_all.push((a as i32, b as i32));
                     }
-                }
+                });
+                tree_all.sort_unstable();
                 debug_assert_eq!(
                     tree_all, swept,
                     "incremental tree pairs differ from sort and sweep"
@@ -1728,77 +2172,113 @@ impl World {
             self.step_scratch.debug_sweep = sweep;
             self.step_scratch.debug_swept_pairs = swept;
         }
-        let mut child_pairs = core::mem::take(&mut self.step_scratch.child_pairs);
-        for &(i, j) in &pairs {
-            let body_i = &self.bodies[i as usize];
-            let body_j = &self.bodies[j as usize];
-            if !body_i.can_collide()
-                || !body_j.can_collide()
-                || body_i.shape.query_only
-                || body_j.shape.query_only
-            {
-                continue;
+        let simple_pairs = self.step_scratch.compound_body_count == 0
+            && self.custom_filter.is_none()
+            && self.no_collide_pairs.is_empty();
+        if simple_pairs {
+            for &(i, j) in &pairs {
+                let body_i = &self.bodies[i as usize];
+                let body_j = &self.bodies[j as usize];
+                if !body_i.can_collide()
+                    || !body_j.can_collide()
+                    || body_i.shape.query_only
+                    || body_j.shape.query_only
+                {
+                    continue;
+                }
+                if !Filter::should_collide(body_i.shape.filter, body_j.shape.filter) {
+                    continue;
+                }
+                let ga = body_i.collision_group;
+                let gb = body_j.collision_group;
+                if ga < 0 && ga == gb {
+                    continue;
+                }
+                if !self.pairs.contains(&pair_key(i, NULL, j, NULL)) {
+                    self.create_contact(i, NULL, j, NULL);
+                }
             }
-            if !Filter::should_collide(body_i.shape.filter, body_j.shape.filter) {
-                continue;
-            }
-            if (body_i.shape.enable_custom_filtering || body_j.shape.enable_custom_filtering)
-                && !self.allow_custom_pair(BodyId(i), BodyId(j))
-            {
-                continue;
-            }
-            let ga = self.bodies[i as usize].collision_group;
-            let gb = self.bodies[j as usize].collision_group;
-            if ga < 0 && ga == gb {
-                continue;
-            }
-            let body_pair = if i < j { (i, j) } else { (j, i) };
-            if self.no_collide_pairs.contains(&body_pair) {
-                continue;
-            }
-            child_pairs.clear();
-            let bi = &self.bodies[i as usize];
-            let bj = &self.bodies[j as usize];
-            match (bi.shape.geometry.as_ref(), bj.shape.geometry.as_ref()) {
-                (Shape::Compound(ca), Shape::Compound(cb)) => {
-                    let local_j = transform_aabb(invert_transform(bi.transform), bj.shape.fat_aabb);
-                    let children_i = ca.overlapping_children(local_j);
-                    let inv_bj = invert_transform(bj.transform);
-                    for ci in children_i {
-                        if let Some(child_i) = ca.child(ci) {
-                            let world_ci = mul_transforms(bi.transform, child_i.transform);
-                            let world_aabb_ci = child_i
-                                .shape
-                                .compute_aabb(world_ci)
-                                .inflate(SPECULATIVE_DISTANCE + bi.shape.aabb_margin);
-                            let local_ci = transform_aabb(inv_bj, world_aabb_ci);
-                            for cj in cb.overlapping_children(local_ci) {
-                                child_pairs.push((i, ci as i32, j, cj as i32));
+        } else {
+            let mut child_pairs = core::mem::take(&mut self.step_scratch.child_pairs);
+            let mut children_a = core::mem::take(&mut self.step_scratch.children_a);
+            let mut children_b = core::mem::take(&mut self.step_scratch.children_b);
+            for &(i, j) in &pairs {
+                let body_i = &self.bodies[i as usize];
+                let body_j = &self.bodies[j as usize];
+                if !body_i.can_collide()
+                    || !body_j.can_collide()
+                    || body_i.shape.query_only
+                    || body_j.shape.query_only
+                {
+                    continue;
+                }
+                if !Filter::should_collide(body_i.shape.filter, body_j.shape.filter) {
+                    continue;
+                }
+                if (body_i.shape.enable_custom_filtering || body_j.shape.enable_custom_filtering)
+                    && !self.allow_custom_pair(BodyId(i), BodyId(j))
+                {
+                    continue;
+                }
+                let ga = self.bodies[i as usize].collision_group;
+                let gb = self.bodies[j as usize].collision_group;
+                if ga < 0 && ga == gb {
+                    continue;
+                }
+                let body_pair = if i < j { (i, j) } else { (j, i) };
+                if self.no_collide_pairs.contains(&body_pair) {
+                    continue;
+                }
+                child_pairs.clear();
+                let bi = &self.bodies[i as usize];
+                let bj = &self.bodies[j as usize];
+                match (bi.shape.geometry.as_ref(), bj.shape.geometry.as_ref()) {
+                    (Shape::Compound(ca), Shape::Compound(cb)) => {
+                        let local_j = transform_aabb(invert_transform(bi.transform), bj.shape.fat_aabb);
+                        ca.overlapping_children_into(local_j, &mut children_a);
+                        let inv_bj = invert_transform(bj.transform);
+                        for &ci in &children_a {
+                            if let Some(child_i) = ca.child(ci) {
+                                let world_ci = mul_transforms(bi.transform, child_i.transform);
+                                let world_aabb_ci = child_i
+                                    .shape
+                                    .compute_aabb(world_ci)
+                                    .inflate(SPECULATIVE_DISTANCE + bi.shape.aabb_margin);
+                                let local_ci = transform_aabb(inv_bj, world_aabb_ci);
+                                cb.overlapping_children_into(local_ci, &mut children_b);
+                                for &cj in &children_b {
+                                    child_pairs.push((i, ci as i32, j, cj as i32));
+                                }
                             }
                         }
                     }
-                }
-                (Shape::Compound(ca), _) => {
-                    let local_j = transform_aabb(invert_transform(bi.transform), bj.shape.fat_aabb);
-                    for ci in ca.overlapping_children(local_j) {
-                        child_pairs.push((i, ci as i32, j, NULL));
+                    (Shape::Compound(ca), _) => {
+                        let local_j = transform_aabb(invert_transform(bi.transform), bj.shape.fat_aabb);
+                        ca.overlapping_children_into(local_j, &mut children_a);
+                        for &ci in &children_a {
+                            child_pairs.push((i, ci as i32, j, NULL));
+                        }
+                    }
+                    (_, Shape::Compound(cb)) => {
+                        let local_i = transform_aabb(invert_transform(bj.transform), bi.shape.fat_aabb);
+                        cb.overlapping_children_into(local_i, &mut children_b);
+                        for &cj in &children_b {
+                            child_pairs.push((i, NULL, j, cj as i32));
+                        }
+                    }
+                    _ => {
+                        child_pairs.push((i, NULL, j, NULL));
                     }
                 }
-                (_, Shape::Compound(cb)) => {
-                    let local_i = transform_aabb(invert_transform(bj.transform), bi.shape.fat_aabb);
-                    for cj in cb.overlapping_children(local_i) {
-                        child_pairs.push((i, NULL, j, cj as i32));
+                for &(bi_id, ci, bj_id, cj) in &child_pairs {
+                    if !self.pairs.contains(&pair_key(bi_id, ci, bj_id, cj)) {
+                        self.create_contact(bi_id, ci, bj_id, cj);
                     }
                 }
-                _ => {
-                    child_pairs.push((i, NULL, j, NULL));
-                }
             }
-            for &(bi_id, ci, bj_id, cj) in &child_pairs {
-                if !self.pairs.contains(&pair_key(bi_id, ci, bj_id, cj)) {
-                    self.create_contact(bi_id, ci, bj_id, cj);
-                }
-            }
+            self.step_scratch.child_pairs = child_pairs;
+            self.step_scratch.children_a = children_a;
+            self.step_scratch.children_b = children_b;
         }
         if self.custom_filter.is_none()
             && self.step_scratch.compound_body_count == 0
@@ -1808,7 +2288,6 @@ impl World {
         }
         self.step_scratch.proxies = proxies;
         self.step_scratch.pairs = pairs;
-        self.step_scratch.child_pairs = child_pairs;
     }
 
     /// Box3D's `b3CreateContact`: a non-touching contact with the higher-ranked resolved shape as A,
@@ -1832,6 +2311,28 @@ impl World {
             DISABLED_SET
         };
         let id = self.contact_ids.alloc();
+        // The candidate test of a compound pair is wider than the contact's own box test, so most
+        // new child pairs are apart already and end in the `collide` that follows. They take the
+        // id and the awake-set slot a contact would, which keeps id reuse and set order the same,
+        // and skip the pair table and the body lists. A pending start-asleep body is not decided
+        // until `join_start_asleep` has read its contacts, so those pairs are created in full.
+        if set == AWAKE_SET
+            && (child_a != NULL || child_b != NULL)
+            && self.pending_asleep.is_empty()
+            && !contact_side_aabb(&self.bodies[a as usize], child_a)
+                .overlaps(contact_side_aabb(&self.bodies[b as usize], child_b))
+        {
+            if id as usize == self.contacts.len() {
+                self.contacts.push(Contact::dead());
+            }
+            let c = &mut self.contacts[id as usize];
+            debug_assert!(!c.alive, "a free contact slot is dead");
+            c.edges[0].body_id = a;
+            c.edges[1].body_id = b;
+            c.sim.flags |= SIM_DISJOINT;
+            self.push_contact_to_set(AWAKE_SET, id);
+            return;
+        }
         let contact = Contact::with_children(a, child_a, b, child_b);
         if id as usize == self.contacts.len() {
             self.contacts.push(contact);
@@ -1855,13 +2356,31 @@ impl World {
         self.push_contact_to_set(set, id);
     }
 
+    /// Free a slot that `create_contact` took for a child pair that was already apart, leaving the
+    /// slot, the awake set and the id pool as destroying a contact there would.
+    fn release_disjoint_slot(&mut self, id: i32) {
+        let c = &mut self.contacts[id as usize];
+        let local = c.local_index;
+        c.edges[0].body_id = NULL;
+        c.edges[1].body_id = NULL;
+        self.remove_contact_from_set(AWAKE_SET, local);
+        let c = &mut self.contacts[id as usize];
+        c.set_index = NULL;
+        c.local_index = NULL;
+        self.contact_ids.free(id);
+    }
+
     /// Box3D's `b3DestroyContact`: emit an end event if touching and enabled, optionally wake
     /// sleeping partners, unlink from both bodies, the island and the graph or set, and free the id.
     fn destroy_contact(&mut self, id: i32, wake_bodies: bool) {
-        let c = self.contacts[id as usize].clone();
+        let c = &self.contacts[id as usize];
         let body_a_id = c.body_a();
         let body_b_id = c.body_b();
-        if c.touching {
+        let (child_a, child_b) = (c.child_a, c.child_b);
+        let edges = c.edges;
+        let touching = c.touching;
+        let (island_id, color_index) = (c.island_id, c.color_index);
+        if touching {
             let a = &self.bodies[body_a_id as usize];
             let b = &self.bodies[body_b_id as usize];
             if a.shape.enable_contact_events || b.shape.enable_contact_events {
@@ -1877,8 +2396,8 @@ impl World {
             }
         }
         self.pairs
-            .remove(&pair_key(body_a_id, c.child_a, body_b_id, c.child_b));
-        for (edge, e) in c.edges.iter().enumerate() {
+            .remove(&pair_key(body_a_id, child_a, body_b_id, child_b));
+        for (edge, e) in edges.iter().enumerate() {
             let key = (id << 1) | edge as i32;
             if e.prev_key != NULL {
                 self.contacts[(e.prev_key >> 1) as usize].edges[(e.prev_key & 1) as usize].next_key =
@@ -1894,20 +2413,21 @@ impl World {
             }
             body.contact_count -= 1;
         }
-        if c.island_id != NULL {
+        if island_id != NULL {
             self.unlink_contact(id);
         }
-        if c.color_index != NULL {
+        if color_index != NULL {
             self.remove_contact_from_graph(id);
         } else {
-            self.remove_contact_from_set(c.set_index, c.local_index);
+            let c = &self.contacts[id as usize];
+            let (set, local) = (c.set_index, c.local_index);
+            self.remove_contact_from_set(set, local);
         }
-        let mut dead = Contact::new(NULL, NULL);
-        dead.alive = false;
-        self.contacts[id as usize] = dead;
+        self.contacts[id as usize].sim.release_storage();
+        self.contacts[id as usize] = Contact::dead();
         self.contact_ids.free(id);
 
-        if wake_bodies && c.touching {
+        if wake_bodies && touching {
             if self.bodies[body_a_id as usize].set_index >= FIRST_SLEEPING_SET {
                 self.wake_body(BodyId(body_a_id));
             }
@@ -2069,7 +2589,7 @@ impl World {
 
     /// Box3D's `b3Collide` and `b3UpdateContacts`: update every awake contact, then apply the
     /// begin/end/disjoint transitions in contact-id order.
-    fn collide(&mut self, executor: &dyn TaskExecutor) {
+    fn collide(&mut self, executor: &dyn TaskExecutor, active_filter: Option<&[bool]>) {
         let _span = tracing::trace_span!("phys_core.collide").entered();
 
         // Box3D's world defaults: recycling on, and the recycled separations updated here because
@@ -2084,17 +2604,18 @@ impl World {
             || (!self.exec.force_scalar_sat
                 && !matches!(self.exec.simd_width, SimdWidth::Scalar4 | SimdWidth::Scalar8));
         // The host callback runs on the caller. Check it before a capacity query can start the pool.
-        let workers = if self.pre_solve.is_some() {
+        let workers = if self.pre_solve.is_some() || active_filter.is_some() {
             1
         } else {
-            self.contact_workers(executor, || {
+            let w = self.contact_workers(executor, self.exec.min_parallel_collisions, || {
                 self.graph
                     .colors
                     .iter()
                     .map(|color| color.contacts.len())
                     .sum::<usize>()
                     + self.sets[AWAKE_SET as usize].contacts.len()
-            })
+            });
+            if w > 1 { w } else { self.solve_workers(executor) }
         };
         let mut flagged = if workers <= 1 {
             // The serial path iterates color/awake lists directly without copying contact ids, and
@@ -2132,8 +2653,22 @@ impl World {
                         prefetch_offset(bb, 192);
                     }
                     let c = &mut contacts[id as usize];
+                    if !c.alive {
+                        // Found apart when the pair was created, from the poses of this step.
+                        out.push(id);
+                        continue;
+                    }
                     let a = &bodies[c.body_a() as usize];
                     let b = &bodies[c.body_b() as usize];
+                    if let Some(mask) = active_filter {
+                        let a_ok = a.body_type != BodyType::Dynamic
+                            || mask.get(c.body_a() as usize).copied().unwrap_or(false);
+                        let b_ok = b.body_type != BodyType::Dynamic
+                            || mask.get(c.body_b() as usize).copied().unwrap_or(false);
+                        if !(a_ok && b_ok) {
+                            continue;
+                        }
+                    }
                     let mut notify = if c.child_a == NULL && c.child_b == NULL {
                         if !a.shape.fat_aabb.overlaps(b.shape.fat_aabb) {
                             c.sim.flags |= SIM_DISJOINT;
@@ -2253,7 +2788,11 @@ impl World {
                 self.step_scratch
                     .disjoint_pairs
                     .push((body_a_id.min(body_b_id), body_a_id.max(body_b_id)));
-                self.destroy_contact(id, false);
+                if self.contacts[id as usize].alive {
+                    self.destroy_contact(id, false);
+                } else {
+                    self.release_disjoint_slot(id);
+                }
             } else if started {
                 let a = &self.bodies[body_a_id as usize];
                 let b = &self.bodies[body_b_id as usize];
@@ -2305,77 +2844,130 @@ impl World {
         hook: Option<&mut dyn solver::SubstepConstraintHook>,
         executor: &dyn TaskExecutor,
         bullet_speed: solver::BulletSpeed,
+        active_filter: Option<&[bool]>,
     ) {
         self.ccd_sensor_hits.clear();
         self.ccd_hit_events.clear();
         self.last_ccd_stats = ContinuousStats::default();
 
+        let start = self.stage_now();
         let ctx = StepContext::new(self, dt, bullet_speed);
         if self.split_island_id != NULL {
             let id = self.split_island_id;
             self.split_island(id);
         }
-        let stats = solver::solve_contacts(self, &ctx, math, hook, executor);
-        self.last_stats = stats;
-
-        // Collect hit events while `body.center` still holds the start-of-step poses.
-        self.collect_hit_events();
-
-        let _span = tracing::trace_span!("phys_core.finalize").entered();
         self.split_island_id = NULL;
         let awake_islands = self.sets[AWAKE_SET as usize].islands.len();
-        let mut awake_bits = core::mem::take(&mut self.step_scratch.awake_bits);
-        awake_bits.reset(awake_islands);
-        let mut fast_non_bullets = core::mem::take(&mut self.step_scratch.fast_non_bullets);
-        fast_non_bullets.clear();
-        let mut bullet_bodies = core::mem::take(&mut self.step_scratch.bullet_bodies);
-        bullet_bodies.clear();
-        let dirty_proxies = core::mem::take(&mut self.step_scratch.dirty_proxies);
-        let proxies_synced = self.step_scratch.proxies_synced;
         self.fast_bodies = 0;
-        let mut fctx = FinalizeContext {
-            bodies: &mut self.bodies,
-            islands: &self.islands,
-            body_move: &mut self.events.body_move,
-            fast_bodies: &mut self.fast_bodies,
-            enable_sleep: self.def.enable_sleep,
-            enable_continuous: self.def.enable_continuous,
-            scratch: FinalizeScratch {
+
+        let parallel_split = if active_filter.is_none()
+            && self.schedule.is_default()
+            && self.def.mode == Mode::Fast
+            && self.exec.wide_solver
+            && hook.is_none()
+            && !self.capture_wants_substeps()
+        {
+            let workers = self.solve_workers(executor);
+            if workers > 1 {
+                self.hit_candidates.clear();
+                solver::wide::dispatch::solve_and_finalize_parallel(self, &ctx, math, executor, workers)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // The parallel session fuses solve and finalize, so its whole time counts as solver time.
+        let (split, solved) = if let Some((stats, split)) = parallel_split {
+            self.last_stats = stats;
+            (split, self.stage_now())
+        } else {
+            let stats = solver::solve_contacts(self, &ctx, math, hook, executor, active_filter);
+            self.last_stats = stats;
+            let solved = self.stage_now();
+
+            // Collect hit events while `body.center` still holds the start-of-step poses.
+            self.collect_hit_events();
+
+            let _span = tracing::trace_span!("phys_core.finalize").entered();
+            let mut awake_bits = core::mem::take(&mut self.step_scratch.awake_bits);
+            awake_bits.reset(awake_islands);
+            let mut fast_non_bullets = core::mem::take(&mut self.step_scratch.fast_non_bullets);
+            fast_non_bullets.clear();
+            let mut bullet_bodies = core::mem::take(&mut self.step_scratch.bullet_bodies);
+            bullet_bodies.clear();
+            let dirty_proxies = core::mem::take(&mut self.step_scratch.dirty_proxies);
+            let shared = FinalizeShared {
+                islands: &self.islands,
+                ctx: &ctx,
+                enable_sleep: self.def.enable_sleep,
+                enable_continuous: self.def.enable_continuous,
+                proxies_synced: self.step_scratch.proxies_synced,
+            };
+            let mut scratch = FinalizeScratch {
                 awake_bits,
                 split: (NULL, 0.0f32),
                 fast_non_bullets,
                 bullet_bodies,
                 dirty_proxies,
-                proxies_synced,
-            },
-        };
-        let states = core::mem::take(&mut self.solver_scratch.states);
-        {
-            let awake_bodies = &self.sets[AWAKE_SET as usize].bodies;
-            fctx.body_move.reserve(awake_bodies.len());
-            for (state, &body_id) in states.iter().zip(awake_bodies.iter()) {
-                Self::finalize_body(&mut fctx, body_id, state, &ctx);
+            };
+            let states = core::mem::take(&mut self.solver_scratch.states);
+            {
+                let awake_bodies = &self.sets[AWAKE_SET as usize].bodies;
+                self.events.body_move.reserve(awake_bodies.len());
+                let mut sink = SerialFinalizeSink {
+                    fast_bodies: &mut self.fast_bodies,
+                    scratch: &mut scratch,
+                };
+                for (state, &body_id) in states.iter().zip(awake_bodies.iter()) {
+                    if let Some(mask) = active_filter {
+                        let body = &self.bodies[body_id as usize];
+                        let active = body.body_type != BodyType::Dynamic
+                            || mask.get(body_id as usize).copied().unwrap_or(false);
+                        if !active {
+                            if body.island_id != NULL {
+                                let local = self.islands[body.island_id as usize].local_index;
+                                if local >= 0 {
+                                    sink.scratch.awake_bits.set(local);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    let move_index = self.events.body_move.len() as i32;
+                    let ev = finalize_body_with(
+                        &mut self.bodies[body_id as usize],
+                        body_id,
+                        move_index,
+                        state,
+                        &shared,
+                        &mut sink,
+                    );
+                    self.events.body_move.push(ev);
+                }
             }
-        }
-        self.solver_scratch.states = states;
-        let FinalizeScratch {
-            awake_bits,
-            split,
-            mut fast_non_bullets,
-            mut bullet_bodies,
-            dirty_proxies,
-            proxies_synced: _,
-        } = fctx.scratch;
-        self.step_scratch.dirty_proxies = dirty_proxies;
+            self.solver_scratch.states = states;
+            self.step_scratch.awake_bits = scratch.awake_bits;
+            self.step_scratch.fast_non_bullets = scratch.fast_non_bullets;
+            self.step_scratch.bullet_bodies = scratch.bullet_bodies;
+            self.step_scratch.dirty_proxies = scratch.dirty_proxies;
+            (scratch.split, solved)
+        };
 
+        let mut fast_non_bullets = core::mem::take(&mut self.step_scratch.fast_non_bullets);
+        let mut bullet_bodies = core::mem::take(&mut self.step_scratch.bullet_bodies);
         if !fast_non_bullets.is_empty() || !bullet_bodies.is_empty() {
-            let targets = ContinuousTargets::build(&self.bodies);
+            // The candidate lists and the hit lists (cleared at the top of this function) keep
+            // their capacity across steps.
+            let mut targets = core::mem::take(&mut self.step_scratch.ccd_targets);
+            targets.rebuild(&self.bodies);
             if self.reverse_ccd_order {
                 fast_non_bullets.reverse();
                 bullet_bodies.reverse();
             }
-            let mut sensor_hits = Vec::new();
-            let mut hit_events = Vec::new();
+            let mut sensor_hits = core::mem::take(&mut self.ccd_sensor_hits);
+            let mut hit_events = core::mem::take(&mut self.ccd_hit_events);
             let mut ccd_stats = ContinuousStats {
                 fast_non_bullet_bodies: fast_non_bullets.len(),
                 bullet_bodies: bullet_bodies.len(),
@@ -2410,8 +3002,10 @@ impl World {
             self.ccd_sensor_hits = sensor_hits;
             self.ccd_hit_events = hit_events;
             self.last_ccd_stats = ccd_stats;
+            self.step_scratch.ccd_targets = targets;
         }
 
+        let awake_bits = core::mem::take(&mut self.step_scratch.awake_bits);
         if self.def.enable_sleep {
             self.split_island_id = split.0;
             // Reverse order: sleeping an island swap-removes it from the awake list, so the unvisited
@@ -2427,61 +3021,20 @@ impl World {
         self.step_scratch.awake_bits = awake_bits;
         self.step_scratch.fast_non_bullets = fast_non_bullets;
         self.step_scratch.bullet_bodies = bullet_bodies;
+        self.stage_times.solver = solved.saturating_sub(start);
+        self.stage_times.finalize = self.stage_now().saturating_sub(solved);
     }
 
     /// Collect contact hit events from candidates flagged during impulse storage
     /// (Box3D `solver.c:2002-2104`). Runs before finalize so `body.center` is the start-of-step pose.
     fn collect_hit_events(&mut self) {
-        if self.hit_candidates.is_empty() {
-            return;
-        }
-        let _span = tracing::trace_span!("phys_core.hit_events").entered();
-        let threshold = self.def.hit_event_threshold;
-        // The solver stores one candidate per manifold constraint, so a multi-manifold contact
-        // can appear more than once; each contact reports at most one hit.
-        self.hit_candidates.sort_unstable();
-        self.hit_candidates.dedup();
-        for &contact_id in &self.hit_candidates {
-            let contact = &self.contacts[contact_id as usize];
-            let body_a_id = contact.body_a();
-            let body_b_id = contact.body_b();
-            let body_a = &self.bodies[body_a_id as usize];
-            let body_b = &self.bodies[body_b_id as usize];
-            let mid_center = body_a.center + (body_b.center - body_a.center).scale(0.5);
-
-            let mut best_speed = threshold;
-            let mut best_point = Vec3::ZERO;
-            let mut best_normal = Vec3::ZERO;
-            let mut found = false;
-
-            for manifold in contact.sim.manifolds() {
-                for mp in manifold.points() {
-                    let approach_speed = -mp.normal_velocity;
-                    if approach_speed > best_speed && mp.total_normal_impulse > 0.0 {
-                        best_speed = approach_speed;
-                        let mid_anchor = mp.anchor_a + (mp.anchor_b - mp.anchor_a).scale(0.5);
-                        best_point = mid_center + mid_anchor;
-                        best_normal = manifold.normal;
-                        found = true;
-                    }
-                }
-            }
-
-            if found {
-                let event = ContactHitEvent::canonical(
-                    ShapeId::new(body_a_id as u32, body_a.shape.generation),
-                    BodyId(body_a_id),
-                    body_a.shape.user_data,
-                    ShapeId::new(body_b_id as u32, body_b.shape.generation),
-                    BodyId(body_b_id),
-                    body_b.shape.user_data,
-                    best_point,
-                    best_normal,
-                    best_speed,
-                );
-                self.events.contact_hit.push(event);
-            }
-        }
+        collect_hit_events_from(
+            &self.bodies,
+            &self.contacts,
+            &mut self.hit_candidates,
+            self.def.hit_event_threshold,
+            &mut self.events.contact_hit,
+        );
     }
 
     /// Run the end-of-step sensor overlap pass (`b3BeginSensors` + `b3EndSensors` of `sensor.c`).
@@ -2491,6 +3044,14 @@ impl World {
     /// step's overlap list.
     fn update_sensors(&mut self) {
         if self.sensors.is_empty() {
+            return;
+        }
+        let any_active = self.sensors.iter().any(|sensor| {
+            let b = &self.bodies[sensor.sensor_body_id.index()];
+            (b.alive && b.set_index != DISABLED_SET && b.shape.enable_sensor_events)
+                || !sensor.overlaps2.is_empty()
+        });
+        if !any_active {
             return;
         }
         let _span = tracing::trace_span!("phys_core.sensors").entered();
@@ -2588,178 +3149,16 @@ impl World {
         }
     }
 
-    /// Box3D's `b3FinalizeBodiesTask` for one awake body.
-    fn finalize_body(fctx: &mut FinalizeContext<'_>, body_id: i32, state: &BodyState, ctx: &StepContext) {
-        let enable_sleep = fctx.enable_sleep;
-        let enable_continuous = fctx.enable_continuous;
-        let body = &mut fctx.bodies[body_id as usize];
-        // Locked axes drop any velocity or translation a constraint pushed into them; unlocked bodies
-        // read the solver state unchanged.
-        let locks = body.motion_locks;
-        let (v, w, dp) = if locks.is_empty() {
-            (state.v, state.w, state.dp)
-        } else {
-            (
-                locks.mask_linear(state.v),
-                locks.mask_angular(state.w),
-                locks.mask_linear(state.dp),
-            )
-        };
-        body.linear_velocity = v;
-        body.angular_velocity = w;
-        body.delta_position = Vec3::ZERO;
-        body.delta_rotation = Quaternion::IDENTITY;
-
-        let q_old = body.transform.q;
-        // A post-step projection publishes `center` and `transform.q` and leaves the sweep start
-        // at the pre-projection pose. The next step has to sweep from the published pose. A start
-        // that still touches the solid reports a fraction of 0, the rewind does not run, and the
-        // step keeps a displacement that crosses the solid (ADR-15123). Bodies the projection did
-        // not move already have the two poses equal, so this write does not change them.
-        if body.is_dynamic() && (body.center0 != body.center || body.rotation0 != q_old) {
-            body.center0 = body.center;
-            body.rotation0 = q_old;
-        }
-        body.center += dp;
-        let q = state.dq.mul_quat(q_old).normalize();
-        body.transform.q = q;
-        body.transform.p = if body.local_center == Vec3::ZERO
-            && body.center.x != 0.0
-            && body.center.y != 0.0
-            && body.center.z != 0.0
-        {
-            body.center
-        } else {
-            body.center - q.rotate(body.local_center)
-        };
-        body.force = Vec3::ZERO;
-        body.torque = Vec3::ZERO;
-        body.is_fast = false;
-        body.had_time_of_impact = false;
-
-        let move_index = fctx.body_move.len() as i32;
-        body.body_move_index = move_index;
-        fctx.body_move.push(BodyMoveEvent {
-            body_id: BodyId(body_id),
-            shape_id: ShapeId::new(body_id as u32, body.shape.generation),
-            user_data: body.user_data,
-            transform: body.transform,
-            fell_asleep: false,
-        });
-
-        let check_sleep = enable_sleep && body.enable_sleep;
-        let check_ccd = body.is_dynamic() && enable_continuous && body.continuous && !body.shape.query_only;
-        let mut ccd_definitely_slow = false;
-        if !check_sleep && check_ccd {
-            let thresh = body.safety_factor * body.min_extent;
-            let q_norm_sq = q_old.v.length_squared() + q_old.s * q_old.s;
-            if thresh > 0.0 && q_norm_sq <= 1.01 {
-                let lim = 0.25 * thresh;
-                let lim_sq = lim * lim;
-                let ext_sq = body.max_extent.length_squared();
-                let dt_sq = ctx.dt * ctx.dt;
-                if dp.length_squared() < lim_sq
-                    && 16.0 * state.dq.v.length_squared() * ext_sq < lim_sq
-                    && v.length_squared() * dt_sq < lim_sq
-                    && 4.0 * w.length_squared() * ext_sq * dt_sq < lim_sq
-                {
-                    ccd_definitely_slow = true;
-                }
-            }
-        }
-
-        if check_sleep || (check_ccd && !ccd_definitely_slow) {
-            let local_omega = q_old.inv_rotate(w);
-            let local_dr = q_old.inv_rotate(state.dq.v);
-            // The fastest point's speed and the step's largest point motion bound the sleep test and
-            // the fast-body test.
-            let velocity_arc = Vec3::modified_cross(local_omega.abs(), body.max_extent);
-            let max_velocity = v.length() + velocity_arc.length();
-            let rotation_arc = Vec3::modified_cross(local_dr.abs(), body.max_extent);
-            let max_delta_position = dp.length() + 2.0 * rotation_arc.length();
-            let sleep_velocity = det_max(max_velocity, 0.5 * ctx.inv_dt * max_delta_position);
-
-            if !check_sleep || sleep_velocity > body.sleep_threshold {
-                body.sleep_time = 0.0;
-                if check_ccd
-                    && crate::ccd::is_fast(
-                        max_delta_position,
-                        max_velocity,
-                        ctx.dt,
-                        body.min_extent,
-                        body.safety_factor,
-                    )
-                {
-                    body.is_fast = true;
-                    *fctx.fast_bodies += 1;
-                    if body.is_bullet {
-                        fctx.scratch.bullet_bodies.push(body_id);
-                    } else {
-                        fctx.scratch.fast_non_bullets.push(body_id);
-                    }
-                } else {
-                    body.center0 = body.center;
-                    body.rotation0 = q;
-                }
-            } else {
-                body.center0 = body.center;
-                body.rotation0 = q;
-                body.sleep_time += ctx.dt;
-            }
-        } else {
-            #[cfg(debug_assertions)]
-            if check_ccd {
-                let local_omega = q_old.inv_rotate(w);
-                let local_dr = q_old.inv_rotate(state.dq.v);
-                let velocity_arc = Vec3::modified_cross(local_omega.abs(), body.max_extent);
-                let max_velocity = v.length() + velocity_arc.length();
-                let rotation_arc = Vec3::modified_cross(local_dr.abs(), body.max_extent);
-                let max_delta_position = dp.length() + 2.0 * rotation_arc.length();
-                debug_assert!(
-                    !crate::ccd::is_fast(
-                        max_delta_position,
-                        max_velocity,
-                        ctx.dt,
-                        body.min_extent,
-                        body.safety_factor,
-                    ),
-                    "conservative CCD slow bound disagreed with ccd::is_fast"
-                );
-            }
-            body.sleep_time = 0.0;
-            body.center0 = body.center;
-            body.rotation0 = q;
-        }
-
-        let rot = q.to_matrix();
-        body.inv_inertia_world = body.world_inv_inertia_with_rot(rot);
-
-        if enable_sleep {
-            let island = &fctx.islands[body.island_id as usize];
-            if body.sleep_time < TIME_TO_SLEEP {
-                fctx.scratch.awake_bits.set(island.local_index);
-            } else if island.constraint_remove_count > 0
-                && (body.sleep_time > fctx.scratch.split.1
-                    || (body.sleep_time == fctx.scratch.split.1 && body.island_id > fctx.scratch.split.0))
-            {
-                fctx.scratch.split = (body.island_id, body.sleep_time);
-            }
-        }
-
-        // Fast bodies update their AABBs at the end of `ccd::solve_continuous`.
-        if !body.is_fast {
-            let aabb = body
-                .shape
-                .compute_aabb_with_rot(body.transform, rot)
-                .inflate(SPECULATIVE_DISTANCE);
-            body.shape.aabb = aabb;
-            if !body.shape.fat_aabb.contains(aabb) {
-                body.shape.fat_aabb = aabb.inflate(body.shape.aabb_margin);
-                if fctx.scratch.proxies_synced {
-                    fctx.scratch.dirty_proxies.push(body_id);
-                }
-            }
-        }
+    /// Box3D's `b3FinalizeBodiesTask` for one awake body (called from parallel finalize blocks).
+    pub(crate) fn finalize_one_body_parallel(
+        body: &mut Body,
+        body_id: i32,
+        move_index: i32,
+        state: &BodyState,
+        shared: &FinalizeShared<'_>,
+        out: &mut FinalizeBlockOut,
+    ) -> BodyMoveEvent {
+        finalize_body_with(body, body_id, move_index, state, shared, out)
     }
 
     pub(crate) fn allow_custom_pair(&self, a: BodyId, b: BodyId) -> bool {
@@ -3850,13 +4249,15 @@ impl World {
         let _span = tracing::trace_span!("phys_core.projection_ccd").entered();
         moved.sort_unstable();
         moved.dedup();
-        let targets = crate::ccd::ContinuousTargets::build(&self.bodies);
+        let mut targets = core::mem::take(&mut self.step_scratch.ccd_targets);
+        targets.rebuild(&self.bodies);
         let mut hits = Vec::new();
         for &id in &*moved {
             if let Some(fraction) = crate::ccd::projection_toi_fraction(self, id, &targets) {
                 hits.push((id, fraction));
             }
         }
+        self.step_scratch.ccd_targets = targets;
         for (id, fraction) in hits {
             if let Some(body) = self.bodies.get_mut(id as usize) {
                 crate::ccd::rewind_projected_body(body, fraction);
@@ -4451,6 +4852,37 @@ impl World {
     /// Number of live islands.
     pub fn island_count(&self) -> usize {
         self.islands.iter().filter(|i| i.alive).count()
+    }
+
+    /// Fill `out` with every alive body belonging to `island_id`, sorted by [`BodyId`] (ADR-16727).
+    pub fn island_bodies(&self, island_id: u32, out: &mut Vec<BodyId>) {
+        out.clear();
+        let Some(island) = self.islands.get(island_id as usize) else {
+            return;
+        };
+        if !island.alive {
+            return;
+        }
+        for &raw in &island.bodies {
+            let id = BodyId(raw);
+            if self.is_alive(id) {
+                out.push(id);
+            }
+        }
+        out.sort_unstable();
+    }
+
+    /// Fill `out` with every alive body in the same island as `id` (or `[id]` if `id` is alive with
+    /// no island), sorted by [`BodyId`] (ADR-16727).
+    pub fn body_island_members(&self, id: BodyId, out: &mut Vec<BodyId>) {
+        if let Some(island_id) = self.body_island_id(id) {
+            self.island_bodies(island_id, out);
+        } else {
+            out.clear();
+            if self.is_alive(id) {
+                out.push(id);
+            }
+        }
     }
 
     /// Number of live contacts, touching or not.
@@ -6167,6 +6599,239 @@ impl World {
     }
 }
 
+/// Collect contact hit events from candidates flagged during impulse storage.
+pub(crate) fn collect_hit_events_from(
+    bodies: &[Body],
+    contacts: &[Contact],
+    hit_candidates: &mut Vec<i32>,
+    threshold: f32,
+    out: &mut Vec<ContactHitEvent>,
+) {
+    if hit_candidates.is_empty() {
+        return;
+    }
+    let _span = tracing::trace_span!("phys_core.hit_events").entered();
+    // The solver stores one candidate per manifold constraint, so a multi-manifold contact
+    // can appear more than once; each contact reports at most one hit.
+    hit_candidates.sort_unstable();
+    hit_candidates.dedup();
+    for &contact_id in hit_candidates.iter() {
+        let contact = &contacts[contact_id as usize];
+        let body_a_id = contact.body_a();
+        let body_b_id = contact.body_b();
+        let body_a = &bodies[body_a_id as usize];
+        let body_b = &bodies[body_b_id as usize];
+        let mid_center = body_a.center + (body_b.center - body_a.center).scale(0.5);
+
+        let mut best_speed = threshold;
+        let mut best_point = Vec3::ZERO;
+        let mut best_normal = Vec3::ZERO;
+        let mut found = false;
+
+        for manifold in contact.sim.manifolds() {
+            for mp in manifold.points() {
+                let approach_speed = -mp.normal_velocity;
+                if approach_speed > best_speed && mp.total_normal_impulse > 0.0 {
+                    best_speed = approach_speed;
+                    let mid_anchor = mp.anchor_a + (mp.anchor_b - mp.anchor_a).scale(0.5);
+                    best_point = mid_center + mid_anchor;
+                    best_normal = manifold.normal;
+                    found = true;
+                }
+            }
+        }
+
+        if found {
+            let event = ContactHitEvent::canonical(
+                ShapeId::new(body_a_id as u32, body_a.shape.generation),
+                BodyId(body_a_id),
+                body_a.shape.user_data,
+                ShapeId::new(body_b_id as u32, body_b.shape.generation),
+                BodyId(body_b_id),
+                body_b.shape.user_data,
+                best_point,
+                best_normal,
+                best_speed,
+            );
+            out.push(event);
+        }
+    }
+}
+
+/// Box3D's `b3FinalizeBodiesTask` for one awake body, parameterized over serial or per-block sinks.
+fn finalize_body_with(
+    body: &mut Body,
+    body_id: i32,
+    move_index: i32,
+    state: &BodyState,
+    shared: &FinalizeShared<'_>,
+    sink: &mut impl FinalizeSink,
+) -> BodyMoveEvent {
+    let enable_sleep = shared.enable_sleep;
+    let enable_continuous = shared.enable_continuous;
+    let ctx = shared.ctx;
+    // Locked axes drop any velocity or translation a constraint pushed into them; unlocked bodies
+    // read the solver state unchanged.
+    let locks = body.motion_locks;
+    let (v, w, dp) = if locks.is_empty() {
+        (state.v, state.w, state.dp)
+    } else {
+        (
+            locks.mask_linear(state.v),
+            locks.mask_angular(state.w),
+            locks.mask_linear(state.dp),
+        )
+    };
+    body.linear_velocity = v;
+    body.angular_velocity = w;
+    body.delta_position = Vec3::ZERO;
+    body.delta_rotation = Quaternion::IDENTITY;
+
+    let q_old = body.transform.q;
+    // A post-step projection publishes `center` and `transform.q` and leaves the sweep start
+    // at the pre-projection pose. The next step has to sweep from the published pose. A start
+    // that still touches the solid reports a fraction of 0, the rewind does not run, and the
+    // step keeps a displacement that crosses the solid (ADR-15123). Bodies the projection did
+    // not move already have the two poses equal, so this write does not change them.
+    if body.is_dynamic() && (body.center0 != body.center || body.rotation0 != q_old) {
+        body.center0 = body.center;
+        body.rotation0 = q_old;
+    }
+    body.center += dp;
+    let q = state.dq.mul_quat(q_old).normalize();
+    body.transform.q = q;
+    body.transform.p = if body.local_center == Vec3::ZERO
+        && body.center.x != 0.0
+        && body.center.y != 0.0
+        && body.center.z != 0.0
+    {
+        body.center
+    } else {
+        body.center - q.rotate(body.local_center)
+    };
+    body.force = Vec3::ZERO;
+    body.torque = Vec3::ZERO;
+    body.is_fast = false;
+    body.had_time_of_impact = false;
+
+    body.body_move_index = move_index;
+    let move_event = BodyMoveEvent {
+        body_id: BodyId(body_id),
+        shape_id: ShapeId::new(body_id as u32, body.shape.generation),
+        user_data: body.user_data,
+        transform: body.transform,
+        fell_asleep: false,
+    };
+
+    let check_sleep = enable_sleep && body.enable_sleep;
+    let check_ccd = body.is_dynamic() && enable_continuous && body.continuous && !body.shape.query_only;
+    let mut ccd_definitely_slow = false;
+    if !check_sleep && check_ccd {
+        let thresh = body.safety_factor * body.min_extent;
+        let q_norm_sq = q_old.v.length_squared() + q_old.s * q_old.s;
+        if thresh > 0.0 && q_norm_sq <= 1.01 {
+            let lim = 0.25 * thresh;
+            let lim_sq = lim * lim;
+            let ext_sq = body.max_extent.length_squared();
+            let dt_sq = ctx.dt * ctx.dt;
+            if dp.length_squared() < lim_sq
+                && 16.0 * state.dq.v.length_squared() * ext_sq < lim_sq
+                && v.length_squared() * dt_sq < lim_sq
+                && 4.0 * w.length_squared() * ext_sq * dt_sq < lim_sq
+            {
+                ccd_definitely_slow = true;
+            }
+        }
+    }
+
+    if check_sleep || (check_ccd && !ccd_definitely_slow) {
+        let local_omega = q_old.inv_rotate(w);
+        let local_dr = q_old.inv_rotate(state.dq.v);
+        // The fastest point's speed and the step's largest point motion bound the sleep test and
+        // the fast-body test.
+        let velocity_arc = Vec3::modified_cross(local_omega.abs(), body.max_extent);
+        let max_velocity = v.length() + velocity_arc.length();
+        let rotation_arc = Vec3::modified_cross(local_dr.abs(), body.max_extent);
+        let max_delta_position = dp.length() + 2.0 * rotation_arc.length();
+        let sleep_velocity = det_max(max_velocity, 0.5 * ctx.inv_dt * max_delta_position);
+
+        if !check_sleep || sleep_velocity > body.sleep_threshold {
+            body.sleep_time = 0.0;
+            if check_ccd
+                && crate::ccd::is_fast(
+                    max_delta_position,
+                    max_velocity,
+                    ctx.dt,
+                    body.min_extent,
+                    body.safety_factor,
+                )
+            {
+                body.is_fast = true;
+                sink.record_fast(body_id, body.is_bullet);
+            } else {
+                body.center0 = body.center;
+                body.rotation0 = q;
+            }
+        } else {
+            body.center0 = body.center;
+            body.rotation0 = q;
+            body.sleep_time += ctx.dt;
+        }
+    } else {
+        #[cfg(debug_assertions)]
+        if check_ccd {
+            let local_omega = q_old.inv_rotate(w);
+            let local_dr = q_old.inv_rotate(state.dq.v);
+            let velocity_arc = Vec3::modified_cross(local_omega.abs(), body.max_extent);
+            let max_velocity = v.length() + velocity_arc.length();
+            let rotation_arc = Vec3::modified_cross(local_dr.abs(), body.max_extent);
+            let max_delta_position = dp.length() + 2.0 * rotation_arc.length();
+            debug_assert!(
+                !crate::ccd::is_fast(
+                    max_delta_position,
+                    max_velocity,
+                    ctx.dt,
+                    body.min_extent,
+                    body.safety_factor,
+                ),
+                "conservative CCD slow bound disagreed with ccd::is_fast"
+            );
+        }
+        body.sleep_time = 0.0;
+        body.center0 = body.center;
+        body.rotation0 = q;
+    }
+
+    let rot = q.to_matrix();
+    body.inv_inertia_world = body.world_inv_inertia_with_rot(rot);
+
+    if enable_sleep {
+        let island = &shared.islands[body.island_id as usize];
+        if body.sleep_time < TIME_TO_SLEEP {
+            sink.record_awake_island(island.local_index);
+        } else if island.constraint_remove_count > 0 {
+            sink.record_split(body.island_id, body.sleep_time);
+        }
+    }
+
+    // Fast bodies update their AABBs at the end of `ccd::solve_continuous`.
+    if !body.is_fast {
+        let aabb = body
+            .shape
+            .compute_aabb_with_rot(body.transform, rot)
+            .inflate(SPECULATIVE_DISTANCE);
+        body.shape.aabb = aabb;
+        if !body.shape.fat_aabb.contains(aabb) {
+            body.shape.fat_aabb = aabb.inflate(body.shape.aabb_margin);
+            if shared.proxies_synced {
+                sink.record_dirty_proxy(body_id);
+            }
+        }
+    }
+
+    move_event
+}
+
 /// Parallel narrowphase over unique awake contact ids ([`Mode::Fast`], `workers > 1`).
 ///
 /// Each contact id in `ids` appears once across the graph colors and the awake set, so concurrent
@@ -6183,7 +6848,10 @@ fn parallel_collide(
     workers: usize,
 ) -> Vec<i32> {
     let contacts_sync = SyncSlice::from_slice(contacts);
-    let (block_size, block_count, task_count) = block_partition_with_factor(ids.len(), 64, workers, 4);
+    // Smaller worlds (200-500 contacts, e.g. vehicles on a heightfield) mix expensive
+    // compound/heightfield manifolds with cheap box pairs, so finer blocks balance workers.
+    let min_range = if ids.len() < 1024 { 16 } else { 64 };
+    let (block_size, block_count, task_count) = block_partition_with_factor(ids.len(), min_range, workers, 4);
     let next_block = AtomicUsize::new(0);
     let collected: Mutex<Vec<(usize, Vec<i32>)>> = Mutex::new(Vec::with_capacity(task_count));
 
@@ -6205,6 +6873,10 @@ fn parallel_collide(
                 // SAFETY: every contact id in `ids` is unique, so concurrent workers access
                 // disjoint slots in `contacts`.
                 let c = unsafe { contacts_sync.elem_mut(id as usize) };
+                if !c.alive {
+                    local.push(id);
+                    continue;
+                }
                 let a = &bodies[c.body_a() as usize];
                 let b = &bodies[c.body_b() as usize];
                 let notify = if c.child_a == NULL && c.child_b == NULL {

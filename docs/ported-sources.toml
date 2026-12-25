@@ -585,6 +585,37 @@ files_to = [
 ]
 
 [[source]]
+project = "Wicked Engine"
+url = "https://github.com/turanszkij/WickedEngine"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Turánszki János"
+commit = "d801e9eab2"
+files_from = [
+    "WickedEngine/shaders/mesh_blend_prepareCS.hlsl",
+    "WickedEngine/shaders/mesh_blend_expandCS.hlsl",
+    "WickedEngine/shaders/mesh_blendPS.hlsl",
+]
+files_to = [
+    "crates/regia_render/src/mesh_blend.rs",
+    "crates/regia_render/shaders/mesh_blend.wgsl",
+    "crates/regia_render/src/frame/mesh_blend_pass.rs",
+]
+
+[[source]]
+project = "Wicked Engine"
+url = "https://github.com/turanszkij/WickedEngine"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Turánszki János"
+commit = "d801e9eab2"
+files_from = [
+    "WickedEngine/wiScene.cpp",
+    "WickedEngine/wiRenderer.cpp",
+]
+files_to = [
+    "crates/regia_terrain/src/water_body/contact_ripples.rs",
+]
+
+[[source]]
 project = "geometry3Sharp"
 url = "https://github.com/gradientspace/geometry3Sharp"
 licence = "BSL-1.0"
@@ -1106,3 +1137,255 @@ files_from = ["Jolt/Physics/Body/MotionProperties.inl"]
 # ADR-14300, ADR-14728: per-axis linear and angular motion locks by zeroing locked rows and columns of
 # the world inverse inertia tensor and masking per-axis inverse mass and velocity components.
 files_to = ["crates/regia_phys_core/src/body.rs", "crates/regia_phys_core/src/solver/mod.rs", "crates/regia_phys_core/src/solver/contact.rs"]
+
+[[source]]
+project = "winit"
+url = "https://github.com/rust-windowing/winit"
+licence = "Apache-2.0"
+copyright = "Copyright (c) the winit contributors and Pierre Krieger"
+commit = "v0.30.13 (e9809ef54b18499bb4f2cac945719ecc2a61061b)"
+files_from = ["winit 0.30.13 source distribution (src/, examples/, build.rs, tests/, LICENSE, README.md)"]
+# The vendored distribution's attribution and patch manifest covers the complete source tree.
+# ADR-15354 records the local patches. Each patch names its commit on the public fork
+# listed in vendor/winit/REGIA-PATCHES.md. Upstream notices stay in the source files.
+files_to = ["vendor/winit/REGIA-PATCHES.md"]
+
+[[source]]
+project = "egui-wgpu"
+url = "https://github.com/emilk/egui"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) the egui authors"
+commit = "0.36.2"
+files_from = ["egui-wgpu 0.36.2 source distribution (src/, README.md, LICENSE.MIT, LICENSE.APACHE)"]
+# The vendored distribution's attribution and patch manifest covers the complete source tree.
+# ADR-15385 records the two local backports (surface fit + startup error scopes, and the no-panic
+# mesh upload); upstream notices stay in the source files.
+files_to = ["vendor/egui-wgpu/REGIA-PATCHES.md"]
+
+[[source]]
+project = "egui"
+url = "https://github.com/emilk/egui"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) the egui authors"
+commit = "0.36.2"
+files_from = ["egui 0.36.2 source distribution (src/, README.md, LICENSE.MIT, LICENSE.APACHE)"]
+# The vendored distribution's attribution and patch manifest covers the complete source tree.
+# ADR-15385 records the local backport (request-focus keeps an in-progress IME composition); upstream
+# notices stay in the source files.
+files_to = ["vendor/egui/REGIA-PATCHES.md"]
+
+[[source]]
+project = "SubCraft"
+url = "https://github.com/Aalzard/subcraft"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) Aalzard and the SubCraft contributors"
+commit = "17e35fb8d1bbf043559c87b79996dbf630245a36"
+files_from = ["crates/paint/src/path.rs"]
+files_to = ["crates/regia_editor/src/brush_stroke.rs"]
+
+[[source]]
+project = "TextureCraft"
+url = "https://github.com/storytold/texturecraft"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) ArtCraft Team and the TextureCraft contributors"
+commit = "9db7c11ba5a51955e6b9b9c6edd4d42064510af7"
+files_from = ["crates/paint/src/brush.rs", "crates/paint/src/stroke.rs", "apps/texturecraft/src/xwayland_pen.rs"]
+files_to = ["crates/regia_editor/src/brush_stroke.rs", "crates/regia_editor/src/pen_probe.rs"]
+
+[[source]]
+project = "LightCraft"
+url = "https://github.com/storytold/lightcraft"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) 2026 ArtCraft Team and the LightCraft contributors"
+commit = "bb23c0d718c786d538b6de440dfb9464b9977c8e"
+# ADR-15276: monotone cubic (Fritsch–Carlson), OkLCh mixer / vibrance / wheels, and the
+# half-resolution guided local-tone filter (He, Sun and Tang, TPAMI 2013).
+files_from = [
+    "crates/color/src/spline.rs",
+    "crates/gpu/src/wgsl/finish.wgsl",
+    "crates/gpu/src/wgsl/map.wgsl",
+]
+files_to = [
+    "crates/regia_render/src/grade.rs",
+    "crates/regia_render/src/local_tone.rs",
+    "crates/regia_render/shaders/local_tone.wgsl",
+]
+
+[[source]]
+project = "craft-libs"
+url = "https://github.com/storytold/craft-libs"
+licence = "MIT OR Apache-2.0"
+copyright = "Copyright (c) 2026 ArtCraft Team and the LightCraft contributors"
+commit = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+# ADR-15276: parametric shadows / darks / lights / highlights curve.
+files_from = ["crates/develop/src/curve.rs"]
+files_to = ["crates/regia_render/src/grade.rs"]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/Zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120f44c268ef43c3d9b30b94b7cc63fcadc8"
+# ADR-16501: synthesized surf, the damped-sinusoid ring pool and the trade-wind bed.
+files_from = [
+    "src/audio/dsp/surf.ts",
+    "src/audio/dsp/rings.ts",
+    "src/audio/dsp/wind.ts",
+    "src/audio/dsp/math.ts",
+    "src/audio/dsp/random.ts",
+]
+files_to = [
+    "crates/regia_audio/src/surf/math.rs",
+    "crates/regia_audio/src/surf/random.rs",
+    "crates/regia_audio/src/surf/rings.rs",
+    "crates/regia_audio/src/surf/wind.rs",
+    "crates/regia_audio/src/surf/synth.rs",
+]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/Zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120f44c268ef43c3d9b30b94b7cc63fcadc8"
+# ADR-16499: ripple profile, flavour, Hapke moist albedo, and the rock wet band.
+files_from = [
+    "src/shaders/sand.wgsl",
+    "src/render/materials/sand.wgsl",
+    "src/world/rocks/rock.wgsl",
+]
+files_to = [
+    "crates/regia_terrain/src/sand_wet.rs",
+    "crates/regia_terrain/src/gpu/sand_wet.wgsl",
+]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/Zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120"
+# ADR-16505: shallow-water swash solver (B1), surf bore/roller/foam/drift pass (B2), and analytic water/Homma lab checks.
+files_from = [
+    "src/sim/water.wgsl",
+    "src/sim/Water.ts",
+    "src/sim/surf.wgsl",
+    "src/shaders/foam.wgsl",
+    "src/shaders/noise.wgsl",
+    "lab/water/tests.ts",
+    "lab/sea/homma.ts",
+]
+files_to = [
+    "crates/regia_terrain/src/water_body/swash.rs",
+    "crates/regia_terrain/src/water_body/swash_gpu.rs",
+    "crates/regia_terrain/src/water_body/water_swash.wgsl",
+    "crates/regia_terrain/src/water_body/water_swash_draw.wgsl",
+]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/Zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120f44c268ef43c3d9b30b94b7cc63fcadc8"
+# ADR-16500: submerged-volume buoyancy, per-face pressure and skin drag, slope lift,
+# and the surface-bobbing damper. Added mass, slam, the log-law bed current and air drag
+# are not ported.
+files_from = ["src/physics/waterForces.ts"]
+files_to = ["crates/regia_terrain/src/water_body/hull_water.rs"]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120"
+# ADR-16498: foam lace/rafts and the far-sea tile blend. WGSL rewritten around this render graph.
+files_from = [
+    "src/shaders/foam.wgsl",
+    "src/render/foam/foamBake.wgsl",
+    "src/render/foam/foamTextures.ts",
+    "src/shaders/ocean.wgsl",
+    "src/ocean/mips.wgsl",
+]
+files_to = [
+    "crates/regia_terrain/src/water_body/ocean_foam_look.rs",
+    "crates/regia_terrain/src/water_body/ocean_filter.rs",
+    "crates/regia_terrain/src/water_body/water_body.wgsl",
+]
+
+[[source]]
+project = "Wicked Engine"
+url = "https://github.com/turanszkij/WickedEngine"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Turánszki János"
+commit = "d801e9eab2"
+# ADR-16544: wetness memory that follows moving water, then dries. Rewritten; the HLSL is not pasted.
+files_from = [
+    "WickedEngine/shaders/wetmap_updateCS.hlsl",
+    "excerpts/wetmap_refresh.cpp",
+]
+files_to = [
+    "crates/regia_terrain/src/wave_wet.rs",
+    "crates/regia_terrain/src/gpu/wave_wet.wgsl",
+]
+
+[[source]]
+project = "botanic-gen"
+url = "https://github.com/Zicore/botanic-gen"
+licence = "ISC"
+copyright = "Copyright (c) Zicore"
+commit = "edf3a8b90a440ac90e0e0e849b318ccdc5a0167d"
+# ADR-16503: per-vertex sky visibility, crown normals, bough card shapes and the foliage light.
+files_from = [
+    "src/tree/generate.js",
+    "src/materials/foliageLight.js",
+]
+files_to = [
+    "crates/regia_procgen/src/botanic/crown.rs",
+    "crates/regia_procgen/src/botanic/cards.rs",
+    "crates/regia_procgen/src/botanic/light.rs",
+    "crates/regia_render/src/foliage_leaf_light.rs",
+    "crates/regia_render/shaders/foliage_leaf_light.wgsl",
+]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/Zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120"
+# ADR-16507: underwater wet camera lens (D1), fitted water-optics presets and analytic haze (D2),
+# and split-screen waterline meniscus and medium composition (D3).
+files_from = [
+    "src/render/underwater/drops.ts",
+    "src/render/underwater/Lens.ts",
+    "src/render/underwater/lens.wgsl",
+    "src/render/underwater/optics.ts",
+    "src/render/underwater/optics.wgsl",
+    "src/render/underwater/waterline.wgsl",
+    "src/render/underwater/Medium.ts",
+    "src/render/underwater/medium.wgsl",
+]
+files_to = [
+    "crates/regia_render/src/underwater_optics.rs",
+    "crates/regia_render/src/underwater_lens.rs",
+    "crates/regia_render/src/underwater_medium.rs",
+    "crates/regia_render/shaders/underwater_lens.wgsl",
+    "crates/regia_render/shaders/underwater_medium.wgsl",
+]
+
+[[source]]
+project = "Swash"
+url = "https://github.com/Zicore/swash"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Zicore"
+commit = "339d120f44c268ef43c3d9b30b94b7cc63fcadc8"
+# ADR-16530: open-sand cohesion law and the integer slide (bond, Culmann, pour slope, one flux per edge).
+files_from = [
+    "src/sim/sand/law.ts",
+    "src/sim/sand/common.wgsl",
+    "src/sim/sand/grid.wgsl",
+]
+files_to = ["crates/regia_terrain/src/sand_slump.rs"]

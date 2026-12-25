@@ -162,6 +162,11 @@ fn a_registered_step_rewrites_an_older_material_fixture() {
             to: 8,
             migrate: regia_asset::migrate_material_v7_to_v8,
         },
+        regia_core::version::VersionStep {
+            from: 8,
+            to: 9,
+            migrate: regia_asset::migrate_material_v8_to_v9,
+        },
     ];
     let mat = MaterialAssetRon::from_ron_with_steps(older.as_bytes(), &steps).expect("migrate v0 -> current");
     assert_eq!(mat.format_version, regia_asset::MATERIAL_FORMAT_VERSION);
@@ -257,9 +262,38 @@ fn material_v7_fixture_carries_the_transmission_roughness() {
     );
 }
 
-/// A v7 file stamped with an older `format_version` loaded with its
-/// newer blocks silently cleared by the migration steps (and `upgrade-project` wrote the loss
-/// back). A mislabelled file is now an error naming the block.
+/// The checked-in v9 example (`docs/formats/material-v9.example.ron`) loads with its physical
+/// size, all four baked card-map slots (T0 `base.base_color_map`, T1 `base.normal_map`,
+/// T2 `card_maps.strand_map`, T3 `card_maps.flow_map`) and its mesh blend width, and round trips.
+#[test]
+fn material_v9_fixture_carries_real_size_card_maps_and_mesh_blend() {
+    let bytes = include_bytes!("fixtures/material-v9.example.ron");
+    let mat = MaterialAssetRon::from_ron(bytes).expect("v9 material");
+    assert_eq!(mat.format_version, regia_asset::MATERIAL_FORMAT_VERSION);
+    assert_eq!(mat.real_size_mm, Some([180.0, 240.0]));
+    assert!(mat.base.base_color_map.is_some());
+    assert!(mat.base.normal_map.is_some());
+    let cards = mat.card_maps.as_ref().expect("card maps");
+    assert!(cards.strand_map.is_some());
+    assert!(cards.flow_map.is_some());
+    assert_eq!(mat.mesh_blend_px, Some(8));
+    let text = mat.to_ron_string().expect("ron");
+    assert_eq!(MaterialAssetRon::from_ron(text.as_bytes()).expect("reload"), mat);
+    let fp = material_schema_fingerprint();
+    for field in [
+        "real_size_mm",
+        "card_maps",
+        "strand_map",
+        "flow_map",
+        "mesh_blend_px",
+    ] {
+        assert!(fp.contains(field), "{field} missing from the fingerprint: {fp}");
+    }
+}
+
+/// A v8 file stamped with an older `format_version` must not load with its
+/// newer blocks silently cleared by the migration steps (and `upgrade-project` writing the loss
+/// back). A mislabelled file is an error naming the block.
 #[test]
 fn an_older_stamped_material_with_newer_blocks_is_refused() {
     let text = std::str::from_utf8(include_bytes!("fixtures/material-v7.example.ron")).expect("utf8");
@@ -275,6 +309,7 @@ fn an_older_stamped_material_with_newer_blocks_is_refused() {
     for (name, bytes) in [
         ("v4", &include_bytes!("fixtures/material-v4.example.ron")[..]),
         ("v6", &include_bytes!("fixtures/material-v6.example.ron")[..]),
+        ("v7", &include_bytes!("fixtures/material-v7.example.ron")[..]),
     ] {
         MaterialAssetRon::from_ron(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
@@ -386,4 +421,70 @@ fn pak_v1_fixture_still_loads() {
     assert_eq!(reader.header.flags, 0);
     assert!(reader.toc.entries.is_empty());
     assert!(reader.toc.manifest.is_empty());
+}
+
+/// `.material.ron` v9 carries optional `real_size_mm` and optional baked card-map slots
+/// (T0 `base.base_color_map`, T1 `base.normal_map`, T2 `card_maps.strand_map`,
+/// T3 `card_maps.flow_map`), and round-trips through RON and the cooked payload (ADR-15797).
+#[test]
+fn material_v9_real_size_and_card_maps_round_trip() {
+    let text = r#"(
+        format_version: 9,
+        name: "M_GrassCard",
+        shader: Standard,
+        base: (
+            base_color: (1.0, 1.0, 1.0, 1.0),
+            roughness: 0.55,
+            base_color_map: "textures/grass_t0_albedo.png",
+            normal_map: "textures/grass_t1_normal.png",
+        ),
+        render_state: (alpha_mode: mask, cull_mode: none, alpha_cutoff: 0.5),
+        real_size_mm: (180.0, 240.0),
+        card_maps: (
+            strand_map: "textures/grass_t2_strand.png",
+            flow_map: "textures/grass_t3_flow.png",
+        ),
+    )"#;
+    let mat = MaterialAssetRon::from_ron(text.as_bytes()).expect("v9 material");
+    assert_eq!(mat.format_version, 9);
+    assert_eq!(mat.real_size_mm, Some([180.0, 240.0]));
+    assert_eq!(
+        mat.base.base_color_map,
+        Some(regia_asset::TextureSlot::Path(
+            "textures/grass_t0_albedo.png".to_string()
+        ))
+    );
+    assert_eq!(
+        mat.base.normal_map,
+        Some(regia_asset::TextureSlot::Path(
+            "textures/grass_t1_normal.png".to_string()
+        ))
+    );
+    let cards = mat.card_maps.as_ref().expect("card maps");
+    assert_eq!(
+        cards.strand_map,
+        Some(regia_asset::TextureSlot::Path(
+            "textures/grass_t2_strand.png".to_string()
+        ))
+    );
+    assert_eq!(
+        cards.flow_map,
+        Some(regia_asset::TextureSlot::Path(
+            "textures/grass_t3_flow.png".to_string()
+        ))
+    );
+    let saved = mat.to_ron_string().expect("save");
+    assert!(saved.contains("real_size_mm"), "{saved}");
+    assert!(saved.contains("strand_map"), "{saved}");
+    assert!(saved.contains("flow_map"), "{saved}");
+    assert!(saved.contains("textures/grass_t0_albedo.png"), "{saved}");
+    assert!(saved.contains("textures/grass_t1_normal.png"), "{saved}");
+    assert!(saved.contains("textures/grass_t2_strand.png"), "{saved}");
+    assert!(saved.contains("textures/grass_t3_flow.png"), "{saved}");
+    let back = MaterialAssetRon::from_ron(saved.as_bytes()).expect("reload");
+    assert_eq!(back, mat);
+    let cooked = regia_asset::CookedStandardMaterial::new(mat.clone());
+    let bytes = cooked.to_postcard().expect("postcard");
+    let loaded = regia_asset::CookedStandardMaterial::from_postcard(&bytes).expect("cooked");
+    assert_eq!(loaded.authored, mat);
 }

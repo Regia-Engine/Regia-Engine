@@ -1439,15 +1439,22 @@ fn import_document(
         );
         let cooked = if settings.compress() {
             // The image's own `.meta` `alpha_cutoff` keeps its mips' coverage (ADR-3090).
-            crate::texture_compress::cook_texture_rgba8_coverage(
-                rgba.0,
-                rgba.1,
-                &pixels,
-                usage,
-                platform,
-                settings.quality_or(texture_quality),
-                settings.coverage_cutoff(usage),
-            )
+            let rdo_lambda = if settings.bc7_rdo() {
+                crate::bc7_rdo::BC7_RDO_DEFAULT_LAMBDA
+            } else {
+                0.0
+            };
+            crate::bc7_rdo::with_bc7_rdo(rdo_lambda, || {
+                crate::texture_compress::cook_texture_rgba8_coverage(
+                    rgba.0,
+                    rgba.1,
+                    &pixels,
+                    usage,
+                    platform,
+                    settings.quality_or(texture_quality),
+                    settings.coverage_cutoff(usage),
+                )
+            })
         } else {
             Err(TextureCookError::TooSmall {
                 width: rgba.0,

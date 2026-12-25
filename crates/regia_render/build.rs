@@ -55,6 +55,7 @@ fn vendored_graphics_crates() {
     println!("cargo::rustc-check-cfg=cfg(regia_vendored_naga)");
     println!("cargo::rustc-check-cfg=cfg(regia_prepare_capture)");
     println!("cargo::rustc-check-cfg=cfg(regia_present_wait)");
+    println!("cargo::rustc-check-cfg=cfg(regia_acquire_poll)");
     let hal_api = dep_api("DEP_REGIA_WGPU_HAL_API");
     let naga_api = dep_api("DEP_REGIA_NAGA_API");
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -84,6 +85,9 @@ fn vendored_graphics_crates() {
     // `VK_GOOGLE_display_timing` (ADR-14604).
     if hal_api >= 3 {
         println!("cargo::rustc-cfg=regia_present_wait");
+    }
+    if hal_api >= 4 {
+        println!("cargo::rustc-cfg=regia_acquire_poll");
     }
 }
 

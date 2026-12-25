@@ -76,6 +76,9 @@ fn state(world: &World) -> Result<Value, RpcError> {
             v["edge_visibility"] = json!(ts.edge_visibility);
             // ADR-10722: the strength of the crease gradients the finest probes hold (0: off).
             v["irradiance_gradients"] = json!(ts.irradiance_gradients);
+            // ADR-16364: how many frames a probe that saw a moved mesh blends faster (0: off), and at what weight.
+            v["moving_caster_frames"] = json!(ts.moving_caster_frames);
+            v["moving_caster_hysteresis"] = json!(ts.moving_caster_hysteresis);
             v
         })
         .collect();
@@ -376,6 +379,13 @@ mod tests {
         // ADR-10722: every tier holds the crease gradients at strength 1.
         for t in 0..4 {
             assert_eq!(s["tiers"][t]["irradiance_gradients"], json!(1.0f32), "tier {t}");
+            // ADR-16364: the moving-caster hold is off on every tier.
+            assert_eq!(s["tiers"][t]["moving_caster_frames"], 0, "tier {t}");
+            assert_eq!(
+                s["tiers"][t]["moving_caster_hysteresis"],
+                json!(0.6f32),
+                "tier {t}"
+            );
         }
         assert_eq!(s["tiers"][2]["recent_weight"], 3);
         // ADR-3947: report the existing bias and the fixture reference separately.

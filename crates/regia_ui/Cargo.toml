@@ -17,6 +17,8 @@ regia_app = { workspace = true }
 regia_platform = { workspace = true }
 # The rebinding panel drives the input rebinder (ADR-1801).
 regia_input = { workspace = true }
+# Live dials the in-game panel reads and queues (ADR-16413). The tune crate does not depend on UI.
+regia_tune = { workspace = true }
 regia_render = { workspace = true }
 # World-space UI panels read their root's `GlobalTransform` (ADR-2406).
 regia_scene = { workspace = true }

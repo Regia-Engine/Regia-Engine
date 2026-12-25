@@ -72,6 +72,10 @@ fn has_clear_shot(queries: PhysicsQuery) -> bool {
 character controller builds on. `overlap(shape, pose, filter)` lists entities inside a shape;
 `closest_point(point, max_distance, filter)` finds the nearest collider surface.
 
+For many queries in one tick, `raycast_batch`, `shapecast_batch` and `overlap_batch` take them all in
+one call and share them between threads. Answers come back in input order and equal the single calls:
+see [Queries for many units](../agents/many-unit-queries.md).
+
 ## Collision events
 
 Collisions and sensor triggers surface as messages, for colliders whose
@@ -105,6 +109,22 @@ in that message may already be despawned, so look it up with `get`, not `[]`.
   # let app: &mut App = todo!();
   app.insert_resource(PhysicsSettings { solver_iterations: 8, ..Default::default() });
   ```
+- **Worker threads.** A step runs on one thread by default. A game that does not need the same
+  result on every platform can let large steps use more:
+
+  ```rust,wrap
+  # use regia::prelude::*;
+  # use regia_physics::{PhysicsExecution, PhysicsMode, PhysicsSettings};
+  # let app: &mut App = todo!();
+  app.insert_resource(PhysicsSettings {
+      execution: PhysicsExecution { mode: PhysicsMode::Fast, ..Default::default() },
+      ..Default::default()
+  });
+  ```
+
+  `workers: 0` (the default) picks the count; the result does not depend on it. Lockstep builds
+  always step in `PhysicsMode::Strict` on one thread. `PhysicsWorld::stats().step_times` shows
+  where the last step spent its time.
 - **Fast bodies.** Set `RigidBody { ccd: true, .. }` on bullets and other bodies that move more
   than their own size in a step (at 60 Hz, 6 m/s for a 10 cm ball).
 - **Joints come back with their bodies.** If a jointed body loses its `RigidBody` and gets it back,

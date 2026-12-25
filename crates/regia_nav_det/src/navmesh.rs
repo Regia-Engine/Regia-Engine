@@ -418,6 +418,14 @@ impl NavMesh {
         self.id
     }
 
+    /// Expected [`Self::bake_id`] for `parts`, without running polygon merging or linking.
+    ///
+    /// A host verifying a cooked `.detnav` file compares the loaded mesh's [`Self::bake_id`]
+    /// against this value to skip load-time baking when the file is current.
+    pub fn bake_id_for(parts: &BakeParts) -> u64 {
+        bake_hash(parts)
+    }
+
     /// Full map width the bake was made for (m).
     pub fn extent_m(&self) -> f32 {
         self.extent_m

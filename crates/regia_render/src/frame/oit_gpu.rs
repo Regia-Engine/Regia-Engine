@@ -1537,19 +1537,22 @@ pub(super) fn record_oit(
     }
 }
 
-/// The render pass the forward pass's blended run goes on in after the composite. Depth is read-only:
-/// nothing blended writes it.
+/// The render pass the forward pass's blended run goes on in after a mid-pass handoff.
+/// When `store_depth` is `true`, the pass keeps the forward pass's depth load/store attachment
+/// (for example after `before_blended`); otherwise depth is read-only.
 pub(super) fn begin_blended_run<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     color: &wgpu::TextureView,
     depth: &wgpu::TextureView,
+    resolve: Option<&wgpu::TextureView>,
+    store_depth: bool,
 ) -> wgpu::RenderPass<'e> {
     encoder.segmented_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("forward blended"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: color,
             depth_slice: None,
-            resolve_target: None,
+            resolve_target: resolve,
             ops: wgpu::Operations {
                 load: wgpu::LoadOp::Load,
                 store: wgpu::StoreOp::Store,
@@ -1557,7 +1560,10 @@ pub(super) fn begin_blended_run<'e>(
         })],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: depth,
-            depth_ops: None,
+            depth_ops: store_depth.then_some(wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            }),
             stencil_ops: None,
         }),
         timestamp_writes: None,

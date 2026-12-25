@@ -3,7 +3,7 @@
 //! A3 `solver_baseline` box-pile scenes (60 Hz, 600 steps, sleep off, staggered layers).
 //!
 //! Ignored by default; run in release with:
-//! `cargo test --release -p regia_phys_core --features parallel --test bench_boxes -- --ignored --nocapture`
+//! `cargo test --release -p regia_phys_core --test bench_boxes -- --ignored --nocapture`
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -11,6 +11,30 @@ use regia_phys_core::float::det_max;
 use regia_phys_core::{
     BodyDef, BodyId, BodyType, ExecConfig, Mode, Shape, ShapeDef, SimdWidth, StateHash, Vec3, World, WorldDef,
 };
+
+/// Runs worker `0` on the calling thread and workers `1..` on scoped OS threads. The bench times
+/// include the per-stage thread start, so a host pool steps faster than these numbers.
+struct ScopedThreads(usize);
+
+impl regia_phys_core::TaskExecutor for ScopedThreads {
+    fn max_concurrency(&self) -> usize {
+        self.0
+    }
+
+    fn run_workers(&self, worker_count: usize, f: &(dyn Fn(usize) + Sync)) {
+        let actual = worker_count.clamp(1, self.0);
+        if actual <= 1 {
+            f(0);
+            return;
+        }
+        std::thread::scope(|scope| {
+            for worker in 1..actual {
+                scope.spawn(move || f(worker));
+            }
+            f(0);
+        });
+    }
+}
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -31,6 +55,7 @@ fn build_box_pile(
             worker_count,
             simd_width,
             force_scalar_sat: false,
+            ..ExecConfig::default()
         });
     }
     let pitch = 1.5f32;
@@ -92,14 +117,7 @@ fn run_scene(
     steps: usize,
     warmup: usize,
 ) -> u64 {
-    #[cfg(feature = "parallel")]
-    let pool = bevy_tasks::TaskPoolBuilder::new()
-        .num_threads(worker_count.max(1))
-        .build();
-    #[cfg(feature = "parallel")]
-    let exec = regia_phys_core::BevyTaskExecutor::new(&pool);
-    #[cfg(not(feature = "parallel"))]
-    let exec = regia_phys_core::SerialExecutor;
+    let exec = ScopedThreads(worker_count.max(1));
 
     if warmup > 0 {
         let (mut w_warm, _, _) = build_box_pile(dims, mode, worker_count, simd_width);

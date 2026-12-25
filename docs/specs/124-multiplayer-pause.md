@@ -812,6 +812,11 @@ pause, 2-15 reserved, at most 16 a frame, 128 bytes each); the catch-up head cou
 catch-up). The journal control record is kind 0x46 (`migration::encode_journal_control`, `JournalSuccessor::control`).
 The fuzz target is `net.pause_frames`.
 
+**Built (the journal's control record, host side, ADR-16229).** `JournalHost::record_control(ctl_tick, ledger)` keeps
+the newest record and sends it to each successor once, and again with every full state it starts (the first one, a
+reseed and the periodic ones), since a full state clears the successor's copy. It travels after the appointment and
+the full state's start, inside the successor's budget.
+
 ## 18. Formats (format batch 3)
 
 | Format | Change | Lane |

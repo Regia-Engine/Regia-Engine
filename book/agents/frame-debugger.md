@@ -127,8 +127,8 @@ draws, and `forward`'s `draw_count` subtracts those recorded draws per bucket
 remain `null`, while `forward` keeps the folded switch counters. GPU timing is from the
 captured frame after the offscreen readback; unsupported or untimed rows are null.
 
-Checkpoint copies happen at the public after-opaque, after-transparent, before-post,
-after-post and overlay slots (`checkpoint` starts with `frame_capture_`). They are
+Checkpoint copies happen at the public before-blended, after-opaque, after-transparent,
+before-post, after-post and overlay slots (`checkpoint` starts with `frame_capture_`). They are
 associated only with the last recorded pass before that checkpoint, never with an
 earlier resource writer.
 

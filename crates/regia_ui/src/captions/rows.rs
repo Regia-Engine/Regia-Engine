@@ -53,8 +53,22 @@ thread_local! {
     /// Times [`sync_caption_rows`] did row work (past the empty-board return).
     ///
     /// Per test thread, so a parallel `cargo test` cannot bump another test's count.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ROW_SYNC_BODIES: Cell<u64> = const { Cell::new(0) };
     /// Times a row `Text` value was built. A held row must not increase this.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ROW_TEXT_BUILDS: Cell<u64> = const { Cell::new(0) };
 }
 

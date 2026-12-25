@@ -7,7 +7,8 @@
 //! walk. Slots are reused after a despawn; the reuse order only depends on the spawn and despawn
 //! sequence, so two runs of the same input use the same slots (spec 72 § 11).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::model::NetId;
 
@@ -262,6 +263,7 @@ impl<T> SlotTable<T> {
     }
 
     /// Removes a value; its slot stays taken until [`SlotTable::reclaim`].
+    #[cfg(test)]
     pub(crate) fn remove(&mut self, id: NetId) -> Option<(u32, T)> {
         let at = self.order.binary_search_by_key(&id, |(i, _)| *i).ok()?;
         #[cfg(test)]
@@ -274,6 +276,7 @@ impl<T> SlotTable<T> {
 
     /// Removes every id in one pass over the index. Missing ids are skipped. The returned rows are
     /// in `NetId` order. Slots stay taken until [`SlotTable::reclaim`]. One id uses [`Self::remove`].
+    #[cfg(test)]
     pub(crate) fn remove_many(&mut self, mut ids: Vec<NetId>) -> Vec<(NetId, u32, T)> {
         if ids.is_empty() {
             return Vec::new();
@@ -309,6 +312,74 @@ impl<T> SlotTable<T> {
         }
         self.order = kept;
         out
+    }
+
+    /// Visits every id in `sorted_ids` (strictly increasing) that exists in the table, in `NetId`
+    /// order, using one merge scan from the first matching position instead of one binary search
+    /// per id.
+    pub(crate) fn lookup_sorted_slots(&self, sorted_ids: &[NetId], mut f: impl FnMut(NetId, u32, &T)) {
+        if sorted_ids.is_empty() || self.order.is_empty() {
+            return;
+        }
+        debug_assert!(sorted_ids.windows(2).all(|w| w[0] < w[1]));
+        let mut oi = self.order.partition_point(|(id, _)| *id < sorted_ids[0]);
+        let mut ii = 0usize;
+        while oi < self.order.len() && ii < sorted_ids.len() {
+            let (oid, slot) = self.order[oi];
+            let target = sorted_ids[ii];
+            match oid.cmp(&target) {
+                std::cmp::Ordering::Less => oi += 1,
+                std::cmp::Ordering::Greater => ii += 1,
+                std::cmp::Ordering::Equal => {
+                    if let Some(value) = self.slots.get(slot as usize).and_then(Option::as_ref) {
+                        f(oid, slot, value);
+                    }
+                    oi += 1;
+                    ii += 1;
+                }
+            }
+        }
+    }
+
+    /// Removes every id in `sorted_ids` (strictly increasing) in one in-place compaction pass over
+    /// `self.order`, dropping the removed values in place without moving them into an output
+    /// buffer. Appends `(id, slot)` of each removed entry to `out` in `NetId` order. Slots stay
+    /// taken until [`SlotTable::reclaim`].
+    pub(crate) fn remove_sorted_slots(&mut self, sorted_ids: &[NetId], out: &mut Vec<(NetId, u32)>) {
+        if sorted_ids.is_empty() || self.order.is_empty() {
+            return;
+        }
+        debug_assert!(sorted_ids.windows(2).all(|w| w[0] < w[1]));
+        let start = self.order.partition_point(|(id, _)| *id < sorted_ids[0]);
+        if start >= self.order.len() {
+            return;
+        }
+        #[cfg(test)]
+        add_order_elems_moved((self.order.len() - start) as u64);
+        let mut write = start;
+        let mut ii = 0usize;
+        let len = self.order.len();
+        for read in start..len {
+            let (id, slot) = self.order[read];
+            while ii < sorted_ids.len() && sorted_ids[ii] < id {
+                ii += 1;
+            }
+            if ii < sorted_ids.len() && sorted_ids[ii] == id {
+                self.freed.push(slot);
+                if let Some(slot_entry) = self.slots.get_mut(slot as usize)
+                    && slot_entry.take().is_some()
+                {
+                    out.push((id, slot));
+                }
+                ii += 1;
+            } else {
+                if write != read {
+                    self.order[write] = (id, slot);
+                }
+                write += 1;
+            }
+        }
+        self.order.truncate(write);
     }
 
     /// Makes the slots of removed values available again.
@@ -377,6 +448,13 @@ static SERIAL: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static ORDER_ELEMS_MOVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -395,9 +473,17 @@ fn order_elems_moved() -> u64 {
     ORDER_ELEMS_MOVED.with(|c| c.get())
 }
 
+/// The worker count [`worker_chunk`] plans for instead of the pool's (0 = the pool's).
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
+
 /// `crate::testing::set_serial_gather`.
 pub(crate) fn set_serial(on: bool) {
     SERIAL.store(on, Ordering::Relaxed);
+}
+
+/// `crate::testing::set_gather_workers`.
+pub(crate) fn set_workers(workers: usize) {
+    WORKERS.store(workers, Ordering::Relaxed);
 }
 
 const CHUNKS_PER_WORKER: usize = 4;
@@ -408,15 +494,116 @@ const CHUNKS_PER_WORKER: usize = 4;
 ///
 /// [`MAX_RELEVANCE_THREADS`]: crate::relevance::MAX_RELEVANCE_THREADS
 pub(crate) fn worker_chunk(n: usize) -> usize {
-    let workers = regia_core::tasks::ComputePool::get()
-        .thread_num()
-        .clamp(1, crate::relevance::MAX_RELEVANCE_THREADS);
+    let workers = match WORKERS.load(Ordering::Relaxed) {
+        0 => regia_core::tasks::ComputePool::get().thread_num(),
+        w => w,
+    }
+    .clamp(1, crate::relevance::MAX_RELEVANCE_THREADS);
     if n < 4 || workers == 1 || SERIAL.load(Ordering::Relaxed) {
         n.max(1)
     } else {
         // More chunks than workers: a worker that lost its core does not hold up the tick.
         n.div_ceil(workers * CHUNKS_PER_WORKER)
     }
+}
+
+/// Items per chunk for the stages of the gather without the relevance pipeline: one chunk (the
+/// calling thread) unless `crate::testing::set_gather_workers` set a worker count, then
+/// [`worker_chunk`]. Measured on a loaded 32-thread host, the split stages lost more to tasks
+/// waiting for a worker than they gained (ADR-16155); the split stays for the tests that prove it
+/// sends the serial bytes.
+pub(crate) fn unpiped_chunk(n: usize) -> usize {
+    if WORKERS.load(Ordering::Relaxed) == 0 {
+        n.max(1)
+    } else {
+        worker_chunk(n)
+    }
+}
+
+/// Whether the stages of the gather without the relevance pipeline claim connections one at a
+/// time on the calling thread and pool helpers ([`claim_helpers`]); off runs them in one chunk.
+static CLAIM: AtomicBool = AtomicBool::new(true);
+
+/// `crate::testing::set_claim_gather`.
+pub(crate) fn set_claim(on: bool) {
+    CLAIM.store(on, Ordering::Relaxed);
+}
+
+/// Fewest items the claimed split runs for: below it the tasks cost more than they save.
+const CLAIM_MIN_ITEMS: usize = 4;
+
+/// Pool helpers to start next to the calling thread for `n` items of a stage of the gather without
+/// the relevance pipeline: 0 (run on the calling thread alone) when claiming is off, a test set a
+/// worker count (the chunked split of [`unpiped_chunk`] runs then), the gather is serial, there
+/// are fewer than [`CLAIM_MIN_ITEMS`] items or the pool has one thread.
+pub(crate) fn claim_helpers(n: usize) -> usize {
+    if !CLAIM.load(Ordering::Relaxed)
+        || SERIAL.load(Ordering::Relaxed)
+        || WORKERS.load(Ordering::Relaxed) != 0
+        || n < CLAIM_MIN_ITEMS
+    {
+        return 0;
+    }
+    let threads = regia_core::tasks::ComputePool::get()
+        .thread_num()
+        .min(crate::relevance::MAX_RELEVANCE_THREADS);
+    threads.saturating_sub(1).min(n - 1)
+}
+
+/// Runs `f(state, item)` for every item, the calling thread and `helpers` compute-pool tasks each
+/// claiming the next unclaimed item from a shared counter; each claimer makes its own `state` with
+/// `init`. Results come back in item order, so the output does not depend on who ran what
+/// (spec 72 § 11).
+///
+/// The calling thread starts on the first item at once instead of waiting for the tasks to be
+/// picked up: on a loaded host a pool thread can take longer to wake than an item takes, and then
+/// the caller simply runs more items itself. A helper that starts after every item is claimed
+/// returns at once. With no helpers everything runs on the calling thread, in order, with one
+/// state.
+pub(crate) fn par_claim_mut<T, S, R, I, F>(items: &mut [T], helpers: usize, init: I, f: F) -> Vec<R>
+where
+    T: Send,
+    R: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(&mut S, &mut T) -> R + Sync,
+{
+    if helpers == 0 || items.len() < 2 {
+        let mut state = init();
+        return items.iter_mut().map(|item| f(&mut state, item)).collect();
+    }
+    let n = items.len();
+    let slots: Vec<Mutex<Option<&mut T>>> = items.iter_mut().map(|i| Mutex::new(Some(i))).collect();
+    let results: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let claim = || {
+        let _span = tracing::trace_span!("net_claim").entered();
+        let mut state: Option<S> = None;
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let (Some(slot), Some(out)) = (slots.get(index), results.get(index)) else {
+                break;
+            };
+            // Each index is claimed once, so neither lock is ever contended.
+            let taken = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(item) = taken {
+                let state = state.get_or_insert_with(&init);
+                let value = f(state, item);
+                *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+            }
+        }
+    };
+    regia_core::tasks::scope(|s| {
+        for _ in 0..helpers.min(n - 1) {
+            s.spawn(async { claim() });
+        }
+        claim();
+    });
+    let out: Vec<R> = results
+        .into_iter()
+        .filter_map(|r| r.into_inner().unwrap_or_else(PoisonError::into_inner))
+        .collect();
+    debug_assert_eq!(out.len(), n, "every claimed item stores its result");
+    out
 }
 
 /// Runs `f` over chunks of `items`, on the compute pool when there is more than one chunk (a
@@ -434,6 +621,19 @@ where
     regia_core::tasks::par_chunks_mut(items, chunk, |_, part| f(part))
 }
 
+/// [`par_mut`] over shared items.
+pub(crate) fn par_ref<T, R, F>(items: &[T], chunk: usize, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send + 'static,
+    F: Fn(&[T]) -> R + Send + Sync,
+{
+    if items.len() <= chunk {
+        return vec![f(items)];
+    }
+    regia_core::tasks::par_chunks(items, chunk, |_, part| f(part))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +649,43 @@ mod tests {
         assert_eq!(out.first().copied().flatten(), Some(1));
         assert!(out.windows(2).all(|w| w[0] < w[1]), "{out:?}");
         assert_eq!(items.iter().sum::<u32>(), (1..=100).sum::<u32>());
+    }
+
+    #[test]
+    fn par_claim_mut_runs_every_item_once_in_item_order() {
+        for helpers in [0, 1, 3, 7, 50] {
+            let mut items: Vec<u32> = (0..37).collect();
+            let inits = AtomicUsize::new(0);
+            let out = par_claim_mut(
+                &mut items,
+                helpers,
+                || {
+                    inits.fetch_add(1, Ordering::Relaxed);
+                    0u32
+                },
+                |seen, v| {
+                    *seen += 1;
+                    *v += 100;
+                    *v * 2
+                },
+            );
+            let want: Vec<u32> = (100..137).map(|v| v * 2).collect();
+            assert_eq!(out, want, "{helpers} helpers");
+            assert_eq!(items, (100..137).collect::<Vec<u32>>(), "{helpers} helpers");
+            // One state per claimer that took an item: the caller and at most `helpers` tasks.
+            let made = inits.load(Ordering::Relaxed);
+            assert!(
+                (1..=helpers + 1).contains(&made),
+                "{helpers} helpers made {made} states"
+            );
+        }
+    }
+
+    #[test]
+    fn claim_helpers_stay_off_for_few_items() {
+        assert_eq!(claim_helpers(0), 0);
+        assert_eq!(claim_helpers(CLAIM_MIN_ITEMS - 1), 0);
+        assert!(claim_helpers(CLAIM_MIN_ITEMS) < CLAIM_MIN_ITEMS);
     }
 
     #[test]
@@ -584,5 +821,37 @@ mod tests {
         let reused = t.insert(NetId(N), 7);
         assert_eq!(reused, *removed_slots.iter().min().expect("a freed slot"));
         assert_eq!(t.get(NetId(N)), Some(&7));
+    }
+
+    #[test]
+    fn lookup_and_remove_sorted_slots_handles_tail_and_scattered_removals() {
+        let mut t: SlotTable<u32> = SlotTable::default();
+        for i in 1..=100u32 {
+            t.insert(NetId(i), i * 10);
+        }
+        // Interleaved missing id (0, 55 not present after first remove, 200 past end).
+        let mut query = vec![NetId(10), NetId(50), NetId(51), NetId(52), NetId(200)];
+        query.sort_unstable();
+        let mut seen = Vec::new();
+        t.lookup_sorted_slots(&query, |id, slot, val| seen.push((id.0, slot, *val)));
+        assert_eq!(
+            seen.iter().map(|&(id, _, v)| (id, v)).collect::<Vec<_>>(),
+            vec![(10, 100), (50, 500), (51, 510), (52, 520)]
+        );
+        let mut removed = Vec::new();
+        t.remove_sorted_slots(&query, &mut removed);
+        assert_eq!(
+            removed.iter().map(|&(id, _)| id.0).collect::<Vec<_>>(),
+            vec![10, 50, 51, 52]
+        );
+        assert_eq!(t.len(), 96);
+        // Contiguous tail burst removal (80..=100).
+        let tail: Vec<NetId> = (80..=100).map(NetId).collect();
+        let mut removed_tail = Vec::new();
+        t.remove_sorted_slots(&tail, &mut removed_tail);
+        assert_eq!(removed_tail.len(), 21);
+        assert_eq!(t.len(), 75);
+        assert_eq!(t.slot_of(NetId(79)), Some(78));
+        assert_eq!(t.slot_of(NetId(80)), None);
     }
 }

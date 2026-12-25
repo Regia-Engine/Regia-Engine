@@ -35,7 +35,7 @@ use crate::scale::UiScales;
 use crate::scroll::{ListView, ScrollView};
 use crate::text::{Text, TextContent};
 use crate::theme::Themed;
-use crate::widgets::{Button, Dropdown, Modal, ProgressBar, Slider, TabBar, TextInput, Toggle};
+use crate::widgets::{Button, Dropdown, Modal, ProgressBar, Slider, TabBar, TextInput, Toggle, VirtualStick};
 
 /// Most nodes `ui.query` returns in one reply.
 const MAX_QUERY_LIMIT: usize = 1000;
@@ -494,6 +494,8 @@ pub(crate) fn node_kind(world: &World, e: Entity) -> &'static str {
         "TabBar"
     } else if world.get::<Modal>(e).is_some() {
         "Modal"
+    } else if world.get::<VirtualStick>(e).is_some() {
+        "VirtualStick"
     } else if world.get::<ListView>(e).is_some() {
         "ListView"
     } else if world.get::<ScrollView>(e).is_some() {
@@ -582,6 +584,10 @@ fn node_value(world: &World, e: Entity) -> Value {
         json!(bar.active)
     } else if let Some(modal) = world.get::<Modal>(e) {
         json!(modal.open)
+    } else if let Some(stick) = world.get::<VirtualStick>(e) {
+        // The live deflection (x right, y up, each -1..=1): what the stick publishes to
+        // `VirtualAxes` this frame, so a touch test can read it without a gameplay action.
+        json!(stick.value)
     } else {
         Value::Null
     }
@@ -1878,6 +1884,34 @@ mod tests {
         )
         .expect_err("no value");
         assert_eq!(none.reason, "ui_node_not_settable");
+    }
+
+    #[test]
+    fn query_reports_a_virtual_stick_deflection_and_refuses_to_set_it() {
+        let mut app = app();
+        let stick = app
+            .world_mut()
+            .spawn((
+                UiNode,
+                NodeName("move_stick".into()),
+                VirtualStick {
+                    action: "Move".into(),
+                    value: [0.5, -0.25],
+                    ..Default::default()
+                },
+            ))
+            .id();
+        let out = call(app.world_mut(), "ui.query", &json!({ "name": "move_stick" })).expect("query");
+        assert_eq!(out["count"], 1, "{out}");
+        assert_eq!(out["nodes"][0]["type"], "VirtualStick", "{out}");
+        assert_eq!(out["nodes"][0]["value"], json!([0.5, -0.25]), "{out}");
+        let refused = call(
+            app.world_mut(),
+            "ui.set_value",
+            &json!({ "node": stick.to_bits(), "value": 1 }),
+        )
+        .expect_err("a stick follows its touch, not the agent");
+        assert_eq!(refused.reason, "ui_node_not_settable");
     }
 
     #[test]

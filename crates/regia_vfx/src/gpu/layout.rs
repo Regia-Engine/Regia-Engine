@@ -9,8 +9,10 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::curves::CURVE_SAMPLES;
 
-/// Maximum per-frame emitter records (one per live emitter *instance*).
-pub const MAX_EMITTERS: u32 = 256;
+/// Maximum per-frame emitter records (one per live emitter *instance*): a few hundred live
+/// effects of several emitters each. 4096 records are 1.1 MB on the CPU and on the GPU; a frame
+/// only touches the ones in use.
+pub const MAX_EMITTERS: u32 = 4096;
 /// Maximum spawn jobs buffered per frame.
 pub const MAX_SPAWN_JOBS: u32 = 65_536;
 /// Maximum decals the GPU buffer can hold. Profiles pick a budget at or under this.
@@ -106,7 +108,7 @@ const _: () = assert!(size_of::<FrameGpu>() == 448);
 
 /// One per-instance emitter record (storage, stable slot for the instance's lifetime).
 ///
-/// WGSL `Emitter` (17 × vec4 = 272 bytes):
+/// WGSL `Emitter` (18 × vec4 = 288 bytes):
 /// ```text
 /// gravity_drag: vec4<f32>   // world gravity xyz, drag
 /// curl: vec4<f32>           // amount, frequency, speed, unused
@@ -120,9 +122,11 @@ const _: () = assert!(size_of::<FrameGpu>() == 448);
 /// origin: vec4<f32>         // instance origin xyz (vortex axis point), heat haze px (0 = off)
 /// quality: vec4<f32>        // emissive, lit (0/1), self-shadow, screen floor px (0 = profile)
 /// wind: vec4<f32>           // coupling c × scene wind xyz, coupling c (wind_response × wind_drag)
-/// events: vec4<u32>         // trigger mask (1 spawn, 2 death, 4 collision), vortex radial (f32 bits), unused
+/// events: vec4<u32>         // trigger mask (1 spawn, 2 death, 4 collision), vortex radial (f32 bits), view rank, graph slot
 /// kill_volume: vec4<f32>    // world centre xyz, mode (0 none, 1/2 box in/out, 3/4 sphere in/out)
-/// kill_axis_x..z: vec4<f32> // box: world axis / half extent (xyz); sphere: radius in kill_axis_x.x
+/// kill_axis_x..z: vec4<f32> // box: world axis / half extent (xyz); sphere: radius in kill_axis_x.x;
+///                           // kill_axis_x.w: ground-follow reach (depth mode 3)
+/// art: vec4<u32>           // host art record (crate::art::art_record); all zero = procedural sprite
 /// ```
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -135,7 +139,8 @@ pub struct EmitterGpu {
     pub vortex: [f32; 4],
     /// Attractor world position + strength.
     pub attractor: [f32; 4],
-    /// Kill settings: `(kill_below, depth_mode, depth_offset, softness)`.
+    /// Kill settings: `(kill_below, depth_mode, depth_offset, softness)`. `depth_mode`: 0 none,
+    /// 1 slide, 2 kill, 3 ground follow (the offset is then the height over the surface).
     pub kill: [f32; 4],
     /// Curve LUT ids `(size, color, alpha, rotation)`.
     pub curve_ids: [u32; 4],
@@ -155,15 +160,23 @@ pub struct EmitterGpu {
     pub wind: [f32; 4],
     /// Trigger mask of the emitter's event spawns in `x` ([`crate::events::TRIGGER_SPAWN`] and
     /// siblings; zero: the emitter fires nothing). `y`: the vortex's extra radial acceleration
-    /// ([`crate::format::VortexDef::radial`]) as `f32` bits. `z` and `w` are unused.
+    /// ([`crate::format::VortexDef::radial`]) as `f32` bits. `z`: the per-view emitter rank the
+    /// context owns ([`super::VfxGpu::write_emitter`]). `w`: the particle material graph slot
+    /// (ADR-16099; 0 = the built-in or art path, [`super::graph_draw::GRAPH_NONE`] = a graph
+    /// that is missing or refused, which draws nothing).
     pub events: [u32; 4],
     /// Kill volume (v7): world centre (xyz) and mode (w, `crate::kill_volume::KILL_*`).
     pub kill_volume: [f32; 4],
-    /// Kill volume rows ([`crate::kill_volume::ResolvedKillVolume::axes`]).
+    /// Kill volume rows ([`crate::kill_volume::ResolvedKillVolume::axes`]); the volume reads only
+    /// `xyz` of each row. `kill_axes[0][3]`: the ground-follow reach
+    /// ([`crate::format::GroundFollowDef::reach`] times the instance scale, depth mode 3).
     pub kill_axes: [[f32; 4]; 3],
+    /// Host art (v10): texture flags, layers, UV rect run and sheet grid
+    /// ([`crate::art::art_record`]). All zero draws the procedural sprite.
+    pub art: [u32; 4],
 }
 
-const _: () = assert!(size_of::<EmitterGpu>() == 272);
+const _: () = assert!(size_of::<EmitterGpu>() == 288);
 
 /// One spawn job (4 × vec4).
 ///
@@ -227,7 +240,8 @@ const _: () = assert!(size_of::<EventLinkGpu>() == 16);
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct ChildInitGpu {
-    /// Shape kind (0 point, 1 sphere, 2 box, 3 cone), surface (0/1), radius or length min, max.
+    /// Shape kind (0 point, 1 sphere, 2 box, 3 cone, 4 ring), surface (0/1), radius or length
+    /// min, max (a ring's are squared).
     pub shape: [f32; 4],
     /// Box half extents (xyz); tangent of the cone's half angle (w).
     pub shape2: [f32; 4],
@@ -333,6 +347,52 @@ pub struct TrailVertex {
 
 const _: () = assert!(size_of::<TrailVertex>() == 48);
 
+/// Water-surface depth and column optics uniforms bound to particle and trail draws
+/// (group 2, ADR-15783).
+///
+/// WGSL `WaterSurfaceParams` (3 × vec4 = 48 bytes):
+/// ```text
+/// flags:   vec4<f32> // x = active (0/1), y = eye underwater (0/1), z = surface_y, w = unused
+/// sigma_t: vec4<f32> // rgb = underwater extinction (m^-1), w = unused
+/// volume:  vec4<f32> // rgb = underwater column in-scatter in target units, w = unused
+/// ```
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct WaterSurfaceGpu {
+    /// `(active, eye_underwater, surface_y, unused)`.
+    pub flags: [f32; 4],
+    /// Underwater body total extinction `sigma_t` in `m^-1` (`rgb`), unused (`w`).
+    pub sigma_t: [f32; 4],
+    /// Underwater column in-scatter radiance in particle target units (`rgb`), unused (`w`).
+    pub volume: [f32; 4],
+}
+
+const _: () = assert!(size_of::<WaterSurfaceGpu>() == 48);
+
+/// Shader-contract rows matching [`WaterSurfaceGpu`] against WGSL `WaterSurfaceParams` in every
+/// VFX render module that binds group 2 (`regia_render::shader_contract`, ADR-15783).
+pub(crate) fn water_surface_contract_rows() -> Vec<regia_render::ContractRow> {
+    use std::mem::offset_of;
+    let fields = || {
+        vec![
+            ("flags", offset_of!(WaterSurfaceGpu, flags)),
+            ("sigma_t", offset_of!(WaterSurfaceGpu, sigma_t)),
+            ("volume", offset_of!(WaterSurfaceGpu, volume)),
+        ]
+    };
+    [
+        "vfx particle render",
+        "vfx mesh particle render",
+        "vfx trail",
+        "vfx particle graph",
+    ]
+    .into_iter()
+    .map(|file| {
+        regia_render::ContractRow::new(file, "WaterSurfaceParams", size_of::<WaterSurfaceGpu>(), fields())
+    })
+    .collect()
+}
+
 impl TrailVertex {
     /// Vertex buffer layout matching the WGSL `TrailVertex`.
     pub fn layout() -> wgpu::VertexBufferLayout<'static> {
@@ -415,12 +475,13 @@ mod tests {
     fn pod_sizes_match_wgsl_layouts() {
         // 384 before the two sky rows of ADR-1425, 432 before the event row of ADR-2642.
         assert_eq!(size_of::<FrameGpu>(), 448);
-        assert_eq!(size_of::<EmitterGpu>(), 272);
+        assert_eq!(size_of::<EmitterGpu>(), 288);
         assert_eq!(size_of::<EventGpu>(), 32);
         assert_eq!(size_of::<EventLinkGpu>(), 16);
         assert_eq!(size_of::<ChildInitGpu>(), 176);
         assert_eq!(size_of::<SpawnJobGpu>(), 64);
         assert_eq!(size_of::<DecalGpu>(), 160);
         assert_eq!(size_of::<TrailVertex>(), 48);
+        assert_eq!(size_of::<WaterSurfaceGpu>(), 48);
     }
 }

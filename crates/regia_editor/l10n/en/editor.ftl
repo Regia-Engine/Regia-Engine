@@ -188,7 +188,13 @@ ed-action-agent-acknowledge = Acknowledge
 ed-action-agent-approve = Approve plan
 
 # agent_parity.rs
+ed-action-agent-create-brief = Create brief
+
+# agent_parity.rs
 ed-action-agent-mode = Session mode
+
+# agent_parity.rs
+ed-action-agent-open-brief = Open brief
 
 # agent_parity.rs
 ed-action-agent-pick = Choose agent
@@ -225,6 +231,9 @@ ed-action-agent-start = Start
 
 # agent_parity.rs
 ed-action-agent-stop = Stop
+
+# agent_parity.rs
+ed-action-agent-task-session = New session for a task…
 
 # agent_parity.rs
 ed-action-api-reference-back = Back
@@ -1520,6 +1529,27 @@ ed-action-play-view-client = Client
 ed-action-play-view-server = Server
 
 # agent_parity.rs
+ed-action-playtest-attach = Attach screenshot
+
+# agent_parity.rs
+ed-action-playtest-broken = Broken
+
+# agent_parity.rs
+ed-action-playtest-choice-checklist = Give me a checklist
+
+# agent_parity.rs
+ed-action-playtest-choice-self = Test it yourself
+
+# agent_parity.rs
+ed-action-playtest-choice-skip = Skip
+
+# agent_parity.rs
+ed-action-playtest-close = Close
+
+# agent_parity.rs
+ed-action-playtest-works = Works
+
+# agent_parity.rs
 ed-action-prefab-close-read-only = Close
 
 # agent_parity.rs
@@ -2192,6 +2222,15 @@ ed-action-terrain-edit-layer-up = Move up
 ed-action-terrain-edit-layer-visible = Hide
 
 # agent_parity.rs
+ed-action-terrain-erode = Erode
+
+# agent_parity.rs
+ed-action-terrain-erode-cancel = Cancel erosion
+
+# agent_parity.rs
+ed-action-terrain-erosion-save = Save masks
+
+# agent_parity.rs
 ed-action-terrain-mask-clear = Clear mask
 
 # agent_parity.rs
@@ -2744,6 +2783,18 @@ ed-action-world-map-unload-selected = Unload selected
 ed-action-world-settings-match-rules = Edit rules…
 
 # activity_panel.rs
+ed-activity-panel-diff = Diff
+
+# activity_panel.rs
+ed-activity-panel-diff-later = editor.undo_to also undoes { $count } later entries
+
+# activity_panel.rs
+ed-activity-panel-diff-only = editor.undo_to undoes this entry only
+
+# activity_panel.rs
+ed-activity-panel-diff-unapplied = This entry is on the redo branch. editor.undo_to only restores applied history, linearly.
+
+# activity_panel.rs
 ed-activity-panel-method-filter = Method filter
 
 # activity_panel.rs
@@ -2801,7 +2852,19 @@ ed-agent-panel-active-mode = Active mode: { $label }
 ed-agent-panel-agent-command = Agent command
 
 # agent_panel.rs
+ed-agent-panel-brief = Project brief
+
+# agent_panel.rs
+ed-agent-panel-brief-created = Created brief.md.
+
+# agent_panel.rs
+ed-agent-panel-brief-exists = brief.md is already there.
+
+# agent_panel.rs
 ed-agent-panel-configure-agent-commands-in-preferences = Configure Agent commands in Preferences to enable this panel.
+
+# agent_panel.rs
+ed-agent-panel-enter-task-title = Enter a task title first.
 
 # agent_panel.rs
 ed-agent-panel-file-proposals-appear-in-agent = File proposals appear in Agent Changes. Live editor calls are staged below for approval.
@@ -2811,6 +2874,12 @@ ed-agent-panel-history-could-not-be-saved = History or staged calls could not be
 
 # agent_panel.rs
 ed-agent-panel-message-to-agent = Message to agent
+
+# agent_panel.rs
+ed-agent-panel-no-brief = This project has no brief.md. Press Create brief, or add the file at the project root.
+
+# agent_panel.rs
+ed-agent-panel-no-task-title = No task title
 
 # agent_panel.rs
 ed-agent-panel-plan-awaiting-approval = Plan awaiting approval
@@ -2826,6 +2895,9 @@ ed-agent-panel-staged-editor-calls = Staged editor calls ({ $len })
 
 # agent_panel.rs
 ed-agent-panel-staged-restored = Restored after a restart: review, then approve or reject
+
+# agent_panel.rs
+ed-agent-panel-task-title = Task title
 
 # agent_panel.rs
 ed-agent-panel-touches = { $call_id }. { $unwrap_or_default } { $params }: { $unwrap_or_default2 }. Touches { $touches }
@@ -5180,6 +5252,66 @@ ed-blockout-selected-brush = Selected brush
 
 # blockout.rs
 ed-blockout-steps = Steps
+
+# brush_stroke.rs
+ed-brush-stroke-axis-x = X
+
+# brush_stroke.rs
+ed-brush-stroke-axis-y = Y
+
+# brush_stroke.rs
+ed-brush-stroke-axis-z = Z
+
+# brush_stroke.rs
+ed-brush-stroke-jitter = Jitter
+
+# brush_stroke.rs
+ed-brush-stroke-jitter-hint = Random offset of each dab, as a fraction of the radius. The same stroke repeats.
+
+# brush_stroke.rs
+ed-brush-stroke-lazy = Lazy mouse
+
+# brush_stroke.rs
+ed-brush-stroke-lazy-hint = Rope length. The brush trails the pointer until the rope is taut. 0 is off.
+
+# brush_stroke.rs
+ed-brush-stroke-mirror-x = Mirror X
+
+# brush_stroke.rs
+ed-brush-stroke-mirror-y = Mirror Y
+
+# brush_stroke.rs
+ed-brush-stroke-mirror-z = Mirror Z
+
+# brush_stroke.rs
+ed-brush-stroke-pressure-size = Pressure affects size
+
+# brush_stroke.rs
+ed-brush-stroke-pressure-size-hint = A light pen draws a smaller dab. A mouse stays at full size.
+
+# brush_stroke.rs
+ed-brush-stroke-radial = Radial count
+
+# brush_stroke.rs
+ed-brush-stroke-radial-axis = Radial axis
+
+# brush_stroke.rs
+ed-brush-stroke-radial-hint = Copies around the radial axis. 1 is off.
+
+# brush_stroke.rs
+ed-brush-stroke-spacing = Spacing
+
+# brush_stroke.rs
+ed-brush-stroke-spacing-hint = Distance between dabs as a fraction of the radius. 0.25 keeps the brush's own spacing.
+
+# brush_stroke.rs
+ed-brush-stroke-stabilizer = Stabilizer
+
+# brush_stroke.rs
+ed-brush-stroke-stabilizer-hint = Smooths a shaky pointer. 0 follows the pointer.
+
+# brush_stroke.rs
+ed-brush-stroke-stroke = Stroke
 
 # bt_editor/panel.rs
 ed-bt-editor-abort = abort
@@ -8287,6 +8419,12 @@ ed-content-favorites-shared-with-the-project = Shared with the project
 ed-content-favorites-star-a-folder-to-add = Star a folder to add it here
 
 # content_favorites.rs
+ed-content-favorites-star-folder = Add the folder to favorites
+
+# content_favorites.rs
+ed-content-favorites-unstar-folder = Remove the folder from favorites
+
+# content_favorites.rs
 ed-content-favorites-view = View
 
 # content.rs
@@ -11320,6 +11458,144 @@ ed-inspector-first-page = First page
 # inspector/reflect_ui.rs
 ed-inspector-go = Go
 
+# inspector/grade.rs
+ed-inspector-grade-balance = Balance
+
+# inspector/grade.rs
+ed-inspector-grade-band-aqua = Aqua
+
+# inspector/grade.rs
+ed-inspector-grade-band-blue = Blue
+
+# inspector/grade.rs
+ed-inspector-grade-band-green = Green
+
+# inspector/grade.rs
+ed-inspector-grade-band-magenta = Magenta
+
+# inspector/grade.rs
+ed-inspector-grade-band-orange = Orange
+
+# inspector/grade.rs
+ed-inspector-grade-band-purple = Purple
+
+# inspector/grade.rs
+ed-inspector-grade-band-red = Red
+
+# inspector/grade.rs
+ed-inspector-grade-band-yellow = Yellow
+
+# inspector/grade.rs
+ed-inspector-grade-blacks = Blacks
+
+# inspector/grade.rs
+ed-inspector-grade-blending = Blending
+
+# inspector/grade.rs
+ed-inspector-grade-blue = Blue
+
+# inspector/grade.rs
+ed-inspector-grade-clarity = Clarity
+
+# inspector/grade.rs
+ed-inspector-grade-curve-canvas = { $curve } curve, 8 knots
+
+# inspector/grade.rs
+ed-inspector-grade-darks = Darks
+
+# inspector/grade.rs
+ed-inspector-grade-follow-tier = Follow tier
+
+# inspector/grade.rs
+ed-inspector-grade-green = Green
+
+# inspector/grade.rs
+ed-inspector-grade-highlights = Highlights
+
+# inspector/grade.rs
+ed-inspector-grade-hue = Hue
+
+# inspector/grade.rs
+ed-inspector-grade-knot = Knot { $index }: in { $input }, out { $output }
+
+# inspector/grade.rs
+ed-inspector-grade-knot-keys = Alt+Up / Down: raise or lower the knot · Shift: coarse · Delete: reset
+
+# inspector/grade.rs
+ed-inspector-grade-lights = Lights
+
+# inspector/grade.rs
+ed-inspector-grade-local-highlights = Local highlights
+
+# inspector/grade.rs
+ed-inspector-grade-local-shadows = Local shadows
+
+# inspector/grade.rs
+ed-inspector-grade-local-tone = Local tone
+
+# inspector/grade.rs
+ed-inspector-grade-lum = Luminance
+
+# inspector/grade.rs
+ed-inspector-grade-master = Master
+
+# inspector/grade.rs
+ed-inspector-grade-mixer = Mixer
+
+# inspector/grade.rs
+ed-inspector-grade-off = Off
+
+# inspector/grade.rs
+ed-inspector-grade-on = On
+
+# inspector/grade.rs
+ed-inspector-grade-red = Red
+
+# inspector/grade.rs
+ed-inspector-grade-sat = Saturation
+
+# inspector/grade.rs
+ed-inspector-grade-section = Grade
+
+# inspector/grade.rs
+ed-inspector-grade-shadows = Shadows
+
+# inspector/grade.rs
+ed-inspector-grade-split-compare = Split compare
+
+# inspector/grade.rs
+ed-inspector-grade-split-darks = Split darks
+
+# inspector/grade.rs
+ed-inspector-grade-split-lights = Split lights
+
+# inspector/grade.rs
+ed-inspector-grade-split-shadows = Split shadows
+
+# inspector/grade.rs
+ed-inspector-grade-vibrance = Vibrance
+
+# inspector/grade.rs
+ed-inspector-grade-wheel-highlights = Highlight wheel
+
+# inspector/grade.rs
+ed-inspector-grade-wheel-hue = Hue
+
+# inspector/grade.rs
+ed-inspector-grade-wheel-lum = Luminance
+
+# inspector/grade.rs
+ed-inspector-grade-wheel-midtones = Midtone wheel
+
+# inspector/grade.rs
+ed-inspector-grade-wheel-sat = Saturation
+
+# inspector/grade.rs
+ed-inspector-grade-wheel-shadows = Shadow wheel
+
+# inspector/grade.rs
+ed-inspector-grade-whites = Whites
+
 # inspector/curve_drawer.rs
 ed-inspector-gradient-preset-black-white = Black to white
 
@@ -12555,6 +12831,9 @@ ed-log-panel-identical-consecutive-lines-show-once = Identical consecutive lines
 
 # log_panel.rs
 ed-log-panel-identical-lines-in-a-row = { $count } identical lines in a row
+
+# log_panel.rs
+ed-log-panel-level-chip-hint = Show { $level } lines and every more severe level
 
 # log_panel.rs
 ed-log-panel-no-records-match-the-filters = (no records match the filters)
@@ -17355,6 +17634,12 @@ ed-pref-bake-lightmap-budget-mb-description = A lightmap bake of the open level 
 ed-pref-bake-lightmap-budget-mb-label = Lightmap memory budget (MiB)
 
 # editor_prefs.rs
+ed-pref-brushes-stroke-settings-description = Per-brush stroke controls (spacing, stabilizer, lazy mouse, jitter, symmetry and pressure) as one JSON object. Empty keeps every brush at its previous dab placement.
+
+# editor_prefs.rs
+ed-pref-brushes-stroke-settings-label = Stroke settings
+
+# editor_prefs.rs
 ed-pref-camera-far-clip-description = The perspective viewport's far clip plane in meters when a session starts (each pane can change it).
 
 # editor_prefs.rs
@@ -17473,6 +17758,9 @@ ed-pref-category-autosave = Autosave
 
 # editor_prefs.rs
 ed-pref-category-baking = Baking
+
+# editor_prefs.rs
+ed-pref-category-brushes = Brushes
 
 # editor_prefs.rs
 ed-pref-category-camera = Camera
@@ -18899,6 +19187,12 @@ ed-procgen-visualize-v = Visualize (V)
 # procgen/panel.rs
 ed-procgen-visualized-in-the-viewport-v = visualized in the viewport (V)
 
+# profiler_advise_list.rs
+ed-profiler-advise-list-heading = What to change first
+
+# profiler_advise_list.rs
+ed-profiler-advise-list-none = No cause matched this window.
+
 # profiler_captures.rs
 ed-profiler-captures-menu = Captures
 
@@ -19322,10 +19616,22 @@ ed-profiler-timeline-ui-thread = Thread
 ed-project-browse = Browse…
 
 # project.rs
+ed-project-cancel = Cancel
+
+# project.rs
 ed-project-create-project = Create project
 
 # project.rs
+ed-project-done = Done
+
+# project.rs
 ed-project-folder = Folder
+
+# project.rs
+ed-project-folder-missing = The folder { $path } does not exist.
+
+# project.rs
+ed-project-folder-taken = { $path } already exists and is not empty.
 
 # project_health.rs
 ed-project-health-a-pre-commit-hook-runs = A pre-commit hook runs `regia assets validate --staged` before each commit: a staged asset that does not parse, or fails a validator, stops the commit.
@@ -19397,16 +19703,22 @@ ed-project-icon-no-icon-packages-use-the = no icon ({ $ICON_REL }); packages use
 ed-project-icon-replace-the-project-icon = Replace the project icon?
 
 # project.rs
+ed-project-import = Import
+
+# project.rs
 ed-project-name = Name
+
+# project.rs
+ed-project-name-invalid = Use letters, digits, spaces, dashes or underscores, starting with a letter.
+
+# project.rs
+ed-project-name-required = Give the project a name.
 
 # project.rs
 ed-project-new-project = New project
 
 # project.rs
-ed-project-open-a-project-or-create = Open a project, or create one from a template.
-
-# project.rs
-ed-project-open-folder = Open folder…
+ed-project-not-a-project = { $path } holds no project. Use Scan folder to find the projects inside it.
 
 # project.rs
 ed-project-project-folder = Project folder
@@ -19424,7 +19736,19 @@ ed-project-revision-control-hover = Create a git repository with ignore rules fo
 ed-project-revision-control-was-not-set-up = Revision control was not set up: { $reason }
 
 # project.rs
+ed-project-scan-added = Projects added from { $path }: { $count }.
+
+# project.rs
+ed-project-scan-folder = Scan folder
+
+# project.rs
+ed-project-scan-found-none = No new projects in { $path }.
+
+# project.rs
 ed-project-set-up-revision-control = Set up revision control (git)
+
+# project.rs
+ed-project-settings = Settings
 
 # project_settings.rs
 ed-project-settings-a-platform-tag-android-linux = a platform tag (android, linux, ...) or empty for every target
@@ -19681,6 +20005,18 @@ ed-project-settings-xr = XR
 # project.rs
 ed-project-template = Template
 
+# project.rs
+ed-project-template-blank = An empty level and the game crate, nothing else.
+
+# project.rs
+ed-project-template-first-person = Walk a level through the player's eyes.
+
+# project.rs
+ed-project-template-third-person = A character with a camera that follows behind.
+
+# project.rs
+ed-project-template-top-down = A view from above for tactics and arenas.
+
 # project_upgrade.rs
 ed-project-upgrade-archive = The .tar archive is saved beside the project. Build output and caches are excluded.
 
@@ -19850,10 +20186,43 @@ ed-recent-meta-add-a-tag = Add a tag
 ed-recent-meta-add-tag = Add tag
 
 # recent_meta.rs
+ed-recent-meta-all-missing-notice = None of your recent projects exist anymore.
+
+# recent_meta.rs
+ed-recent-meta-cancel-rename = Cancel
+
+# recent_meta.rs
+ed-recent-meta-duplicate = Duplicate
+
+# recent_meta.rs
+ed-recent-meta-duplicated = Copied to { $path }
+
+# recent_meta.rs
+ed-recent-meta-empty-import = Import
+
+# recent_meta.rs
+ed-recent-meta-empty-new-project = New project
+
+# recent_meta.rs
+ed-recent-meta-engine-version = Engine { $version }
+
+# recent_meta.rs
 ed-recent-meta-filter-by-tag = Filter by tag { $tag }
 
 # recent_meta.rs
+ed-recent-meta-folder-gone = This project's folder is gone. Remove it from the list, or restore the folder.
+
+# recent_meta.rs
+ed-recent-meta-last-opened = Last opened { $date }
+
+# recent_meta.rs
+ed-recent-meta-manage-tags = Manage tags
+
+# recent_meta.rs
 ed-recent-meta-missing = Missing
+
+# recent_meta.rs
+ed-recent-meta-new-name-for = New name for { $name }
 
 # recent_meta.rs
 ed-recent-meta-new-tag-for = New tag for { $name }
@@ -19865,13 +20234,16 @@ ed-recent-meta-no-project-matches = No project matches.
 ed-recent-meta-no-recent-projects = No recent projects.
 
 # recent_meta.rs
+ed-recent-meta-open = Open
+
+# recent_meta.rs
 ed-recent-meta-pin = Pin
 
 # recent_meta.rs
 ed-recent-meta-pin-spoken = Pin { $name } to the top
 
 # recent_meta.rs
-ed-recent-meta-recent = Recent
+ed-recent-meta-project-name-hint = Project name
 
 # recent_meta.rs
 ed-recent-meta-remove-from-list = Remove from list
@@ -19889,6 +20261,15 @@ ed-recent-meta-remove-missing-projects-spoken = Remove every missing project fro
 ed-recent-meta-remove-tag-from = Remove tag { $tag } from { $name }
 
 # recent_meta.rs
+ed-recent-meta-rename = Rename
+
+# recent_meta.rs
+ed-recent-meta-run = Run
+
+# recent_meta.rs
+ed-recent-meta-save-name = Save name
+
+# recent_meta.rs
 ed-recent-meta-search-projects-or-tag-name = Search projects, or tag:name
 
 # recent_meta.rs
@@ -19899,6 +20280,21 @@ ed-recent-meta-show-in-file-manager = Show in file manager
 
 # recent_meta.rs
 ed-recent-meta-show-in-file-manager-2 = Show { $name } in file manager
+
+# recent_meta.rs
+ed-recent-meta-some-missing-notice = { $missing } of { $total } recent projects no longer exist.
+
+# recent_meta.rs
+ed-recent-meta-sort-last-opened = Last opened
+
+# recent_meta.rs
+ed-recent-meta-sort-name = Name
+
+# recent_meta.rs
+ed-recent-meta-sort-path = Path
+
+# recent_meta.rs
+ed-recent-meta-sort-projects = Sort projects
 
 # recent_meta.rs
 ed-recent-meta-tags = Tags
@@ -21415,6 +21811,9 @@ ed-shell-redone = Redone
 ed-shell-regia-engine = Regia Engine
 
 # shell.rs
+ed-shell-regia-version = Regia { $version }
+
+# shell.rs
 ed-shell-reload-from-disk = Reload from disk
 
 # shell.rs
@@ -21524,6 +21923,9 @@ ed-shell-text = { $toast }; { $id }: { $err }
 
 # shell.rs
 ed-shell-the-size-the-play-window = The size the play window renders at (scaled to fit, clicks map back)
+
+# shell.rs
+ed-shell-toolbar-more = More play options
 
 # shell.rs
 ed-shell-undo-description = Undo — { $description }
@@ -22287,6 +22689,33 @@ ed-state-tree-panel-trace = Trace
 # state_tree_panel.rs
 ed-state-tree-panel-trees-count = { $count } trees
 
+# status_chrome.rs
+ed-status-chrome-fps = FPS
+
+# status_chrome.rs
+ed-status-chrome-fps-hint = Editor frames drawn per second; an idle editor repaints only on input
+
+# status_chrome.rs
+ed-status-chrome-frame = Frame
+
+# status_chrome.rs
+ed-status-chrome-frame-hint = Mean time between editor frames over the last second
+
+# status_chrome.rs
+ed-status-chrome-frame-value = { $ms } ms
+
+# status_chrome.rs
+ed-status-chrome-memory = Memory
+
+# status_chrome.rs
+ed-status-chrome-memory-gb = { $value } GB
+
+# status_chrome.rs
+ed-status-chrome-memory-hint = The editor process's resident memory
+
+# status_chrome.rs
+ed-status-chrome-memory-mb = { $value } MB
+
 # system_info.rs
 ed-system-info-bug-report-failed = Bug report not written: { $error }
 
@@ -22707,6 +23136,114 @@ ed-tag-manager-usage-count = { $files } uses in data files, { $entities } level 
 # tasks.rs
 ed-tasks-cancel = Cancel
 
+# terrain_corridor.rs
+ed-terrain-corridor-apply = Apply corridor
+
+# terrain_corridor.rs
+ed-terrain-corridor-bed-left = Left bed
+
+# terrain_corridor.rs
+ed-terrain-corridor-bed-right = Right bed
+
+# terrain_corridor.rs
+ed-terrain-corridor-clamped-warning = { $count } clamped stations (max cut/fill reached)
+
+# terrain_corridor.rs
+ed-terrain-corridor-col-cum-cut = Cum Cut
+
+# terrain_corridor.rs
+ed-terrain-corridor-col-cum-fill = Cum Fill
+
+# terrain_corridor.rs
+ed-terrain-corridor-col-cut-a = Cut A (m²)
+
+# terrain_corridor.rs
+ed-terrain-corridor-col-fill-a = Fill A (m²)
+
+# terrain_corridor.rs
+ed-terrain-corridor-col-mass = Mass-Haul
+
+# terrain_corridor.rs
+ed-terrain-corridor-col-sta = Sta (m)
+
+# terrain_corridor.rs
+ed-terrain-corridor-crown = Crown
+
+# terrain_corridor.rs
+ed-terrain-corridor-cut-slope = Cut H:V
+
+# terrain_corridor.rs
+ed-terrain-corridor-fill-slope = Fill H:V
+
+# terrain_corridor.rs
+ed-terrain-corridor-follow-ground = Follow ground
+
+# terrain_corridor.rs
+ed-terrain-corridor-heading = Cut-and-fill corridor
+
+# terrain_corridor.rs
+ed-terrain-corridor-include-connected = Include connected roads (blend junctions)
+
+# terrain_corridor.rs
+ed-terrain-corridor-junction-summary = { $count } junctions blended (max core step { $step } m)
+
+# terrain_corridor.rs
+ed-terrain-corridor-layer = Layer
+
+# terrain_corridor.rs
+ed-terrain-corridor-live-road-sync = Live preview on road edit
+
+# terrain_corridor.rs
+ed-terrain-corridor-load = Load
+
+# terrain_corridor.rs
+ed-terrain-corridor-max-cut = Max cut
+
+# terrain_corridor.rs
+ed-terrain-corridor-max-fill = Max fill
+
+# terrain_corridor.rs
+ed-terrain-corridor-max-grade = Max grade
+
+# terrain_corridor.rs
+ed-terrain-corridor-none-spline = None (use selection)
+
+# terrain_corridor.rs
+ed-terrain-corridor-offset = Offset
+
+# terrain_corridor.rs
+ed-terrain-corridor-preview = Preview
+
+# terrain_corridor.rs
+ed-terrain-corridor-profile = Profile
+
+# terrain_corridor.rs
+ed-terrain-corridor-road-asset = Road asset
+
+# terrain_corridor.rs
+ed-terrain-corridor-rounding = Rounding
+
+# terrain_corridor.rs
+ed-terrain-corridor-save = Save
+
+# terrain_corridor.rs
+ed-terrain-corridor-show-preview = Show footprint and catch lines
+
+# terrain_corridor.rs
+ed-terrain-corridor-spline = Spline
+
+# terrain_corridor.rs
+ed-terrain-corridor-spline-y = Spline Y
+
+# terrain_corridor.rs
+ed-terrain-corridor-vertical-mode = Vertical
+
+# terrain_corridor.rs
+ed-terrain-corridor-volume-summary = Cell cut { $cell_cut } m³, fill { $cell_fill } m³ | AEA cut { $aea_cut } m³, fill { $aea_fill } m³ (bound ±{ $bound } m³)
+
+# terrain_corridor.rs
+ed-terrain-corridor-volume-table = Station volume table
+
 # terrain_create.rs
 ed-terrain-create-cancel = Cancel
 
@@ -22775,6 +23312,132 @@ ed-terrain-create-the-file-s-size-sets = The file's size sets the terrain's size
 
 # terrain_create.rs
 ed-terrain-create-to = to
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-canceled = Canceled: the terrain is as it was
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-capacity = Sediment capacity
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-channel-depth = Channel depth (m)
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-deposit-rate = Deposit rate
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-dissolve-rate = Dissolve rate
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-done = Changed { $n } samples in { $seconds } s
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-erosion = Erosion
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-evaporation = Evaporation
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-failed = Failed: { $why }
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-layer-angles = Talus angle by layer name
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-light-weathering = Light weathering
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-map = Map
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-map-deposit = Deposited sediment
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-map-flow = Flow
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-map-loose = Loose material
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-map-numbers = Highest { $max } { $unit }, mean { $mean }, { $coverage } % covered
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-map-preview = { $map } map preview
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-map-slope-failure = Slope failure
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-map-talus = Talus
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-map-wear = Removed ground
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-map-wetness = Wetness
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-mask-folder = Mask folder
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-no-rectangle = Choose a rectangle under Terrain region first
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-not-settled = Slopes are still up to { $excess } m too steep: raise the settling sweeps or run again.
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-only-region = Only the region rectangle
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-patch-size = Patch size (m)
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-preset = Preset
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-rain = Rain
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-rain-highland = Rain on high ground
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-rain-patches = Patchy rain
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-rain-pattern = Rain pattern
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-rain-uniform = Even rain
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-river-carving = River carving
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-sand-settle = Sand settle
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-saved = Saved { $n } masks in { $dir }
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-seed = Seed
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-settling-sweeps = Settling sweeps
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-talus-angle = Talus angle
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-use-mask = Respect the region mask
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-water-steps = Water steps
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-wet-reach = Wet reach (m)
+
+# terrain_erosion_job.rs
+ed-terrain-erosion-job-wet-rise = Wet rise (m)
 
 # terrain_layers.rs
 ed-terrain-layers-a-set-height-layer-replaces = A Set height layer replaces the height below it; layer order matters for it
@@ -22958,6 +23621,12 @@ ed-terrain-panel-brush-rotation = Rotation
 
 # terrain_panel.rs
 ed-terrain-panel-brush-source = Brush source
+
+# terrain_panel.rs
+ed-terrain-panel-brush-stroke-foliage = Foliage
+
+# terrain_panel.rs
+ed-terrain-panel-brush-stroke-mesh-paint = Mesh paint
 
 # terrain_panel.rs
 ed-terrain-panel-brush-tiling = Tiling
@@ -23561,6 +24230,27 @@ ed-thumb-cache-refresh-thumbnail = Refresh thumbnail
 
 # thumb_cache.rs
 ed-thumb-cache-use-the-active-viewport-s = Use the active viewport's view, cropped square, as this asset's picture
+
+# toolbar_chrome.rs
+ed-toolbar-chrome-snapping = Snapping
+
+# toolbar_chrome.rs
+ed-toolbar-chrome-snapping-hint = Snap gizmo drags to the grid, angle and scale steps; hold Ctrl to invert
+
+# toolbar_chrome.rs
+ed-toolbar-chrome-space-hint = Switch the gizmo between world and local axes
+
+# toolbar_chrome.rs
+ed-toolbar-chrome-space-local = Local space
+
+# toolbar_chrome.rs
+ed-toolbar-chrome-space-name = Transform space: { $space }
+
+# toolbar_chrome.rs
+ed-toolbar-chrome-space-world = World space
+
+# toolbar_chrome.rs
+ed-toolbar-chrome-tool-name = { $tool } tool
 
 # tools/panel.rs
 ed-tools-found = { $len } found
@@ -27246,3 +27936,8 @@ ed-zoom2d-zoom-status = 2D zoom { $label }
 # l10n.rs
 # The language's own name, shown in the language picker. A translation writes its own name.
 locale-name = English
+
+# viewport.rs / render_debug_panel.rs
+ed-viewport-scatter-lod = Scatter LOD
+ed-render-debug-panel-scatter-lod = Scatter LOD
+ed-scatter-lod-legend = Green mesh LOD 0, yellow LOD 1, orange LOD 2, red LOD 3+, magenta fading, cyan impostor

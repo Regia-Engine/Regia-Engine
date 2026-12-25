@@ -22,7 +22,7 @@ use regia_render::post_volumes::{
 };
 use regia_render::{
     Camera, CameraExposureMode, ColorLut, ExtractedFrame, LensEffects, LevelColorLut, PhysicalCamera,
-    PostSettings, RenderProfilePreset, RenderSettings, extract_frame,
+    PostSettings, RenderProfilePreset, RenderSettings, TonemapOperator, extract_frame,
 };
 use regia_scene::{GlobalTransform, Transform};
 
@@ -792,8 +792,8 @@ fn a_volume_lut_blends_over_the_level_lut_only_when_turned_on() {
 
 #[test]
 fn format_v3_migrates_v2_and_names_the_new_shape_and_lut() {
-    assert_eq!(POST_VOLUME_FORMAT_VERSION, 3);
-    assert_eq!(post_volume_migration_sources(), vec![0, 1, 2]);
+    assert_eq!(POST_VOLUME_FORMAT_VERSION, 4);
+    assert_eq!(post_volume_migration_sources(), vec![0, 1, 2, 3]);
     let v2 = PostVolume {
         format_version: 2,
         overrides: PostOverrides {
@@ -803,7 +803,7 @@ fn format_v3_migrates_v2_and_names_the_new_shape_and_lut() {
         ..PostVolume::default()
     };
     let upgraded = v2.clone().migrate().expect("v2 upgrades");
-    assert_eq!(upgraded.format_version, 3);
+    assert_eq!(upgraded.format_version, POST_VOLUME_FORMAT_VERSION);
     assert_eq!(upgraded.overrides, v2.overrides);
     assert_eq!(upgraded.shape, v2.shape);
     assert_eq!(upgraded.lut, None);
@@ -885,7 +885,10 @@ fn scene_files_read_v2_volumes_and_round_trip_v3_hulls() {
     assert_eq!(old.lut, None, "a v2 volume has no LUT");
     assert_eq!(old.shape, PostVolumeShape::Sphere { radius: 3.0 });
     assert_eq!(old.overrides.lens_dirt_intensity, Some(0.2));
-    assert_eq!(old.clone().migrate().map(|v| v.format_version), Ok(3));
+    assert_eq!(
+        old.clone().migrate().map(|v| v.format_version),
+        Ok(POST_VOLUME_FORMAT_VERSION)
+    );
     assert_eq!(hall.lut.as_deref(), Some("looks/hall.cube"));
     let PostVolumeShape::ConvexHull { planes } = &hall.shape else {
         panic!("hall is a hull: {:?}", hall.shape); // invariant: test-only
@@ -905,4 +908,83 @@ fn scene_files_read_v2_volumes_and_round_trip_v3_hulls() {
         .to_ron_string()
         .expect("write 2");
     assert_eq!(resaved, saved, "byte-identical round trip");
+}
+
+// -- Format v4 --------------------------------------------------------------------------------
+
+/// Loads the one post volume of a frozen corpus fixture through a scene file, saves the scene
+/// and loads it again. Returns the volume as first read and as read back.
+fn corpus_volume(fixture: &str) -> (PostVolume, PostVolume) {
+    use regia_core::id::Guid;
+    use regia_scene::components::{EntityGuid, Name};
+    use regia_scene::format::{SCENE_FORMAT_VERSION, SceneFile};
+    use regia_scene::spawn::{SnapshotFilter, SpawnOptions, snapshot_scene, spawn_scene};
+
+    fn load(text: &str) -> (World, PostVolume) {
+        let mut world = World::new();
+        world.insert_resource(AppTypeRegistry::default());
+        let handle = world.resource::<AppTypeRegistry>().0.clone();
+        let mut registry = handle.write();
+        regia_scene::components::register_primitives(&mut registry);
+        registry.register::<Transform>();
+        registry.register::<Name>();
+        registry.register::<EntityGuid>();
+        regia_render::post_volumes::register_post_volume_types(&mut registry);
+        drop(registry);
+        let file = SceneFile::from_ron_str(text).expect("scene parses");
+        let spawned = spawn_scene(&mut world, &file, &SpawnOptions::default()).expect("spawn");
+        assert!(spawned.warnings.is_empty(), "{:?}", spawned.warnings);
+        let mut query = world.query::<&PostVolume>();
+        let volume = query.single(&world).expect("one volume").clone();
+        (world, volume)
+    }
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../regia_agent/tests/fixtures/format-corpus/post-volume")
+        .join(fixture);
+    let components = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let text = format!(
+        "(format_version: {SCENE_FORMAT_VERSION}, entities: [(guid: \"{}\", name: \"Hall\", components: {})], resources: {{}})",
+        Guid::new_random(),
+        components.trim()
+    );
+    let (mut world, volume) = load(&text);
+    let saved = snapshot_scene(&mut world, &SnapshotFilter::default())
+        .expect("snapshot")
+        .to_ron_string()
+        .expect("write");
+    let (_, reread) = load(&saved);
+    (volume, reread)
+}
+
+#[test]
+fn format_v4_migrates_the_frozen_v3_file() {
+    let (v3, reread) = corpus_volume("v3.ron");
+    assert_eq!(v3.format_version, 3);
+    assert_eq!(reread, v3);
+    let upgraded = v3.clone().migrate().expect("v3 upgrades");
+    assert_eq!(
+        upgraded,
+        PostVolume {
+            format_version: 4,
+            ..v3
+        }
+    );
+}
+
+#[test]
+fn format_v4_reads_the_photographic_overrides_and_the_identity_tone_curve() {
+    let (photographic, reread) = corpus_volume("v4.ron");
+    assert_eq!(photographic.format_version, POST_VOLUME_FORMAT_VERSION);
+    assert_eq!(photographic.overrides.tonemap, None);
+    assert_eq!(photographic.overrides.vibrance, Some(15.0));
+    assert_eq!(reread, photographic);
+
+    // `Some(None)` is the identity tone curve, not an unset override.
+    let (identity, reread) = corpus_volume("v4-tonemap-none.ron");
+    assert_eq!(identity.format_version, POST_VOLUME_FORMAT_VERSION);
+    assert_eq!(identity.overrides.tonemap, Some(TonemapOperator::None));
+    assert!(identity.overrides.set_fields().contains(&"tonemap"));
+    assert_eq!(reread, identity);
+    assert_eq!(identity.clone().migrate(), Ok(identity));
 }

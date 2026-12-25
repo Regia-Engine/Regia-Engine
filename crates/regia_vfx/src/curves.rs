@@ -152,39 +152,62 @@ pub fn sample_scalar(keys: &[FloatKey], t: f32, default_value: f32) -> f32 {
     prev.v
 }
 
+/// The linear RGBA of a gradient key; a color that does not parse reads as white.
+fn key_color(key: &ColorKey) -> [f32; 4] {
+    crate::format::parse_color(&key.color).unwrap_or_else(|_| Color::WHITE.to_vec4().to_array())
+}
+
 /// Piecewise-linear colour gradient sample at `t` (clamped), or white when empty.
 pub fn sample_color(keys: &[ColorKey], t: f32) -> [f32; 4] {
-    if keys.is_empty() {
+    sample_gradient(keys, t, |k| k.t, key_color)
+}
+
+/// A color gradient with its keys parsed, for code that samples one every frame. Samples the same
+/// bits as [`sample_color`] over the keys it was built from.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParsedGradient(Vec<(f32, [f32; 4])>);
+
+impl ParsedGradient {
+    pub(crate) fn new(keys: &[ColorKey]) -> Self {
+        Self(keys.iter().map(|k| (k.t, key_color(k))).collect())
+    }
+
+    pub(crate) fn sample(&self, t: f32) -> [f32; 4] {
+        sample_gradient(&self.0, t, |k| k.0, |k| k.1)
+    }
+}
+
+fn sample_gradient<K>(
+    keys: &[K],
+    t: f32,
+    time: impl Fn(&K) -> f32,
+    color: impl Fn(&K) -> [f32; 4],
+) -> [f32; 4] {
+    let Some((first, rest)) = keys.split_first() else {
         return Color::WHITE.to_vec4().to_array();
-    }
-    let t = t.clamp(0.0, 1.0);
-    let parse = |k: &ColorKey| {
-        crate::format::parse_color(&k.color).unwrap_or_else(|_| Color::WHITE.to_vec4().to_array())
     };
-    let mut prev_t = keys[0].t;
-    let mut prev_c = parse(&keys[0]);
-    if t <= prev_t {
-        return prev_c;
+    let t = t.clamp(0.0, 1.0);
+    let mut prev = first;
+    if t <= time(prev) {
+        return color(prev);
     }
-    for key in &keys[1..] {
-        let c = parse(key);
-        if t <= key.t {
-            let span = key.t - prev_t;
+    for key in rest {
+        if t <= time(key) {
+            let span = time(key) - time(prev);
             let f = if span <= f32::EPSILON {
                 0.0
             } else {
-                (t - prev_t) / span
+                (t - time(prev)) / span
             };
             let mut out = [0f32; 4];
-            for (o, (a, b)) in out.iter_mut().zip(prev_c.iter().zip(c.iter())) {
+            for (o, (a, b)) in out.iter_mut().zip(color(prev).iter().zip(color(key).iter())) {
                 *o = a + (b - a) * f;
             }
             return out;
         }
-        prev_t = key.t;
-        prev_c = c;
+        prev = key;
     }
-    prev_c
+    color(prev)
 }
 
 #[cfg(test)]

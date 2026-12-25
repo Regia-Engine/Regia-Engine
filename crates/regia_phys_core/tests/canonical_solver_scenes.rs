@@ -3,6 +3,9 @@
 
 #![allow(clippy::expect_used)]
 
+#[path = "support/threads.rs"]
+mod threads;
+
 use regia_phys_core::float::{det_max, det_min};
 use regia_phys_core::geom::mesh::{Mesh, MeshData, MeshDef};
 use regia_phys_core::joint::JointProfile;
@@ -23,6 +26,7 @@ enum Scene {
 }
 
 fn scene(kind: Scene, mode: Mode, overflow: bool, workers: usize) -> (World, Vec<BodyId>) {
+    threads::register();
     let mut world = World::new(WorldDef {
         mode,
         force_overflow: overflow,

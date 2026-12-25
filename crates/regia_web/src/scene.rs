@@ -64,6 +64,13 @@ struct FacetIds {
 #[cfg(test)]
 thread_local! {
     /// Facet normals compared, for the test that pins the numbering as linear.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static FACET_COMPARES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

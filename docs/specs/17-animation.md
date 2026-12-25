@@ -132,13 +132,19 @@ Node types (Tier 1):
   `anim.get_state`'s `warps`), and are not part of a pose snapshot (a decoded instance starts at ratio 1). Distance
   matching stays motion-matching-only.
 - `FullBodyIk { inner, effectors: [(root, tip, target, pole?, weight_param?)], solver, passes, iterations, tolerance,
-  limits, weight_param }` (format v5, format batch 3, KI-AN-001, ADR-10433, ADR-10498): 1 to 16 effectors, each a joint
-  chain from `root` to `tip`. Each pass (1 to 32, default 4) runs `chain_ik::solve_chain` on every live effector in
-  list order at full weight, and the node stops early once every tip is within `tolerance` of its goal. Chains may
-  share joints; where goals conflict, the effector listed last holds the shared joints. An effector's goal is its
-  target moved toward the inner graph's tip by `1 − weight` (weight 0 or an unresolved target drops it). The node
-  weight blends the solved rotations back toward the input with the deterministic slerp. Only non-tip chain joints
-  turn. An effector whose names do not form a chain is skipped (`animgraph_chain_invalid`, once).
+  limits, weight_param }` (format v5, format batch 3, KI-AN-001, ADR-10433, ADR-10498, ADR-16563): 1 to 16 effectors,
+  each a joint chain from `root` to `tip`. Each pass (1 to 32, default 4) solves all live effectors at full weight in
+  canonical order (independent of list order), and the node stops early once every tip is within `tolerance` of its
+  goal. When no rotating joint is shared, each live chain solves with `chain_ik::solve_chain` in topological root
+  order. When chains share rotating joints, `Fabrik` runs multi-end-effector tree FABRIK with weighted sub-base
+  centroids on the backward pass (goals clamped to each chain's current reach from its root) and weighted `so(3)`
+  rotation averaging on the forward pass (plus a compromise CCD sweep per iteration when limits are set); `Ccd` runs
+  bottom-up compromise CCD sweeps combining sharing effectors in `so(3)`. Conflicting goals settle on a weighted
+  compromise (symmetric for equal weights) rather than last-listed wins. An effector's goal is its target moved toward
+  the inner graph's tip by `1 − weight` (weight 0 or an unresolved target drops it), and `weight` also weights that
+  effector's share of any shared-joint compromise. The node weight blends the solved rotations back toward the input
+  with the deterministic slerp. Only non-tip chain joints turn. An effector whose names do not form a chain is skipped
+  (`animgraph_chain_invalid`, once).
   `HandGrip { inner, hand: [shoulder, elbow, hand], attach, offset, rotation, pole?, weight_param? }` (v5): the grip
   frame is `attach`'s object-space matrix times (`offset`, `rotation`), reached with
   `aim_ik::place_hand_into` (analytic two-bone, then the hand takes the grip rotation). An `attach` on the arm itself
@@ -175,6 +181,15 @@ volumes only (spec 14 § B2); footsteps read `AnimNotify` directly.
   (`regia_app::FixedUpdateSet::Animation`), before the physics step syncs kinematic transforms,
   so every peer's fixed steps see the same values whatever the frame pacing (ADR-4653).
 - **Retargeting** (Tier 2): humanoid mapping on skeleton assets.
+- **Spring bones** (`regia_animation::spring`, `.spring.ron` v2, ADR-237, ADR-15797, ADR-15980):
+  fixed-step world-space position-based Verlet chains with sphere/capsule body colliders, distance
+  LOD, and optional per-joint angle limits (`SpringJointLimit`: `cone_half_angle` in `0..=π` around
+  the animated rest direction in parent space, and `twist_min`/`twist_max` in `-π..=π` about the
+  local bone axis via swing-twist decomposition). Chains with empty `joint_limits` (all v1 files)
+  simulate bit-identically to the unconstrained solver. `regia_asset_pipeline::spring_cook` validates
+  and cooks `.spring.ron` v1/v2 files into canonical v2 `regia_animation::SpringBoneSetup` payloads.
+  Agent surface: `anim.spring_list`, `anim.spring_set`, `anim.spring_reset`,
+  `anim.spring_limits_get`, `anim.spring_limits_set`.
 
 ## 4a. Eye gaze and per-instance bind poses (batch v020, Tincal C6/C9)
 - **Eye gaze** (`regia_animation::gaze`): a `Gaze { rig: GazeRig, target, weight, morphs }` component on a

@@ -205,51 +205,84 @@ fn the_workflow_parsers_read_block_and_inline_runs() {
     assert!(ignored("README.md", "README.md"));
 }
 
-/// Repository variables follow the project's rename rule (write new, read both): every
-/// `vars.FERRITE_*` a workflow reads is read only beside its `vars.REGIA_*` spelling, and the
-/// `REGIA_` one comes first, so a repository that set only the new names is not ignored.
+/// The repository variables a workflow's text reads outside comment lines: `(line number, name)` for each
+/// `vars.NAME` and `vars['NAME']`. The names are upper-cased, because GitHub matches them without regard to case.
+fn repo_var_reads(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let line = line.to_ascii_uppercase();
+        for read in ["VARS.", "VARS['"] {
+            for (at, _) in line.match_indices(read) {
+                let name = line[at + read.len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                out.push((n + 1, name));
+            }
+        }
+    }
+    out
+}
+
+/// The workflows read the project's repository variables by their `REGIA_` names only: no line outside a comment
+/// reads a `vars.FERRITE_*` fallback (docs/rename-regia.md), and the nightly GPU job still reads the two
+/// `vars.REGIA_*` variables that switch it on and locate its content.
 #[test]
-fn workflow_variables_read_the_regia_name_and_the_legacy_one() {
+fn workflow_variables_read_only_the_regia_names() {
+    let sample = "# vars.FERRITE_A\nif: vars.REGIA_B || vars.FERRITE_B\nx: ${{ vars['ferrite_C'] }}\n";
+    assert_eq!(
+        repo_var_reads(sample),
+        [
+            (2, "REGIA_B".to_string()),
+            (2, "FERRITE_B".to_string()),
+            (3, "FERRITE_C".to_string())
+        ]
+    );
+
     let dir = root().join(".github/workflows");
     let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()));
-    let mut checked = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("yml") {
+    let mut workflows = 0;
+    let mut legacy = Vec::new();
+    for entry in entries {
+        let path = entry
+            .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
+            .path();
+        if !matches!(path.extension().and_then(|e| e.to_str()), Some("yml" | "yaml")) {
             continue;
         }
         let text =
             std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
-        for (n, line) in text.lines().enumerate() {
-            if line.trim_start().starts_with('#') {
-                continue;
-            }
-            let mut rest = line;
-            while let Some(at) = rest.find("vars.FERRITE_") {
-                let name: String = rest[at + "vars.FERRITE_".len()..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                let new = format!("vars.REGIA_{name}");
-                let new_at = line.find(&new);
-                let old_at = line.find(&format!("vars.FERRITE_{name}"));
-                assert!(
-                    new_at.is_some() && new_at < old_at,
-                    "{}:{}: vars.FERRITE_{name} is read without {new} before it: {line}",
-                    path.display(),
-                    n + 1
-                );
-                checked += 1;
-                rest = &rest[at + "vars.FERRITE_".len()..];
+        workflows += 1;
+        for (line, name) in repo_var_reads(&text) {
+            if name.starts_with("FERRITE_") {
+                legacy.push(format!("{}:{line}: vars.{name}", path.display()));
             }
         }
     }
+    assert!(workflows > 0, "no workflow was found in {}", dir.display());
+    assert!(
+        legacy.is_empty(),
+        "the workflows read only vars.REGIA_*; these lines read a pre-rename variable:\n{}",
+        legacy.join("\n")
+    );
+
     // The public export drops the self-hosted GPU job, the only reader, together with the export manifest
     // (ADR-11157); a tree that has the manifest must still have the job's two reads.
+    let nightly = jobs(&read(".github/workflows/nightly.yml"));
+    let names: std::collections::BTreeSet<String> = nightly
+        .iter()
+        .filter(|(id, _)| id == "player-sweep")
+        .flat_map(|(_, text)| repo_var_reads(text))
+        .map(|(_, name)| name)
+        .filter(|name| name.starts_with("REGIA_"))
+        .collect();
     let public_export = !root().join("xtask/public-export.toml").exists();
     assert!(
-        checked >= 2 || (public_export && checked == 0),
-        "the nightly GPU job reads two renamed variables; found {checked}"
+        names.len() >= 2 || (public_export && names.is_empty()),
+        "the nightly GPU job reads two vars.REGIA_* variables; found {names:?}"
     );
 }
 

@@ -84,11 +84,16 @@ fn render_layers(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(regia_editor::render_layers::to_text(&read).into_bytes())
 }
 
+fn history_markers(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let read = regia_editor::history_markers::parse_markers_text(text(bytes)?).map_err(|e| e.to_string())?;
+    Ok(regia_editor::history_markers::markers_to_text(&read)?.into_bytes())
+}
+
 /// `(format, current version, loader)` for every editor format.
 type Row = (&'static str, u32, format_corpus_support::Loader<'static>);
 
 fn formats() -> Vec<Row> {
-    let rows: [Row; 12] = [
+    let rows: [Row; 13] = [
         ("editor-prefs", EDITOR_PREFS_FORMAT_VERSION, &prefs),
         ("editor-keymap", EDITOR_KEYMAP_FORMAT_VERSION, &keymap),
         ("editor-layout", EDITOR_LAYOUT_FORMAT_VERSION, &layout),
@@ -108,6 +113,11 @@ fn formats() -> Vec<Row> {
             "editor-panel",
             regia_editor::utility_panel::format::EDITOR_PANEL_FORMAT_VERSION,
             &editor_panel,
+        ),
+        (
+            "history-markers",
+            regia_editor::history_markers::HISTORY_MARKERS_FORMAT_VERSION,
+            &history_markers,
         ),
     ];
     rows.to_vec()

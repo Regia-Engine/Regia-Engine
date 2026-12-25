@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The wind field on the agent protocol (spec 141 § 12, ADR-11450, `book/agents/wind-field.md`):
 //! `wind.field` reads the layers, the gusts in flight and the sources; `wind.sample` evaluates the
-//! CPU mirror at points; `wind.set_field` tunes (and inserts) the field; `wind.gust` sends a gust
-//! front; `wind.add_source` and `wind.remove_source` place and remove local sources.
+//! CPU mirror at points; `wind.set_field` tunes (and inserts) the field; `wind.apply_preset` sets
+//! the trade mean and gustiness (ADR-16503); `wind.gust` sends a gust front; `wind.add_source` and
+//! `wind.remove_source` place and remove local sources.
 
 use regia_app::prelude::*;
 use regia_core::math::Vec3;
@@ -522,6 +523,43 @@ pub(crate) fn remove_source(world: &mut World, params: &Value) -> Result<Value, 
     Ok(json!({ "removed": id }))
 }
 
+/// `wind.apply_preset { name }` → `{ name, mean_m_per_s, gustiness, inserted }`.
+///
+/// `name: "trade"` writes the trade mean (6 m/s on world +X) and gustiness 0.08 onto the field,
+/// inserting a default field when the app has none. Seed, gust fronts and `gustiness_override`
+/// stay as they were, so a later weather pin still wins. Any other name, including a missing
+/// name, is `unknown_preset`.
+pub(crate) fn apply_preset(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let map = object(params)?;
+    let name = match map.get("name") {
+        Some(Value::String(s)) => s.as_str(),
+        None | Some(Value::Null) => "",
+        Some(_) => return Err(bad("name", "a preset name")),
+    };
+    if name != "trade" {
+        return Err(RpcError::new(
+            INVALID_PARAMS,
+            "unknown_preset",
+            format!("unknown wind preset {name:?}"),
+            "the only preset is \"trade\" (6 m/s on world +X, gustiness 0.08)",
+        ));
+    }
+    let trade = WindField::trade();
+    let inserted = !world.contains_resource::<WindField>();
+    if inserted {
+        world.insert_resource(WindField::default());
+    }
+    let mut field = world.resource_mut::<WindField>();
+    field.mean_m_per_s = trade.mean_m_per_s;
+    field.gustiness = trade.gustiness;
+    Ok(json!({
+        "name": "trade",
+        "mean_m_per_s": field.mean_m_per_s,
+        "gustiness": field.gustiness,
+        "inserted": inserted,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,5 +886,54 @@ mod tests {
                 "{params}"
             );
         }
+    }
+
+    #[test]
+    fn trade_preset_sets_the_mean_and_leaves_seed_gusts_and_the_override() {
+        let mut world = World::new();
+        let missing = apply_preset(&mut world, &json!({})).expect_err("no name");
+        assert_eq!(code(&missing), "unknown_preset");
+        crate::contract::assert_listed("wind.apply_preset", "unknown_preset");
+        let hostile = apply_preset(&mut world, &json!([1, 2])).expect_err("array");
+        assert_eq!(code(&hostile), "F0002");
+        let typed = apply_preset(&mut world, &json!({ "name": 1 })).expect_err("number");
+        assert_eq!(code(&typed), "F0002");
+        let unknown = apply_preset(&mut world, &json!({ "name": "storm" })).expect_err("storm");
+        assert_eq!(code(&unknown), "unknown_preset");
+
+        world.insert_resource(WindField {
+            seed: 99,
+            mean_m_per_s: [1.0, 2.0],
+            gustiness: 0.4,
+            gustiness_override: Some(0.5),
+            gusts: vec![GustFront {
+                spawn_tick: 3,
+                origin_m: [1.0, 2.0],
+                direction: [1.0, 0.0],
+                speed_m_per_s: 4.0,
+                strength_m_per_s: 1.0,
+                lateral_extent_m: 10.0,
+                rise_m: 5.0,
+                decay_m: 20.0,
+            }],
+            ..WindField::default()
+        });
+        let out = apply_preset(&mut world, &json!({ "name": "trade" })).expect("trade");
+        crate::contract::assert_result_named("wind.apply_preset", &out);
+        assert_eq!(out["inserted"], json!(false));
+        let mean = out["mean_m_per_s"].as_array().expect("mean");
+        assert!((mean[0].as_f64().unwrap_or(0.0) - 6.0).abs() < 1.0e-5);
+        assert!(mean[1].as_f64().unwrap_or(1.0).abs() < 1.0e-5);
+        assert!((out["gustiness"].as_f64().unwrap_or(0.0) - 0.08).abs() < 1.0e-5);
+        let field = world.resource::<WindField>();
+        assert_eq!(field.seed, 99);
+        assert_eq!(field.gustiness_override, Some(0.5));
+        assert_eq!(field.gusts.len(), 1);
+        assert_eq!(field.gusts[0].spawn_tick, 3);
+
+        let mut fresh = World::new();
+        let inserted = apply_preset(&mut fresh, &json!({ "name": "trade" })).expect("insert");
+        assert_eq!(inserted["inserted"], true);
+        assert_eq!(fresh.resource::<WindField>().mean_m_per_s, [6.0, 0.0]);
     }
 }

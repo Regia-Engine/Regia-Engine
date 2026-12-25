@@ -1081,6 +1081,13 @@ fn in_grid(terrain: &PtHeightfield, x: f32, z: f32) -> bool {
 #[cfg(test)]
 thread_local! {
     /// Cells `hole_column_ground` dequeued on this thread (test-only: proves the pass is linear).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static HOLE_PASS_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

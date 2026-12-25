@@ -2,8 +2,14 @@
 
 `editor.window_state {}` (read permission) returns `title`, `unsaved`,
 `floating_windows` (`serial`, `title`), `start_monitor`, `fixed_monitor` and the
-effective `dialog_button_order`. `monitors` lists the startup display inventory
-(`name`, `position`, `size`, `primary`); headless hosts may leave it empty. The main title includes the project name, level
+effective `dialog_button_order`. `size` is the main window's inner size in logical
+points (`[width, height]`) and `scale` is physical pixels per logical point. Both
+are `null` until a window exists, including a headless host. `monitor` is the OS
+name of the display that window is on, or `null` when headless or the window system
+does not name it. `monitors` lists the startup display inventory
+(`name`, `position`, `size`, `primary`); headless hosts may leave it empty.
+`monitors[].size` and `monitors[].position` stay physical pixels, the same units
+`editor_window_state.ron` stores. The main title includes the project name, level
 file name and `*` when any document is unsaved. Floating titles include their
 panel names and project. The window host uses the same title composer.
 

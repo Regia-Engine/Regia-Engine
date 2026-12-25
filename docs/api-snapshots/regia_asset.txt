@@ -276,6 +276,13 @@ COOKED_MAGIC	pub const COOKED_MAGIC: [u8; 4]
 COOKED_MATERIAL_VERSION	pub const COOKED_MATERIAL_VERSION: u32
 COOKED_MESH_FORMAT_VERSION	pub const COOKED_MESH_FORMAT_VERSION: u32
 COOKED_MODEL_VERSION	pub const COOKED_MODEL_VERSION: u32
+CardMapSlots	pub struct CardMapSlots { pub strand_map: Option<TextureSlot>, pub flow_map: Option<TextureSlot> }
+CardMapSlots impl Clone	derive(Clone)
+CardMapSlots impl Debug	derive(Debug)
+CardMapSlots impl Default	derive(Default)
+CardMapSlots impl Deserialize	derive(Deserialize)
+CardMapSlots impl PartialEq	derive(PartialEq)
+CardMapSlots impl Serialize	impl Serialize for CardMapSlots
 ClearcoatParams	pub struct ClearcoatParams { pub factor: f32, pub roughness: f32, pub normal_map: Option<TextureSlot> }
 ClearcoatParams impl Clone	derive(Clone)
 ClearcoatParams impl Debug	derive(Debug)
@@ -794,7 +801,7 @@ ManifestEntry impl Serialize	derive(Serialize)
 ManifestError	pub enum ManifestError { Postcard(postcard::Error), Io(std::io::Error) }
 ManifestError impl Debug	derive(Debug)
 ManifestError impl Error	derive(Error)
-MaterialAssetRon	pub struct MaterialAssetRon { pub format_version: u32, pub name: Option<String>, pub shader: MaterialShaderRef, pub base: StandardMaterialParams, pub clearcoat: Option<ClearcoatParams>, pub anisotropy: Option<AnisotropyParams>, pub layers: Vec<MaterialLayer>, pub render_state: MaterialRenderState, pub parent: Option<AssetId>, pub hard_surface: Option<HardSurfaceParams>, pub transmission: Option<TransmissionParams>, pub thin_film: Option<ThinFilmParams>, pub weather: Option<MaterialWeatherParams>, pub subsurface: Option<SubsurfaceParams>, pub transmission_roughness: Option<f32>, pub specular: Option<SpecularParams>, pub sheen: Option<SheenParams> }
+MaterialAssetRon	pub struct MaterialAssetRon { pub format_version: u32, pub name: Option<String>, pub shader: MaterialShaderRef, pub base: StandardMaterialParams, pub clearcoat: Option<ClearcoatParams>, pub anisotropy: Option<AnisotropyParams>, pub layers: Vec<MaterialLayer>, pub render_state: MaterialRenderState, pub parent: Option<AssetId>, pub hard_surface: Option<HardSurfaceParams>, pub transmission: Option<TransmissionParams>, pub thin_film: Option<ThinFilmParams>, pub weather: Option<MaterialWeatherParams>, pub subsurface: Option<SubsurfaceParams>, pub transmission_roughness: Option<f32>, pub specular: Option<SpecularParams>, pub sheen: Option<SheenParams>, pub real_size_mm: Option<[f32; 2]>, pub card_maps: Option<CardMapSlots>, pub mesh_blend_px: Option<u32> }
 MaterialAssetRon impl Clone	derive(Clone)
 MaterialAssetRon impl Debug	derive(Debug)
 MaterialAssetRon impl Deserialize	derive(Deserialize)
@@ -1836,13 +1843,19 @@ bcn_decode::BcnDecodeError impl Debug	derive(Debug)
 bcn_decode::BcnDecodeError impl Eq	derive(Eq)
 bcn_decode::BcnDecodeError impl Error	derive(Error)
 bcn_decode::BcnDecodeError impl PartialEq	derive(PartialEq)
-bcn_decode::BcnKind	pub enum BcnKind { Bc1, Bc3, Bc4, Bc5, Bc7 }
+bcn_decode::BcnKind	#[non_exhaustive] pub enum BcnKind { .. }
 bcn_decode::BcnKind impl Clone	derive(Clone)
 bcn_decode::BcnKind impl Copy	derive(Copy)
 bcn_decode::BcnKind impl Debug	derive(Debug)
 bcn_decode::BcnKind impl Eq	derive(Eq)
 bcn_decode::BcnKind impl Hash	derive(Hash)
 bcn_decode::BcnKind impl PartialEq	derive(PartialEq)
+bcn_decode::BcnKind::Bc1	Bc1
+bcn_decode::BcnKind::Bc2	Bc2
+bcn_decode::BcnKind::Bc3	Bc3
+bcn_decode::BcnKind::Bc4	Bc4
+bcn_decode::BcnKind::Bc5	Bc5
+bcn_decode::BcnKind::Bc7	Bc7
 bcn_decode::BcnKind::block_bytes	pub const fn block_bytes(self) -> usize
 bcn_decode::decode_bcn	pub fn decode_bcn(_: BcnKind, _: u32, _: u32, _: &[u8]) -> Result<Vec<u8>, BcnDecodeError>
 bcn_decode::decode_block	pub fn decode_block(_: BcnKind, _: &[u8]) -> [[u8; 4]; 16]
@@ -3965,6 +3978,7 @@ migrate_material_v4_to_v5	pub fn migrate_material_v4_to_v5(_: &mut MaterialAsset
 migrate_material_v5_to_v6	pub fn migrate_material_v5_to_v6(_: &mut MaterialAssetRon) -> Result<(), String>
 migrate_material_v6_to_v7	pub fn migrate_material_v6_to_v7(_: &mut MaterialAssetRon) -> Result<(), String>
 migrate_material_v7_to_v8	pub fn migrate_material_v7_to_v8(_: &mut MaterialAssetRon) -> Result<(), String>
+migrate_material_v8_to_v9	pub fn migrate_material_v8_to_v9(_: &mut MaterialAssetRon) -> Result<(), String>
 model_prefab	pub mod model_prefab
 model_prefab::MAX_MODEL_PREFAB_ROOT_NAME_CHARS	pub const MAX_MODEL_PREFAB_ROOT_NAME_CHARS: usize
 model_prefab::MODEL_PREFAB_FORMAT_VERSION	pub use MODEL_PREFAB_FORMAT_VERSION

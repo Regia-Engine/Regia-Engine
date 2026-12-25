@@ -3,8 +3,9 @@
 //!
 //! `arena --smoke` installs the functional-test runner and places one test, `arena_smoke`, tagged
 //! `smoke`. `smoke.session.ron` starts that process; `regia test session` waits for the agent,
-//! runs the test through `functest.*` and stops the game. The binary calls `regia::run_with`, so
-//! it opens a window. `REGIA_SESSION_RENDER=0` does not change that (spec 41 § 2.8). The test checks that the match
+//! runs the test through `functest.*` and stops the game. The binary calls `regia::run_with`.
+//! `REGIA_SESSION_RENDER=0` then runs it with no window, no surface and no GPU device
+//! (spec 41 § 2.8). The test checks that the match
 //! started (an `ArenaState` in warm-up or round, time advancing) and that the pawns spawned, then
 //! passes after a fixed number of frames. It counts frames only: no clock.
 //!

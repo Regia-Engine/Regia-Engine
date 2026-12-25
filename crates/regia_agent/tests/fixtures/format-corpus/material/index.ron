@@ -47,7 +47,13 @@
             version: 8,
             file: "v8.ron",
             origin: "v7.ron with the specular and sheen blocks added, in the shape the loader writes at version 8",
-            exercises: "the current version: adds the specular (factor, colour) and sheen (colour, roughness) blocks",
+            exercises: "adds the specular (factor, colour) and sheen (colour, roughness) blocks",
+        ),
+        (
+            version: 9,
+            file: "v9.ron",
+            origin: "frozen copy of the fuzz-target registry fixture stamped at version 9 with mesh_blend_px set",
+            exercises: "the current version: adds optional real_size_mm, card_maps (T2 strand, T3 flow), and mesh_blend_px (screen-space seam width in pixels)",
         ),
     ],
 )

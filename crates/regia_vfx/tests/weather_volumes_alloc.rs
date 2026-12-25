@@ -27,8 +27,22 @@ use regia_vfx::{Weather, WeatherState};
 struct Counting;
 thread_local! {
     /// Whether this thread's allocations are being counted.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COUNTING: Cell<bool> = const { Cell::new(false) };
     /// Allocations counted on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COUNT: Cell<u64> = const { Cell::new(0) };
 }
 

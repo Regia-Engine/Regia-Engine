@@ -112,6 +112,40 @@ pub struct SpatialStats {
     pub marked: u64,
 }
 
+impl SpatialStats {
+    /// Add `other`'s counters to these. The gauges (`wild_rows`, `outlier_rows`, `large_rows`)
+    /// describe one index and are left as they are.
+    pub fn add_counters(&mut self, other: &Self) {
+        let Self {
+            builds,
+            queries,
+            candidates,
+            hits,
+            refiles,
+            wild_rows: _,
+            segment_queries,
+            shape_queries,
+            nearest_rings,
+            first_k_lists,
+            cells_walked,
+            outlier_rows: _,
+            large_rows: _,
+            marked,
+        } = *other;
+        self.builds += builds;
+        self.queries += queries;
+        self.candidates += candidates;
+        self.hits += hits;
+        self.refiles += refiles;
+        self.segment_queries += segment_queries;
+        self.shape_queries += shape_queries;
+        self.nearest_rings += nearest_rings;
+        self.first_k_lists += first_k_lists;
+        self.cells_walked += cells_walked;
+        self.marked += marked;
+    }
+}
+
 /// A row's place in its cell list. `mask` copies the row's `group_mask` (fixed until the next
 /// build) so a gather can skip rows no query mask matches without reading the row (ADR-10175).
 #[derive(Debug, Clone, Copy)]
@@ -129,14 +163,10 @@ struct Member {
     mask: u64,
 }
 
-/// Uniform grid with fixed per-row links, reusable candidate buffers and counters.
-///
-/// Build allocates only when the row high-water mark grows (cell storage is sized
-/// to `max_cells` on the first build). Updates and queries allocate nothing;
-/// caller-owned output vectors must have enough capacity. Wrap each query batch
-/// in the host's tick profiling span; this crate has no logging dependency.
+/// The index itself: everything a query reads and no query writes, so any number of threads may
+/// query one grid at a time.
 #[derive(Debug, Clone)]
-pub struct DetSpatial {
+struct Grid {
     config: BroadphaseConfig,
     geometry: GridGeometry,
     rows: Vec<SpatialRow>,
@@ -144,13 +174,6 @@ pub struct DetSpatial {
     heads: Vec<usize>,
     /// Lowest slot in each list (`NONE` when empty), for the first-k early stop (ADR-8875).
     list_min: Vec<usize>,
-    /// Scratch: the first-k query's non-empty lists by lowest slot (capacity `max_cells + 2`).
-    order: Vec<usize>,
-    seen: Vec<bool>,
-    candidates: Vec<usize>,
-    candidate_bits: Vec<u64>,
-    /// Query mask of the gather in progress: rows sharing no bit are never marked.
-    gather_mask: u64,
     /// Packed copy of the cell lists made by the last build (ADR-10175): cell `c`'s rows are
     /// `members[pack_first[c]..pack_first[c + 1]]`, in the same order as its list; the wild
     /// list is packed cell `pack_wild` and the large list `pack_wild + 1`. Valid while `packed`;
@@ -164,14 +187,94 @@ pub struct DetSpatial {
     /// band, so no row can be on another floor and the per-row floor test is skipped (ADR-10175).
     band_lo_max: f32,
     band_hi_min: f32,
-    /// [`Self::floor_free`] for the nearest query in progress.
-    nearest_floor_free: bool,
-    staging: Vec<SpatialRow>,
     max_radius: f32,
     revision: u64,
+    /// Rows in the wild list now ([`SpatialStats::wild_rows`]).
+    wild_rows: usize,
+    /// Rows in the large list now ([`SpatialStats::large_rows`]).
+    large_rows: usize,
+    /// Rows outside `world_bounds` at the last build ([`SpatialStats::outlier_rows`]).
+    outlier_rows: usize,
+}
+
+/// The buffers and counters one query at a time writes ([`DetSpatial::reader`]).
+///
+/// Keep one per thread (or per work chunk) and reuse it: the buffers grow to the largest index
+/// they served and then queries allocate nothing; [`Self::reserve_for`] grows them up front. A
+/// scratch holds no state between queries except its counters, so one scratch may serve any
+/// number of indices, rebuilt or not, in any order.
+#[derive(Debug, Clone, Default)]
+pub struct QueryScratch {
+    /// One bit per slot: the candidates of the gather in progress.
+    candidate_bits: Vec<u64>,
+    /// The first-k query's non-empty lists by lowest slot (at most `max_cells + 2`).
+    order: Vec<usize>,
+    /// Query mask of the gather in progress: rows sharing no bit are never marked.
+    gather_mask: u64,
+    /// [`Grid::floor_free`] for the nearest query in progress.
+    nearest_floor_free: bool,
     stats: SpatialStats,
+}
+
+impl QueryScratch {
+    /// An empty scratch with zero counters.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Grow the buffers to what any query on `index` needs, so later queries on it do not allocate.
+    pub fn reserve_for(&mut self, index: &DetSpatial) {
+        self.reserve_grid(&index.grid);
+    }
+    /// The counters of every query run with this scratch since it was made or last drained.
+    /// `builds`, `refiles` and the row gauges belong to the index and stay zero here.
+    pub fn stats(&self) -> SpatialStats {
+        self.stats
+    }
+    /// Return the counters and set them to zero. [`DetSpatial::absorb_stats`] adds them to an index.
+    pub fn take_stats(&mut self) -> SpatialStats {
+        std::mem::take(&mut self.stats)
+    }
+    fn reserve_grid(&mut self, grid: &Grid) {
+        self.order.clear();
+        self.order.reserve(grid.config.max_cells + 2);
+        self.candidate_bits.resize(grid.rows.len().div_ceil(64), 0);
+    }
+}
+
+/// Uniform grid with fixed per-row links, reusable candidate buffers and counters.
+///
+/// Build allocates only when the row high-water mark grows (cell storage is sized
+/// to `max_cells` on the first build). Updates and queries allocate nothing;
+/// caller-owned output vectors must have enough capacity. Wrap each query batch
+/// in the host's tick profiling span; this crate has no logging dependency.
+///
+/// The query methods here take `&mut self` because they write the index's own scratch. To query
+/// one index from several threads, or to nest queries, give each caller a [`QueryScratch`] and
+/// go through [`Self::reader`]; [`crate::spatial_batch`] runs many queries that way in one call.
+#[derive(Debug, Clone)]
+pub struct DetSpatial {
+    grid: Grid,
+    /// Buffers and cumulative counters of the `&mut self` queries, plus `builds` and `refiles`.
+    scratch: QueryScratch,
+    seen: Vec<bool>,
+    /// [`Self::within_mut`]'s candidate list: it resumes by slot after a refile.
+    candidates: Vec<usize>,
+    staging: Vec<SpatialRow>,
     /// Debug capture (ADR-8562): `None` (the default) does no debug work and allocates nothing.
     debug: Option<Box<SpatialCapture>>,
+}
+
+/// Read-only queries on a shared [`DetSpatial`] with a caller-owned [`QueryScratch`]
+/// ([`DetSpatial::reader`]).
+///
+/// Every method returns exactly what the `DetSpatial` method of the same name returns, visiting
+/// the same slots in the same order, and moves the same counters, in the scratch instead of the
+/// index. Debug capture records only the index's own `&mut self` queries.
+#[derive(Debug)]
+pub struct SpatialReader<'a> {
+    grid: &'a Grid,
+    scratch: &'a mut QueryScratch,
+    debug: Option<&'a mut SpatialCapture>,
 }
 
 /// Hits kept inline per recorded query; a query with more keeps the first ones and its total.
@@ -282,51 +385,74 @@ impl DetSpatial {
     pub fn new(config: BroadphaseConfig) -> Self {
         let config = DetBroadphase::new(config).config();
         Self {
-            config,
-            geometry: GridGeometry::new(config, [0.0; 2], [0.0; 2]),
-            rows: Vec::new(),
-            links: Vec::new(),
-            heads: Vec::new(),
-            list_min: Vec::new(),
-            order: Vec::new(),
+            grid: Grid {
+                config,
+                geometry: GridGeometry::new(config, [0.0; 2], [0.0; 2]),
+                rows: Vec::new(),
+                links: Vec::new(),
+                heads: Vec::new(),
+                list_min: Vec::new(),
+                members: Vec::new(),
+                pack_first: Vec::new(),
+                pack_wild: 0,
+                packed: false,
+                band_lo_max: f32::NEG_INFINITY,
+                band_hi_min: f32::INFINITY,
+                max_radius: 0.0,
+                revision: 0,
+                wild_rows: 0,
+                large_rows: 0,
+                outlier_rows: 0,
+            },
+            scratch: QueryScratch::default(),
             seen: Vec::new(),
             candidates: Vec::new(),
-            candidate_bits: Vec::new(),
-            gather_mask: u64::MAX,
-            members: Vec::new(),
-            pack_first: Vec::new(),
-            pack_wild: 0,
-            packed: false,
-            band_lo_max: f32::NEG_INFINITY,
-            band_hi_min: f32::INFINITY,
-            nearest_floor_free: false,
             staging: Vec::new(),
-            max_radius: 0.0,
-            revision: 0,
-            stats: SpatialStats::default(),
             debug: None,
         }
     }
     /// Normalized settings; `margin` has no effect on this index.
     pub fn config(&self) -> BroadphaseConfig {
-        self.config
+        self.grid.config
     }
     /// Copy the profiler counters without resetting them.
     pub fn stats(&self) -> SpatialStats {
-        self.stats
+        SpatialStats {
+            wild_rows: self.grid.wild_rows,
+            outlier_rows: self.grid.outlier_rows,
+            large_rows: self.grid.large_rows,
+            ..self.scratch.stats
+        }
     }
     /// Reset cumulative counters, preserving the current wild-row, outlier and large-row gauges.
     pub fn reset_stats(&mut self) {
-        self.stats = SpatialStats {
-            wild_rows: self.stats.wild_rows,
-            outlier_rows: self.stats.outlier_rows,
-            large_rows: self.stats.large_rows,
-            ..Default::default()
-        };
+        self.scratch.stats = SpatialStats::default();
+    }
+    /// Add the counters of queries that ran through [`Self::reader`] (a [`QueryScratch::take_stats`]
+    /// or a batch's stats) to this index's own, so its readout covers them. Gauges are not added.
+    pub fn absorb_stats(&mut self, stats: &SpatialStats) {
+        self.scratch.stats.add_counters(stats);
+    }
+    /// Query this index through a shared reference with the caller's `scratch`. Any number of
+    /// readers, each with its own scratch, may run at once on as many threads.
+    pub fn reader<'a>(&'a self, scratch: &'a mut QueryScratch) -> SpatialReader<'a> {
+        SpatialReader {
+            grid: &self.grid,
+            scratch,
+            debug: None,
+        }
+    }
+    /// The reader of the `&mut self` queries: the index's own scratch and debug ring.
+    fn own_reader(&mut self) -> SpatialReader<'_> {
+        SpatialReader {
+            grid: &self.grid,
+            scratch: &mut self.scratch,
+            debug: self.debug.as_deref_mut(),
+        }
     }
     /// Current row for a slot, including any explicit updates.
     pub fn row(&self, slot: usize) -> Option<&SpatialRow> {
-        self.rows.get(slot)
+        self.grid.rows.get(slot)
     }
 
     /// Replace all rows and reuse buffers. Invalid/duplicate slots return
@@ -348,25 +474,25 @@ impl DetSpatial {
         // and large rows go to their own always-candidate list (ADR-8837).
         let mut lo = [f32::INFINITY; 2];
         let mut hi = [f32::NEG_INFINITY; 2];
-        self.max_radius = 0.0;
+        self.grid.max_radius = 0.0;
         let mut outliers = 0;
-        self.band_lo_max = f32::NEG_INFINITY;
-        self.band_hi_min = f32::INFINITY;
+        self.grid.band_lo_max = f32::NEG_INFINITY;
+        self.grid.band_hi_min = f32::INFINITY;
         for row in rows {
             let b = &row.body;
             // Every row's band counts, large ones included (ADR-10175). NaN never compares
             // greater or smaller, so NaN bands stay out (they are never apart).
-            if b.band[0] > self.band_lo_max {
-                self.band_lo_max = b.band[0];
+            if b.band[0] > self.grid.band_lo_max {
+                self.grid.band_lo_max = b.band[0];
             }
-            if b.band[1] < self.band_hi_min {
-                self.band_hi_min = b.band[1];
+            if b.band[1] < self.grid.band_hi_min {
+                self.grid.band_hi_min = b.band[1];
             }
-            if self.is_large(b) {
+            if self.grid.is_large(b) {
                 continue;
             }
             if tame(b) {
-                if self.config.is_outside(b.pos[0], b.pos[2]) {
+                if self.grid.config.is_outside(b.pos[0], b.pos[2]) {
                     outliers += 1;
                 } else {
                     lo = [det_min(lo[0], b.pos[0]), det_min(lo[1], b.pos[2])];
@@ -374,34 +500,32 @@ impl DetSpatial {
                 }
             }
             if b.radius.is_finite() {
-                self.max_radius = det_max(self.max_radius, abs(b.radius));
+                self.grid.max_radius = det_max(self.grid.max_radius, abs(b.radius));
             }
         }
         if lo[0] > hi[0] {
             lo = [0.0; 2];
             hi = [0.0; 2];
         }
-        self.geometry = GridGeometry::new(self.config, lo, hi);
-        self.heads.resize(self.config.max_cells + 2, NONE);
-        self.list_min.resize(self.config.max_cells + 2, NONE);
+        self.grid.geometry = GridGeometry::new(self.grid.config, lo, hi);
+        self.grid.heads.resize(self.grid.config.max_cells + 2, NONE);
+        self.grid.list_min.resize(self.grid.config.max_cells + 2, NONE);
         // Only the geometry's cells and the wild and large lists are ever read (`dims` fit
         // `max_cells`), so reset those instead of all `max_cells + 2` lists every build (ADR-10175).
-        let used = (self.geometry.dims[0] * self.geometry.dims[1]) as usize;
-        self.heads[..used].fill(NONE);
-        self.list_min[..used].fill(NONE);
-        for list in [self.config.max_cells, self.config.max_cells + 1] {
-            self.heads[list] = NONE;
-            self.list_min[list] = NONE;
+        let used = (self.grid.geometry.dims[0] * self.grid.geometry.dims[1]) as usize;
+        self.grid.heads[..used].fill(NONE);
+        self.grid.list_min[..used].fill(NONE);
+        for list in [self.grid.config.max_cells, self.grid.config.max_cells + 1] {
+            self.grid.heads[list] = NONE;
+            self.grid.list_min[list] = NONE;
         }
-        self.order.clear();
-        self.order.reserve(self.config.max_cells + 2);
-        self.rows.clear();
-        self.rows.extend_from_slice(rows);
+        self.grid.rows.clear();
+        self.grid.rows.extend_from_slice(rows);
         for row in rows {
-            self.rows[row.slot] = *row;
+            self.grid.rows[row.slot] = *row;
         }
-        self.links.clear();
-        self.links.resize(
+        self.grid.links.clear();
+        self.grid.links.resize(
             rows.len(),
             Link {
                 prev: NONE,
@@ -412,17 +536,17 @@ impl DetSpatial {
         );
         self.candidates.clear();
         self.candidates.reserve(rows.len());
-        self.candidate_bits.resize(rows.len().div_ceil(64), 0);
-        self.stats.wild_rows = 0;
-        self.stats.large_rows = 0;
-        self.stats.outlier_rows = outliers;
+        self.scratch.reserve_grid(&self.grid);
+        self.grid.wild_rows = 0;
+        self.grid.large_rows = 0;
+        self.grid.outlier_rows = outliers;
         for slot in 0..rows.len() {
-            let cell = self.destination(&self.rows[slot].body);
-            self.file(slot, cell);
+            let cell = self.grid.destination(&self.grid.rows[slot].body);
+            self.grid.file(slot, cell);
         }
-        self.pack(used);
-        self.stats.builds += 1;
-        self.revision = self.revision.wrapping_add(1);
+        self.grid.pack(used);
+        self.scratch.stats.builds += 1;
+        self.grid.revision = self.grid.revision.wrapping_add(1);
         Ok(())
     }
 
@@ -458,19 +582,19 @@ impl DetSpatial {
     /// the host row and call this method before continuing the pass. Radius, Y,
     /// band, underground status, masks and flags remain fixed until the next build.
     pub fn update(&mut self, slot: usize, pos: [f32; 2]) -> Result<(), SpatialError> {
-        let Some(row) = self.rows.get_mut(slot) else {
+        let Some(row) = self.grid.rows.get_mut(slot) else {
             return Err(SpatialError);
         };
         row.body.pos[0] = pos[0];
         row.body.pos[2] = pos[1];
-        let cell = self.destination(&self.rows[slot].body);
-        if cell != self.links[slot].cell {
+        let cell = self.grid.destination(&self.grid.rows[slot].body);
+        if cell != self.grid.links[slot].cell {
             // The packed copy no longer matches the lists; queries walk the lists until the next build.
-            self.packed = false;
-            self.unfile(slot);
-            self.file(slot, cell);
-            self.stats.refiles += 1;
-            self.revision = self.revision.wrapping_add(1);
+            self.grid.packed = false;
+            self.grid.unfile(slot);
+            self.grid.file(slot, cell);
+            self.scratch.stats.refiles += 1;
+            self.grid.revision = self.grid.revision.wrapping_add(1);
         }
         Ok(())
     }
@@ -487,20 +611,9 @@ impl DetSpatial {
         center: BroadBody,
         r: f32,
         mask: u64,
-        mut visit: impl FnMut(usize) -> ControlFlow<()>,
+        visit: impl FnMut(usize) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        self.stats.queries += 1;
-        if let Some(d) = self.debug.as_deref_mut() {
-            d.begin(center.pos, r);
-        }
-        // The marked slots are visited straight from the bitset (ADR-8875): the same ascending
-        // sequence `gather` would list, without writing the candidate list first.
-        if self.begin_gather(mask) {
-            let bounds = self.bounds(&center, r);
-            self.gather_cells(bounds);
-            self.gather_free_lists();
-        }
-        self.visit_marked(0, self.rows.len(), &center, true, &mut visit)
+        self.own_reader().within(center, r, mask, visit)
     }
 
     /// Ordered query that permits [`Self::update`] inside the visitor. After a
@@ -518,25 +631,25 @@ impl DetSpatial {
         mask: u64,
         mut visit: impl FnMut(&mut Self, usize) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        self.stats.queries += 1;
+        self.scratch.stats.queries += 1;
         if let Some(d) = self.debug.as_deref_mut() {
             d.begin(center.pos, r);
         }
-        self.gather(&center, r, mask);
+        self.list_candidates(&center, r, mask);
         let mut at = 0;
         while let Some(&slot) = self.candidates.get(at) {
             at += 1;
-            if !self.matches(slot, &center, mask) {
+            if !self.grid.matches(slot, &center, mask) {
                 continue;
             }
-            self.stats.candidates += 1;
+            self.scratch.stats.candidates += 1;
             if let Some(d) = self.debug.as_deref_mut() {
                 d.hit(slot);
             }
-            let revision = self.revision;
+            let revision = self.grid.revision;
             visit(self, slot)?;
-            if revision != self.revision {
-                self.gather(&center, r, mask);
+            if revision != self.grid.revision {
+                self.list_candidates(&center, r, mask);
                 at = self.candidates.partition_point(|&s| s <= slot);
             }
         }
@@ -547,17 +660,7 @@ impl DetSpatial {
     /// Candidates are not exact hits; use [`Self::first_k_within_by`] to supply
     /// the game's exact predicate. Reserve output capacity to avoid allocation.
     pub fn first_k_within(&mut self, center: BroadBody, r: f32, mask: u64, k: usize, out: &mut Vec<usize>) {
-        out.clear();
-        self.first_k_visit(&center, r, mask, |slot| {
-            if out.len() < k {
-                out.push(slot);
-            }
-            if out.len() == k {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        });
+        self.own_reader().first_k_within(center, r, mask, k, out)
     }
 
     /// First `k` exact hits in ascending slot order, replacing `out`. `accept`
@@ -569,27 +672,10 @@ impl DetSpatial {
         mask: u64,
         k: usize,
         out: &mut Vec<usize>,
-        mut accept: impl FnMut(usize) -> bool,
+        accept: impl FnMut(usize) -> bool,
     ) {
-        out.clear();
-        self.first_k_visit(&center, r, mask, |slot| {
-            if out.len() == k {
-                return ControlFlow::Break(());
-            }
-            if accept(slot) {
-                out.push(slot);
-            }
-            if out.len() == k {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        });
-        self.stats.hits += out.len() as u64;
-        if let Some(d) = self.debug.as_deref_mut() {
-            // Exact hits replace the conservative candidates `within` recorded.
-            d.set_hits(out);
-        }
+        self.own_reader()
+            .first_k_within_by(center, r, mask, k, out, accept)
     }
 
     /// Visit every slot whose disc may touch the capsule from `from` to `to` with
@@ -616,17 +702,9 @@ impl DetSpatial {
         to: [f32; 2],
         r: f32,
         mask: u64,
-        mut visit: impl FnMut(usize) -> ControlFlow<()>,
+        visit: impl FnMut(usize) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        self.stats.segment_queries += 1;
-        if self.begin_gather(mask) {
-            match self.segment_walk(&from, to, r) {
-                Some(walk) => self.walk_segment(walk),
-                None => self.gather_rect(self.all_cells()),
-            }
-            self.gather_free_lists();
-        }
-        self.visit_marked(0, self.rows.len(), &from, false, &mut visit)
+        self.own_reader().along_segment(from, to, r, mask, visit)
     }
 
     /// The lowest slot along the segment that `accept` (the game's exact capsule test)
@@ -638,21 +716,9 @@ impl DetSpatial {
         to: [f32; 2],
         r: f32,
         mask: u64,
-        mut accept: impl FnMut(usize) -> bool,
+        accept: impl FnMut(usize) -> bool,
     ) -> Option<usize> {
-        let mut found = None;
-        let _ = self.along_segment(from, to, r, mask, |slot| {
-            if accept(slot) {
-                found = Some(slot);
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        });
-        if found.is_some() {
-            self.stats.hits += 1;
-        }
-        found
+        self.own_reader().first_along_segment(from, to, r, mask, accept)
     }
 
     /// Visit candidates for the sector at `apex` around `dir` (any non-zero length)
@@ -672,15 +738,10 @@ impl DetSpatial {
         cos_half: f32,
         r: f32,
         mask: u64,
-        mut visit: impl FnMut(usize) -> ControlFlow<()>,
+        visit: impl FnMut(usize) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        self.stats.shape_queries += 1;
-        if self.begin_gather(mask) {
-            let bounds = self.sector_bounds(&apex, dir, cos_half, r);
-            self.gather_rect(bounds);
-            self.gather_free_lists();
-        }
-        self.visit_marked(0, self.rows.len(), &apex, false, &mut visit)
+        self.own_reader()
+            .within_sector(apex, dir, cos_half, r, mask, visit)
     }
 
     /// Visit candidates for the XZ box with corners `min` and `max` (sorted per axis,
@@ -694,15 +755,9 @@ impl DetSpatial {
         min: [f32; 2],
         max: [f32; 2],
         mask: u64,
-        mut visit: impl FnMut(usize) -> ControlFlow<()>,
+        visit: impl FnMut(usize) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        self.stats.shape_queries += 1;
-        if self.begin_gather(mask) {
-            let bounds = self.box_bounds(min, max);
-            self.gather_rect(bounds);
-            self.gather_free_lists();
-        }
-        self.visit_marked(0, self.rows.len(), &probe, false, &mut visit)
+        self.own_reader().within_box(probe, min, max, mask, visit)
     }
 
     /// Nearest row by the caller's pure squared XZ distance, with `d <= max_r²`.
@@ -727,50 +782,9 @@ impl DetSpatial {
         point: BroadBody,
         mask: u64,
         max_r: f32,
-        mut dist_fn: impl FnMut(usize) -> f32,
+        dist_fn: impl FnMut(usize) -> f32,
     ) -> Option<usize> {
-        self.stats.queries += 1;
-        if max_r.is_nan() || max_r < 0.0 || self.rows.is_empty() {
-            return None;
-        }
-        if let Some(d) = self.debug.as_deref_mut() {
-            d.begin(point.pos, max_r);
-        }
-        let bounds = self.bounds(&point, max_r);
-        let cx = self.geometry.coord(point.pos[0], 0);
-        let cz = self.geometry.coord(point.pos[2], 1);
-        let rings = (cx - bounds[0])
-            .max(bounds[1] - cx)
-            .max(cz - bounds[2])
-            .max(bounds[3] - cz);
-        let mut best = None;
-        let mut best_d = max_r * max_r;
-        // Ring early-out (ADR-8875): every row in ring k or beyond lies farther than `RingCut`'s
-        // floor for ring k, so once that floor squared is above the incumbent, no later row can
-        // win or tie. Wild and large rows are not in the rings and are always tested below.
-        let cut = self.ring_cut(&point);
-        self.nearest_floor_free = self.floor_free(&point);
-        for ring in 0..=rings {
-            if let Some(cut) = cut
-                && cut.excludes(ring, best_d)
-            {
-                break;
-            }
-            self.stats.nearest_rings += 1;
-            ring_spans(bounds, [cx, cz], ring, |z, xa, xb| {
-                self.nearest_span([z, xa, xb], &point, mask, &mut dist_fn, &mut best, &mut best_d);
-            });
-        }
-        for list in [self.config.max_cells, self.large_list()] {
-            self.nearest_list(list, &point, mask, &mut dist_fn, &mut best, &mut best_d);
-        }
-        if let Some(slot) = best {
-            self.stats.hits += 1;
-            if let Some(d) = self.debug.as_deref_mut() {
-                d.hit(slot);
-            }
-        }
-        best
+        self.own_reader().nearest(point, mask, max_r, dist_fn)
     }
 
     /// Read-only probe: true when `accept` returns true for any conservative candidate of the same
@@ -785,15 +799,15 @@ impl DetSpatial {
         mask: u64,
         mut accept: impl FnMut(usize) -> bool,
     ) -> bool {
-        if self.rows.is_empty() || self.heads.is_empty() {
+        if self.grid.rows.is_empty() || self.grid.heads.is_empty() {
             return false;
         }
-        let [x0, x1, z0, z1] = self.bounds(&center, r);
-        let free = self.floor_free(&center);
+        let [x0, x1, z0, z1] = self.grid.bounds(&center, r);
+        let free = self.grid.floor_free(&center);
         for z in z0..=z1 {
             for x in x0..=x1 {
-                if self.any_in_cell(
-                    (z * self.geometry.dims[0] + x) as usize,
+                if self.grid.any_in_cell(
+                    (z * self.grid.geometry.dims[0] + x) as usize,
                     &center,
                     mask,
                     free,
@@ -803,35 +817,11 @@ impl DetSpatial {
                 }
             }
         }
-        self.any_in_cell(self.config.max_cells, &center, mask, free, &mut accept)
-            || self.any_in_cell(self.large_list(), &center, mask, free, &mut accept)
-    }
-
-    fn any_in_cell(
-        &self,
-        cell: usize,
-        center: &BroadBody,
-        mask: u64,
-        free: bool,
-        accept: &mut impl FnMut(usize) -> bool,
-    ) -> bool {
-        let Some(&head) = self.heads.get(cell) else {
-            return false;
-        };
-        if self.packed {
-            return self.members[self.packed_range(cell)]
-                .iter()
-                .any(|m| m.mask & mask != 0 && self.same_floor(free, m.slot, center) && accept(m.slot));
-        }
-        let mut slot = head;
-        while slot != NONE {
-            let link = &self.links[slot];
-            if link.mask & mask != 0 && self.same_floor(free, slot, center) && accept(slot) {
-                return true;
-            }
-            slot = link.next;
-        }
-        false
+        self.grid
+            .any_in_cell(self.grid.config.max_cells, &center, mask, free, &mut accept)
+            || self
+                .grid
+                .any_in_cell(self.grid.large_list(), &center, mask, free, &mut accept)
     }
 
     /// Turn debug capture on with these caps, or off with `None` (ADR-8562). Off by default.
@@ -861,7 +851,7 @@ impl DetSpatial {
             return DebugCaptureStats::default();
         };
         let mut cells = 0;
-        self.for_each_cell_in_use(|_, _| cells += 1);
+        self.grid.for_each_cell_in_use(|_, _| cells += 1);
         DebugCaptureStats {
             cells,
             queries: d.filled,
@@ -879,18 +869,20 @@ impl DetSpatial {
         let Some(d) = self.debug.as_deref() else {
             return;
         };
-        if (what.contains(DebugWhat::GRID) || what.contains(DebugWhat::OCCUPANCY)) && !self.rows.is_empty() {
+        if (what.contains(DebugWhat::GRID) || what.contains(DebugWhat::OCCUPANCY))
+            && !self.grid.rows.is_empty()
+        {
             let mut y = f32::INFINITY;
-            for row in self.rows.iter().filter(|row| tame(&row.body)) {
+            for row in self.grid.rows.iter().filter(|row| tame(&row.body)) {
                 y = det_min(y, row.body.pos[1]);
             }
-            let g = &self.geometry;
+            let g = &self.grid.geometry;
             if let Some(grid) = GridShape::new(g.origin, g.inv_cell, g.dims, y) {
                 if what.contains(DebugWhat::GRID) {
                     grid.emit_bounds(sink);
                 }
                 let mut left = d.caps.cells;
-                self.for_each_cell_in_use(|cell, count| {
+                self.grid.for_each_cell_in_use(|cell, count| {
                     if left > 0 {
                         left -= 1;
                         grid.emit_cell(sink, what, cell as u64, count);
@@ -904,12 +896,631 @@ impl DetSpatial {
                     sink.circle(DebugKind::Query, record.center, record.r);
                 }
                 for &slot in &record.hits[..usize::from(record.kept)] {
-                    if let Some(row) = self.rows.get(slot as usize) {
+                    if let Some(row) = self.grid.rows.get(slot as usize) {
                         sink.line(DebugKind::QueryHit, record.center, row.body.pos);
                     }
                 }
             }
         }
+    }
+
+    /// Range gather into the `candidates` list ([`Self::within_mut`], which regathers after a
+    /// refile and resumes by slot).
+    fn list_candidates(&mut self, center: &BroadBody, r: f32, mask: u64) {
+        self.candidates.clear();
+        if !self.own_reader().gather_range(center, r, mask) {
+            return;
+        }
+        // Enumerating word bits produces ascending slots without sorting each query.
+        for (word_index, &bits) in self.scratch.candidate_bits.iter().enumerate() {
+            let mut remaining = bits;
+            while remaining != 0 {
+                self.candidates
+                    .push(word_index * 64 + remaining.trailing_zeros() as usize);
+                remaining &= remaining - 1;
+            }
+        }
+    }
+}
+
+impl SpatialReader<'_> {
+    /// Current row for a slot ([`DetSpatial::row`]).
+    pub fn row(&self, slot: usize) -> Option<&SpatialRow> {
+        self.grid.rows.get(slot)
+    }
+
+    /// [`DetSpatial::within`] through a shared index.
+    pub fn within(
+        &mut self,
+        center: BroadBody,
+        r: f32,
+        mask: u64,
+        mut visit: impl FnMut(usize) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        self.scratch.stats.queries += 1;
+        if let Some(d) = self.debug.as_deref_mut() {
+            d.begin(center.pos, r);
+        }
+        // The marked slots are visited straight from the bitset (ADR-8875): the same ascending
+        // sequence `gather` would list, without writing the candidate list first.
+        self.gather_range(&center, r, mask);
+        self.visit_marked(0, self.grid.rows.len(), &center, true, &mut visit)
+    }
+
+    /// [`DetSpatial::first_k_within`] through a shared index.
+    pub fn first_k_within(&mut self, center: BroadBody, r: f32, mask: u64, k: usize, out: &mut Vec<usize>) {
+        out.clear();
+        self.first_k_visit(&center, r, mask, |slot| {
+            if out.len() < k {
+                out.push(slot);
+            }
+            if out.len() == k {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+    }
+
+    /// [`DetSpatial::first_k_within_by`] through a shared index.
+    pub fn first_k_within_by(
+        &mut self,
+        center: BroadBody,
+        r: f32,
+        mask: u64,
+        k: usize,
+        out: &mut Vec<usize>,
+        mut accept: impl FnMut(usize) -> bool,
+    ) {
+        out.clear();
+        self.first_k_visit(&center, r, mask, |slot| {
+            if out.len() == k {
+                return ControlFlow::Break(());
+            }
+            if accept(slot) {
+                out.push(slot);
+            }
+            if out.len() == k {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        self.scratch.stats.hits += out.len() as u64;
+        if let Some(d) = self.debug.as_deref_mut() {
+            // Exact hits replace the conservative candidates `within` recorded.
+            d.set_hits(out);
+        }
+    }
+
+    /// [`DetSpatial::along_segment`] through a shared index.
+    pub fn along_segment(
+        &mut self,
+        from: BroadBody,
+        to: [f32; 2],
+        r: f32,
+        mask: u64,
+        mut visit: impl FnMut(usize) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        self.scratch.stats.segment_queries += 1;
+        if self.begin_gather(mask) {
+            match self.grid.segment_walk(&from, to, r) {
+                Some(walk) => self.walk_segment(walk),
+                None => self.gather_rect(self.grid.all_cells()),
+            }
+            self.gather_free_lists();
+        }
+        self.visit_marked(0, self.grid.rows.len(), &from, false, &mut visit)
+    }
+
+    /// [`DetSpatial::first_along_segment`] through a shared index.
+    pub fn first_along_segment(
+        &mut self,
+        from: BroadBody,
+        to: [f32; 2],
+        r: f32,
+        mask: u64,
+        mut accept: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        let mut found = None;
+        let _ = self.along_segment(from, to, r, mask, |slot| {
+            if accept(slot) {
+                found = Some(slot);
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        if found.is_some() {
+            self.scratch.stats.hits += 1;
+        }
+        found
+    }
+
+    /// [`DetSpatial::within_sector`] through a shared index.
+    pub fn within_sector(
+        &mut self,
+        apex: BroadBody,
+        dir: [f32; 2],
+        cos_half: f32,
+        r: f32,
+        mask: u64,
+        mut visit: impl FnMut(usize) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        self.scratch.stats.shape_queries += 1;
+        if self.begin_gather(mask) {
+            let bounds = self.grid.sector_bounds(&apex, dir, cos_half, r);
+            self.gather_rect(bounds);
+            self.gather_free_lists();
+        }
+        self.visit_marked(0, self.grid.rows.len(), &apex, false, &mut visit)
+    }
+
+    /// [`DetSpatial::within_box`] through a shared index.
+    pub fn within_box(
+        &mut self,
+        probe: BroadBody,
+        min: [f32; 2],
+        max: [f32; 2],
+        mask: u64,
+        mut visit: impl FnMut(usize) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        self.scratch.stats.shape_queries += 1;
+        if self.begin_gather(mask) {
+            let bounds = self.grid.box_bounds(min, max);
+            self.gather_rect(bounds);
+            self.gather_free_lists();
+        }
+        self.visit_marked(0, self.grid.rows.len(), &probe, false, &mut visit)
+    }
+
+    /// [`DetSpatial::nearest`] through a shared index.
+    pub fn nearest(
+        &mut self,
+        point: BroadBody,
+        mask: u64,
+        max_r: f32,
+        mut dist_fn: impl FnMut(usize) -> f32,
+    ) -> Option<usize> {
+        self.scratch.stats.queries += 1;
+        if max_r.is_nan() || max_r < 0.0 || self.grid.rows.is_empty() {
+            return None;
+        }
+        if let Some(d) = self.debug.as_deref_mut() {
+            d.begin(point.pos, max_r);
+        }
+        let bounds = self.grid.bounds(&point, max_r);
+        let cx = self.grid.geometry.coord(point.pos[0], 0);
+        let cz = self.grid.geometry.coord(point.pos[2], 1);
+        let rings = (cx - bounds[0])
+            .max(bounds[1] - cx)
+            .max(cz - bounds[2])
+            .max(bounds[3] - cz);
+        let mut best = None;
+        let mut best_d = max_r * max_r;
+        // Ring early-out (ADR-8875): every row in ring k or beyond lies farther than `RingCut`'s
+        // floor for ring k, so once that floor squared is above the incumbent, no later row can
+        // win or tie. Wild and large rows are not in the rings and are always tested below.
+        let cut = self.grid.ring_cut(&point);
+        self.scratch.nearest_floor_free = self.grid.floor_free(&point);
+        for ring in 0..=rings {
+            if let Some(cut) = cut
+                && cut.excludes(ring, best_d)
+            {
+                break;
+            }
+            self.scratch.stats.nearest_rings += 1;
+            ring_spans(bounds, [cx, cz], ring, |z, xa, xb| {
+                self.nearest_span([z, xa, xb], &point, mask, &mut dist_fn, &mut best, &mut best_d);
+            });
+        }
+        for list in [self.grid.config.max_cells, self.grid.large_list()] {
+            self.nearest_list(list, &point, mask, &mut dist_fn, &mut best, &mut best_d);
+        }
+        if let Some(slot) = best {
+            self.scratch.stats.hits += 1;
+            if let Some(d) = self.debug.as_deref_mut() {
+                d.hit(slot);
+            }
+        }
+        best
+    }
+
+    /// [`Self::within`]'s visit (same candidates, same ascending slot order, same counters and
+    /// debug records) with a gather that stops early (ADR-8875): the lists in the query's cell
+    /// rectangle (plus the wild and large lists) are read in ascending order of their lowest slot.
+    /// After reading list `i`, every candidate below the next list's lowest slot is already
+    /// marked, so those slots are visited before the next list is read. A `Break` from `visit`
+    /// (the k-th hit) leaves the remaining lists unread.
+    fn first_k_visit(
+        &mut self,
+        center: &BroadBody,
+        r: f32,
+        mask: u64,
+        mut visit: impl FnMut(usize) -> ControlFlow<()>,
+    ) {
+        self.scratch.stats.queries += 1;
+        if let Some(d) = self.debug.as_deref_mut() {
+            d.begin(center.pos, r);
+        }
+        if !self.begin_gather(mask) {
+            return;
+        }
+        let mut order = std::mem::take(&mut self.scratch.order);
+        order.clear();
+        let [x0, x1, z0, z1] = self.grid.bounds(center, r);
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let cell = (z * self.grid.geometry.dims[0] + x) as usize;
+                if self.grid.list_min[cell] != NONE {
+                    order.push(cell);
+                }
+            }
+        }
+        for list in [self.grid.config.max_cells, self.grid.large_list()] {
+            if self.grid.list_min[list] != NONE {
+                order.push(list);
+            }
+        }
+        // A slot sits in one list, so the lowest slots are distinct: the order is total.
+        order.sort_unstable_by_key(|&list| self.grid.list_min[list]);
+        let mut from = 0;
+        for (i, &list) in order.iter().enumerate() {
+            self.gather_cell(list);
+            self.scratch.stats.first_k_lists += 1;
+            let until = order
+                .get(i + 1)
+                .map_or(self.grid.rows.len(), |&next| self.grid.list_min[next]);
+            if self
+                .visit_marked(from, until, center, true, &mut visit)
+                .is_break()
+            {
+                break;
+            }
+            from = until;
+        }
+        self.scratch.order = order;
+    }
+    /// Cells `xa..=xb` of grid row `z`, in ascending x. While the lists are packed they are one
+    /// contiguous member span in the same order as cell by cell (ADR-10902).
+    fn nearest_span(
+        &mut self,
+        [z, xa, xb]: [i64; 3],
+        point: &BroadBody,
+        mask: u64,
+        dist_fn: &mut impl FnMut(usize) -> f32,
+        best: &mut Option<usize>,
+        best_d: &mut f32,
+    ) {
+        let row = z * self.grid.geometry.dims[0];
+        if self.grid.packed {
+            let span = self.grid.pack_first[(row + xa) as usize] as usize
+                ..self.grid.pack_first[(row + xb + 1) as usize] as usize;
+            self.nearest_members(span, point, mask, dist_fn, best, best_d);
+            return;
+        }
+        for x in xa..=xb {
+            self.nearest_list((row + x) as usize, point, mask, dist_fn, best, best_d);
+        }
+    }
+    /// The nearest test over packed members `span`, in member order.
+    fn nearest_members(
+        &mut self,
+        span: std::ops::Range<usize>,
+        point: &BroadBody,
+        mask: u64,
+        dist_fn: &mut impl FnMut(usize) -> f32,
+        best: &mut Option<usize>,
+        best_d: &mut f32,
+    ) {
+        let free = self.scratch.nearest_floor_free;
+        let mut delivered = 0_u64;
+        for m in &self.grid.members[span] {
+            if m.mask & mask != 0 && self.grid.same_floor(free, m.slot, point) {
+                delivered += 1;
+                let d = dist_fn(m.slot);
+                if d <= *best_d && (best.is_none() || d < *best_d || best.is_some_and(|old| m.slot < old)) {
+                    *best = Some(m.slot);
+                    *best_d = d;
+                }
+            }
+        }
+        self.scratch.stats.candidates += delivered;
+    }
+    fn nearest_list(
+        &mut self,
+        cell: usize,
+        point: &BroadBody,
+        mask: u64,
+        dist_fn: &mut impl FnMut(usize) -> f32,
+        best: &mut Option<usize>,
+        best_d: &mut f32,
+    ) {
+        if self.grid.packed {
+            self.nearest_members(self.grid.packed_range(cell), point, mask, dist_fn, best, best_d);
+            return;
+        }
+        let mut slot = self.grid.heads[cell];
+        while slot != NONE {
+            let link = self.grid.links[slot];
+            if link.mask & mask != 0 && self.grid.same_floor(self.scratch.nearest_floor_free, slot, point) {
+                self.scratch.stats.candidates += 1;
+                let d = dist_fn(slot);
+                if d <= *best_d && (best.is_none() || d < *best_d || best.is_some_and(|old| slot < old)) {
+                    *best = Some(slot);
+                    *best_d = d;
+                }
+            }
+            slot = link.next;
+        }
+    }
+    /// Mark the candidates of a range query; false when there are no rows.
+    fn gather_range(&mut self, center: &BroadBody, r: f32, mask: u64) -> bool {
+        if !self.begin_gather(mask) {
+            return false;
+        }
+        let bounds = self.grid.bounds(center, r);
+        self.gather_cells(bounds);
+        self.gather_free_lists();
+        true
+    }
+    /// Clear the candidate set and arm the gather for `mask`; false when there are no rows
+    /// (nothing to gather). Sizes the bitset to this index, so a scratch may come from another one.
+    fn begin_gather(&mut self, mask: u64) -> bool {
+        if self.grid.rows.is_empty() {
+            return false;
+        }
+        self.scratch
+            .candidate_bits
+            .resize(self.grid.rows.len().div_ceil(64), 0);
+        self.scratch.candidate_bits.fill(0);
+        self.scratch.gather_mask = mask;
+        true
+    }
+    /// Visit the marked slots in `[from, until)` in ascending order (the bit words enumerate them
+    /// sorted), applying the floor rule and counting each delivered candidate. The gather already
+    /// applied the mask (ADR-10175). Reading the bits in place, instead of first listing every slot,
+    /// lets a `Break` skip the rest (ADR-8875). `record` adds each delivered slot to the debug query
+    /// ring (range and first-k queries only).
+    fn visit_marked(
+        &mut self,
+        from: usize,
+        until: usize,
+        probe: &BroadBody,
+        record: bool,
+        visit: &mut impl FnMut(usize) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let free = self.grid.floor_free(probe);
+        // Hoisted out of the per-candidate loop (ADR-10902): the visitor cannot reach `self`, so
+        // the delivered count is added once on every exit and the debug ring is asked about once.
+        let record = record && self.debug.is_some();
+        let mut delivered = 0_u64;
+        let mut flow = ControlFlow::Continue(());
+        let mut at = from;
+        'words: while at < until {
+            let word = at / 64;
+            let base = word * 64;
+            let mut bits = self.scratch.candidate_bits[word] >> (at - base) << (at - base);
+            if until - base < 64 {
+                bits &= (1_u64 << (until - base)) - 1;
+            }
+            while bits != 0 {
+                let slot = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if !self.grid.same_floor(free, slot, probe) {
+                    continue;
+                }
+                delivered += 1;
+                if record && let Some(d) = self.debug.as_deref_mut() {
+                    d.hit(slot);
+                }
+                if visit(slot).is_break() {
+                    flow = ControlFlow::Break(());
+                    break 'words;
+                }
+            }
+            at = base + 64;
+        }
+        self.scratch.stats.candidates += delivered;
+        flow
+    }
+    /// Gather an inclusive cell rectangle (range queries; walked cells are not counted).
+    fn gather_cells(&mut self, rect: [i64; 4]) {
+        self.gather_rows(rect);
+    }
+    /// Mark every row of an inclusive cell rectangle. While the lists are packed, a rectangle row
+    /// `x0..=x1` of cells is one contiguous member span (cells pack in index order), so each row
+    /// of cells is marked in one pass instead of cell by cell (ADR-10902). Marking ORs bits and
+    /// counts matches, so the marked set and `marked` are the same in any order.
+    fn gather_rows(&mut self, [x0, x1, z0, z1]: [i64; 4]) {
+        if !self.grid.packed {
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    self.gather_cell((z * self.grid.geometry.dims[0] + x) as usize);
+                }
+            }
+            return;
+        }
+        if x0 > x1 {
+            return;
+        }
+        let dims0 = self.grid.geometry.dims[0];
+        for z in z0..=z1 {
+            let row = z * dims0;
+            let span = self.grid.pack_first[(row + x0) as usize] as usize
+                ..self.grid.pack_first[(row + x1 + 1) as usize] as usize;
+            self.gather_members(span);
+        }
+    }
+    /// Mark the packed members in `span` that share a bit with `gather_mask`. Branch-free per
+    /// member: a member whose mask misses ORs zero and counts zero (ADR-10902).
+    fn gather_members(&mut self, span: std::ops::Range<usize>) {
+        let mask = self.scratch.gather_mask;
+        let bits = &mut self.scratch.candidate_bits;
+        let mut marked = 0_u64;
+        for m in &self.grid.members[span] {
+            let hit = u64::from(m.mask & mask != 0);
+            bits[m.slot / 64] |= hit << (m.slot % 64);
+            marked += hit;
+        }
+        self.scratch.stats.marked += marked;
+    }
+    /// Gather the wild and large lists, whose rows are candidates of every query (ADR-8837).
+    fn gather_free_lists(&mut self) {
+        self.gather_cell(self.grid.config.max_cells);
+        self.gather_cell(self.grid.large_list());
+    }
+    /// Gather an inclusive cell rectangle (shape queries; counts walked cells).
+    fn gather_rect(&mut self, [x0, x1, z0, z1]: [i64; 4]) {
+        self.gather_rows([x0, x1, z0, z1]);
+        if x0 <= x1 && z0 <= z1 {
+            self.scratch.stats.cells_walked += ((x1 - x0 + 1) * (z1 - z0 + 1)) as u64;
+        }
+    }
+    /// Gather every cell within `k` cells of the walk over the segment clamped to the
+    /// grid. Rows outside the build bounds live in the clamped edge cells, and clamping
+    /// is 1-Lipschitz, so the clamped walk keeps every candidate. The clamped segment is
+    /// straight between the points where it crosses the grid's outer lines.
+    fn walk_segment(&mut self, w: SegmentWalk) {
+        let dims = self.grid.geometry.dims;
+        let size = [dims[0] as f64, dims[1] as f64];
+        let mut ts = [0.0_f64, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let mut n = 2;
+        for axis in [0_usize, 1] {
+            let du = w.b[axis] - w.a[axis];
+            if du != 0.0 {
+                for edge in [0.0, size[axis]] {
+                    let t = (edge - w.a[axis]) / du;
+                    if t > 0.0 && t < 1.0 {
+                        ts[n] = t;
+                        n += 1;
+                    }
+                }
+            }
+        }
+        // Insertion sort of at most six finite parameters.
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && ts[j - 1] > ts[j] {
+                ts.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let at = |t: f64| {
+            let p = if t >= 1.0 {
+                w.b
+            } else {
+                [w.a[0] + t * (w.b[0] - w.a[0]), w.a[1] + t * (w.b[1] - w.a[1])]
+            };
+            [
+                det_clamp_f64(p[0], 0.0, size[0]),
+                det_clamp_f64(p[1], 0.0, size[1]),
+            ]
+        };
+        let mut p = at(ts[0]);
+        let mut cur = [cell_of(p[0], dims[0]), cell_of(p[1], dims[1])];
+        let k = w.k;
+        self.gather_rect([
+            (cur[0] - k).max(0),
+            (cur[0] + k).min(dims[0] - 1),
+            (cur[1] - k).max(0),
+            (cur[1] + k).min(dims[1] - 1),
+        ]);
+        for &t in &ts[1..n] {
+            let q = at(t);
+            self.walk_piece(p, q, &mut cur, k);
+            p = q;
+        }
+    }
+    /// Amanatides-Woo cell walk from `p` to `q` (cell units, inside the grid box),
+    /// starting in `cur`, gathering the leading strip of the window at each step.
+    /// Steps are forced toward the end cell, so the walk always terminates there.
+    fn walk_piece(&mut self, p: [f64; 2], q: [f64; 2], cur: &mut [i64; 2], k: i64) {
+        let dims = self.grid.geometry.dims;
+        let end = [cell_of(q[0], dims[0]), cell_of(q[1], dims[1])];
+        let d = [q[0] - p[0], q[1] - p[1]];
+        let step = |axis: usize, cur: &[i64; 2]| if end[axis] > cur[axis] { 1 } else { -1 };
+        // Parameter at which the walk leaves the current cell on `axis`. Recomputed from
+        // the start point each step, so no error accumulates along long walks.
+        let leave = |axis: usize, cur: &[i64; 2]| {
+            let edge = if step(axis, cur) > 0 {
+                cur[axis] + 1
+            } else {
+                cur[axis]
+            };
+            (edge as f64 - p[axis]) / d[axis]
+        };
+        while *cur != end {
+            let axis = if cur[0] == end[0] {
+                1
+            } else if cur[1] == end[1] || leave(0, cur) <= leave(1, cur) {
+                0
+            } else {
+                1
+            };
+            let s = step(axis, cur);
+            cur[axis] += s;
+            let lead = cur[axis] + s * k;
+            if lead < 0 || lead >= dims[axis] {
+                continue;
+            }
+            let other = 1 - axis;
+            let lo = (cur[other] - k).max(0);
+            let hi = (cur[other] + k).min(dims[other] - 1);
+            for o in lo..=hi {
+                let (x, z) = if axis == 0 { (lead, o) } else { (o, lead) };
+                self.gather_cell((z * dims[0] + x) as usize);
+            }
+            self.scratch.stats.cells_walked += (hi - lo + 1) as u64;
+        }
+    }
+    /// Mark the cell's rows that share a bit with `gather_mask`.
+    fn gather_cell(&mut self, cell: usize) {
+        if self.grid.packed {
+            self.gather_members(self.grid.packed_range(cell));
+            return;
+        }
+        let mask = self.scratch.gather_mask;
+        let mut marked = 0;
+        let mut slot = self.grid.heads[cell];
+        while slot != NONE {
+            let link = &self.grid.links[slot];
+            if link.mask & mask != 0 {
+                self.scratch.candidate_bits[slot / 64] |= 1 << (slot % 64);
+                marked += 1;
+            }
+            slot = link.next;
+        }
+        self.scratch.stats.marked += marked;
+    }
+}
+
+impl Grid {
+    fn any_in_cell(
+        &self,
+        cell: usize,
+        center: &BroadBody,
+        mask: u64,
+        free: bool,
+        accept: &mut impl FnMut(usize) -> bool,
+    ) -> bool {
+        let Some(&head) = self.heads.get(cell) else {
+            return false;
+        };
+        if self.packed {
+            return self.members[self.packed_range(cell)]
+                .iter()
+                .any(|m| m.mask & mask != 0 && self.same_floor(free, m.slot, center) && accept(m.slot));
+        }
+        let mut slot = head;
+        while slot != NONE {
+            let link = &self.links[slot];
+            if link.mask & mask != 0 && self.same_floor(free, slot, center) && accept(slot) {
+                return true;
+            }
+            slot = link.next;
+        }
+        false
     }
 
     /// Each grid cell holding at least one row now: `(cell index, rows)`, ascending. The wild list
@@ -929,61 +1540,6 @@ impl DetSpatial {
         }
     }
 
-    /// [`Self::within`]'s visit (same candidates, same ascending slot order, same counters and
-    /// debug records) with a gather that stops early (ADR-8875): the lists in the query's cell
-    /// rectangle (plus the wild and large lists) are read in ascending order of their lowest slot.
-    /// After reading list `i`, every candidate below the next list's lowest slot is already
-    /// marked, so those slots are visited before the next list is read. A `Break` from `visit`
-    /// (the k-th hit) leaves the remaining lists unread.
-    fn first_k_visit(
-        &mut self,
-        center: &BroadBody,
-        r: f32,
-        mask: u64,
-        mut visit: impl FnMut(usize) -> ControlFlow<()>,
-    ) {
-        self.stats.queries += 1;
-        if let Some(d) = self.debug.as_deref_mut() {
-            d.begin(center.pos, r);
-        }
-        if !self.begin_gather(mask) {
-            return;
-        }
-        let mut order = std::mem::take(&mut self.order);
-        order.clear();
-        let [x0, x1, z0, z1] = self.bounds(center, r);
-        for z in z0..=z1 {
-            for x in x0..=x1 {
-                let cell = (z * self.geometry.dims[0] + x) as usize;
-                if self.list_min[cell] != NONE {
-                    order.push(cell);
-                }
-            }
-        }
-        for list in [self.config.max_cells, self.large_list()] {
-            if self.list_min[list] != NONE {
-                order.push(list);
-            }
-        }
-        // A slot sits in one list, so the lowest slots are distinct: the order is total.
-        order.sort_unstable_by_key(|&list| self.list_min[list]);
-        let mut from = 0;
-        for (i, &list) in order.iter().enumerate() {
-            self.gather_cell(list);
-            self.stats.first_k_lists += 1;
-            let until = order
-                .get(i + 1)
-                .map_or(self.rows.len(), |&next| self.list_min[next]);
-            if self
-                .visit_marked(from, until, center, true, &mut visit)
-                .is_break()
-            {
-                break;
-            }
-            from = until;
-        }
-        self.order = order;
-    }
     /// The ring early-out's inputs for this point, or `None` (no early-out) for a point that is
     /// not tame or a grid without finite cells (ADR-8875).
     fn ring_cut(&self, point: &BroadBody) -> Option<RingCut> {
@@ -1002,79 +1558,6 @@ impl DetSpatial {
             max_radius: self.max_radius,
             big,
         })
-    }
-    /// Cells `xa..=xb` of grid row `z`, in ascending x. While the lists are packed they are one
-    /// contiguous member span in the same order as cell by cell (ADR-10902).
-    fn nearest_span(
-        &mut self,
-        [z, xa, xb]: [i64; 3],
-        point: &BroadBody,
-        mask: u64,
-        dist_fn: &mut impl FnMut(usize) -> f32,
-        best: &mut Option<usize>,
-        best_d: &mut f32,
-    ) {
-        let row = z * self.geometry.dims[0];
-        if self.packed {
-            let span = self.pack_first[(row + xa) as usize] as usize
-                ..self.pack_first[(row + xb + 1) as usize] as usize;
-            self.nearest_members(span, point, mask, dist_fn, best, best_d);
-            return;
-        }
-        for x in xa..=xb {
-            self.nearest_list((row + x) as usize, point, mask, dist_fn, best, best_d);
-        }
-    }
-    /// The nearest test over packed members `span`, in member order.
-    fn nearest_members(
-        &mut self,
-        span: std::ops::Range<usize>,
-        point: &BroadBody,
-        mask: u64,
-        dist_fn: &mut impl FnMut(usize) -> f32,
-        best: &mut Option<usize>,
-        best_d: &mut f32,
-    ) {
-        let free = self.nearest_floor_free;
-        let mut delivered = 0_u64;
-        for m in &self.members[span] {
-            if m.mask & mask != 0 && self.same_floor(free, m.slot, point) {
-                delivered += 1;
-                let d = dist_fn(m.slot);
-                if d <= *best_d && (best.is_none() || d < *best_d || best.is_some_and(|old| m.slot < old)) {
-                    *best = Some(m.slot);
-                    *best_d = d;
-                }
-            }
-        }
-        self.stats.candidates += delivered;
-    }
-    fn nearest_list(
-        &mut self,
-        cell: usize,
-        point: &BroadBody,
-        mask: u64,
-        dist_fn: &mut impl FnMut(usize) -> f32,
-        best: &mut Option<usize>,
-        best_d: &mut f32,
-    ) {
-        if self.packed {
-            self.nearest_members(self.packed_range(cell), point, mask, dist_fn, best, best_d);
-            return;
-        }
-        let mut slot = self.heads[cell];
-        while slot != NONE {
-            let link = self.links[slot];
-            if link.mask & mask != 0 && self.same_floor(self.nearest_floor_free, slot, point) {
-                self.stats.candidates += 1;
-                let d = dist_fn(slot);
-                if d <= *best_d && (best.is_none() || d < *best_d || best.is_some_and(|old| slot < old)) {
-                    *best = Some(slot);
-                    *best_d = d;
-                }
-            }
-            slot = link.next;
-        }
     }
     fn matches(&self, slot: usize, center: &BroadBody, mask: u64) -> bool {
         let row = &self.rows[slot];
@@ -1130,9 +1613,9 @@ impl DetSpatial {
         };
         self.list_min[cell] = self.list_min[cell].min(slot);
         if cell == self.config.max_cells {
-            self.stats.wild_rows += 1;
+            self.wild_rows += 1;
         } else if cell == self.large_list() {
-            self.stats.large_rows += 1;
+            self.large_rows += 1;
         }
     }
     fn unfile(&mut self, slot: usize) {
@@ -1155,9 +1638,9 @@ impl DetSpatial {
             self.list_min[cell] = low;
         }
         if cell == self.config.max_cells {
-            self.stats.wild_rows -= 1;
+            self.wild_rows -= 1;
         } else if cell == self.large_list() {
-            self.stats.large_rows -= 1;
+            self.large_rows -= 1;
         }
     }
     fn bounds(&self, center: &BroadBody, r: f32) -> [i64; 4] {
@@ -1176,138 +1659,8 @@ impl DetSpatial {
             self.geometry.coord(z + reach + pz, 1),
         ]
     }
-    /// Range gather into the `candidates` list ([`Self::within_mut`], which regathers after a
-    /// refile and resumes by slot).
-    fn gather(&mut self, center: &BroadBody, r: f32, mask: u64) {
-        if !self.begin_gather(mask) {
-            return;
-        }
-        let bounds = self.bounds(center, r);
-        self.gather_cells(bounds);
-        self.gather_free_lists();
-        // Enumerating word bits produces ascending slots without sorting each query.
-        for (word_index, &bits) in self.candidate_bits.iter().enumerate() {
-            let mut remaining = bits;
-            while remaining != 0 {
-                self.candidates
-                    .push(word_index * 64 + remaining.trailing_zeros() as usize);
-                remaining &= remaining - 1;
-            }
-        }
-    }
-    /// Clear the candidate set and arm the gather for `mask`; false when there are no rows
-    /// (nothing to gather).
-    fn begin_gather(&mut self, mask: u64) -> bool {
-        self.candidates.clear();
-        if self.rows.is_empty() {
-            return false;
-        }
-        self.candidate_bits.fill(0);
-        self.gather_mask = mask;
-        true
-    }
-    /// Visit the marked slots in `[from, until)` in ascending order (the bit words enumerate them
-    /// sorted), applying the floor rule and counting each delivered candidate. The gather already
-    /// applied the mask (ADR-10175). Reading the bits in place, instead of first listing every slot,
-    /// lets a `Break` skip the rest (ADR-8875). `record` adds each delivered slot to the debug query
-    /// ring (range and first-k queries only).
-    fn visit_marked(
-        &mut self,
-        from: usize,
-        until: usize,
-        probe: &BroadBody,
-        record: bool,
-        visit: &mut impl FnMut(usize) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
-        let free = self.floor_free(probe);
-        // Hoisted out of the per-candidate loop (ADR-10902): the visitor cannot reach `self`, so
-        // the delivered count is added once on every exit and the debug ring is asked about once.
-        let record = record && self.debug.is_some();
-        let mut delivered = 0_u64;
-        let mut flow = ControlFlow::Continue(());
-        let mut at = from;
-        'words: while at < until {
-            let word = at / 64;
-            let base = word * 64;
-            let mut bits = self.candidate_bits[word] >> (at - base) << (at - base);
-            if until - base < 64 {
-                bits &= (1_u64 << (until - base)) - 1;
-            }
-            while bits != 0 {
-                let slot = base + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                if !self.same_floor(free, slot, probe) {
-                    continue;
-                }
-                delivered += 1;
-                if record && let Some(d) = self.debug.as_deref_mut() {
-                    d.hit(slot);
-                }
-                if visit(slot).is_break() {
-                    flow = ControlFlow::Break(());
-                    break 'words;
-                }
-            }
-            at = base + 64;
-        }
-        self.stats.candidates += delivered;
-        flow
-    }
-    /// Gather an inclusive cell rectangle (range queries; walked cells are not counted).
-    fn gather_cells(&mut self, rect: [i64; 4]) {
-        self.gather_rows(rect);
-    }
-    /// Mark every row of an inclusive cell rectangle. While the lists are packed, a rectangle row
-    /// `x0..=x1` of cells is one contiguous member span (cells pack in index order), so each row
-    /// of cells is marked in one pass instead of cell by cell (ADR-10902). Marking ORs bits and
-    /// counts matches, so the marked set and `marked` are the same in any order.
-    fn gather_rows(&mut self, [x0, x1, z0, z1]: [i64; 4]) {
-        if !self.packed {
-            for z in z0..=z1 {
-                for x in x0..=x1 {
-                    self.gather_cell((z * self.geometry.dims[0] + x) as usize);
-                }
-            }
-            return;
-        }
-        if x0 > x1 {
-            return;
-        }
-        let dims0 = self.geometry.dims[0];
-        for z in z0..=z1 {
-            let row = z * dims0;
-            let span = self.pack_first[(row + x0) as usize] as usize
-                ..self.pack_first[(row + x1 + 1) as usize] as usize;
-            self.gather_members(span);
-        }
-    }
-    /// Mark the packed members in `span` that share a bit with `gather_mask`. Branch-free per
-    /// member: a member whose mask misses ORs zero and counts zero (ADR-10902).
-    fn gather_members(&mut self, span: std::ops::Range<usize>) {
-        let mask = self.gather_mask;
-        let bits = &mut self.candidate_bits;
-        let mut marked = 0_u64;
-        for m in &self.members[span] {
-            let hit = u64::from(m.mask & mask != 0);
-            bits[m.slot / 64] |= hit << (m.slot % 64);
-            marked += hit;
-        }
-        self.stats.marked += marked;
-    }
-    /// Gather the wild and large lists, whose rows are candidates of every query (ADR-8837).
-    fn gather_free_lists(&mut self) {
-        self.gather_cell(self.config.max_cells);
-        self.gather_cell(self.large_list());
-    }
     fn all_cells(&self) -> [i64; 4] {
         [0, self.geometry.dims[0] - 1, 0, self.geometry.dims[1] - 1]
-    }
-    /// Gather an inclusive cell rectangle (shape queries; counts walked cells).
-    fn gather_rect(&mut self, [x0, x1, z0, z1]: [i64; 4]) {
-        self.gather_rows([x0, x1, z0, z1]);
-        if x0 <= x1 && z0 <= z1 {
-            self.stats.cells_walked += ((x1 - x0 + 1) * (z1 - z0 + 1)) as u64;
-        }
     }
     /// Cell rectangle of the world box `[lo - pad, hi + pad]`. Monotone `coord` keeps it
     /// conservative; infinities clamp to the grid edge. A NaN scans every cell.
@@ -1410,103 +1763,6 @@ impl DetSpatial {
             k: reach_cells as i64 + 1,
         })
     }
-    /// Gather every cell within `k` cells of the walk over the segment clamped to the
-    /// grid. Rows outside the build bounds live in the clamped edge cells, and clamping
-    /// is 1-Lipschitz, so the clamped walk keeps every candidate. The clamped segment is
-    /// straight between the points where it crosses the grid's outer lines.
-    fn walk_segment(&mut self, w: SegmentWalk) {
-        let dims = self.geometry.dims;
-        let size = [dims[0] as f64, dims[1] as f64];
-        let mut ts = [0.0_f64, 1.0, 1.0, 1.0, 1.0, 1.0];
-        let mut n = 2;
-        for axis in [0_usize, 1] {
-            let du = w.b[axis] - w.a[axis];
-            if du != 0.0 {
-                for edge in [0.0, size[axis]] {
-                    let t = (edge - w.a[axis]) / du;
-                    if t > 0.0 && t < 1.0 {
-                        ts[n] = t;
-                        n += 1;
-                    }
-                }
-            }
-        }
-        // Insertion sort of at most six finite parameters.
-        for i in 1..n {
-            let mut j = i;
-            while j > 0 && ts[j - 1] > ts[j] {
-                ts.swap(j - 1, j);
-                j -= 1;
-            }
-        }
-        let at = |t: f64| {
-            let p = if t >= 1.0 {
-                w.b
-            } else {
-                [w.a[0] + t * (w.b[0] - w.a[0]), w.a[1] + t * (w.b[1] - w.a[1])]
-            };
-            [
-                det_clamp_f64(p[0], 0.0, size[0]),
-                det_clamp_f64(p[1], 0.0, size[1]),
-            ]
-        };
-        let mut p = at(ts[0]);
-        let mut cur = [cell_of(p[0], dims[0]), cell_of(p[1], dims[1])];
-        let k = w.k;
-        self.gather_rect([
-            (cur[0] - k).max(0),
-            (cur[0] + k).min(dims[0] - 1),
-            (cur[1] - k).max(0),
-            (cur[1] + k).min(dims[1] - 1),
-        ]);
-        for &t in &ts[1..n] {
-            let q = at(t);
-            self.walk_piece(p, q, &mut cur, k);
-            p = q;
-        }
-    }
-    /// Amanatides-Woo cell walk from `p` to `q` (cell units, inside the grid box),
-    /// starting in `cur`, gathering the leading strip of the window at each step.
-    /// Steps are forced toward the end cell, so the walk always terminates there.
-    fn walk_piece(&mut self, p: [f64; 2], q: [f64; 2], cur: &mut [i64; 2], k: i64) {
-        let dims = self.geometry.dims;
-        let end = [cell_of(q[0], dims[0]), cell_of(q[1], dims[1])];
-        let d = [q[0] - p[0], q[1] - p[1]];
-        let step = |axis: usize, cur: &[i64; 2]| if end[axis] > cur[axis] { 1 } else { -1 };
-        // Parameter at which the walk leaves the current cell on `axis`. Recomputed from
-        // the start point each step, so no error accumulates along long walks.
-        let leave = |axis: usize, cur: &[i64; 2]| {
-            let edge = if step(axis, cur) > 0 {
-                cur[axis] + 1
-            } else {
-                cur[axis]
-            };
-            (edge as f64 - p[axis]) / d[axis]
-        };
-        while *cur != end {
-            let axis = if cur[0] == end[0] {
-                1
-            } else if cur[1] == end[1] || leave(0, cur) <= leave(1, cur) {
-                0
-            } else {
-                1
-            };
-            let s = step(axis, cur);
-            cur[axis] += s;
-            let lead = cur[axis] + s * k;
-            if lead < 0 || lead >= dims[axis] {
-                continue;
-            }
-            let other = 1 - axis;
-            let lo = (cur[other] - k).max(0);
-            let hi = (cur[other] + k).min(dims[other] - 1);
-            for o in lo..=hi {
-                let (x, z) = if axis == 0 { (lead, o) } else { (o, lead) };
-                self.gather_cell((z * dims[0] + x) as usize);
-            }
-            self.stats.cells_walked += (hi - lo + 1) as u64;
-        }
-    }
     /// Copy the cell lists into `members`, cell by cell (a counting sort), keeping each list's
     /// order: `file` prepends, so a list right after a build runs from its highest slot down, and
     /// placing slots from the highest down reproduces that. `used` grid cells, then the wild list,
@@ -1563,26 +1819,8 @@ impl DetSpatial {
         };
         self.pack_first[i] as usize..self.pack_first[i + 1] as usize
     }
-    /// Mark the cell's rows that share a bit with `gather_mask`.
-    fn gather_cell(&mut self, cell: usize) {
-        if self.packed {
-            self.gather_members(self.packed_range(cell));
-            return;
-        }
-        let mask = self.gather_mask;
-        let mut marked = 0;
-        let mut slot = self.heads[cell];
-        while slot != NONE {
-            let link = &self.links[slot];
-            if link.mask & mask != 0 {
-                self.candidate_bits[slot / 64] |= 1 << (slot % 64);
-                marked += 1;
-            }
-            slot = link.next;
-        }
-        self.stats.marked += marked;
-    }
 }
+
 /// Cell-space segment for [`DetSpatial::along_segment`]'s walk.
 #[derive(Debug, Clone, Copy)]
 struct SegmentWalk {

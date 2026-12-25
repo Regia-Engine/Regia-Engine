@@ -39,10 +39,18 @@ use regia_net::predict::{ClientPrediction, PredictionStats, ServerPrediction};
 use regia_net::runtime::{NetNode, ensure_resources};
 use regia_net::settings::NetSettings;
 use regia_net::testing::NetProcess;
-use regia_net::{LinkClock, LinkOptions, LinkStats, NetGame, NetLink, PeerId};
+use regia_net::{InputTiming, LinkClock, LinkOptions, LinkStats, NetGame, NetLink, PeerId};
 use serde::{Deserialize, Serialize};
 
 use super::impair::{Direction, EndpointId, ImpairedNet, LinkPhase, LinkSpec, SoakRng};
+
+/// The heap the server process's updates allocate (a [`regia_core::memory::MemoryOwner`]: counted
+/// when a `TaggingAllocator` is the global allocator, nothing otherwise).
+pub static SERVER_HEAP: regia_core::memory::MemoryOwner =
+    regia_core::memory::MemoryOwner::new(regia_core::memory::Subsystem::Unscoped, "net_soak.server");
+/// The heap the client processes' updates allocate (see [`SERVER_HEAP`]).
+pub static CLIENTS_HEAP: regia_core::memory::MemoryOwner =
+    regia_core::memory::MemoryOwner::new(regia_core::memory::Subsystem::Unscoped, "net_soak.clients");
 
 /// One tick of every process's own clock at 60 Hz, microseconds (59.9988 Hz: an integer period
 /// keeps the link clock and the schedule exact; every process uses the same one).
@@ -336,6 +344,22 @@ struct Track {
     events_dropped: u64,
 }
 
+impl Track {
+    /// Heap bytes held by the samples and events, which grow with every update after warmup.
+    fn heap_bytes(&self) -> usize {
+        fn held<T>(v: &Vec<T>) -> usize {
+            v.capacity() * std::mem::size_of::<T>()
+        }
+        held(&self.lead_errors)
+            + held(&self.rtt_errors)
+            + held(&self.rtt_series)
+            + held(&self.correction_sizes)
+            + held(&self.lead_series)
+            + held(&self.events)
+            + self.events.iter().map(|e| e.kind.capacity()).sum::<usize>()
+    }
+}
+
 /// One process of the hub: its world and schedule, its endpoint and its clock.
 struct Member {
     proc: NetProcess,
@@ -378,17 +402,32 @@ impl Member {
     fn update(&mut self) {
         let n = self.ticks_per_update.max(1);
         let world = &mut self.proc.world;
-        net_link_receive(world);
+        {
+            let _span = tracing::debug_span!("net_soak_receive").entered();
+            static LINK_RECEIVE: regia_core::memory::CallFrame =
+                regia_core::memory::CallFrame::new("net_link_receive");
+            let _frame = regia_core::memory::frame(&LINK_RECEIVE);
+            net_link_receive(world);
+        }
         // `LinkInterpolationPlugin`'s arrival stamp, on this process's link clock.
         if let Some(now) = world.get_resource::<NetLink>().map(|l| l.now_ms() as f64)
             && let Some(mut ni) = world.get_resource_mut::<NetInterpolation>()
         {
             ni.now_ms = now;
         }
-        for _ in 0..n {
-            self.proc.tick();
+        {
+            let _span = tracing::debug_span!("net_soak_simulate", ticks = n).entered();
+            for _ in 0..n {
+                self.proc.tick();
+            }
         }
-        net_link_flush(&mut self.proc.world);
+        {
+            let _span = tracing::debug_span!("net_soak_flush").entered();
+            static LINK_FLUSH: regia_core::memory::CallFrame =
+                regia_core::memory::CallFrame::new("net_link_flush");
+            let _frame = regia_core::memory::frame(&LINK_FLUSH);
+            net_link_flush(&mut self.proc.world);
+        }
         self.updates += 1;
         self.ticks += u64::from(n);
         if let Some((digest, chain)) = self.digest.as_mut() {
@@ -609,6 +648,52 @@ impl TimedHub {
         Ok(i)
     }
 
+    /// Rebuilds a disconnected client's world and connects a fresh session on the same endpoint.
+    /// The slot, impairment stream and access-link queue survive; gameplay schedules, prediction
+    /// history, capture state and time-report counters start empty. Configure gameplay again
+    /// after this call. This is a fresh admission, not a resume of the old peer identity.
+    ///
+    /// # Errors
+    ///
+    /// The index is invalid, the old link still runs, or the replacement link cannot start.
+    pub fn rejoin_client<G: NetGame<Message = NetFrame, JoinData = ()>>(
+        &mut self,
+        i: usize,
+    ) -> Result<(), TimedError> {
+        let _span = tracing::info_span!("net_soak_fresh_rejoin", client = i).entered();
+        let c = self.clients.get(i).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "client index out of range")
+        })?;
+        if c.proc.world.resource::<NetLink>().role() != "idle" {
+            return Err(TimedError::Link(LinkError::AlreadyRunning));
+        }
+        let mut world = new_world(NetMode::Client, self.setup);
+        let ticks_per_update = self.options.ticks_per_update.max(1);
+        world.resource_mut::<NetLink>().connect::<G>(
+            Box::new(self.net.socket(c.ep)),
+            SocketAddr::from(TIMED_SERVER_ADDR),
+            &link_options(1_000 + self.now_us / 1000, ticks_per_update),
+        )?;
+        let replacement = Member {
+            proc: NetProcess {
+                world,
+                gameplay: Schedule::default(),
+                peer: PeerId::SERVER,
+                connected: false,
+            },
+            ep: c.ep,
+            spec: c.spec.clone(),
+            phase_us: self.now_us + 1 + self.rng.up_to(TICK_US - 2),
+            ticks_per_update,
+            updates: 0,
+            ticks: 0,
+            track: Track::default(),
+            digest: None,
+        };
+        self.clients[i] = replacement;
+        Ok(())
+    }
+
     /// Captures client `i` through its [`NetLink`] (ADR-8890): a ring of `ring_bytes` gets every
     /// packet it receives, its receive and flush times and its end, and after each of its updates
     /// a frame marker with `digest` chained over the updates. Call it right after the client was
@@ -641,6 +726,18 @@ impl TimedHub {
     /// The impairment network (counters per endpoint).
     pub fn net(&self) -> &ImpairedNet {
         &self.net
+    }
+
+    /// Heap bytes the harness holds for its own measurements: every process's time samples and
+    /// events, and the network's per-second traffic counters. Both grow for as long as the hub
+    /// runs, so a heap measurement of the engine subtracts the change in this over the same
+    /// window.
+    pub fn telemetry_bytes(&self) -> usize {
+        self.net.stats_heap_bytes()
+            + std::iter::once(&self.server)
+                .chain(&self.clients)
+                .map(|m| m.track.heap_bytes())
+                .sum::<usize>()
     }
 
     /// Virtual time, microseconds.
@@ -721,6 +818,17 @@ impl TimedHub {
             .and_then(|s| s.link)
     }
 
+    /// Client `i`'s input timing: lead, copies and input send interval (`None` before it
+    /// connected).
+    pub fn client_input_timing(&self, i: usize) -> Option<InputTiming> {
+        self.clients[i]
+            .proc
+            .world
+            .get_resource::<NetLink>()
+            .and_then(NetLink::status)
+            .and_then(|s| s.input_timing)
+    }
+
     /// The server transport's link counters for client `i` (from the server's endpoint report;
     /// `None` before it joined).
     pub fn server_link_stats(&self, i: usize) -> Option<LinkStats> {
@@ -795,6 +903,7 @@ impl TimedHub {
     }
 
     fn update_server(&mut self) {
+        let _span = tracing::debug_span!("net_soak_server_update").entered();
         let before_tick = self.server_tick();
         let players: Vec<(usize, NetPlayerId, Option<u32>)> = self
             .clients
@@ -807,7 +916,10 @@ impl TimedHub {
                 Some((i, player, self.newest_input(player)))
             })
             .collect();
-        self.server.update();
+        {
+            let _heap = regia_core::memory::enter_owner(&SERVER_HEAP);
+            self.server.update();
+        }
         for (i, player, newest_before) in players {
             let newest = self.newest_input(player);
             let c = &mut self.clients[i];
@@ -841,6 +953,7 @@ impl TimedHub {
     }
 
     fn update_client(&mut self, i: usize) {
+        let _span = tracing::debug_span!("net_soak_client_update", client = i).entered();
         let now_us = self.now_us;
         let warmup_us = self.options.warmup_ms * 1000;
         let server_ticks = self.server.ticks;
@@ -855,7 +968,10 @@ impl TimedHub {
                 .map_or((0, 0), |p| (p.missing, p.late))
         });
         let c = &mut self.clients[i];
-        c.update();
+        {
+            let _heap = regia_core::memory::enter_owner(&CLIENTS_HEAP);
+            c.update();
+        }
         let connected = c
             .proc
             .world

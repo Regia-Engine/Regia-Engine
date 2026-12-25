@@ -38,6 +38,52 @@ const MAX_REACH: usize = 256;
 /// Version-2 notices kept until [`HubLobbyBackend::take_notices`].
 const MAX_NOTICES: usize = 64;
 
+/// Caps on what a [`HubLobbyBackend`] mirrors from the hub: directory cards, presence rows and
+/// rooms. A hub, or anything answering on its key, that sends more than the caps cannot grow the
+/// client without bound (ADR-16453).
+///
+/// Past a cap a new entry is refused and counted ([`HubLobbyBackend::mirror_drops`]); entries
+/// already held still take updates and removals, so a removal makes room for a later new entry,
+/// and a snapshot (`reset`) starts the count again. The defaults are above what a sanitized hub
+/// sends: a hub lists at most 65 536 lobbies, and a client is in one lobby (a dedicated server in
+/// one per assigned lobby, 256 being the default hub lobby cap).
+///
+/// `non_exhaustive`: start from [`HubClientLimits::default`] and set fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HubClientLimits {
+    /// Most directory cards kept ([`HubLobbyBackend::directory`]). Default 65 536.
+    pub max_directory: usize,
+    /// Most presence rows kept ([`HubLobbyBackend::players`]). Default 65 536.
+    pub max_players: usize,
+    /// Most lobbies the client holds as a member or an assigned server. Default 256.
+    pub max_rooms: usize,
+}
+
+impl Default for HubClientLimits {
+    fn default() -> Self {
+        Self {
+            max_directory: 1 << 16,
+            max_players: 1 << 16,
+            max_rooms: 256,
+        }
+    }
+}
+
+/// Entries a [`HubLobbyBackend`] refused at its [`HubClientLimits`] since it connected.
+///
+/// `non_exhaustive`: a struct pattern in another crate needs `..`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HubMirrorDrops {
+    /// Directory cards refused at [`HubClientLimits::max_directory`].
+    pub directory: u64,
+    /// Presence rows refused at [`HubClientLimits::max_players`].
+    pub players: u64,
+    /// Room snapshots and server assignments refused at [`HubClientLimits::max_rooms`].
+    pub rooms: u64,
+}
+
 /// A member's ask for a path, as the owner sees it ([`HubLobbyBackend::reach_asks`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReachAsk {
@@ -106,9 +152,13 @@ pub struct LocalBinding {
     pub proof: Vec<u8>,
 }
 
-/// A version-2 notice. None of these carry an address.
+/// A version-2 or version-3 notice. None of these carry an address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HubNotice {
+    /// The hub operator's notice changed (hub wire 3, ADR-16453): the new text, or `None` when
+    /// the operator cleared it. Only a change is reported; [`HubLobbyBackend::notice`] holds the
+    /// text in force.
+    Operator(Option<String>),
     /// A bound server came online.
     ServerOnline(ServerNotice),
     /// A bound server went offline.
@@ -233,6 +283,8 @@ pub struct HubClientConfig {
     /// (ADR-11065). Off by default; [`HubLobbyBackend::watch_presence`] changes it later. Leave it
     /// off against a hub older than v0.8.1, which does not know the request.
     pub watch_presence: bool,
+    /// Caps on the mirrored directory, presence rows and rooms (ADR-16453).
+    pub limits: HubClientLimits,
 }
 
 /// The link to the hub.
@@ -282,8 +334,15 @@ struct Inner<S: DatagramSocket> {
     /// Codec generation the hub speaks. `1` until [`HubLobbyBackend::note_hub_game_version`]
     /// sees game version `"2"`.
     hub_wire: u32,
-    /// Whether this session has sent `AnnounceWire` for generation 2.
+    /// Whether this session has sent `AnnounceWire` for generation 2 (and the generation-3 probe
+    /// after it).
     announced: bool,
+    /// The generation-3 announcement awaits the hub's answer: a [`HubEvent::Notice`] (accepted)
+    /// or one `hub_needs_wire_v2` refusal (a hub that knows generation 2 only), which is not an
+    /// error.
+    probing_v3: bool,
+    /// The operator notice the hub last sent (wire 3).
+    operator_notice: Option<String>,
     /// Lobbies this session hosts as the dedicated server (`LobbyAssigned`).
     assigned: BTreeSet<LobbyId>,
     /// Dedicated servers from the directory. Empty on a wire-1 mirror.
@@ -293,6 +352,8 @@ struct Inner<S: DatagramSocket> {
     /// Version-2 notices not yet taken.
     notices: VecDeque<HubNotice>,
     watch_presence: bool,
+    limits: HubClientLimits,
+    drops: HubMirrorDrops,
 }
 
 /// A [`LobbyBackend`] served by a self-hosted hub ([`super::HubHost`]): lobbies, a directory with
@@ -363,11 +424,15 @@ impl<S: DatagramSocket> HubLobbyBackend<S> {
                 last_error: None,
                 hub_wire: super::wire::HUB_WIRE_VERSION_V1,
                 announced: false,
+                probing_v3: false,
+                operator_notice: None,
                 assigned: BTreeSet::new(),
                 servers: Vec::new(),
                 bindings: Vec::new(),
                 notices: VecDeque::new(),
                 watch_presence: config.watch_presence,
+                limits: config.limits,
+                drops: HubMirrorDrops::default(),
             }),
         })
     }
@@ -651,9 +716,17 @@ impl<S: DatagramSocket> HubLobbyBackend<S> {
         inner.send(HubRequest::CloseLobby { lobby })
     }
 
-    /// Drains version-2 notices (server online, grace, binding). None carry an address.
+    /// Drains version-2 and version-3 notices (server online, grace, binding, operator). None
+    /// carry an address.
     pub fn take_notices(&self) -> Vec<HubNotice> {
         self.lock().notices.drain(..).collect()
+    }
+
+    /// The hub operator's notice in force (ADR-16453), or `None`. Only a hub that speaks wire 3
+    /// sends one, after this client learned the hub's game version
+    /// ([`HubLobbyBackend::note_hub_game_version`]); against an older hub it stays `None`.
+    pub fn notice(&self) -> Option<String> {
+        self.lock().operator_notice.clone()
     }
 
     /// Dedicated servers the directory listed. `lobby.hub_servers` on the client mirror.
@@ -707,6 +780,26 @@ impl<S: DatagramSocket> HubLobbyBackend<S> {
         let inner = self.lock();
         (inner.dir_gen, inner.presence_gen)
     }
+
+    /// Directory cards held, at most [`HubClientLimits::max_directory`].
+    pub fn directory_len(&self) -> usize {
+        self.lock().directory.len()
+    }
+
+    /// Presence rows held, at most [`HubClientLimits::max_players`].
+    pub fn players_len(&self) -> usize {
+        self.lock().players.len()
+    }
+
+    /// Lobbies held as a member or an assigned server, at most [`HubClientLimits::max_rooms`].
+    pub fn rooms_len(&self) -> usize {
+        self.lock().rooms.len()
+    }
+
+    /// Entries refused at the [`HubClientLimits`] since the backend connected.
+    pub fn mirror_drops(&self) -> HubMirrorDrops {
+        self.lock().drops
+    }
 }
 
 impl<S: DatagramSocket> Inner<S> {
@@ -744,14 +837,26 @@ impl<S: DatagramSocket> Inner<S> {
         {
             return;
         }
+        let _ = self.announce_wire();
+    }
+
+    /// Announces generation 2, then generation 3 (ADR-16453). A hub that knows only generation 2
+    /// refuses the second with `hub_needs_wire_v2` and keeps the link on 2, so the pair works
+    /// against both; `probing_v3` lets that one refusal pass without an error.
+    fn announce_wire(&mut self) -> Result<(), LobbyError> {
+        self.transmit(HubRequest::AnnounceWire {
+            version: super::wire::HUB_WIRE_VERSION as u8,
+        })?;
+        self.announced = true;
         if self
             .transmit(HubRequest::AnnounceWire {
-                version: super::wire::HUB_WIRE_VERSION as u8,
+                version: super::wire::HUB_WIRE_VERSION_V3 as u8,
             })
             .is_ok()
         {
-            self.announced = true;
+            self.probing_v3 = true;
         }
+        Ok(())
     }
 
     fn transmit(&mut self, rq: HubRequest) -> Result<(), LobbyError> {
@@ -763,10 +868,7 @@ impl<S: DatagramSocket> Inner<S> {
             return Err(HubError::NeedsWireV2.to_lobby());
         }
         if v2 && !self.announced {
-            self.transmit(HubRequest::AnnounceWire {
-                version: super::wire::HUB_WIRE_VERSION as u8,
-            })?;
-            self.announced = true;
+            self.announce_wire()?;
         }
         self.last_sent_ms = self.clock.now_ms();
         self.client
@@ -820,10 +922,15 @@ impl<S: DatagramSocket> Inner<S> {
     /// A lobby the hub assigned to this server, before any room snapshot. The owner id stays
     /// empty so a player-owner check still fails; the ask and the plan are not dropped.
     fn note_assigned(&mut self, lobby: LobbyId) {
-        self.assigned.insert(lobby);
         if self.rooms.contains_key(&lobby) {
+            self.assigned.insert(lobby);
             return;
         }
+        if self.rooms.len() >= self.limits.max_rooms {
+            self.drops.rooms += 1;
+            return;
+        }
+        self.assigned.insert(lobby);
         self.rooms.insert(
             lobby,
             LobbyInfo {
@@ -954,6 +1061,14 @@ impl<S: DatagramSocket> Inner<S> {
                 self.handle = handle;
                 self.idle_ms = idle_ms;
                 self.link = HubLinkState::Connected;
+                // A client that knows the hub speaks generation 2 announces at once, so the hub's
+                // operator notice arrives with the session.
+                if self.hub_wire >= super::wire::HUB_WIRE_VERSION
+                    && !self.announced
+                    && let Err(e) = self.announce_wire()
+                {
+                    self.last_error = Some(e.to_string());
+                }
                 if self.watch_presence
                     && let Err(e) = self.transmit(HubRequest::WatchPresence(true))
                 {
@@ -1184,6 +1299,20 @@ impl<S: DatagramSocket> Inner<S> {
                     self.event(LobbyEvent::Reached { lobby, member, path });
                 }
             }
+            HubEvent::Refused { code } if self.probing_v3 && code == HubError::NeedsWireV2.code() => {
+                // A hub that knows generation 2 only refused the generation-3 announcement; the
+                // link stays on generation 2 and no notice will come.
+                self.probing_v3 = false;
+            }
+            HubEvent::Notice(notice) => {
+                self.probing_v3 = false;
+                if notice != self.operator_notice {
+                    self.operator_notice = notice.clone();
+                    // Only the latest operator notice matters: an older one still queued goes.
+                    self.notices.retain(|n| !matches!(n, HubNotice::Operator(_)));
+                    self.push_notice(HubNotice::Operator(notice));
+                }
+            }
             HubEvent::Refused { code } => {
                 if self.member.is_none() {
                     // The hello was refused: no session will come on this link.
@@ -1232,17 +1361,30 @@ impl<S: DatagramSocket> Inner<S> {
             self.players.clear();
             self.servers.clear();
         }
-        for row in page.players {
-            self.players.insert(row.member, row);
-        }
+        // Removals first: a page that drops and adds rows makes room before it fills.
         for id in page.removed_players {
             self.players.remove(&id);
         }
-        for card in page.lobbies {
-            self.directory.insert(card.id, card);
+        for row in page.players {
+            if let Some(held) = self.players.get_mut(&row.member) {
+                *held = row;
+            } else if self.players.len() < self.limits.max_players {
+                self.players.insert(row.member, row);
+            } else {
+                self.drops.players += 1;
+            }
         }
         for id in page.removed_lobbies {
             self.directory.remove(&id);
+        }
+        for card in page.lobbies {
+            if let Some(held) = self.directory.get_mut(&card.id) {
+                *held = card;
+            } else if self.directory.len() < self.limits.max_directory {
+                self.directory.insert(card.id, card);
+            } else {
+                self.drops.directory += 1;
+            }
         }
         if page.done {
             self.dir_gen = page.dir_gen;
@@ -1252,6 +1394,10 @@ impl<S: DatagramSocket> Inner<S> {
     }
 
     fn apply_room(&mut self, room: RoomState) {
+        if !self.rooms.contains_key(&room.lobby) && self.rooms.len() >= self.limits.max_rooms {
+            self.drops.rooms += 1;
+            return;
+        }
         let members: Vec<LobbyMember> = room
             .members
             .into_iter()
@@ -1747,5 +1893,300 @@ mod wire_gate_tests {
             .expect_err("refused");
         assert_eq!(flagged, LobbyError::Platform("hub_needs_wire_v2".into()));
         assert_eq!(inner.last_error.as_deref(), Some("hub_needs_wire_v2"));
+    }
+}
+
+#[cfg(test)]
+mod mirror_cap_tests {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::net::SocketAddr;
+
+    use super::{HubClientConfig, HubClientLimits, HubClock, HubLinkState, HubLobbyBackend, HubMirrorDrops};
+    use crate::cc::RateConfig;
+    use crate::connection::{Channel, LinkConfig, SendError};
+    use crate::crypto::{CryptoMode, PlayerIdentity, ServerIdentity};
+    use crate::lobby::hub::{
+        DirectoryPage, HubEvent, HubLobbyCard, HubMessage, HubPresence, HubRequest, HubWire, LobbyKind,
+        PresenceRow, RoomState,
+    };
+    use crate::lobby::{LobbyId, LobbyVisibility, MemberId};
+    use crate::server::{NetServer, ServerConfig, ServerEvent};
+    use crate::socket::{LoopbackNet, LoopbackSocket};
+
+    const STEP_MS: u64 = 10;
+    const FLOOD: u64 = 100_000;
+    const CARDS_PER_PAGE: u64 = 1024;
+    const ROWS_PER_PAGE: u64 = 4096;
+    const ROOMS: u64 = 300;
+    const DIR_GEN: u64 = 7;
+    const PRESENCE_GEN: u64 = 9;
+
+    fn hub_addr() -> SocketAddr {
+        SocketAddr::from(([192, 0, 2, 9], 7811))
+    }
+
+    fn card(id: u64) -> HubLobbyCard {
+        HubLobbyCard {
+            id: LobbyId(id),
+            owner: MemberId(id),
+            owner_handle: "o".into(),
+            visibility: LobbyVisibility::Public,
+            max_members: 8,
+            member_count: 1,
+            joinable: true,
+            data: BTreeMap::new(),
+            kind: LobbyKind::Listen,
+            relay_only: false,
+            capacity: 0,
+            load: 0,
+        }
+    }
+
+    fn row(id: u64) -> PresenceRow {
+        PresenceRow {
+            member: MemberId(id),
+            handle: "p".into(),
+            presence: HubPresence::Menu,
+            lobby: None,
+        }
+    }
+
+    fn room(id: u64) -> RoomState {
+        RoomState {
+            lobby: LobbyId(id),
+            owner: MemberId(id),
+            visibility: LobbyVisibility::Public,
+            max_members: 8,
+            joinable: true,
+            data: BTreeMap::new(),
+            members: vec![(MemberId(id), "o".into(), BTreeMap::new())],
+            server: None,
+            kind: LobbyKind::Listen,
+            relay_only: false,
+            capacity: 0,
+            load: 0,
+        }
+    }
+
+    /// The flood a rogue or broken hub sends after `Welcome`: 100,000 lobby cards and 100,000
+    /// presence rows in wire-sized pages (the first resets the mirror), 300 whole rooms, then a
+    /// delta that removes one held card and adds a new one, a room update for a held lobby, and
+    /// the closing page with the generations.
+    fn flood() -> VecDeque<HubEvent> {
+        let mut out = VecDeque::new();
+        let mut first = true;
+        for start in (1..=FLOOD).step_by(CARDS_PER_PAGE as usize) {
+            let page = DirectoryPage {
+                reset: first,
+                lobbies: (start..(start + CARDS_PER_PAGE).min(FLOOD + 1))
+                    .map(card)
+                    .collect(),
+                ..DirectoryPage::default()
+            };
+            first = false;
+            out.push_back(HubEvent::Directory(page));
+        }
+        for start in (1..=FLOOD).step_by(ROWS_PER_PAGE as usize) {
+            let page = DirectoryPage {
+                players: (start..(start + ROWS_PER_PAGE).min(FLOOD + 1)).map(row).collect(),
+                ..DirectoryPage::default()
+            };
+            out.push_back(HubEvent::Directory(page));
+        }
+        for id in 1..=ROOMS {
+            out.push_back(HubEvent::Room(room(id)));
+        }
+        out.push_back(HubEvent::Room(room(1)));
+        out.push_back(HubEvent::Directory(DirectoryPage {
+            dir_gen: DIR_GEN,
+            presence_gen: PRESENCE_GEN,
+            done: true,
+            removed_lobbies: vec![LobbyId(1)],
+            lobbies: vec![card(FLOOD + 1)],
+            removed_players: vec![MemberId(1)],
+            players: vec![row(FLOOD + 1)],
+            ..DirectoryPage::default()
+        }));
+        out
+    }
+
+    /// Acceptance: a hub that sends 100,000 directory rows (and as many presence rows, and more
+    /// rooms than the room cap) leaves the client holding at most each cap, with every refused
+    /// entry counted. Held entries still update and remove at the cap.
+    #[test]
+    fn a_directory_flood_is_held_to_the_caps_and_the_drops_are_counted() {
+        let net = LoopbackNet::new();
+        let identity = ServerIdentity::from_private([0x51; 32]).expect("curve");
+        let key = identity.public();
+        let mut rogue: NetServer<HubWire, LoopbackSocket> = NetServer::new(
+            net.bind(hub_addr()).expect("bind"),
+            ServerConfig {
+                identity: Some(identity),
+                crypto: CryptoMode::Required,
+                // A scripted hub: it sends as fast as the reliable window allows, with no rate
+                // controller holding it to an app-limited estimate on this zero-RTT test clock.
+                link: LinkConfig {
+                    rate: RateConfig {
+                        enabled: false,
+                        ..RateConfig::default()
+                    },
+                    message_caps: false,
+                    ..LinkConfig::default()
+                },
+                ..ServerConfig::default()
+            },
+        );
+        let clock = HubClock::manual(0);
+        let player = PlayerIdentity::from_private([0x52; 32]).expect("curve");
+        let client = HubLobbyBackend::connect(
+            net.bind(SocketAddr::from(([192, 0, 2, 41], 6400))).expect("bind"),
+            hub_addr(),
+            HubClientConfig {
+                handle: "ann".into(),
+                server_key: Some(key),
+                clock: clock.clone(),
+                identity: Some(player.clone()),
+                ..HubClientConfig::default()
+            },
+        )
+        .expect("client");
+
+        let limits = HubClientLimits::default();
+        let mut pending: Option<VecDeque<HubEvent>> = None;
+        let mut target = None;
+        let mut now = 0;
+        for _ in 0..30_000 {
+            now += STEP_MS;
+            clock.set_ms(now);
+            let _ = crate::lobby::LobbyBackend::poll(&client);
+            rogue.update(now);
+            while let Some(event) = rogue.poll_event() {
+                if let ServerEvent::Message {
+                    peer,
+                    message: HubMessage::Request(HubRequest::Hello { .. }),
+                    ..
+                } = event
+                {
+                    let welcome = HubEvent::Welcome {
+                        member: MemberId(1),
+                        handle: "ann".into(),
+                        idle_ms: 30_000,
+                        identity: player.public(),
+                    };
+                    rogue
+                        .send(peer, Channel::GAME_RPC, &HubMessage::Event(welcome))
+                        .expect("send");
+                    pending = Some(flood());
+                    target = Some(peer);
+                }
+            }
+            if let (Some(queue), Some(peer)) = (pending.as_mut(), target) {
+                while let Some(event) = queue.front() {
+                    match rogue.send(peer, Channel::GAME_RPC, &HubMessage::Event(event.clone())) {
+                        Ok(()) => {
+                            queue.pop_front();
+                        }
+                        Err(SendError::Backpressure(_)) => break,
+                        Err(e) => panic!("rogue send: {e:?}"),
+                    }
+                }
+            }
+            rogue.flush(now);
+            if pending.as_ref().is_some_and(VecDeque::is_empty)
+                && client.generations() == (DIR_GEN, PRESENCE_GEN)
+            {
+                break;
+            }
+        }
+        assert_eq!(client.link_state(), HubLinkState::Connected);
+        assert!(
+            pending.as_ref().is_some_and(VecDeque::is_empty),
+            "the whole flood was sent"
+        );
+        assert_eq!(client.generations(), (DIR_GEN, PRESENCE_GEN), "and applied");
+
+        assert_eq!(client.directory_len(), limits.max_directory);
+        assert_eq!(client.players_len(), limits.max_players);
+        assert_eq!(client.rooms_len(), limits.max_rooms);
+        assert_eq!(client.directory().len(), limits.max_directory);
+        let expected = HubMirrorDrops {
+            directory: FLOOD - limits.max_directory as u64,
+            players: FLOOD - limits.max_players as u64,
+            rooms: ROOMS - limits.max_rooms as u64,
+        };
+        assert_eq!(client.mirror_drops(), expected);
+
+        // At the cap, a removal makes room for a new entry: card 1 left, the new card is held.
+        let ids: Vec<LobbyId> = client.directory().iter().map(|c| c.id).collect();
+        assert!(!ids.contains(&LobbyId(1)));
+        assert!(ids.contains(&LobbyId(FLOOD + 1)));
+        let members: Vec<MemberId> = client.players().iter().map(|r| r.member).collect();
+        assert!(!members.contains(&MemberId(1)));
+        assert!(members.contains(&MemberId(FLOOD + 1)));
+        // The first rooms are held; the ones past the cap are not.
+        assert!(crate::lobby::LobbyBackend::lobby(&client, LobbyId(1)).is_some());
+        assert!(crate::lobby::LobbyBackend::lobby(&client, LobbyId(ROOMS)).is_none());
+    }
+
+    /// Caps of zero hold nothing and count everything; a reset page does not clear the counts.
+    #[test]
+    fn caps_apply_page_by_page_and_counts_survive_a_reset() {
+        let net = LoopbackNet::new();
+        let key = ServerIdentity::from_private([0x53; 32]).expect("curve").public();
+        let limits = HubClientLimits {
+            max_directory: 2,
+            max_players: 0,
+            max_rooms: 1,
+        };
+        let client = HubLobbyBackend::connect(
+            net.bind(SocketAddr::from(([192, 0, 2, 42], 6401))).expect("bind"),
+            hub_addr(),
+            HubClientConfig {
+                handle: "ann".into(),
+                server_key: Some(key),
+                clock: HubClock::manual(0),
+                limits,
+                ..HubClientConfig::default()
+            },
+        )
+        .expect("client");
+        let mut inner = client.lock();
+        inner.apply_page(DirectoryPage {
+            reset: true,
+            lobbies: (1..=5).map(card).collect(),
+            players: (1..=3).map(row).collect(),
+            ..DirectoryPage::default()
+        });
+        assert_eq!((inner.directory.len(), inner.players.len()), (2, 0));
+        let mut updated = card(2);
+        updated.member_count = 4;
+        inner.apply_page(DirectoryPage {
+            lobbies: vec![updated, card(6)],
+            ..DirectoryPage::default()
+        });
+        assert_eq!(
+            inner.directory.get(&LobbyId(2)).map(|c| c.member_count),
+            Some(4),
+            "held cards update"
+        );
+        inner.apply_page(DirectoryPage {
+            reset: true,
+            lobbies: vec![card(9)],
+            ..DirectoryPage::default()
+        });
+        assert_eq!(
+            inner.directory.keys().copied().collect::<Vec<_>>(),
+            vec![LobbyId(9)]
+        );
+        inner.apply_room(room(1));
+        inner.apply_room(room(2));
+        inner.apply_room(room(1));
+        assert_eq!(inner.rooms.len(), 1);
+        let expected = HubMirrorDrops {
+            directory: 4,
+            players: 3,
+            rooms: 1,
+        };
+        assert_eq!(inner.drops, expected);
     }
 }

@@ -242,11 +242,18 @@ fn imp_surface(in: ImpOut) -> ImpSurf {
     if (variants > 1.5) {
         shade = 1.0 + p.tint.a * (2.0 * variant / (variants - 1.0) - 1.0);
     }
-    var base = clamp(p.tint.rgb * shade, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Map the product, not the factor alone: M(albedo * factor) is not albedo * M(factor).
+    // Mode 0 multiplies by the season tint, the same product as before the map existed.
+    var color = albedo * clamp(p.tint.rgb * shade, vec3<f32>(0.0), vec3<f32>(1.0));
     if (leafy) {
-        base *= p.season.rgb;
+        if (p.remap_axis.w > 0.5) {
+            let w = dot(p.remap_axis.xyz, color);
+            color = p.remap_delta.w * max(color + p.remap_delta.xyz * w, vec3<f32>(0.0));
+        } else {
+            color *= p.season.rgb;
+        }
     }
-    return ImpSurf(albedo * base, alpha, normalize(n), world, clamp(p.card.w, 0.04, 1.0));
+    return ImpSurf(color, alpha, normalize(n), world, clamp(p.card.w, 0.04, 1.0));
 }
 
 // The hand-over dither, the threshold of `lod_dither_discard` in `lab_forward.wgsl` (ADR-3146): the
@@ -345,6 +352,27 @@ fn imp_shade(s: ImpSurf, frag: vec2<f32>) -> vec4<f32> {
     if (frame.output_mode.w > 0.0) {
         ambient = textureSampleLevel(sky_irradiance, sky_samp, sky_equirect_uv(n), 0.0).rgb * frame.output_mode.w;
     }
+    // @canopy-medium-begin
+    if (engine_canopy.ctrl.w > 0.5) {
+        let imp_eye = frame.camera_pos_time.xyz;
+        let probe_a = engine_gi_unless_timed(frag, world, n, normalize(imp_eye - world), imp_eye, s.roughness).diffuse.a;
+        let cm_w = max(1.0 - probe_a, canopy_far_w);
+        if (cm_w > 0.0) {
+            if (!canopy_cached_valid) {
+                canopy_cached = canopy_medium_sample(
+                    engine_canopy_tv,
+                    engine_canopy_col,
+                    engine_canopy_samp,
+                    engine_canopy,
+                    world - engine_csm.origin.xyz,
+                );
+                canopy_cached_valid = true;
+            }
+            let cm_amb = canopy_medium_indirect(ambient, sun_radiance, max(sun_dir.y, 0.0), canopy_cached);
+            ambient = mix(ambient, cm_amb, cm_w);
+        }
+    }
+    // @canopy-medium-end
     var lit = colour * (sun_radiance * ndl * sun_vis * INV_PI + ambient * ssao);
     if (frame.fill_dir.w > 0.5) {
         lit += colour * frame.fill_color.rgb * max(dot(n, normalize(frame.fill_dir.xyz)), 0.0) * INV_PI * ssao;
@@ -363,7 +391,12 @@ fn imp_shade(s: ImpSurf, frag: vec2<f32>) -> vec4<f32> {
     if (frame.output_mode.x > 0.5) {
         var rgb = max(lit, vec3<f32>(0.0));
         let params = frame.fog_params;
-        if (params.w > 0.5 && params.x > 0.0) {
+        if (params.w > 3.5) {
+            let distance = length(world - frame.camera_pos_time.xyz);
+            let t = exp(-max(params.xyz, vec3<f32>(0.0)) * max(distance, 0.0));
+            let inscatter = frame.fog_color.rgb * max(frame.output_mode.z, 1.0);
+            rgb = mix(inscatter, rgb, t);
+        } else if (params.w > 0.5 && params.x > 0.0) {
             if (frame.fog_color.a > 0.5) {
                 let tint = frame.fog_color.rgb / max(luma3(frame.fog_color.rgb), 1.0e-3);
                 // The haze in front of the impostor is under the cloud layer too (ADR-5944).

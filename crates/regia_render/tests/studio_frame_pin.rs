@@ -259,6 +259,7 @@ fn sunlit_frame(device: &RenderDevice, authority: Option<EnvironmentAuthority>) 
         base_height: 0.0,
         color: horizon.map(|v| v * exposure_from_ev100(exposure_ev)),
         sky_inscatter: false,
+        ..FogSettings::default()
     };
     render(device, &mut renderer, &frame)
 }

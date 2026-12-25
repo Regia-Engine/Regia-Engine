@@ -2,8 +2,9 @@
 
 The benchmark measures how well a model builds and checks things through the agent protocol and
 `regia mcp`, with no human help (`docs/specs/23-agent-native.md` § 8; target: at least 80% of the
-tasks). It is a set of 25 tasks in `bench/agent_tasks/`. Each has a prompt for the model, a world to
-start in and machine-checkable success criteria, so a run is scored without a person looking at it.
+tasks). The single-feature set is 25 tasks in `bench/agent_tasks/`. Two capstone tasks sit beside that
+set and are scored on their own line; the 80% bar stays the 25. Each task has a prompt for the model, a
+world to start in and machine-checkable success criteria, so a run is scored without a person looking at it.
 
 Two things ship with the engine. The first is the proof that the set itself is sound: every task has
 an **oracle**, a scripted reference solution, and the tool checks that the oracle passes every task
@@ -11,9 +12,10 @@ and that an empty run fails every task. The second is a recorded model run, scor
 (see [Scoring a model run](#scoring-a-model-run) and [The recorded score](#the-recorded-score)).
 
 ```sh
-cargo xtask agent-bench --oracle            # every task, solved by its oracle: 25 of 25 must pass
+cargo xtask agent-bench --oracle            # every task, capstones included, solved by its oracle
 cargo xtask agent-bench --oracle --empty    # no oracle: every task must FAIL (the checks can fail)
 cargo xtask agent-bench --oracle --task scatter-rocks-off-road --json
+cargo xtask agent-bench --trend             # one row per record in bench/agent_scores/
 ```
 
 Both run in one process with no window and no GPU. Each task gets a fresh headless app (the
@@ -88,8 +90,10 @@ protocol calls and do not count against the budget; `toolsets` and `find_methods
 
 ## The recorded score
 
-`bench/agent_scores/2026-12-02-claude-opus-5-5.json`: Claude Opus 5.5, one run of the whole set, with
-the client's tool search on and no other client tools. **15 of 25 (60%), below the 80% bar.**
+`bench/agent_scores/2026-12-02-claude-opus-5-5.json`: Claude Opus 5.5, one run of the single-feature
+set, with the client's tool search on and no other client tools. **15 of 25 (60%), below the 80% bar.**
+It is a v1 record: it does not list capstones, tokens, wall time or a tool list. It stays the newest
+checked-in model score.
 
 | Failing task | Calls | Budget | Why |
 |---|---|---|---|
@@ -119,6 +123,64 @@ search), scored 19 of 25 (76%): ten sessions ran out of context and stopped, and
 its checks and over budget; `halve-the-lamps` and `scatter-rocks-off-road` over budget). It is not the
 record because the client could not finish its sessions.
 
+## Capstone tasks
+
+A capstone is `kind = "capstone"` with `format_version = 2`. It starts from an empty setup and asks for a
+small finished level. The two shipped capstones are `collect-the-coins` and `door-and-key`. Each oracle is
+one `scene.apply_edits`. The checks are `scene.query_entities` and `play.expect`. A capstone may set
+`time_budget_s`. Going over that budget is listed on the task row and does not fail the task.
+
+Capstones are not part of the 25. `--score` prints them on a second line. `meets_bar` uses the
+single-feature rate, so a failing capstone does not pull a passing feature score under the bar, and a
+passing capstone does not lift a failing feature score over it.
+
+`timed-platforms` is not in the set. It needs moving platforms, a fall respawn and the playtest detectors.
+`scene.check` is not a protocol method yet, so the capstones do not call it.
+
+## Screenshot checks
+
+A check may use expect kind `pixel_region`. The region is `{ normalized = [x, y, w, h] }` with each
+component in `0..=1`, or `{ pixels = [x, y, w, h] }`. Exactly one of those. The check passes when at least
+`min_fraction` of the pixels inside the rect differ from `background = [r, g, b]` by more than `tolerance`
+on some channel. The value at the pointer is a base64 PNG string or an object with `png_base64`. The rect
+is clamped to the image. A clamp that leaves no pixels fails.
+
+The headless targets have no renderer, so no shipped task uses this check. The predicate is unit-tested on
+a generated 8 by 8 PNG: differing pixels in the region pass, a blank frame fails, and differing pixels only
+outside the region fail (`a_region_with_differing_pixels_passes_and_a_blank_frame_fails`). A live
+screenshot task joins when a bench target can return a frame.
+
+## Recorded cost
+
+`--check-only` on one task accepts `--tokens-in`, `--tokens-out` and `--errors`. A token count of 0 is
+refused, so a client that does not report tokens leaves the field absent. `--errors 0` is a real count of
+zero protocol errors. An in-process oracle records `errors` as 1 when the task errored and 0 otherwise.
+
+`wall_ms` is the play time of an in-process oracle. For a served task, `--serve` writes `started_ms` into
+`bench_baselines.json` when the setup finishes, and `--check-only` stores the milliseconds from that stamp
+to the check. A missing stamp leaves `wall_ms` absent.
+
+`--tool-list` is `full`, `compact`, or `toolsets:<names>` (letters, digits, `_` and `-`, comma-separated).
+`--client`, `--model` and `--host-class` are copied onto the report with the engine version. Totals for
+tokens and wall time are present only when every task in the report has that count.
+
+## Trend
+
+```sh
+cargo xtask agent-bench --trend
+cargo xtask agent-bench --trend --json
+cargo xtask agent-bench --trend --scores bench/agent_scores
+```
+
+One row per `*.json` in the score directory, oldest date first (the `YYYY-MM-DD` prefix of the file name,
+then the name). Columns: date, Regia version, model, tool list, single-feature pass rate, capstone pass
+rate, median calls per task, total wall time. A v1 record uses its stored success rate as the feature
+rate, takes the model from the file name, and leaves the other new columns empty.
+
+A row ends with `DROP` when its single-feature rate is strictly lower than the previous row and the two
+rows share a non-empty model and a non-empty tool list. A v1 record is printed and not compared. The
+command still exits success when every file parses. The count of drops is written to stderr.
+
 ## Adding a task
 
 1. Write `bench/agent_tasks/<id>.toml` (format: `docs/formats/agent-task.md`). Pick a `setup.target`
@@ -131,16 +193,18 @@ record because the client could not finish its sessions.
    `cargo xtask agent-bench --oracle --empty --task <id>` (must fail). Develop calls with
    `cargo xtask agent-bench --probe <target> < calls.jsonl`, which runs a JSONL file of calls against
    a fresh target and prints every answer.
-5. Keep the set at 25 and the spread over scene, terrain, materials, lighting, UI, audio, navigation,
-   physics, sequencer and scripting.
+5. Keep the single-feature set at 25 and the spread over scene, terrain, materials, lighting, UI, audio,
+   navigation, physics, sequencer and scripting. A capstone uses `format_version = 2` and
+   `kind = "capstone"` and is not one of the 25.
 
 A task that needs an agent method that does not exist is dropped from the set and the method is
 listed as a gap; it joins when the method lands.
 
 ## What is not covered
 
-- No screenshot task: the targets have no renderer, so every check reads engine state. The
-  `image_differs` predicate is for a windowed target.
+- No live screenshot task: the targets have no renderer, so the shipped checks read engine state. The
+  `pixel_region` predicate is implemented and unit-tested on a generated PNG (see
+  [Screenshot checks](#screenshot-checks)). `image_differs` is for a windowed target.
 - The conformance of `regia mcp` itself is a separate test, `cargo test -p regia_cli --test
   mcp_conformance` (handshake, tool list, error mapping, resources, cancellation). It runs over
   stdio. An HTTP conformance run needs an HTTP client crate (`reqwest`) that is not approved.
@@ -154,8 +218,10 @@ listed as a gap; it joins when the method lands.
 | `campfire-emitter` | Give the campfire a looping sound emitter | audio, scene | `audio` | 4 |
 | `clearcoat-car-paint` | Author a red clear-coated car paint material | materials | `materials` | 5 |
 | `close-the-gate` | Close the corridor with a navigation obstacle | nav | `nav` | 2 |
+| `collect-the-coins` | Collect ten coins, show the score, and clear the level | scene | `scene` | 4 |
 | `crates-in-the-zone` | Put exactly three crates inside the trigger zone | physics, scene | `physics` | 2 |
 | `despawn-debug-markers` | Remove the debug markers, keep the spawn points | scene | `scene` | 2 |
+| `door-and-key` | Open a door with a key and reach the goal | scene | `scene` | 4 |
 | `door-functional-test` | Open the door and prove it with a functional test | scripting, scene | `scripting` | 3 |
 | `duck-the-music` | Duck the music bus and mute the ambience | audio | `audio` | 3 |
 | `elevator-halfway` | Park the elevator halfway with a sequence | sequencer, scene | `sequencer` | 2 |

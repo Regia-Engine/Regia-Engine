@@ -619,7 +619,11 @@ impl Plugin for AmbientLifePlugin {
             .init_resource::<AmbientLifeHandle>()
             .add_systems(
                 Update,
-                (step_ambient_life, step_ambient_birds, follow_ambient_birds)
+                (
+                    step_ambient_life.in_set(regia_app::UpdateAnchor::StepAmbientLife),
+                    step_ambient_birds.in_set(regia_app::UpdateAnchor::StepAmbientBirds),
+                    follow_ambient_birds.in_set(regia_app::UpdateAnchor::FollowAmbientBirds),
+                )
                     // No sync points in every host's `Update`: what they spawn and insert arrives
                     // by the next frame, and these read it then.
                     .chain_ignore_deferred()

@@ -189,6 +189,8 @@ struct HandleState {
     /// Masks the layer took since the handle was made.
     masks_replaced: u64,
     gust: Option<GrassGust>,
+    /// Luminance-preserving grass colour (ADR-16411). `None` leaves the authored blade colours.
+    season_remap: Option<regia_render::SeasonRemap>,
     /// The trample field's frame for the layer (spec 141 § 7.2, ADR-11174).
     trample: Option<super::trample_run::GrassTrampleUpload>,
     /// The layer (re)allocated its texel buffer: the field re-sends every texel.
@@ -314,6 +316,18 @@ impl TerrainGrassHandle {
     #[must_use]
     pub fn gust(&self) -> Option<GrassGust> {
         self.lock().gust
+    }
+
+    /// Sets the luminance-preserving colour for every grass class that has no per-class map
+    /// (ADR-16411). An identity or absent map clears it, so the blades stay as authored.
+    pub fn set_season_remap(&self, remap: Option<regia_render::SeasonRemap>) {
+        self.lock().season_remap = remap.filter(|remap| remap.is_active());
+    }
+
+    /// The grass colour map in effect.
+    #[must_use]
+    pub fn season_remap(&self) -> Option<regia_render::SeasonRemap> {
+        self.lock().season_remap
     }
 
     /// Takes the queued edits (the layer applies them).

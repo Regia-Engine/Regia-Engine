@@ -1065,6 +1065,20 @@ pub enum PieRequest {
     SetTimeScale(crate::pie_controls::TimeScale),
     /// Mute or unmute the running session's audio (ADR-7829).
     SetMute(bool),
+    /// Copy live-tuning pins that differ, and a tuned session patch, onto the edit world.
+    /// `file` is the patch path, not the pin file.
+    KeepLiveTuning {
+        /// Session patch path. `None` uses `config/kept_session.tune.ron` under the project.
+        file: Option<String>,
+    },
+    /// Write one snapped pin value into the play world.
+    /// `value` is `bool:true`, `bool:false`, or `num:<n>`.
+    SetLivePin {
+        /// Pin id.
+        id: String,
+        /// Wire form of the snapped value.
+        value: String,
+    },
 }
 
 /// What the last "keep simulation changes" did (`editor.play_state`'s `kept`).
@@ -1141,6 +1155,8 @@ pub struct LastPiePanic {
 /// Stops a session that panicked (`specs/19` § 7), keeping its panic and backtrace in
 /// [`LastPiePanic`] so the status still shows them. Both editor loops call this.
 pub fn stop_after_panic(world: &mut World, mut session: PieSession) {
+    // A panic stop discards unsaved play-pin changes. The edit world is left as it was.
+    crate::tune_pins::abandon_play_tuning(world);
     if let Some(message) = session.panic.clone() {
         world.insert_resource(LastPiePanic {
             message,
@@ -1234,7 +1250,12 @@ pub fn apply_request(
             if crate::play_target::hold_for_default(world, options) {
                 return "pick a default level to play".to_string();
             }
+            if let Some(held) = crate::write_check::hold_for_play_check(world, options) {
+                return held;
+            }
             if let Some(mut old) = session.take() {
+                // Play again discards an open offer and any play-pin dots.
+                crate::tune_pins::abandon_play_tuning(world);
                 crate::pie_worlds::end_before_restart(world);
                 crate::physics_recorder_panel::harvest_play_recorder(world, old.app.world_mut());
                 crate::play_cameras::note_play_ended(world, old.app.world());
@@ -1274,16 +1295,7 @@ pub fn apply_request(
             }
             _ => "play is not paused".to_string(),
         },
-        PieRequest::Stop => match session.take() {
-            Some(mut old) => {
-                let frames = old.frames;
-                crate::physics_recorder_panel::harvest_play_recorder(world, old.app.world_mut());
-                crate::play_cameras::note_play_ended(world, old.app.world());
-                stop_play(old);
-                format!("⏹ play stopped ({frames} frames)")
-            }
-            None => "play is not running".to_string(),
-        },
+        PieRequest::Stop => apply_stop(world, session),
         PieRequest::Step(frames) => match session.as_mut() {
             Some(sess) if sess.mode != PlayMode::Paused => {
                 "play is not paused; pause it before stepping".to_string()
@@ -1313,6 +1325,8 @@ pub fn apply_request(
             }
             None => "play is not running".to_string(),
         },
+        PieRequest::KeepLiveTuning { file } => apply_keep_tuning(world, session, file.as_deref()),
+        PieRequest::SetLivePin { id, value } => apply_set_live_pin(world, session, &id, &value),
         PieRequest::KeepSimulationChanges(guids) => {
             let Some(sess) = session.as_mut() else {
                 world.insert_resource(LastKeep::Refused(crate::pie_keep::KeepError {
@@ -1338,6 +1352,75 @@ pub fn apply_request(
                 }
             }
         }
+    }
+}
+
+/// The first Stop with tuning changes leaves play running and opens the dock.
+/// A second Stop, or a Stop with nothing changed, ends the session.
+fn apply_stop(world: &mut World, session: &mut Option<PieSession>) -> String {
+    let (changed, offered) = match session.as_ref() {
+        Some(sess) => (
+            crate::tune_pins::change_count(world, sess.app.world()),
+            world.get_resource::<crate::tune_pins::TuneStopOffer>().is_some(),
+        ),
+        None => {
+            world.remove_resource::<crate::tune_pins::TuneStopOffer>();
+            return "play is not running".to_string();
+        }
+    };
+    match crate::tune_pins::stop_decision(offered, changed) {
+        crate::tune_pins::StopDecision::Offer => {
+            world.insert_resource(crate::tune_pins::TuneStopOffer { changed });
+            crate::tune_pins::open_offer(world, changed);
+            "tuning changes are still in play".to_string()
+        }
+        crate::tune_pins::StopDecision::Discard | crate::tune_pins::StopDecision::Stop => {
+            finish_stop(world, session)
+        }
+    }
+}
+
+/// Ends the session. Play-pin dots are cleared and nothing is written back.
+fn finish_stop(world: &mut World, session: &mut Option<PieSession>) -> String {
+    world.remove_resource::<crate::tune_pins::TuneStopOffer>();
+    crate::tune_pins::clear_play_overrides(world);
+    let Some(mut old) = session.take() else {
+        return "play is not running".to_string();
+    };
+    let frames = old.frames;
+    crate::physics_recorder_panel::harvest_play_recorder(world, old.app.world_mut());
+    crate::play_cameras::note_play_ended(world, old.app.world());
+    stop_play(old);
+    format!("⏹ play stopped ({frames} frames)")
+}
+
+/// Copies differing pins onto the edit world, then stops. Nothing to copy leaves play running.
+fn apply_keep_tuning(world: &mut World, session: &mut Option<PieSession>, file: Option<&str>) -> String {
+    let played = session
+        .as_ref()
+        .map(|sess| crate::tune_pins::keep_play_changes(world, sess.app.world(), file));
+    match played {
+        None => "play is not running".to_string(),
+        Some(Ok(0)) => {
+            world.remove_resource::<crate::tune_pins::TuneStopOffer>();
+            "nothing to keep".to_string()
+        }
+        Some(Ok(count)) => {
+            let stopped = finish_stop(world, session);
+            format!("kept {count} tuning change(s); {stopped}")
+        }
+        Some(Err(err)) => err.message,
+    }
+}
+
+/// Writes one queued pin value into the play world. The edit baseline stays put.
+fn apply_set_live_pin(world: &mut World, session: &mut Option<PieSession>, id: &str, value: &str) -> String {
+    let Some(sess) = session.as_mut() else {
+        return "play is not running".to_string();
+    };
+    match crate::tune_pins::apply_play_set(world, sess.app.world_mut(), id, value) {
+        Ok(()) => "pin set in play".to_string(),
+        Err(err) => err.message,
     }
 }
 

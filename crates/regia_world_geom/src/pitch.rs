@@ -324,8 +324,10 @@ pub fn hanging_overrides(lattice: &LatticeConstants, counts: &[u16], levels: &[u
 /// the map's own east and north edges at full pitch; the cooked count blocks repeat the borders,
 /// which the run time does not), 8 per override and pin, the cut bitmap words, the canonical
 /// triangles and one byte per tile level. A `Full` map holds `2 * n^2` bytes of counts. With
-/// `stage_b` this also counts the query index, the segment tables and the height pyramid
-/// (ADR-10448). The ground-coordinate axis is not counted: the load does not keep it.
+/// `stage_b` this also counts the query index, its column directory, the segment tables and the
+/// height pyramid through `QueryTableBytes::of_cooked` (ADR-10448, ADR-16111). Without
+/// `stage_b` the load builds none of those tables, so the estimate leaves them out. The
+/// ground-coordinate axis is not counted: the load does not keep it.
 #[must_use]
 pub fn sim_ground_bytes(c: &WorldGeomCooked) -> u64 {
     let l = &c.lattice;
@@ -345,8 +347,10 @@ pub fn sim_ground_bytes(c: &WorldGeomCooked) -> u64 {
     // The packed support pages (ADR-10407): the same heap the load keeps, so the 1 % rule is
     // arithmetic. `heap_bytes_of` builds the pages the cook writes.
     let pages = crate::pages::heap_bytes_of(c);
+    // The query tables as the load builds them, table by table (ADR-16111). A section whose
+    // tables do not build is refused by the load with the same error, so it holds none of them.
     #[cfg(feature = "stage_b")]
-    let accounted = crate::geom::stage_b_accounted_bytes(c);
+    let accounted = crate::geom::QueryTableBytes::of_cooked(c).map_or(0, |q| q.total());
     #[cfg(not(feature = "stage_b"))]
     let accounted = 0u64;
     counts + overrides + cuts + tris + c.tile_levels.len() as u64 + pages + accounted

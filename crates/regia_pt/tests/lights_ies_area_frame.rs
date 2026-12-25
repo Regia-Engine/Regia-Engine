@@ -700,14 +700,14 @@ fn cpu_metal_floor_under_the_sphere(perceptual: f32, f0: f32, lumens: f64) -> Cp
     let lut = regia_render::build_brdf_lut();
     let dfg = |no_v: f32| {
         // Bilinear, clamp to edge, texel centres at (i + 0.5) / 32, as the forward's sampler.
-        let s = lut.width as f32;
+        let s = lut.size as f32;
         let (x, y) = (no_v * s - 0.5, perceptual * s - 0.5);
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
         let at = |cx: f32, cy: f32, k: usize| {
             let cx = cx.clamp(0.0, s - 1.0) as u32;
             let cy = cy.clamp(0.0, s - 1.0) as u32;
-            f32::from(lut.rgba[((cy * lut.width + cx) * 4) as usize + k]) / 255.0
+            lut.texel(cx, cy)[k]
         };
         let ch = |k: usize| {
             let top = at(x0, y0, k) * (1.0 - fx) + at(x0 + 1.0, y0, k) * fx;

@@ -232,6 +232,33 @@ fn screenshot_options(params: &Value) -> Result<ScreenshotOptions, RpcError> {
     }
 }
 
+/// The `format` (`"png"` default, or `"jpeg"`) and `max_width` (`64..=4096`) parameters of
+/// `seeing.screenshot` (ADR-16282): how the capture is encoded into the reply.
+pub(crate) fn reply_encoding(params: &Value) -> Result<crate::image::ReplyEncoding, RpcError> {
+    use crate::image::{ImageFormat, MAX_WIDTH_MAX, MAX_WIDTH_MIN};
+    let format = match crate::params::opt_str(params, "format")? {
+        None => ImageFormat::Png,
+        Some(text) => ImageFormat::parse(text).ok_or_else(|| {
+            RpcError::invalid_params(format!("unknown format {text:?} (\"png\" or \"jpeg\")"))
+        })?,
+    };
+    let max_width = match params.get("max_width") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (MAX_WIDTH_MIN..=MAX_WIDTH_MAX).contains(n))
+                .ok_or_else(|| {
+                    RpcError::invalid_params(format!(
+                        "`max_width` must be an integer in {MAX_WIDTH_MIN}..={MAX_WIDTH_MAX}"
+                    ))
+                })?,
+        ),
+    };
+    Ok(crate::image::ReplyEncoding { format, max_width })
+}
+
 /// The `overlays` parameter of `seeing.screenshot` (ADR-7217): every name must be one of
 /// [`crate::seeing_overlays::RUNTIME_OVERLAYS`]. `selection` and `labels` need the editor's state
 /// (`F0013`, reason `overlay_needs_editor`); any other name is a parameter error.
@@ -264,8 +291,9 @@ fn overlay_names(params: &Value) -> Result<Vec<&'static str>, RpcError> {
                 ),
             ));
         } else {
+            let known = crate::seeing_overlays::RUNTIME_OVERLAYS.join(", ");
             return Err(RpcError::invalid_params(format!(
-                "unknown overlay {name:?} (colliders, light_radii, bounds, grid)"
+                "unknown overlay {name:?} ({known})"
             )));
         }
     }
@@ -318,6 +346,10 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
         Ok(names) => names,
         Err(error) => return Outcome::Done(Err(error)),
     };
+    let encoding = match reply_encoding(params) {
+        Ok(encoding) => encoding,
+        Err(error) => return Outcome::Done(Err(error)),
+    };
     let view_mode = match crate::params::opt_str(params, "view_mode") {
         Ok(v) => v,
         Err(error) => return Outcome::Done(Err(error)),
@@ -331,9 +363,11 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
         )));
     }
     match target {
-        "offscreen" => return Outcome::Done(screenshot_offscreen(world, params, options, &overlays)),
-        "camera" => return Outcome::Done(screenshot_camera(world, params, options, &overlays)),
-        "ui" => return Outcome::Done(screenshot_ui(world, params, options)),
+        "offscreen" => {
+            return Outcome::Done(screenshot_offscreen(world, params, options, &overlays, encoding));
+        }
+        "camera" => return Outcome::Done(screenshot_camera(world, params, options, &overlays, encoding)),
+        "ui" => return Outcome::Done(screenshot_ui(world, params, options, encoding)),
         "asset" => {
             let path = match crate::params::opt_str(params, "path") {
                 Ok(p) => p,
@@ -418,12 +452,11 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
                 }
                 img
             });
-            let response = match result.and_then(|img| crate::image::png_base64(&img).map(|b64| (img, b64))) {
-                Ok((img, b64)) => {
-                    let (width, height) = (img.width, img.height);
+            let response = match result.and_then(|img| encoding.encode(&img).map(|encoded| (img, encoded))) {
+                Ok((img, encoded)) => {
                     // The pixels go back to the capture pool for the next shot (ADR-8848).
                     regia_render::screenshot::recycle(img);
-                    Response::ok(id, png_reply(width, height, b64))
+                    Response::ok(id, image_reply(encoded, encoding.format))
                 }
                 Err(e) => Response::err(id, RpcError::internal(format!("screenshot failed: {e}"))),
             };
@@ -433,14 +466,18 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
     Outcome::Deferred
 }
 
-/// `{width, height, mime, png_base64}` with the base64 string moved in, not copied: `json!`
-/// serializes an expression by reference, which cloned the reply-sized text (ADR-8848).
-fn png_reply(width: u32, height: u32, png_base64: String) -> Value {
+/// `{width, height, mime, png_base64 | jpeg_base64, scaled_from?}` with the base64 string moved
+/// in, not copied: `json!` serializes an expression by reference, which cloned the reply-sized
+/// text (ADR-8848). `scaled_from: [w, h]` is the captured size when `max_width` downscaled it.
+pub(crate) fn image_reply(encoded: crate::image::EncodedImage, format: crate::image::ImageFormat) -> Value {
     let mut fields = serde_json::Map::new();
-    fields.insert("width".into(), Value::from(width));
-    fields.insert("height".into(), Value::from(height));
-    fields.insert("mime".into(), Value::from("image/png"));
-    fields.insert("png_base64".into(), Value::String(png_base64));
+    fields.insert("width".into(), Value::from(encoded.width));
+    fields.insert("height".into(), Value::from(encoded.height));
+    fields.insert("mime".into(), Value::from(format.mime()));
+    fields.insert(format.base64_key().into(), Value::String(encoded.base64));
+    if let Some((w, h)) = encoded.scaled_from {
+        fields.insert("scaled_from".into(), json!([w, h]));
+    }
     Value::Object(fields)
 }
 
@@ -463,6 +500,7 @@ fn finish_capture(
     options: ScreenshotOptions,
     overlays: Option<OverlayPlan>,
     extra: Value,
+    encoding: crate::image::ReplyEncoding,
 ) -> Result<Value, RpcError> {
     if !options.neutral
         && let Some(calibration) = world.get_resource::<regia_render::DisplayCalibration>()
@@ -473,10 +511,9 @@ fn finish_capture(
     if let Some(plan) = &overlays {
         overlay_pixels = Some(plan.draw(&mut img.rgba, img.width, img.height));
     }
-    let b64 = crate::image::png_base64(&img).map_err(RpcError::internal)?;
-    let (width, height) = (img.width, img.height);
+    let encoded = encoding.encode(&img).map_err(RpcError::internal)?;
     regia_render::screenshot::recycle(img);
-    let mut out = png_reply(width, height, b64);
+    let mut out = image_reply(encoded, encoding.format);
     if let Some(pixels) = overlay_pixels {
         out["overlay_pixels"] = json!(pixels);
     }
@@ -581,6 +618,7 @@ fn screenshot_offscreen(
     params: &Value,
     options: ScreenshotOptions,
     overlays: &[&str],
+    encoding: crate::image::ReplyEncoding,
 ) -> Result<Value, RpcError> {
     let (width, height) = capture_size(params, (256, 144), "offscreen")?;
     let window_layers = crate::params::opt_bool(params, "window_layers")?.unwrap_or(false);
@@ -606,7 +644,7 @@ fn screenshot_offscreen(
         height,
         rgba: rendered.pixels,
     };
-    finish_capture(world, img, options, overlays, Value::Null)
+    finish_capture(world, img, options, overlays, Value::Null, encoding)
 }
 
 /// The view overlays are projected through, their world-space segments/labels, and optional
@@ -806,6 +844,7 @@ fn screenshot_camera(
     params: &Value,
     options: ScreenshotOptions,
     overlays: &[&str],
+    encoding: crate::image::ReplyEncoding,
 ) -> Result<Value, RpcError> {
     let camera = camera_entity(world, params)?;
     let (width, height) = capture_size(params, (256, 144), "camera")?;
@@ -849,13 +888,19 @@ fn screenshot_camera(
         options,
         overlays,
         json!({ "camera": camera.to_bits() }),
+        encoding,
     )
 }
 
 /// `target: "ui"`: the runtime UI layer alone (window overlay layer `"ui"`), laid out for
 /// `width`×`height` (default 1280×720), `layout` and optional `safe_area: [left, top, right,
 /// bottom]` (ADR-11556), over transparent black with no scene under it (ADR-7217).
-fn screenshot_ui(world: &mut World, params: &Value, options: ScreenshotOptions) -> Result<Value, RpcError> {
+fn screenshot_ui(
+    world: &mut World,
+    params: &Value,
+    options: ScreenshotOptions,
+    encoding: crate::image::ReplyEncoding,
+) -> Result<Value, RpcError> {
     let (width, height) = capture_size(params, (1280, 720), "ui")?;
     let safe_area = safe_area_param(params, width, height)?;
     let has_ui = world
@@ -908,7 +953,7 @@ fn screenshot_ui(world: &mut World, params: &Value, options: ScreenshotOptions) 
         Some(insets) => json!({ "safe_area": insets }),
         None => Value::Null,
     };
-    finish_capture(world, img, options, None, extra)
+    finish_capture(world, img, options, None, extra, encoding)
 }
 
 /// Opens the headless device when the app has none (unless the host inserted [`GpuDisabled`])
@@ -2195,6 +2240,111 @@ mod tests {
         }
     }
 
+    /// ADR-16282: `format` and `max_width` are checked before anything is captured, with the
+    /// same F0002 answer as every other bad parameter.
+    #[test]
+    fn screenshot_format_and_max_width_are_checked_before_capture() {
+        use crate::image::{ImageFormat, ReplyEncoding};
+        assert_eq!(
+            reply_encoding(&json!({})).expect("default"),
+            ReplyEncoding::default()
+        );
+        assert_eq!(
+            reply_encoding(&json!({ "format": "jpeg", "max_width": 64 })).expect("min"),
+            ReplyEncoding {
+                format: ImageFormat::Jpeg,
+                max_width: Some(64)
+            }
+        );
+        assert_eq!(
+            reply_encoding(&json!({ "format": "png", "max_width": 4096 })).expect("max"),
+            ReplyEncoding {
+                format: ImageFormat::Png,
+                max_width: Some(4096)
+            }
+        );
+        assert_eq!(
+            reply_encoding(&json!({ "max_width": null })).expect("null"),
+            ReplyEncoding::default()
+        );
+        for bad in [
+            json!({ "format": "webp" }),
+            json!({ "format": 3 }),
+            json!({ "max_width": 63 }),
+            json!({ "max_width": 4097 }),
+            json!({ "max_width": -1 }),
+            json!({ "max_width": 640.5 }),
+            json!({ "max_width": "640" }),
+        ] {
+            let error = reply_encoding(&bad).expect_err("refused");
+            assert_eq!(error.code, crate::protocol::INVALID_PARAMS, "{bad}");
+            // The handler refuses it before it looks for a target or a renderer.
+            let mut world = World::new();
+            let (reply, _answers) = crossbeam_channel::unbounded();
+            let mut params = bad.clone();
+            params["target"] = json!("offscreen");
+            match screenshot(&mut world, &params, json!(1), reply) {
+                Outcome::Done(Err(err)) => assert_eq!(err.code, crate::protocol::INVALID_PARAMS, "{bad}"),
+                _ => panic!("{bad}: must be refused"),
+            }
+        }
+    }
+
+    /// ADR-16282: a JPEG reply carries `jpeg_base64` and `mime: image/jpeg` (no `png_base64`), a
+    /// downscaled one its captured size in `scaled_from`, and the extra fields of the target stay.
+    #[test]
+    fn a_capture_is_encoded_as_the_call_asks() {
+        use crate::image::{ImageFormat, ReplyEncoding};
+        let world = World::new();
+        let shot = || CapturedImage {
+            width: 640,
+            height: 360,
+            rgba: [40u8, 90, 160, 255].repeat(640 * 360),
+        };
+        let plain = finish_capture(
+            &world,
+            shot(),
+            ScreenshotOptions::default(),
+            None,
+            json!({ "camera": 7 }),
+            ReplyEncoding::default(),
+        )
+        .expect("png");
+        assert_eq!(
+            (plain["width"].as_u64(), plain["height"].as_u64()),
+            (Some(640), Some(360))
+        );
+        assert_eq!(plain["mime"], "image/png");
+        assert!(plain["png_base64"].is_string() && plain.get("jpeg_base64").is_none());
+        assert!(plain.get("scaled_from").is_none());
+        assert_eq!(plain["camera"], 7);
+
+        let small = finish_capture(
+            &world,
+            shot(),
+            ScreenshotOptions::default(),
+            None,
+            json!({ "camera": 7 }),
+            ReplyEncoding {
+                format: ImageFormat::Jpeg,
+                max_width: Some(256),
+            },
+        )
+        .expect("jpeg");
+        assert_eq!(
+            (small["width"].as_u64(), small["height"].as_u64()),
+            (Some(256), Some(144))
+        );
+        assert_eq!(small["mime"], "image/jpeg");
+        assert_eq!(small["scaled_from"], json!([640, 360]));
+        assert!(small.get("png_base64").is_none());
+        assert_eq!(small["camera"], 7);
+        let bytes =
+            crate::image::base64_decode(small["jpeg_base64"].as_str().expect("jpeg")).expect("base64");
+        let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).expect("decodes");
+        assert_eq!((decoded.width(), decoded.height()), (256, 144));
+    }
+
     #[test]
     fn pick_entity_is_currently_unsupported() {
         let err = pick_entity(&json!({ "x": 5, "y": 5 })).expect_err("F0013");
@@ -2505,6 +2655,7 @@ mod tests {
             output: (3840, 2160),
             internal: (2564, 1442),
             upscaler: "TAAU",
+            resolution_reason: "profile",
         };
         assert_eq!(
             resolve_offscreen_depth_extent(Some(vendor), q_4k, (3840, 2160)),

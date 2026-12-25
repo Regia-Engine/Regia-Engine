@@ -44,7 +44,7 @@
 
 pub(crate) mod contact;
 pub mod schedule;
-mod support;
+pub(crate) mod support;
 pub(crate) mod sync_buf;
 pub mod tasks;
 pub mod wide;
@@ -437,19 +437,37 @@ impl<'a> SolverMath<'a> {
 /// Strict uses scalar lane groups on one thread without invoking the executor. Fast selects
 /// its lane backend and workers through execution settings. Both retain the same row expressions
 /// and overflow/color order. A non-default schedule or disabled Fast grouping uses scalar rows.
+#[inline]
+fn body_active_in_filter(bodies: &[crate::body::Body], filter: Option<&[bool]>, body_id: i32) -> bool {
+    match filter {
+        None => true,
+        Some(mask) => {
+            let idx = body_id as usize;
+            bodies
+                .get(idx)
+                .is_some_and(|b| b.body_type != crate::body::BodyType::Dynamic)
+                || mask.get(idx).copied().unwrap_or(false)
+        }
+    }
+}
+
 pub(crate) fn solve_contacts(
     world: &mut World,
     ctx: &StepContext,
     math: SolverMath<'_>,
     hook: Option<&mut dyn SubstepConstraintHook>,
     executor: &dyn TaskExecutor,
+    active_filter: Option<&[bool]>,
 ) -> SolveStats {
     world.hit_candidates.clear();
-    support::prepare(world, ctx, math.as_dyn(), hook.is_some());
-    if world.schedule.is_default() && (world.def.mode == Mode::Strict || world.exec.wide_solver) {
+    support::prepare(world, ctx, math.as_dyn(), hook.is_some(), active_filter);
+    if active_filter.is_none()
+        && world.schedule.is_default()
+        && (world.def.mode == Mode::Strict || world.exec.wide_solver)
+    {
         return wide::dispatch::solve_staged(world, ctx, math, hook, executor);
     }
-    solve_reference(world, ctx, math.as_dyn(), hook)
+    solve_reference(world, ctx, math.as_dyn(), hook, active_filter)
 }
 
 /// The scalar reference solver (Box3D's `b3SolverStep`, single-threaded), optionally running a
@@ -459,9 +477,17 @@ fn solve_reference(
     ctx: &StepContext,
     math: &dyn DetMath,
     mut hook: Option<&mut dyn SubstepConstraintHook>,
+    active_filter: Option<&[bool]>,
 ) -> SolveStats {
     let _span = tracing::trace_span!("phys_core.solve").entered();
-    let awake_count = world.sets[AWAKE_SET as usize].bodies.len();
+    let awake_count = match active_filter {
+        None => world.sets[AWAKE_SET as usize].bodies.len(),
+        Some(_) => world.sets[AWAKE_SET as usize]
+            .bodies
+            .iter()
+            .filter(|&&id| body_active_in_filter(&world.bodies, active_filter, id))
+            .count(),
+    };
     let mut states = core::mem::take(&mut world.solver_scratch.states);
     states.clear();
     states.extend(world.sets[AWAKE_SET as usize].bodies.iter().map(|&id| {
@@ -549,7 +575,10 @@ fn solve_reference(
                 .bodies
                 .iter()
                 .enumerate()
-                .filter(|&(_, &id)| body_multiplier(world, id) == multiplier)
+                .filter(|&(_, &id)| {
+                    body_multiplier(world, id) == multiplier
+                        && body_active_in_filter(&world.bodies, active_filter, id)
+                })
                 .map(|(i, _)| i),
         );
         // The hook runs inside the base-rate batch, which therefore runs even with no awake world
@@ -605,6 +634,11 @@ fn solve_reference(
             let _span = tracing::trace_span!("phys_core.prepare").entered();
             for &id in &order {
                 let c = &world.contacts[id as usize];
+                if !body_active_in_filter(&world.bodies, active_filter, c.body_a())
+                    || !body_active_in_filter(&world.bodies, active_filter, c.body_b())
+                {
+                    continue;
+                }
                 // A contact without an island solves at the base rate.
                 let island_multiplier = if c.island_id == NULL {
                     schedule::SubstepMultiplier::One
@@ -633,6 +667,12 @@ fn solve_reference(
                 }
             }
             for &id in &joint_order {
+                if let Some(Some(j)) = world.joints.joints.get(id as usize)
+                    && (!body_active_in_filter(&world.bodies, active_filter, j.body_a)
+                        || !body_active_in_filter(&world.bodies, active_filter, j.body_b))
+                {
+                    continue;
+                }
                 let island = world.joint_islands[id as usize].0;
                 if island == NULL || multipliers[island as usize] != multiplier {
                     continue;

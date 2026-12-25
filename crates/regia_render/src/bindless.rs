@@ -201,6 +201,8 @@ pub(crate) fn add_material_defs(device: &wgpu::Device, defs: &mut HashMap<String
     crate::forward_decals::add_forward_defs(device, defs);
     // The far-band occluders' storage binding (ADR-14739), on devices whose view layout has it.
     crate::mesh_occluders::add_forward_defs(device, defs);
+    // The far-field canopy density clipmap bindings (ADR-16450), on desktop devices with room.
+    crate::canopy_medium::add_forward_defs(device, defs);
     // The process-wide BRDF energy model (ADR-2632); nothing under the default.
     crate::brdf_energy::add_process_def(defs);
     if material_ssbo(device) {

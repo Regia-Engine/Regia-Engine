@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use regia_core::math::Vec3;
-use regia_script_lua::{LuaLimits, LuaMods, ModFiles, ModWorld, ScriptValue};
+use regia_script_lua::{
+    LuaComponent, LuaLimits, LuaMods, LuaValue, ModFiles, ModWorld, ModWorldView, ScriptValue,
+};
 
 /// One mod with `main` as its entry chunk and `version` as its version string.
 pub fn mod_files(id: &str, version: &str, main: &str) -> ModFiles {
@@ -222,5 +224,56 @@ impl ModWorld for TestWorld {
             .collect();
         found.sort_unstable();
         found
+    }
+
+    fn view(&mut self) -> Option<&dyn ModWorldView> {
+        Some(self)
+    }
+}
+
+impl ModWorldView for TestWorld {
+    fn find_except(&self, name: &str, except: &[u64]) -> Option<u64> {
+        self.entities
+            .iter()
+            .find(|(id, e)| e.name == name && !except.contains(id))
+            .map(|(id, _)| *id)
+    }
+    fn alive(&self, entity: u64) -> bool {
+        self.entities.contains_key(&entity)
+    }
+    fn name(&self, entity: u64) -> Option<String> {
+        self.entities.get(&entity).map(|e| e.name.clone())
+    }
+    fn position(&self, entity: u64) -> Option<Vec3> {
+        self.entities.get(&entity).map(|e| e.position)
+    }
+    fn owned(&self, owner: &str) -> Vec<u64> {
+        self.entities
+            .iter()
+            .filter(|(_, e)| e.owner.as_deref() == Some(owner))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+    fn owns(&self, owner: &str, entity: u64) -> bool {
+        self.entities
+            .get(&entity)
+            .is_some_and(|e| e.owner.as_deref() == Some(owner))
+    }
+    fn component(&self, entity: u64) -> Option<LuaComponent> {
+        let (decl, values) = self.entities.get(&entity)?.component.as_ref()?;
+        Some(LuaComponent {
+            decl: decl.clone(),
+            props: values
+                .iter()
+                .map(|(name, value)| (name.clone(), LuaValue::from_script(value)))
+                .collect(),
+        })
+    }
+    fn entities_with(&self, decl: &str) -> Vec<u64> {
+        self.entities
+            .iter()
+            .filter(|(_, e)| e.component.as_ref().is_some_and(|(name, _)| name == decl))
+            .map(|(id, _)| *id)
+            .collect()
     }
 }

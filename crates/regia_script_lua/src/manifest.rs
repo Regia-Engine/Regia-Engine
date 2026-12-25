@@ -8,8 +8,8 @@ use crate::API_VERSION;
 /// The manifest's file name inside a mod.
 pub const LUAMOD_FILE: &str = "luamod.ron";
 
-/// The current `luamod.ron` `format_version`. Version 1 is the first: no migration step exists yet.
-pub const LUAMOD_FORMAT_VERSION: u32 = 1;
+/// The current `luamod.ron` `format_version`. Version 2 adds `parallel_tick` (ADR-16075).
+pub const LUAMOD_FORMAT_VERSION: u32 = 2;
 
 /// The longest mod id, in bytes.
 const MAX_ID_BYTES: usize = 64;
@@ -40,12 +40,18 @@ pub struct LuaModManifest {
     /// Memory cap the mod asks for, in bytes; clamped to the host's maximum.
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
+    /// Whether `on_tick` may run at the same time as that of the neighbouring mods (in id order) that
+    /// set it too (version 2, ADR-16075). Such a mod reads the world as it was when its group
+    /// started, plus its own writes; its writes reach the world, in mod id order, after the whole
+    /// group has run.
+    #[serde(default)]
+    pub parallel_tick: bool,
 }
 
 /// Why a manifest was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ManifestError {
-    /// The RON did not parse into the v1 shape.
+    /// The RON did not parse into the manifest's shape.
     #[error("luamod.ron does not parse: {0}")]
     Parse(String),
     /// A `format_version` newer than this build reads.
@@ -90,7 +96,8 @@ fn bare_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Opt
 
 impl LuaModManifest {
     /// Parses and validates `luamod.ron` text. The version is read first, so a newer file is
-    /// refused as newer rather than for its unknown fields.
+    /// refused as newer rather than for its unknown fields. A version 1 file loads, and the result is
+    /// stamped with [`LUAMOD_FORMAT_VERSION`]; it may not use version 2's `parallel_tick`.
     pub fn parse(text: &str) -> Result<Self, ManifestError> {
         let options = ron::Options::default();
         let probe: VersionProbe = options
@@ -103,9 +110,15 @@ impl LuaModManifest {
             }
             _ => {}
         }
-        let manifest: LuaModManifest = options
+        let mut manifest: LuaModManifest = options
             .from_str(text)
             .map_err(|e| ManifestError::Parse(e.to_string()))?;
+        if manifest.format_version < 2 && manifest.parallel_tick {
+            return Err(ManifestError::Parse(
+                "`parallel_tick` needs format_version 2".to_owned(),
+            ));
+        }
+        manifest.format_version = LUAMOD_FORMAT_VERSION;
         manifest.validate()?;
         Ok(manifest)
     }
@@ -144,10 +157,30 @@ pub(crate) fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-/// The `from` versions of the registered migration steps (none: v1 is the first version).
+/// The `from` versions of the registered migration steps: v1 to v2 rewrites the version number
+/// ([`migrate_luamod_ron`]).
 #[must_use]
 pub fn luamod_migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
+}
+
+/// Rewrites a `luamod.ron` document to [`LUAMOD_FORMAT_VERSION`]. v1 to v2 changes only the
+/// `format_version` number, since `parallel_tick` defaults to `false`, and keeps every other byte.
+/// A document already at the current version is returned unchanged.
+///
+/// # Errors
+///
+/// A newer version, version 0, or a document without a `format_version`.
+pub fn migrate_luamod_ron(source: &str) -> Result<String, String> {
+    match regia_core::version::peek_ron_version(source)? {
+        LUAMOD_FORMAT_VERSION => Ok(source.to_owned()),
+        1 => regia_core::version::rewrite_ron_version(source, "format_version", LUAMOD_FORMAT_VERSION)
+            .ok_or_else(|| "luamod.ron has no `format_version` field".to_owned()),
+        found if found > LUAMOD_FORMAT_VERSION => Err(format!(
+            "luamod.ron format_version {found} is newer than {LUAMOD_FORMAT_VERSION}"
+        )),
+        found => Err(format!("no migrator from luamod.ron v{found}")),
+    }
 }
 
 /// The serde field-list fingerprint of `luamod.ron` (hashed by `cargo xtask check-formats`).
@@ -191,12 +224,43 @@ mod tests {
     #[test]
     fn a_newer_version_is_refused_as_newer_even_with_new_fields() {
         let text = V1
-            .replace("format_version: 1", "format_version: 2")
+            .replace("format_version: 1", "format_version: 3")
             .replace("api_version: 1,", "api_version: 1, icon: \"icon.png\",");
         assert_eq!(
             LuaModManifest::parse(&text),
-            Err(ManifestError::NewerVersion { found: 2 })
+            Err(ManifestError::NewerVersion { found: 3 })
         );
+    }
+
+    #[test]
+    fn parallel_tick_is_version_2_and_off_unless_asked_for() {
+        assert!(!LuaModManifest::parse(V1).expect("v1 parses").parallel_tick);
+        let asked = V1.replace("api_version: 1,", "api_version: 1, parallel_tick: true,");
+        assert!(matches!(
+            LuaModManifest::parse(&asked),
+            Err(ManifestError::Parse(reason)) if reason.contains("format_version 2")
+        ));
+        let v2 = asked.replace("format_version: 1", "format_version: 2");
+        assert!(LuaModManifest::parse(&v2).expect("v2 parses").parallel_tick);
+    }
+
+    #[test]
+    fn a_v1_document_migrates_by_its_version_number_alone() {
+        let commented = V1.replace("id:", "// the stable id\n        id:");
+        let migrated = migrate_luamod_ron(&commented).expect("migrates");
+        assert_eq!(
+            migrated,
+            commented.replace("format_version: 1", "format_version: 2")
+        );
+        assert_eq!(migrate_luamod_ron(&migrated), Ok(migrated.clone()));
+        assert_eq!(
+            LuaModManifest::parse(&migrated),
+            LuaModManifest::parse(&commented)
+        );
+        for bad in ["format_version: 0", "format_version: 3"] {
+            assert!(migrate_luamod_ron(&V1.replace("format_version: 1", bad)).is_err());
+        }
+        assert!(migrate_luamod_ron("(id: \"x\")").is_err());
     }
 
     #[test]
@@ -264,9 +328,10 @@ mod tests {
             "api_version",
             "instruction_budget",
             "memory_limit_bytes",
+            "parallel_tick",
         ] {
             assert!(fp.contains(field), "{fp}");
         }
-        assert!(luamod_migration_sources().is_empty());
+        assert_eq!(luamod_migration_sources(), [1]);
     }
 }

@@ -43,10 +43,31 @@ static LARGEST_SIZE: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     /// Depth of [`fallible`] scopes on this thread. Const-initialized, no destructor (read from
     /// inside the allocator, also during thread teardown).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static FALLIBLE_DEPTH: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the hook now (a failure inside it does not re-enter).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
     /// Depth of [`capturing_backtrace`] scopes on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static BACKTRACE_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 

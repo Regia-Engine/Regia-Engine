@@ -21,6 +21,7 @@ use regia_scene::Transform;
 use crate::backend::{QueryOps, QueryScope, ShapeQuery};
 use crate::components::{ColliderShape, CollisionLayer};
 use crate::layers::PhysicsLayers;
+use crate::query_batch::{BatchOptions, OverlapQuery, RayQuery, ShapeCastQuery};
 use crate::recorder::{CaptureInbox, QueryHit, QueryRecord, RecordedQueryKind};
 use crate::world::PhysicsWorld;
 
@@ -336,6 +337,115 @@ impl PhysicsQuery<'_> {
         entities
     }
 
+    /// Casts every ray and returns the closest hit of each, in the order of `rays`
+    /// ([`WorldQueries::raycast_batch`]).
+    pub fn raycast_batch(&self, rays: &[RayQuery], options: &BatchOptions<'_>) -> Vec<Option<RaycastHit>> {
+        let hits = self.queries().raycast_batch(rays, options);
+        if self.records_queries() {
+            for (ray, hit) in rays.iter().zip(&hits) {
+                self.note_query(
+                    RecordedQueryKind::Ray,
+                    ray.origin,
+                    ray.direction,
+                    ray.max_distance,
+                    options.recorded_mask(),
+                    || {
+                        hit.iter()
+                            .map(|hit| hit_of(hit.entity, hit.point, hit.normal, hit.distance))
+                            .collect()
+                    },
+                );
+            }
+        }
+        hits
+    }
+
+    /// Casts an ordered ray batch into reusable storage, then records queries in input order
+    /// when capture is armed. See [`WorldQueries::raycast_batch_ordered`] for filters and workers.
+    pub fn raycast_batch_ordered(
+        &self,
+        rays: &[RayQuery],
+        options: &BatchOptions<'_>,
+        executor: regia_detsim::par::OrderedPar<'_>,
+        output: &mut crate::OrderedRayBatch,
+    ) {
+        self.queries()
+            .raycast_batch_ordered(rays, options, executor, output);
+        if self.records_queries() {
+            for (ray, hit) in rays.iter().zip(output.hits()) {
+                self.note_query(
+                    RecordedQueryKind::Ray,
+                    ray.origin,
+                    ray.direction,
+                    ray.max_distance,
+                    options.recorded_mask(),
+                    || {
+                        hit.iter()
+                            .map(|hit| hit_of(hit.entity, hit.point, hit.normal, hit.distance))
+                            .collect()
+                    },
+                );
+            }
+        }
+    }
+
+    /// Sweeps every shape and returns the first hit of each, in the order of `casts`
+    /// ([`WorldQueries::shapecast_batch`]).
+    pub fn shapecast_batch(
+        &self,
+        casts: &[ShapeCastQuery<'_>],
+        options: &BatchOptions<'_>,
+    ) -> Vec<Option<ShapeCastHitInfo>> {
+        let hits = self.queries().shapecast_batch(casts, options);
+        if self.records_queries() {
+            for (cast, hit) in casts.iter().zip(&hits) {
+                self.note_query(
+                    RecordedQueryKind::ShapeCast,
+                    cast.from.translation,
+                    cast.direction,
+                    cast.max_distance,
+                    options.recorded_mask(),
+                    || {
+                        hit.iter()
+                            .map(|hit| hit_of(hit.entity, hit.point, hit.normal, hit.time_of_impact))
+                            .collect()
+                    },
+                );
+            }
+        }
+        hits
+    }
+
+    /// Tests every shape and returns the entities each one intersects, in the order of `tests`
+    /// ([`WorldQueries::overlap_batch`]).
+    pub fn overlap_batch(&self, tests: &[OverlapQuery<'_>], options: &BatchOptions<'_>) -> Vec<Vec<Entity>> {
+        let found = self.queries().overlap_batch(tests, options);
+        if self.records_queries() {
+            for (test, entities) in tests.iter().zip(&found) {
+                let origin = test.pose.translation;
+                self.note_query(
+                    RecordedQueryKind::Overlap,
+                    origin,
+                    Vec3::ZERO,
+                    0.0,
+                    options.recorded_mask(),
+                    || {
+                        entities
+                            .iter()
+                            .map(|entity| hit_of(*entity, origin, Vec3::ZERO, 0.0))
+                            .collect()
+                    },
+                );
+            }
+        }
+        found
+    }
+
+    /// Whether a recorder takes query records now.
+    fn records_queries(&self) -> bool {
+        self.inbox.as_deref().is_some_and(CaptureInbox::queries_armed)
+    }
+
     /// The closest point on any collider within `max_distance` of `point`.
     pub fn closest_point(
         &self,
@@ -451,6 +561,72 @@ pub struct WorldQueries<'a> {
     pub layers: Option<&'a PhysicsLayers>,
 }
 
+/// [`WorldQueries::raycast`] over any backend view; single calls and batches both run it.
+pub(crate) fn raycast_in(
+    ops: &dyn QueryOps,
+    scope: &QueryScope<'_>,
+    origin: Vec3,
+    direction: Vec3,
+    max_distance: f32,
+) -> Option<RaycastHit> {
+    let dir = direction.normalize_or_zero();
+    if !valid_ray(origin, dir, max_distance) {
+        return None;
+    }
+    let hit = ops.ray_closest(scope, origin, dir, max_distance)?;
+    Some(RaycastHit {
+        entity: hit.entity,
+        point: origin + dir * hit.toi,
+        normal: hit.normal,
+        distance: hit.toi,
+    })
+}
+
+/// [`WorldQueries::shapecast`] over any backend view.
+pub(crate) fn shapecast_in(
+    ops: &dyn QueryOps,
+    scope: &QueryScope<'_>,
+    shape: &ColliderShape,
+    from: Transform,
+    direction: Vec3,
+    max_distance: f32,
+) -> Option<ShapeCastHitInfo> {
+    if !valid_pose(&from) || !direction.is_finite() || max_distance.is_nan() || max_distance < 0.0 {
+        return None;
+    }
+    let dir = direction.normalize_or_zero();
+    let pose = (from.translation, from.rotation);
+    let ShapeQuery::Done(hit) = ops.shape_cast(scope, shape, pose, dir, max_distance) else {
+        tracing::warn!(target: "regia_physics", "shapecast with an invalid shape; reporting no hit");
+        return None;
+    };
+    hit.map(|hit| ShapeCastHitInfo {
+        entity: hit.entity,
+        point: hit.point,
+        normal: hit.normal,
+        time_of_impact: hit.toi,
+    })
+}
+
+/// [`WorldQueries::overlap`] over any backend view.
+pub(crate) fn overlap_in(
+    ops: &dyn QueryOps,
+    scope: &QueryScope<'_>,
+    shape: &ColliderShape,
+    pose: Transform,
+) -> Vec<Entity> {
+    if !valid_pose(&pose) {
+        return Vec::new();
+    }
+    let pose = (pose.translation, pose.rotation);
+    let ShapeQuery::Done(mut hits) = ops.overlap_shape(scope, shape, pose) else {
+        tracing::warn!(target: "regia_physics", "overlap with an invalid shape; reporting no overlaps");
+        return Vec::new();
+    };
+    hits.sort_by_key(|(collider, _)| (collider.raw, collider.generation));
+    hits.into_iter().map(|(_, entity)| entity).collect()
+}
+
 impl WorldQueries<'_> {
     /// Runs `f` with the backend scope of `filter`: the layer table's query groups (query matrix
     /// row of `from` ∩ requested mask), sensor exclusion, and the entity filter.
@@ -460,7 +636,7 @@ impl WorldQueries<'_> {
     /// never a candidate: every query reports entities, so such a collider closest to the query
     /// used to turn a single-hit query into a miss instead of letting the next collider answer
     /// (ADR-7417). The multi-hit queries already skipped it.
-    fn with_scope<T>(&self, filter: &QueryFilter<'_>, f: impl FnOnce(&QueryScope<'_>) -> T) -> T {
+    pub(crate) fn with_scope<T>(&self, filter: &QueryFilter<'_>, f: impl FnOnce(&QueryScope<'_>) -> T) -> T {
         let allow = |entity: Entity| -> bool {
             !filter.exclude_entities.contains(&entity) && filter.predicate.map(|p| p(entity)).unwrap_or(true)
         };
@@ -472,6 +648,7 @@ impl WorldQueries<'_> {
             complex: filter.is_complex(),
             allow: &allow,
         };
+        let _timer = self.world.query_log.time(1, false);
         f(&scope)
     }
 
@@ -490,18 +667,8 @@ impl WorldQueries<'_> {
         max_distance: f32,
         filter: QueryFilter<'_>,
     ) -> Option<RaycastHit> {
-        let dir = direction.normalize_or_zero();
-        if !valid_ray(origin, dir, max_distance) {
-            return None;
-        }
-        let hit = self.with_scope(&filter, |scope| {
-            self.world.ray_closest(scope, origin, dir, max_distance)
-        })?;
-        Some(RaycastHit {
-            entity: hit.entity,
-            point: origin + dir * hit.toi,
-            normal: hit.normal,
-            distance: hit.toi,
+        self.with_scope(&filter, |scope| {
+            raycast_in(self.world, scope, origin, direction, max_distance)
         })
     }
 
@@ -590,23 +757,8 @@ impl WorldQueries<'_> {
         max_distance: f32,
         filter: QueryFilter<'_>,
     ) -> Option<ShapeCastHitInfo> {
-        if !valid_pose(&from) || !direction.is_finite() || max_distance.is_nan() || max_distance < 0.0 {
-            return None;
-        }
-        let dir = direction.normalize_or_zero();
-        let pose = (from.translation, from.rotation);
-        let cast = self.with_scope(&filter, |scope| {
-            self.world.shape_cast(scope, shape, pose, dir, max_distance)
-        });
-        let ShapeQuery::Done(hit) = cast else {
-            tracing::warn!(target: "regia_physics", "shapecast with an invalid shape; reporting no hit");
-            return None;
-        };
-        hit.map(|hit| ShapeCastHitInfo {
-            entity: hit.entity,
-            point: hit.point,
-            normal: hit.normal,
-            time_of_impact: hit.toi,
+        self.with_scope(&filter, |scope| {
+            shapecast_in(self.world, scope, shape, from, direction, max_distance)
         })
     }
 
@@ -630,17 +782,7 @@ impl WorldQueries<'_> {
     /// not entity-id order, which parallel `Commands::spawn` reserves in thread-timing order
     /// (ADR-1347) — so effects applied in this order are the same every run.
     pub fn overlap(&self, shape: &ColliderShape, pose: Transform, filter: QueryFilter<'_>) -> Vec<Entity> {
-        if !valid_pose(&pose) {
-            return Vec::new();
-        }
-        let pose = (pose.translation, pose.rotation);
-        let found = self.with_scope(&filter, |scope| self.world.overlap_shape(scope, shape, pose));
-        let ShapeQuery::Done(mut hits) = found else {
-            tracing::warn!(target: "regia_physics", "overlap with an invalid shape; reporting no overlaps");
-            return Vec::new();
-        };
-        hits.sort_by_key(|(collider, _)| (collider.raw, collider.generation));
-        hits.into_iter().map(|(_, entity)| entity).collect()
+        self.with_scope(&filter, |scope| overlap_in(self.world, scope, shape, pose))
     }
 
     /// The closest point on any collider within `max_distance` of `point`, with the outward

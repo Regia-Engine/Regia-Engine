@@ -47,7 +47,10 @@ impl FrameRenderer {
             self.belt.pending_is_empty(),
             "a defer after flush was not copied into the frame encoder"
         );
-        self.belt.upload(q);
+        {
+            let _upload = tracing::info_span!("belt_upload").entered();
+            self.belt.upload(q);
+        }
         let submits_before = crate::frame_stats::submits();
         {
             let _submit = tracing::info_span!("submit").entered();

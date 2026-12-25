@@ -162,7 +162,10 @@ word is preserved for host use; it is not a built-in filter.
 | `first_k_within(center, r, mask, k, out)` | First k conservative candidates in slot order, replacing `out`. |
 | `first_k_within_by(center, r, mask, k, out, accept)` | First k exact hits under the caller's predicate. Both first-k calls read lists in order of their lowest slot and stop at the k-th hit (ADR-8875); same visit order as `within`. |
 | `any_within(center, r, mask, accept)` | Read-only (`&self`): true when `accept` passes any candidate of the same envelope as `within`. Cell order, not slot order; stops at the first pass; moves no counter. For order-free questions only (fog of war's "does any watcher see this point", ADR-8473). |
+| `reader(&mut scratch)` | Read-only (`&self`): a `SpatialReader` with the `within`, `nearest`, first-k, segment, sector and box queries above and below. The `QueryScratch` holds the bitset and counters, so each thread brings its own and queries one index at the same time. Same answers and order; `absorb_stats` adds the counters back (ADR-16072). |
 | `row(slot)`, `config()`, `stats()`, `reset_stats()` | Inspect current data/settings/counters; reset cumulative counters while preserving the wild-row gauge. |
+
+To ask for hundreds of units at once, use `SpatialBatch`: see [Queries for many units](many-unit-queries.md).
 
 The query center is a `BroadBody`; its band and underground flag participate in
 `FloorRule`, and its radius is ignored in favor of the explicit query radius.

@@ -196,6 +196,9 @@ pub(super) struct ProbeBeginInputs<'a> {
     /// The image light's ground plane, if the frame has one: its `env_ground` uniform and its
     /// radiance (`StudioState::ground_uniforms`, ADR-5716).
     pub(super) env_ground: Option<([f32; 4], [f32; 3])>,
+    /// The planet sky's own light on flat ground (irradiance / π, `OutdoorState::hemisphere_ambient`)
+    /// when the planet sky lights the frame's image light; `None` otherwise.
+    pub(super) planet_sky: Option<[f32; 3]>,
     /// The frame's extra directional lights, packed as `LightsViewsUniform::extra_dir` (ADR-7254).
     pub(super) extra_directional: [[f32; 4]; 2 * crate::MAX_EXTRA_DIRECTIONAL],
     /// The jittered projection times the view.
@@ -216,11 +219,28 @@ pub(super) struct ProbeBeginInputs<'a> {
     pub(super) view_pass: bool,
     /// The scene renders to a linear HDR target.
     pub(super) linear_hdr: bool,
+    /// Whether the active adapter is an integrated / unified-memory GPU.
+    pub(super) integrated_gpu: bool,
+}
+
+/// The uniform sky radiance the probes' trace reads where it has no sky map and, at a ray hit
+/// outside every cascade, as the light already there (`ddgi.flat_sky`): the scene's flat ambient
+/// (lux / π), capped per channel by the planet sky's own light when that sky lights the frame
+/// (ADR-14923). The authored ambient is a daylight figure that holds at every hour; the planet
+/// sky's light falls through dusk to the night's, so the stand-in cannot light the ground of a
+/// dark sky.
+pub(super) fn open_sky_stand_in(ambient_lux: f32, planet_sky: Option<[f32; 3]>) -> [f32; 3] {
+    let flat = ambient_lux.max(0.0) / std::f32::consts::PI;
+    match planet_sky {
+        Some(sky) => sky.map(|c| if c.is_finite() { c.clamp(0.0, flat) } else { flat }),
+        None => [flat; 3],
+    }
 }
 
 /// The probes' CPU work and uploads, before the frame's bind groups: the baked volume's frame
 /// (when it takes the probes' place) or the GPU probes' update plan. Returns whether the baked
 /// volume lights this frame.
+#[tracing::instrument(skip_all)]
 pub(super) fn begin_probes(
     fields: ProbeBeginFields<'_>,
     d: &TrackedDevice,
@@ -241,6 +261,7 @@ pub(super) fn begin_probes(
         sun_share,
         fill_light,
         env_ground,
+        planet_sky,
         extra_directional,
         view_proj,
         internal_w,
@@ -251,6 +272,7 @@ pub(super) fn begin_probes(
         ssao_active,
         view_pass,
         linear_hdr,
+        integrated_gpu,
         origin_offset,
         ambient_tint,
     } = *inputs;
@@ -274,7 +296,14 @@ pub(super) fn begin_probes(
             sun: directional.color.map(|c| c * directional.illuminance),
             sky_scale: if scene.ibl { crate::SKY_IBL_SCALE } else { 0.0 },
             sky_lod: ddgi.settings.sky_lod,
-            flat_sky: ambient_tint.map(|t| t * scene.ambient_lux / std::f32::consts::PI),
+            flat_sky: {
+                let sky = open_sky_stand_in(scene.ambient_lux, planet_sky);
+                [
+                    sky[0] * ambient_tint[0],
+                    sky[1] * ambient_tint[1],
+                    sky[2] * ambient_tint[2],
+                ]
+            },
             fill: fill_light,
             // The plane belongs to the image light: a frame without it traces the flat sky.
             ground: env_ground.filter(|_| scene.ibl),
@@ -352,8 +381,34 @@ pub(super) fn begin_probes(
                 ddgi_hf.as_ref(),
                 screen,
                 gi_lookup,
+                integrated_gpu,
             );
         }
     }
     baked_lit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_sky_stand_in;
+
+    #[test]
+    fn the_open_sky_stand_in_follows_a_dark_planet_sky_and_keeps_a_daylit_one() {
+        let flat = 12_000.0 / std::f32::consts::PI;
+        // No planet sky: the authored ambient.
+        assert_eq!(open_sky_stand_in(12_000.0, None), [flat; 3]);
+        // A daylit sky brighter than the ambient leaves the ambient.
+        assert_eq!(
+            open_sky_stand_in(12_000.0, Some([5_000.0, 6_000.0, 9_000.0])),
+            [flat; 3]
+        );
+        // Nautical twilight and night: the sky's own light, per channel.
+        let night = open_sky_stand_in(12_000.0, Some([0.02, 0.03, 0.05]));
+        assert_eq!(night, [0.02, 0.03, 0.05]);
+        // A broken table value falls back to the ambient; a negative one to black.
+        assert_eq!(
+            open_sky_stand_in(12_000.0, Some([f32::NAN, -1.0, 1.0])),
+            [flat, 0.0, 1.0]
+        );
+    }
 }

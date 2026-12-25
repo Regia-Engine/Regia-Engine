@@ -104,3 +104,11 @@ non-finite sensitivity reads as `1`; values above `100` clamp to `100`.
 
 - A player overlay and a gamepad overlay are separate maps. One call writes one of them, or the default set.
 - The cool-down counts evaluations of the input systems, not seconds and not rendered frames.
+
+## Fixed-step press frames
+
+The report adds `fixed_press_frames` (ADR-16432): an object whose keys are player-0 action names and
+whose values are the render-frame numbers `Actions::fixed_press_frames` returned for that action on
+the frame just run. Actions with an empty list are omitted, so a frame with no fixed step reports
+`{}`. Two device down edges of one button inside one step are both numbers. This is a report field
+only; `set` and `clear` do not write it.

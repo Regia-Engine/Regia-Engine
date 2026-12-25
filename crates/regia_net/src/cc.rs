@@ -103,6 +103,16 @@ const QUEUE_DETECTOR_LOSSY_PACKETS: u32 = 64;
 /// any second its growth crossed it; at 97 % the congested soak row kept every whole second under
 /// the link's rate on 193 of 200 seeds (142 failed without it).
 pub const BOTTLENECK_HEADROOM: f64 = 0.97;
+/// A round that sends at least this multiple of what the path carried, right after a round under
+/// the target with nothing held, is a fill (ADR-16200): a transfer or a burst of game data starting
+/// on a target the game never used. A game's own tick-to-tick swing stays under it.
+const FILL_JUMP: f64 = 1.5;
+/// A round counts as under the target (the round before a fill, ADR-16200) only while the decayed
+/// loss count stays under this many packets. A saturating sender over a lossy path also sends under
+/// its target with nothing held, while its data waits on retransmissions and the reliable window,
+/// which the pacer never sees: its next burst is no fill. The short window falls under this between
+/// losses; the long-run fraction still has to stay under [`LOSS_IGNORE`] (ADR-16407).
+const UNFILLED_LOSS_PACKETS: f64 = 0.5;
 /// The bottleneck estimate holds this long after the cut that measured it (or the probe that
 /// confirmed it), milliseconds; then a saturating sender at its ceiling probes the path
 /// (ADR-10964): a probe that meets a queue confirms the estimate, one the path carries raises it.
@@ -741,6 +751,12 @@ pub struct RateController {
     /// latest rounds since (ADR-10964).
     at_ceiling: Option<(u64, f64, f64, f64)>,
     validations: u64,
+    /// The latest round that sent under the target with nothing held, and what the path carried
+    /// over the latest [`DELIVERY_WINDOW_MS`] then: the rate the sender has shown the path takes
+    /// (RFC 7661's pipeACK).
+    unfilled_at: Option<(u64, f64)>,
+    /// Whether the latest round sent under the target with nothing held.
+    unfilled_prev: bool,
     /// Since when a queue of at least [`DRAIN_QUEUE_MS`] has stood with the path delivering under
     /// the stated minimum (ADR-11022).
     deep_under_min_since: Option<u64>,
@@ -770,6 +786,9 @@ struct EstimateProbe {
     asked: f64,
     /// Every round sent under the boost carried [`UPLINK_PROBE_FILL`] of what it asked.
     filled: bool,
+    /// A fill probe's (ADR-16200) target to return to when the probe raises no queue, and whether
+    /// the estimate had lapsed when it began (a lapsed estimate is refreshed from the probe too).
+    restore: Option<(f64, bool)>,
 }
 
 impl RateController {
@@ -829,6 +848,8 @@ impl RateController {
             probes: 0,
             at_ceiling: None,
             validations: 0,
+            unfilled_at: None,
+            unfilled_prev: false,
             deep_under_min_since: None,
             sent_window: std::collections::VecDeque::new(),
             min_yielded: false,
@@ -1134,17 +1155,20 @@ impl RateController {
 
     /// Feeds one ack round: newly acked bytes, the round trips and the round's loss.
     pub fn on_round(&mut self, now_ms: u64, sample: &RoundSample) {
-        self.on_delivery_round(now_ms, sample, sample.acked_bytes, false);
+        self.on_delivery_round(now_ms, sample, sample.acked_bytes, false, 0.0);
     }
 
     /// `delivered` counts bytes acknowledged strictly after the delivery clock started.
     /// A peer participates in a shared uplink even in rounds when its share is unfilled.
+    /// `ack_delay_ms` is the peer's observed acknowledgment delay in this round, which extends
+    /// the unanswered tail of a first flight (ADR-10156, ADR-15593).
     pub(crate) fn on_delivery_round(
         &mut self,
         now_ms: u64,
         sample: &RoundSample,
         delivered: u64,
         shares_uplink: bool,
+        ack_delay_ms: f64,
     ) {
         // Every acknowledged packet pays back its flight. Only bytes acknowledged after
         // the opening timestamp represent service inside this measurement interval.
@@ -1935,6 +1959,47 @@ impl RateController {
         let mut at_ceiling = false;
         if let Some((rate, at)) = self.bottleneck {
             let lapsed = now_ms.saturating_sub(at) >= BOTTLENECK_HOLD_MS;
+            // A fill (ADR-16200): the sender went from under its target, with nothing held, to
+            // filling it at well over what the path carried. A target that grew while the game
+            // used part of it was never shown to the path, and the delay signal reads a queue only
+            // a tick after it forms, so the fill starts at the carried rate (RFC 7661: a window
+            // larger than what was used is not validated) and probes from there; the
+            // target returns when the probe raises no queue. The comparison is against the carried
+            // rate, not a delay, so it holds on a tick-quantized clock.
+            if self.unfilled_prev
+                && (saturating || sample.held_bytes > 0)
+                && !sample.capped
+                && !recovering
+                && self.loss_cut.is_none()
+                && self.drain.is_none()
+                && self.estimate_probe.is_none()
+                && matches!(self.state, RateState::Increase | RateState::Hold)
+                && let Some(carried) = self.pre_fill_carried(now_ms)
+                && sent_rate >= FILL_JUMP * carried
+                && self.target > carried
+            {
+                // A valid estimate bounds the return as it bounds growth; a lapsed one is
+                // refreshed by the probe's verdict, which then raises the estimate.
+                let restore = if lapsed {
+                    self.target
+                } else {
+                    self.target.min(BOTTLENECK_HEADROOM * rate)
+                };
+                self.target = carried.max(self.least_target());
+                let gain = UPLINK_PROBE_GAIN.min(25.0 / (UPLINK_PROBE_MS as f64 + interval));
+                self.probe_boost = gain;
+                self.estimate_probe = Some(EstimateProbe {
+                    at_ms: now_ms,
+                    boost_end_ms: None,
+                    watch_until_ms: now_ms + UPLINK_PROBE_MS + UPLINK_PROBE_WATCH_MS.max((2.0 * srtt) as u64),
+                    baseline_ms: floor_queue,
+                    peak_ms: floor_queue,
+                    asked: self.target * (1.0 + gain),
+                    filled: true,
+                    restore: Some((restore, lapsed)),
+                });
+                self.probes += 1;
+            }
             // A binding share can keep even a backlogged sender below its own saturation
             // threshold. Its known ceiling still bounds growth when that share opens again.
             let capping = (saturating || sample.capped)
@@ -2031,6 +2096,7 @@ impl RateController {
                         peak_ms: floor_queue,
                         asked: self.target * (1.0 + gain),
                         filled: true,
+                        restore: None,
                     });
                     self.probes += 1;
                 }
@@ -2048,6 +2114,20 @@ impl RateController {
         // riskier than a fresh one at its start rate. The bound does not end a startup by itself
         // (ADR-8592): within the first second of data it lowers an unconfirmed start rate to what
         // the game uses, and the startup ends on the first unfilled round after that second.
+        // A round under the target with nothing held, that no host share capped and with no
+        // recent loss: the game, not the path, the host or the reliable window, set what it sent
+        // (ADR-16200). The long-run loss has to stay under LOSS_IGNORE too (ADR-16407): the short
+        // window decays between losses on a path that still loses a few percent, and the bytes
+        // waiting on the reliable window are not held_bytes.
+        let unfilled = sent_rate < offered_target
+            && sample.held_bytes == 0
+            && !sample.capped
+            && self.loss_w.0 < UNFILLED_LOSS_PACKETS
+            && self.long_loss_fraction() < LOSS_IGNORE;
+        if unfilled {
+            self.unfilled_at = Some((now_ms, self.recent_delivery()));
+        }
+        self.unfilled_prev = unfilled;
         if app_limited && self.loss_cut.is_none() {
             // What the game uses, read after its first flight (ADR-10200): rounds of packets the
             // flight held to the floor's rate deliver the floor, not the game's demand, and a bound
@@ -2096,8 +2176,10 @@ impl RateController {
         // says nothing, as in any startup.
         if first_flight && self.state == RateState::Startup {
             self.target = self.target.min(self.config.start_rate());
-            let unanswered =
-                offered_target * PACING_GAIN * (sample.min_rtt_ms + QUEUE_DELAY_THRESHOLD_MS) / 1_000.0;
+            let unanswered = offered_target
+                * PACING_GAIN
+                * (sample.min_rtt_ms + ack_delay_ms.max(0.0) + QUEUE_DELAY_THRESHOLD_MS)
+                / 1_000.0;
             let due = sample.sent_bytes as f64 - unanswered;
             if filled && due > 0.0 && (sample.acked_bytes as f64) < FIRST_FLIGHT_BEHIND * due {
                 let flight = f64::from(self.config.first_flight_bytes_per_second());
@@ -2122,6 +2204,15 @@ impl RateController {
         self.target = self.target.max(self.least_target()).min(self.config.max_rate());
     }
 
+    /// What the path carried over the latest [`DELIVERY_WINDOW_MS`] at the sender's latest round
+    /// under its target, bytes per second, while that round is less than a window old (RFC 7661's
+    /// pipeACK). `None` once the sender has filled its target for a whole window.
+    fn pre_fill_carried(&self, now_ms: u64) -> Option<f64> {
+        self.unfilled_at
+            .filter(|(at, carried)| now_ms.saturating_sub(*at) < DELIVERY_WINDOW_MS && *carried > 0.0)
+            .map(|(_, carried)| carried)
+    }
+
     /// The existing application-limited allowance above acknowledged service, in body bytes per second.
     fn app_limited_bound(carried: f64) -> f64 {
         1.5 * carried + 1_250.0
@@ -2142,7 +2233,10 @@ impl RateController {
     /// rate that would have built that queue over the boost: the estimate rises to it, and the
     /// next probe follows as soon as the target reaches the new ceiling. One the sender did not
     /// fill says nothing: the next follows [`UPLINK_PROBE_RETRY_MS`] later. A cut, a drain or a
-    /// loss episode ends a probe without a verdict.
+    /// loss episode ends a probe without a verdict. A fill's probe (ADR-16200) that the path
+    /// carried also returns the target it lowered; under a valid estimate it leaves the estimate
+    /// as it was, since the probe asked only from the carried rate. One that met a queue keeps the
+    /// target at the carried rate.
     fn run_estimate_probe(
         &mut self,
         now_ms: u64,
@@ -2198,10 +2292,19 @@ impl RateController {
         };
         if probe.peak_ms >= probe.baseline_ms + probe_queue {
             *at = now_ms;
+        } else if probe.filled
+            && let Some((restore, false)) = probe.restore
+        {
+            // The probe asked from the carried rate, under a valid estimate: carrying it says
+            // nothing about the estimate, only that the target the fill lowered is safe again.
+            self.target = self.target.max(restore);
         } else if probe.filled {
             let boost_ms = end.saturating_sub(probe.at_ms).max(1) as f64;
             *rate = rate.max(carried_share * probe.asked * boost_ms / (boost_ms + UPLINK_PROBE_QUEUE_MS));
             *at = now_ms.saturating_sub(BOTTLENECK_HOLD_MS);
+            if let Some((restore, _)) = probe.restore {
+                self.target = self.target.max(restore);
+            }
         } else {
             *at = now_ms.saturating_sub(BOTTLENECK_HOLD_MS.saturating_sub(UPLINK_PROBE_RETRY_MS));
         }
@@ -3302,7 +3405,16 @@ mod tests {
     /// A saturating sender's round: it sends `rate` for 50 ms and loses `loss` of it (whole
     /// packets: the fraction a round cannot lose carries to the next).
     fn round(rate: f64, loss: f64, rtt: f64) -> RoundSample {
-        thread_local!(static CARRY: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) });
+        thread_local! {
+            #[cfg_attr(
+                target_os = "android",
+                expect(
+                    clippy::missing_const_for_thread_local,
+                    reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+                )
+            )]
+            static CARRY: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+        }
         let sent = (rate * 0.05) as u64;
         let packets = (sent / 1_200).max(1) as u32;
         let owed = CARRY.with(|c| c.get()) + f64::from(packets) * loss;
@@ -3477,7 +3589,7 @@ mod tests {
         // A new connection can keep its share full for a second without ever testing
         // the configured start rate, even when the share is below the breaker floor.
         for now in (50..=1_050).step_by(50) {
-            c.on_delivery_round(now, &limited, limited.acked_bytes, true);
+            c.on_delivery_round(now, &limited, limited.acked_bytes, true, 0.0);
         }
         let target = f64::from(c.target_bytes_per_second());
         assert!(target >= service, "the full share is still usable");
@@ -3489,7 +3601,7 @@ mod tests {
     fn a_binding_share_uses_the_longer_reading_of_the_same_startup_queue() {
         let mut c = RateController::new(blind(RateConfig::default()));
         let first = round(35_000.0, 0.0, 100.0);
-        c.on_delivery_round(50, &first, first.acked_bytes, true);
+        c.on_delivery_round(50, &first, first.acked_bytes, true, 0.0);
         c.measure_bottleneck(50);
         assert_eq!(c.bottleneck, Some((35_000.0, 50)));
 
@@ -3499,7 +3611,7 @@ mod tests {
         draining.min_rtt_ms = 100.0;
         draining.min_one_way_ms = 50.0;
         draining.round_min_one_way_ms = 300.0;
-        c.on_delivery_round(100, &draining, draining.acked_bytes, true);
+        c.on_delivery_round(100, &draining, draining.acked_bytes, true, 0.0);
         assert_eq!(c.carried_bytes_per_second(), 31_000.0);
         assert_eq!(c.bottleneck, Some((35_000.0, 50)));
 
@@ -3511,7 +3623,7 @@ mod tests {
         let mut limited = round(19_000.0, 0.0, 100.0);
         limited.held_bytes = 0;
         limited.capped = true;
-        c.on_delivery_round(150, &limited, limited.acked_bytes, true);
+        c.on_delivery_round(150, &limited, limited.acked_bytes, true, 0.0);
         assert_eq!(c.bottleneck, Some((31_000.0, 50)));
         assert_eq!(
             c.target_bytes_per_second(),
@@ -5900,6 +6012,51 @@ mod tests {
         assert_eq!(low.start_burst_bytes(1_200), PACING_BURST_PACKETS * 1_200);
     }
 
+    /// ADR-15593: peer acknowledgment delay extends the unanswered tail of an opt-in first flight,
+    /// preventing a fast link with a 25 ms receiver ack delay from being misclassified as behind
+    /// while a genuinely thin link still falls back to its delivery rate.
+    #[test]
+    fn kib_reliable_fragment_repair_cc_first_flight_ack_delay() {
+        let on = RateConfig {
+            first_flight: true,
+            ..RateConfig::default()
+        };
+        let sample = RoundSample {
+            interval_ms: 100,
+            acked_bytes: 5_000,
+            sent_bytes: 10_000,
+            acked_packets: 5,
+            round_min_rtt_ms: 40.0,
+            srtt_ms: 40.0,
+            rtt_var_ms: 0.0,
+            min_rtt_ms: 40.0,
+            held_bytes: 1,
+            ..RoundSample::default()
+        };
+        // Without ack delay: unanswered = 32768 * 1.25 * (40 + 25) / 1000 = 2662.4,
+        // due = 7337.6, 0.75 * due = 5503.2 > 5000 -> treated as behind.
+        let mut no_delay = RateController::new(on.clone());
+        no_delay.on_delivery_round(100, &sample, sample.acked_bytes, false, 0.0);
+        assert!(no_delay.target_bytes_per_second() < on.start_bytes_per_second);
+
+        // With 25 ms peer ack delay: unanswered = 32768 * 1.25 * (40 + 25 + 25) / 1000 = 3686.4,
+        // due = 6313.6, 0.75 * due = 4735.2 <= 5000 -> fast path keeps start rate.
+        let mut with_delay = RateController::new(on.clone());
+        with_delay.on_delivery_round(100, &sample, sample.acked_bytes, false, 25.0);
+        assert_eq!(with_delay.target_bytes_per_second(), on.start_bytes_per_second);
+
+        // A genuinely thin link (delivering 3.2 kB in 100 ms) still detects it fell behind even
+        // with 25 ms peer ack delay.
+        let thin_sample = RoundSample {
+            acked_bytes: 3_200,
+            acked_packets: 3,
+            ..sample
+        };
+        let mut thin = RateController::new(on);
+        thin.on_delivery_round(100, &thin_sample, thin_sample.acked_bytes, false, 25.0);
+        assert_eq!(thin.target_bytes_per_second(), 32 * 1024);
+    }
+
     /// ADR-10614: a peer of a shared uplink flushed last while the aggregate had no target lost
     /// nearly every packet to the host's queue and cut itself to what that loss left. When the
     /// aggregate takes its first target the host's loss is answered there: the peer's cut is
@@ -6266,4 +6423,146 @@ mod tests {
         assert!(!c.min_target_yielded());
         assert_eq!(c.min_target_yields(), 0);
     }
+
+    /// A game sending 23 kB/s, under a 37.5 kB/s target the controller grew while the game
+    /// never filled it, on a path whose estimate (40 kB/s) is still valid: the starting point of
+    /// a fill (ADR-16200). Returns the time, the target and what the path carried.
+    fn unfilled_game(c: &mut RateController) -> (u64, f64, f64) {
+        c.state = RateState::Hold;
+        c.target = 37_500.0;
+        c.bottleneck = Some((40_000.0, 0));
+        let mut now = 0;
+        while now < 2_000 {
+            now += 50;
+            let mut s = round(23_000.0, 0.0, 100.0);
+            s.held_bytes = 0;
+            c.on_round(now, &s);
+        }
+        let carried = c.recent_delivery();
+        assert!(
+            c.target > FILL_JUMP * carried / 1.25,
+            "target {} carried {carried}",
+            c.target
+        );
+        (now, c.target, carried)
+    }
+
+    /// The round a transfer fills the target: at the pacer's 1.25x, with data held.
+    fn filling(c: &RateController) -> RoundSample {
+        round(1.25 * c.target, 0.0, 100.0)
+    }
+
+    /// ADR-16200: a fill starts at what the path carried, not at the unused target, and probes
+    /// from there; the path carries the probe without a queue, so the target returns, bounded
+    /// by the valid estimate's headroom, and the estimate itself is left as it was.
+    #[test]
+    fn a_fill_starts_at_the_carried_rate_and_returns_once_the_probe_raises_no_queue() {
+        let mut c = RateController::new(blind(RateConfig::default()));
+        let (mut now, before, carried) = unfilled_game(&mut c);
+        let probes = c.estimate_probes();
+        now += 50;
+        let fill = filling(&c);
+        c.on_round(now, &fill);
+        assert_eq!(c.estimate_probes(), probes + 1, "the fill starts a probe");
+        assert!(
+            c.target <= carried.max(c.least_target()) + 1.0,
+            "the fill starts at the carried {carried}, not {}",
+            c.target
+        );
+        let end = now + 1_000;
+        while now < end {
+            now += 50;
+            c.on_round(now, &round(1.2 * c.target, 0.0, 100.0));
+        }
+        let back = before.min(BOTTLENECK_HEADROOM * 40_000.0);
+        assert!(
+            c.target >= 0.99 * back,
+            "the probe raised no queue: the target returns to {back}, got {}",
+            c.target
+        );
+        assert_eq!(c.bottleneck.map(|(rate, _)| rate), Some(40_000.0));
+    }
+
+    /// ADR-16200: a fill whose probe meets a queue keeps the target low: the target the game
+    /// never used was more than the path carries.
+    #[test]
+    fn a_fill_whose_probe_meets_a_queue_stays_at_the_carried_rate() {
+        let mut c = RateController::new(blind(RateConfig::default()));
+        let (mut now, before, carried) = unfilled_game(&mut c);
+        now += 50;
+        let fill = filling(&c);
+        c.on_round(now, &fill);
+        let end = now + 1_000;
+        while now < end {
+            now += 50;
+            let mut s = round(1.2 * c.target, 0.0, 130.0);
+            s.min_rtt_ms = 100.0;
+            c.on_round(now, &s);
+        }
+        assert!(
+            c.target < 0.9 * before && c.target <= 1.1 * carried,
+            "a queue holds the target near the carried {carried} (was {before}), got {}",
+            c.target
+        );
+    }
+
+    /// ADR-16200: a game's own swing over what it carried, under [`FILL_JUMP`], is no fill: the
+    /// target stays and no probe starts.
+    #[test]
+    fn a_game_swing_under_the_fill_jump_keeps_the_target() {
+        let mut c = RateController::new(blind(RateConfig::default()));
+        let (mut now, before, carried) = unfilled_game(&mut c);
+        let probes = c.estimate_probes();
+        now += 50;
+        c.on_round(now, &round(1.4 * carried, 0.0, 100.0));
+        assert_eq!(c.estimate_probes(), probes);
+        assert!(c.target >= before, "target {} was {before}", c.target);
+    }
+
+    /// ADR-16200: a round under the target that lost a packet is no app-limited round: a
+    /// saturating sender over a lossy path waits on retransmissions and the reliable window with
+    /// nothing held at the pacer, and its next burst is no fill.
+    #[test]
+    fn a_burst_after_a_lossy_round_is_no_fill() {
+        let mut c = RateController::new(blind(RateConfig::default()));
+        let (mut now, before, _) = unfilled_game(&mut c);
+        now += 50;
+        let mut lossy = round(23_000.0, 0.0, 100.0);
+        lossy.held_bytes = 0;
+        lossy.lost_packets = 1;
+        lossy.acked_packets = lossy.acked_packets.saturating_sub(1);
+        c.on_round(now, &lossy);
+        let (target, probes) = (c.target, c.estimate_probes());
+        assert!(target >= 0.9 * before, "target {target} was {before}");
+        now += 50;
+        c.on_round(now, &filling(&c));
+        assert_eq!(c.estimate_probes(), probes);
+        assert!(c.target >= target, "target {} was {target}", c.target);
+    }
+
+    /// ADR-16407: a quiet gap on a path whose long-run loss is at least [`LOSS_IGNORE`] is not an
+    /// app-limited round. The short window can already sit under [`UNFILLED_LOSS_PACKETS`] (it
+    /// decays by a fifth each round), while reliable data still waits outside the pacer. The next
+    /// burst keeps the target and starts no probe.
+    #[test]
+    fn a_burst_after_a_quiet_gap_on_a_lossy_path_is_no_fill() {
+        let mut c = RateController::new(blind(RateConfig::default()));
+        let (mut now, before, _) = unfilled_game(&mut c);
+        // About 3 % over the long window, and a short window that has already decayed clean.
+        c.loss_long = (3.0, 100.0);
+        c.loss_w = (0.0, 20.0);
+        now += 50;
+        let mut quiet = round(23_000.0, 0.0, 100.0);
+        quiet.held_bytes = 0;
+        c.on_round(now, &quiet);
+        let (target, probes) = (c.target, c.estimate_probes());
+        assert!(target >= 0.9 * before, "target {target} was {before}");
+        now += 50;
+        c.on_round(now, &filling(&c));
+        assert_eq!(c.estimate_probes(), probes, "a lossy path's burst is no fill");
+        assert!(c.target >= target, "target {} was {target}", c.target);
+    }
 }
+
+#[cfg(test)]
+mod credit_tests;

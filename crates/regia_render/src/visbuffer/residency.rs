@@ -54,6 +54,18 @@ pub(super) fn finite_errors(lod_error: f32, parent_error: f32) -> (f32, f32) {
     (lod_error, parent_error)
 }
 
+/// Half-open index range `[offset, offset + count)`.
+///
+/// Both ends are `u32` in the cluster record. The sum is formed in `u64`, so a
+/// range near `u32::MAX` does not wrap. On a 32-bit address space the end clamps
+/// to `usize::MAX`. A slice `get` of a range past the section is empty.
+pub(super) fn u32_index_range(offset: u32, count: u32) -> std::ops::Range<usize> {
+    let start = offset as usize;
+    let end = u64::from(offset) + u64::from(count);
+    let end = usize::try_from(end).unwrap_or(usize::MAX);
+    start..end
+}
+
 /// Relative margin of the demand bounds (wider than the cull's own `LEVEL_MARGIN`, so the CPU
 /// asks for a band a little before the cull can select it).
 const DEMAND_MARGIN: f32 = 1.0e-3;
@@ -369,8 +381,7 @@ impl MeshPlan {
         // Each vertex belongs to the coarsest band that uses it.
         let mut owner: Vec<i16> = vec![-1; vertex_count];
         for (m, &b) in meshlets.iter().zip(&band_of) {
-            let at = m.vertex_offset as usize;
-            let list = lists.get(at..at + m.vertex_count as usize)?;
+            let list = lists.get(u32_index_range(m.vertex_offset, m.vertex_count))?;
             for &v in list {
                 let slot = owner.get_mut(v as usize)?;
                 *slot = (*slot).max(i16::from(b));
@@ -577,7 +588,7 @@ impl MeshPlan {
             let m = &mesh.meshlets[i as usize];
             let list = mesh
                 .vertices
-                .get(m.vertex_offset as usize..(m.vertex_offset + m.vertex_count) as usize)
+                .get(u32_index_range(m.vertex_offset, m.vertex_count))
                 .unwrap_or(&[]);
             words.extend(list.iter().map(|&v| addr.get(v as usize).copied().unwrap_or(0)));
         }
@@ -585,7 +596,7 @@ impl MeshPlan {
             let m = &mesh.meshlets[i as usize];
             let tris = mesh
                 .triangles
-                .get(m.triangle_offset as usize..(m.triangle_offset + m.triangle_count) as usize)
+                .get(u32_index_range(m.triangle_offset, m.triangle_count))
                 .unwrap_or(&[]);
             words.extend_from_slice(tris);
         }
@@ -652,12 +663,12 @@ impl MeshPlan {
             lists.extend_from_slice(
                 sections
                     .vertices
-                    .get(m.vertex_offset as usize..(m.vertex_offset + m.vertex_count) as usize)?,
+                    .get(u32_index_range(m.vertex_offset, m.vertex_count))?,
             );
             tris.extend_from_slice(
                 sections
                     .triangles
-                    .get(m.triangle_offset as usize..(m.triangle_offset + m.triangle_count) as usize)?,
+                    .get(u32_index_range(m.triangle_offset, m.triangle_count))?,
             );
         }
         Some((lists, tris))
@@ -1142,6 +1153,68 @@ mod tests {
         assert_eq!(ClusterResidency::default(), ClusterResidency::OFF);
         assert!(
             ClusterResidency::for_preset(RenderProfilePreset::MobileLow).budget_bytes < deck.budget_bytes
+        );
+    }
+
+    /// Resident-band slicing used to add `triangle_offset + triangle_count` (and the vertex
+    /// pair) as `u32`. A hand-built range near `u32::MAX` panics in debug and, after the
+    /// wrap, misses the section. The in-range sibling in the same band must still be copied,
+    /// and a section that does not contain the widened end must refuse the payload without
+    /// panicking.
+    #[test]
+    fn kib_meshlet_numeric_ranges_band_slice_widens_u32_sum() {
+        let triangles = u32_index_range(u32::MAX - 1, 4);
+        assert_eq!(triangles.start, (u32::MAX - 1) as usize);
+        assert_eq!(triangles.end as u64, u64::from(u32::MAX - 1) + 4);
+        assert_ne!(
+            triangles.end,
+            (u32::MAX - 1).wrapping_add(4) as usize,
+            "the end is the widened sum, not the wrapped u32"
+        );
+        let vertices = u32_index_range(u32::MAX - 2, 8);
+        assert_eq!(vertices.end as u64, u64::from(u32::MAX - 2) + 8);
+
+        let mesh = three_level();
+        let plan = MeshPlan::build(&mesh, vec![0; 14], 2).expect("plan");
+        let band = plan.band_of[0] as usize;
+        let sections = BandSections {
+            vertices: mesh.vertices.clone(),
+            triangles: mesh.triangles.clone(),
+        };
+        let whole = plan
+            .band_parts(&mesh.meshlets, &sections, band)
+            .expect("in-range sections");
+        assert!(
+            whole.1.contains(&0x0002_0100),
+            "the band payload keeps the cooked triangle"
+        );
+
+        let mut extreme = mesh;
+        let clusters = &plan.bands[band].clusters;
+        assert!(clusters.len() >= 2, "the finest band has two clusters");
+        let bad = clusters[0] as usize;
+        let good = clusters[1] as usize;
+        let good_tri = extreme.triangles[extreme.meshlets[good].triangle_offset as usize];
+        extreme.meshlets[bad].vertex_offset = u32::MAX - 2;
+        extreme.meshlets[bad].vertex_count = 8;
+        extreme.meshlets[bad].triangle_offset = u32::MAX - 1;
+        extreme.meshlets[bad].triangle_count = 4;
+
+        let mut addr = vec![0u32; extreme.source_vertex_count as usize];
+        let words = plan.block(&extreme, band, 0, &mut addr);
+        assert!(
+            words.contains(&good_tri),
+            "an in-range sibling triangle must survive a range whose u32 sum overflows: {words:?}"
+        );
+
+        let extreme_sections = BandSections {
+            vertices: extreme.vertices.clone(),
+            triangles: extreme.triangles.clone(),
+        };
+        assert!(
+            plan.band_parts(&extreme.meshlets, &extreme_sections, band)
+                .is_none(),
+            "the widened end is past this section, so the payload is refused instead of wrapping"
         );
     }
 }

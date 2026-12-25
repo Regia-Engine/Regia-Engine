@@ -286,18 +286,24 @@ pub struct ContinuousStats {
 }
 
 /// Candidate body index lists grouped by body type for a step's continuous passes.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ContinuousTargets {
     pub static_ids: Vec<i32>,
+    /// Fat box of each entry of `static_ids`, packed: every fast body tests every static box, and
+    /// continuous collision never moves a static body.
+    pub static_boxes: Vec<Aabb>,
     pub kinematic_ids: Vec<i32>,
     pub dynamic_ids: Vec<i32>,
 }
 
 impl ContinuousTargets {
-    /// Partition live, enabled, non-query-only bodies in ascending body-id order.
-    pub fn build(bodies: &[Body]) -> Self {
-        let mut static_ids = Vec::new();
-        let mut kinematic_ids = Vec::new();
-        let mut dynamic_ids = Vec::new();
+    /// Partition live, enabled, non-query-only bodies in ascending body-id order into these lists,
+    /// keeping their capacity so a steady step does not allocate.
+    pub fn rebuild(&mut self, bodies: &[Body]) {
+        self.static_ids.clear();
+        self.static_boxes.clear();
+        self.kinematic_ids.clear();
+        self.dynamic_ids.clear();
         for (idx, body) in bodies.iter().enumerate() {
             // Query-only shapes are seen by scene queries only, never by continuous collision.
             if !body.alive || body.set_index == DISABLED_SET || body.shape.query_only {
@@ -305,15 +311,13 @@ impl ContinuousTargets {
             }
             let id = idx as i32;
             match body.body_type {
-                BodyType::Static => static_ids.push(id),
-                BodyType::Kinematic => kinematic_ids.push(id),
-                BodyType::Dynamic => dynamic_ids.push(id),
+                BodyType::Static => {
+                    self.static_ids.push(id);
+                    self.static_boxes.push(body.shape.fat_aabb);
+                }
+                BodyType::Kinematic => self.kinematic_ids.push(id),
+                BodyType::Dynamic => self.dynamic_ids.push(id),
             }
-        }
-        Self {
-            static_ids,
-            kinematic_ids,
-            dynamic_ids,
         }
     }
 }
@@ -1015,11 +1019,13 @@ pub(crate) fn solve_continuous(
             ctx.sensor_count = 0;
             ctx.sensor_hits.fill(None);
             // Static candidates precede kinematic and dynamic candidates, each in body-id order.
-            for ids in [&targets.static_ids, &targets.kinematic_ids, &targets.dynamic_ids]
-                .into_iter()
-                .take(if fast_body.is_bullet { 3 } else { 1 })
-            {
-                for &other_id in ids {
+            for (&other_id, fat_box) in targets.static_ids.iter().zip(&targets.static_boxes) {
+                if fat_box.overlaps(swept_box) {
+                    continuous_query_callback(world, other_id, &mut ctx);
+                }
+            }
+            if fast_body.is_bullet {
+                for &other_id in targets.kinematic_ids.iter().chain(&targets.dynamic_ids) {
                     if world.bodies[other_id as usize].shape.fat_aabb.overlaps(swept_box) {
                         continuous_query_callback(world, other_id, &mut ctx);
                     }
@@ -1431,6 +1437,69 @@ mod tests {
             .map(|h| (h.sensor_body.raw(), h.sensor_shape, h.visitor_shape))
             .collect();
         assert_eq!(hits, (8..16).map(|id| (id, 3, 2)).collect::<Vec<_>>());
+    }
+
+    fn target_lists(targets: &ContinuousTargets) -> (Vec<i32>, Vec<Aabb>, Vec<i32>, Vec<i32>) {
+        (
+            targets.static_ids.clone(),
+            targets.static_boxes.clone(),
+            targets.kinematic_ids.clone(),
+            targets.dynamic_ids.clone(),
+        )
+    }
+
+    /// Reused candidate lists hold exactly what a fresh build holds: destroyed, disabled and
+    /// query-only bodies drop out, a moved static body brings its new box, and a body created in a
+    /// freed slot appears once, all in ascending body-id order.
+    #[test]
+    fn rebuild_in_place_matches_a_fresh_build_after_world_changes() {
+        use crate::body::{BodyDef, ShapeDef, ShapeRole};
+        use crate::world::WorldDef;
+        let mut world = World::new(WorldDef::default());
+        let make = |world: &mut World, body_type: BodyType, x: f32, query_only: bool| {
+            let mut shape = ShapeDef::new(Shape::cuboid(0.5, 0.5, 0.5));
+            if query_only {
+                shape.role = ShapeRole::QueryOnly;
+            }
+            world
+                .create_body(&BodyDef::new(body_type, Vec3::new(x, 0.0, 0.0), shape))
+                .expect("body")
+        };
+        let static_a = make(&mut world, BodyType::Static, 0.0, false);
+        let static_b = make(&mut world, BodyType::Static, 4.0, false);
+        let kinematic = make(&mut world, BodyType::Kinematic, 8.0, false);
+        let dynamic_a = make(&mut world, BodyType::Dynamic, 12.0, false);
+        let dynamic_b = make(&mut world, BodyType::Dynamic, 16.0, false);
+        let _query_only = make(&mut world, BodyType::Dynamic, 20.0, true);
+
+        let mut reused = ContinuousTargets::default();
+        reused.rebuild(&world.bodies);
+        assert_eq!(reused.static_ids.len(), 2);
+        assert_eq!(reused.kinematic_ids.len(), 1);
+        assert_eq!(reused.dynamic_ids.len(), 2, "the query-only body is not a target");
+
+        assert!(world.destroy_body(dynamic_a));
+        assert!(world.disable_body(static_a));
+        assert!(world.disable_body(kinematic));
+        world.set_transform(
+            static_b,
+            Transform::new(Vec3::new(-50.0, 3.0, 0.0), Quaternion::IDENTITY),
+        );
+        let _late = make(&mut world, BodyType::Dynamic, 24.0, false);
+
+        reused.rebuild(&world.bodies);
+        let mut fresh = ContinuousTargets::default();
+        fresh.rebuild(&world.bodies);
+        assert_eq!(target_lists(&reused), target_lists(&fresh));
+        assert_eq!(reused.static_ids, [static_b.raw()]);
+        assert!(reused.kinematic_ids.is_empty());
+        assert!(reused.dynamic_ids.contains(&dynamic_b.raw()));
+        assert_eq!(reused.dynamic_ids.len(), 2);
+        assert!(reused.dynamic_ids.is_sorted());
+        assert_eq!(
+            reused.static_boxes[0],
+            world.bodies[static_b.index()].shape.fat_aabb
+        );
     }
 
     #[test]

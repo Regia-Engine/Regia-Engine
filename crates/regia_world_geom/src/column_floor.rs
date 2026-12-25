@@ -61,6 +61,13 @@ struct CandidateScratch {
 
 thread_local! {
     /// One scratch per thread, kept between queries, so a warm indexed query allocates nothing.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CANDIDATE_SCRATCH: core::cell::RefCell<CandidateScratch> = const {
         core::cell::RefCell::new(CandidateScratch {
             near: Vec::new(),

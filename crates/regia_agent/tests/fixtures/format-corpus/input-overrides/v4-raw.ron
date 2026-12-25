@@ -1,0 +1,13 @@
+(
+    format_version: 4,
+    contexts: {
+        "Gameplay": {
+            "Throttle": (
+                action: "Throttle",
+                input: GamepadAxis(Raw(35)),
+                modifiers: [],
+                triggers: [],
+            ),
+        },
+    },
+)

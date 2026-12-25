@@ -93,6 +93,7 @@ pub(super) fn record_gpu_cull(
             || (draw.lightmap.is_some() && draw.cpu_uniform)
             || draw.film
             || draw.subsurface
+            || draw.detail_uv1
         {
             continue;
         }
@@ -165,7 +166,7 @@ pub(super) fn record_gpu_cull(
     fields.culler.dispatch(d, encoder);
     fields.scratch.cull_meshes.give(cull_meshes);
     let mut slots = fields.scratch.cull_slots.take();
-    index_cull_commands(&mut slots, fields.culler.draws());
+    index_cull_commands(&mut slots, draws.len(), fields.culler.draws());
     for (index, draw) in draws.iter_mut().enumerate() {
         if let Some(command) = cull_command(&slots, index) {
             draw.indirect = Some(command);
@@ -175,21 +176,33 @@ pub(super) fn record_gpu_cull(
     Ok(hiz)
 }
 
-/// Fills `slots` with each cull record's indirect command.
+/// A frame draw without an indirect command in the command list of [`index_cull_commands`].
+const NO_COMMAND: u32 = u32::MAX;
+
+/// Fills `slots` with the indirect command of each of the frame's `draw_count` draws.
 ///
 /// `gpu` is [`crate::gpu_driven::GpuCuller::draws`]. Each `object` is the frame draw's
-/// `scratch::gpu_record_id`, so two draws that share an object key keep two commands.
-/// `slots` starts empty (`Slot::take`).
+/// `scratch::gpu_record_id`, an index into the frame's draws, so the list is indexed by it and
+/// two draws that share an object key keep two commands. `slots` starts empty (`Slot::take`).
 pub(super) fn index_cull_commands(
-    slots: &mut crate::key_hash::KeyMap<u64, u32>,
+    slots: &mut Vec<u32>,
+    draw_count: usize,
     gpu: &[crate::gpu_driven::GpuDraw],
 ) {
-    slots.extend(gpu.iter().map(|draw| (draw.object, draw.index)));
+    slots.resize(draw_count, NO_COMMAND);
+    for draw in gpu {
+        if let Some(slot) = usize::try_from(draw.object)
+            .ok()
+            .and_then(|index| slots.get_mut(index))
+        {
+            *slot = draw.index;
+        }
+    }
 }
 
 /// Indirect command of frame draw `index`, when the cull uploaded that draw.
-pub(super) fn cull_command(slots: &crate::key_hash::KeyMap<u64, u32>, index: usize) -> Option<u32> {
-    slots.get(&scratch::gpu_record_id(index)).copied()
+pub(super) fn cull_command(slots: &[u32], index: usize) -> Option<u32> {
+    slots.get(index).copied().filter(|&command| command != NO_COMMAND)
 }
 
 #[cfg(test)]
@@ -218,10 +231,16 @@ mod tests {
         ];
         assert_ne!(gpu[0].object, gpu[1].object);
         assert_ne!(gpu[0].object, object_key);
-        let mut slots = crate::key_hash::KeyMap::default();
-        super::index_cull_commands(&mut slots, &gpu);
+        let mut slots = Vec::new();
+        super::index_cull_commands(&mut slots, 3, &gpu);
         assert_eq!(super::cull_command(&slots, 0), Some(4));
         assert_eq!(super::cull_command(&slots, 1), Some(9));
+        assert_eq!(
+            super::cull_command(&slots, 2),
+            None,
+            "a draw the cull did not take"
+        );
+        assert_eq!(super::cull_command(&slots, 3), None, "past the frame's draws");
     }
 }
 
@@ -300,6 +319,7 @@ mod bound_tests {
             lightmap: None,
             film: false,
             subsurface: false,
+            detail_uv1: false,
             canopy_outside: false,
             src: 0,
         };

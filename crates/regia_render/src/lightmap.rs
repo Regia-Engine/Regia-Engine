@@ -2878,8 +2878,8 @@ mod tests {
     #[test]
     fn receiver_diffuse_and_specular_partition_the_uniform_light() {
         let lut = crate::build_brdf_lut();
-        for texel in lut.rgba.as_chunks::<4>().0 {
-            let ab = [f32::from(texel[0]) / 255.0, f32::from(texel[1]) / 255.0];
+        for texel in &lut.texels {
+            let ab = [texel[0], texel[1]];
             for f0 in [[0.04; 3], [0.9, 0.6, 0.2], [1.0; 3]] {
                 let weight = lightmap_diffuse_weight(f0, ab);
                 for (w, f) in weight.into_iter().zip(f0) {
@@ -2899,8 +2899,8 @@ mod tests {
     fn receiver_multi_scatter_share_returns_what_single_scatter_loses() {
         let lut = crate::build_brdf_lut();
         let mut least_single = f32::MAX;
-        for texel in lut.rgba.as_chunks::<4>().0 {
-            let ab = [f32::from(texel[0]) / 255.0, f32::from(texel[1]) / 255.0];
+        for texel in &lut.texels {
+            let ab = [texel[0], texel[1]];
             for f0 in [[0.04; 3], [0.95, 0.64, 0.54], [1.0; 3]] {
                 let diffuse = lightmap_diffuse_weight(f0, ab);
                 let lobe = crate::hard_surface::multi_scatter_lobe(f0, ab[0], ab[1]);

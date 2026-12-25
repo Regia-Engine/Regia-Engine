@@ -36,12 +36,24 @@
 //!   ground as [`regia_scene::weather::SceneWind`]. With the effects off (the default) it stays a
 //!   value games read.
 //!
-//! Agent: `render.get_weather` / `render.set_weather` (book `agents/weather.md`),
-//! `render.scene_wind`, `render.surface_weather` and friends (book
-//! `agents/weather-precipitation.md`).
+//! - **Lightning** (ADR-16458). [`Weather::strike`] starts a [`Strike`] on the frame it is
+//!   called: the sky, the clouds, the fog's in-scatter and the image light flash
+//!   ([`regia_scene::weather::SkyFlash`]) and an emissive bolt with a point light draws, all a
+//!   pure function of the strike and its seed, so clients handed the same strike draw the same
+//!   bolt ([`bolt_mesh`]).
+//! - **Dust and ash** (ADR-16458). [`PrecipitationKind::Dust`], [`PrecipitationKind::Ash`] and
+//!   [`PrecipitationKind::Custom`] drop no water. Their loading is `precipitation²`, their
+//!   extinction is Koschmieder's constant times that loading over the look's visibility, and the
+//!   draw is motes in the same camera box as the flakes ([`ParticulateLook`]).
+//!
+//! Agent: `render.get_weather` / `render.set_weather` / `render.weather_strike`
+//! (book `agents/weather.md`), `render.scene_wind`, `render.surface_weather` and
+//! friends (book `agents/weather-precipitation.md`).
 
 mod config;
 mod drivers;
+// Lightning strikes: flash, seeded bolt and its light (ADR-16458).
+mod lightning;
 mod model;
 mod surface;
 // Local weather volumes the camera blends toward (ADR-14625).
@@ -50,17 +62,23 @@ mod volumes;
 mod wind_gusts;
 
 pub use config::{
-    PrecipitationConfig, SurfaceConfig, VisibilityConfig, WEATHER_CONFIG_FORMAT_VERSION, WEATHER_CONFIG_PATH,
-    WeatherConfig, WeatherConfigError, WeatherConfigStatus, WeatherEffects, WeatherPresetDef, WindCoupling,
-    weather_config_migration_sources, weather_config_schema_fingerprint,
+    ParticulateConfig, PrecipitationConfig, SurfaceConfig, VisibilityConfig, WEATHER_CONFIG_FORMAT_VERSION,
+    WEATHER_CONFIG_PATH, WeatherConfig, WeatherConfigError, WeatherConfigStatus, WeatherEffects,
+    WeatherPresetDef, WindCoupling, migrate_weather_config_ron, weather_config_migration_sources,
+    weather_config_schema_fingerprint,
 };
 pub use drivers::{
     drive_scene_wind, drive_surface_weather, drive_weather_air, load_weather_config, medium_is_airless,
     scene_wind_surface_mean, start_level_weather, sun_elevation_sin,
 };
+pub use lightning::{
+    LightningBolt, LightningMeshes, MAX_BOLT_DETAIL, MAX_BRANCHES, MAX_LIVE_STRIKES, MAX_STROKES,
+    STRIKE_END_EPSILON_S, Strike, bolt_channels, bolt_geometry_hash, bolt_mesh, drive_lightning, sky_flash,
+};
 pub use model::{
-    PrecipitationKind, PrecipitationRates, RAIN_CLASSES, SNOW_CLASSES, SNOW_FALL_SPEEDS_M_PER_S,
-    rain_class_diameters_mm, rain_count_factor, rain_fall_speed_m_per_s, snow_count_factor,
+    ParticulateLook, PrecipitationKind, PrecipitationRates, RAIN_CLASSES, SNOW_CLASSES,
+    SNOW_FALL_SPEEDS_M_PER_S, VfxHandle, rain_class_diameters_mm, rain_count_factor, rain_fall_speed_m_per_s,
+    snow_count_factor,
 };
 pub use surface::{
     SurfaceInputs, gust_factor, gust_turn_rad, step_surface_weather, surface_wind, surface_wind_factor,
@@ -533,6 +551,10 @@ pub struct Weather {
     /// The weather volumes at the camera ([`Self::set_volume_shares`]), normalized; empty
     /// without volumes, and then every reading is the global weather's.
     volumes: Vec<WeatherVolumeShare>,
+    /// Live lightning strikes ([`Weather::strike`]), oldest first.
+    strikes: Vec<lightning::LiveStrike>,
+    /// Id of the next strike.
+    next_strike_id: u64,
 }
 
 /// Where a [`Weather`]'s clock and wind drift stand (see [`Weather::restart_clock`]).
@@ -564,6 +586,8 @@ impl Weather {
             paused: false,
             look_override: CloudLookOverride::default(),
             volumes: Vec::new(),
+            strikes: Vec::new(),
+            next_strike_id: 0,
         }
     }
 
@@ -896,25 +920,36 @@ pub fn drive_cloud_weather(
 }
 
 /// Installs [`blend_weather_volumes`], [`drive_cloud_weather`] and the three weather effect drivers,
-/// inserts a default [`WeatherVolumeProbe`] (the camera's eye; one already inserted is kept), and
-/// reads the project's [`WeatherConfig`] at `Startup` (added by [`crate::VfxPlugin`]).
+/// inserts a default [`WeatherVolumeProbe`] (the camera's eye; one already inserted is kept),
+/// reads the project's [`WeatherConfig`] at `Startup`, and lights strikes in `PostUpdate`
+/// ([`drive_lightning`]) (added by [`crate::VfxPlugin`]).
 pub struct WeatherPlugin;
 
 impl Plugin for WeatherPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<WeatherVolumeProbe>();
-        app.add_systems(Startup, load_weather_config).add_systems(
+        app.init_resource::<WeatherVolumeProbe>()
+            .init_resource::<LightningMeshes>();
+        app.add_systems(
+            Startup,
+            load_weather_config.in_set(regia_app::StartupAnchor::LoadWeather),
+        )
+        .add_systems(
             Update,
             (
-                start_level_weather,
-                blend_weather_volumes,
-                drive_cloud_weather,
-                drive_scene_wind,
-                drive_surface_weather,
-                drive_weather_air,
-                crate::precip::step_precipitation,
+                start_level_weather.in_set(regia_app::UpdateAnchor::StartLevelWeather),
+                blend_weather_volumes.in_set(regia_app::UpdateAnchor::BlendWeatherVolumes),
+                drive_cloud_weather.in_set(regia_app::UpdateAnchor::DriveCloudWeather),
+                drive_scene_wind.in_set(regia_app::UpdateAnchor::DriveSceneWind),
+                drive_surface_weather.in_set(regia_app::UpdateAnchor::DriveSurfaceWeather),
+                drive_weather_air.in_set(regia_app::UpdateAnchor::DriveWeatherAir),
+                crate::precip::step_precipitation.in_set(regia_app::UpdateAnchor::StepPrecipitation),
             )
                 .chain(),
+        )
+        // After every `Update` system, so a strike made there lights the same frame.
+        .add_systems(
+            PostUpdate,
+            drive_lightning.before(PostUpdateSet::TransformPropagate),
         );
     }
 }

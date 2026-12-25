@@ -11,9 +11,10 @@
 //!   `COLOR_0` mesh converts, ADR-7919);
 //! - textures KTX2 in the platform's GPU block family (BC on desktop, ASTC on Android), with no
 //!   KTX2 supercompression: the mip levels go from the pak to the upload queue as stored. When the
-//!   device cannot sample the format, the CPU fallback is BC1, BC3, BC4 unorm, BC5 unorm, BC7,
-//!   ASTC LDR, and unsigned ETC2 / EAC, decoded to RGBA8 at load. BC2, signed BC4 / BC5, BC6H,
-//!   ASTC HDR, and signed EAC stay unbound. A supercompressed texture has no runtime transcoder;
+//!   device cannot sample the format, the CPU fallback is BC1, BC2, BC3, BC4 unorm, BC5 unorm, BC7,
+//!   ASTC LDR, and unsigned ETC2 / EAC, decoded to RGBA8 at load. Signed BC4 / BC5, BC6H,
+//!   ASTC HDR, and signed EAC stay unbound. The cook does not write BC2; a host KTX2 file of it
+//!   uses the same decoder (ADR-16490). A supercompressed texture has no runtime transcoder;
 //! - no glTF, PNG or JPEG anywhere: the runtime crates cannot read them (only
 //!   `regia_asset_pipeline`, a tool crate, links the glTF and image decoders).
 //!

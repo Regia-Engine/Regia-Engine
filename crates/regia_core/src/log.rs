@@ -107,12 +107,31 @@ pub struct LogConfig {
 impl Default for LogConfig {
     fn default() -> Self {
         Self {
-            filter: DEFAULT_FILTER.into(),
+            // Windows logs `audio_thread_priority` at info when MMCSS registration is off.
+            // `DEFAULT_FILTER` stays the cross-platform string; only this Windows default
+            // appends a directive that drops that target.
+            filter: default_filter(),
             file_dir: None,
             max_files: 10,
             panic_hook: true,
             profiler: None,
         }
+    }
+}
+
+/// The filter [`LogConfig::default`] installs. On Windows it also drops the
+/// `audio_thread_priority` target.
+#[must_use]
+pub fn default_filter() -> String {
+    #[cfg(windows)]
+    {
+        let mut filter = String::from(DEFAULT_FILTER);
+        filter.push_str(",audio_thread_priority=off");
+        filter
+    }
+    #[cfg(not(windows))]
+    {
+        String::from(DEFAULT_FILTER)
     }
 }
 
@@ -597,5 +616,51 @@ mod tests {
         if INSTALLED.get().is_none() && crate::brand::env_var(FILTER_ENV).is_err() {
             assert!(matches!(init(config), Err(LogError::Filter { .. })));
         }
+    }
+
+    /// The Windows default drops `audio_thread_priority`. The shared constant does not change,
+    /// so a non-Windows default stays equal to it.
+    #[test]
+    fn the_windows_default_filter_drops_audio_thread_priority() {
+        let windows = format!("{DEFAULT_FILTER},audio_thread_priority=off");
+        assert!(
+            EnvFilter::builder().parse(&windows).is_ok(),
+            "the Windows filter string parses"
+        );
+        if cfg!(windows) {
+            assert_eq!(default_filter(), windows);
+            assert_eq!(LogConfig::default().filter, windows);
+        } else {
+            assert_eq!(default_filter(), DEFAULT_FILTER);
+            assert_eq!(LogConfig::default().filter, DEFAULT_FILTER);
+            assert!(
+                !default_filter().contains("audio_thread_priority"),
+                "non-Windows defaults do not name that target"
+            );
+        }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::layer::SubscriberExt;
+        #[derive(Clone, Default)]
+        struct Count(std::sync::Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> Layer<S> for Count {
+            fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = Count::default();
+        let filter = EnvFilter::builder().parse(&windows).expect("windows filter");
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(count.clone().with_filter(filter)),
+            || {
+                tracing::info!(target: "audio_thread_priority", "MMCSS registration failed");
+                tracing::warn!(target: "audio_thread_priority", "still dropped");
+                tracing::info!(target: "regia_audio", "kept");
+            },
+        );
+        assert_eq!(
+            count.0.load(Ordering::Relaxed),
+            1,
+            "audio_thread_priority is off; other info remains"
+        );
     }
 }

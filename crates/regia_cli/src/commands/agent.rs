@@ -21,7 +21,8 @@ pub struct AgentCallArgs {
     /// Project directory (default current directory).
     #[arg(long, default_value = ".")]
     pub project: PathBuf,
-    /// Write a screenshot PNG to this file instead of printing base64.
+    /// Write a screenshot image (PNG, or JPEG for `format: "jpeg"`) to this file instead of printing
+    /// base64.
     #[arg(long)]
     pub out: Option<PathBuf>,
 }
@@ -38,17 +39,21 @@ pub fn call(args: &AgentCallArgs) -> Result<()> {
         Client::connect_project(&project_dir).context("cannot connect to a running Regia Engine app")?;
     let result = client.call(&args.method, params).context("method call failed")?;
     if let Some(out_path) = &args.out {
-        let b64 = match result.get("png_base64").and_then(Value::as_str) {
+        let b64 = match ["png_base64", "jpeg_base64"]
+            .iter()
+            .find_map(|key| result.get(*key).and_then(Value::as_str))
+        {
             Some(b64) => b64,
             None => {
                 bail!(
-                    "method {} did not return png_base64; use --out only with seeing.screenshot",
+                    "method {} did not return png_base64 or jpeg_base64; use --out only with seeing.screenshot",
                     args.method
                 )
             }
         };
-        let png_bytes = decode_base64(b64).map_err(|e| anyhow::anyhow!("cannot decode base64 png: {e}"))?;
-        std::fs::write(out_path, &png_bytes)
+        let image_bytes =
+            decode_base64(b64).map_err(|e| anyhow::anyhow!("cannot decode base64 image: {e}"))?;
+        std::fs::write(out_path, &image_bytes)
             .with_context(|| format!("cannot write {}", out_path.display()))?;
         let width = result.get("width").and_then(Value::as_u64).unwrap_or(0);
         let height = result.get("height").and_then(Value::as_u64).unwrap_or(0);

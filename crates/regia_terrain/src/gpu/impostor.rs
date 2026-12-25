@@ -158,6 +158,8 @@ pub struct ImpostorLayer {
     /// The field's season generation the table holds.
     season_generation: Option<u64>,
     scratch_seasons: Vec<[f32; 4]>,
+    scratch_remap_delta: Vec<[f32; 4]>,
+    scratch_remap_axis: Vec<[f32; 4]>,
 }
 
 /// A slot the cull skips (`packed == 0xffffffff`).
@@ -308,6 +310,8 @@ impl ImpostorLayer {
             protos: atlas.protos.clone(),
             season_generation: None,
             scratch_seasons: Vec::new(),
+            scratch_remap_delta: Vec::new(),
+            scratch_remap_axis: Vec::new(),
         }
     }
 
@@ -468,10 +472,18 @@ impl ImpostorLayer {
         }
         self.season_generation = Some(generation);
         field.impostor_seasons(&mut self.scratch_seasons);
+        field.impostor_remaps(&mut self.scratch_remap_delta, &mut self.scratch_remap_axis);
         let mut changed = false;
-        for (proto, season) in self.protos.iter_mut().zip(&self.scratch_seasons) {
-            changed |= proto.season != *season;
+        for ((proto, season), (delta, axis)) in self
+            .protos
+            .iter_mut()
+            .zip(&self.scratch_seasons)
+            .zip(self.scratch_remap_delta.iter().zip(&self.scratch_remap_axis))
+        {
+            changed |= proto.season != *season || proto.remap_delta != *delta || proto.remap_axis != *axis;
             proto.season = *season;
+            proto.remap_delta = *delta;
+            proto.remap_axis = *axis;
         }
         if changed {
             let mut state = self.lock();

@@ -1349,6 +1349,14 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
         regia_net::pause_wire::fuzz_fixture,
         regia_net::pause_wire::fuzz_reserved,
     ));
+    // The reliable layer across a host hand-off (ADR-16229): wire kinds 0x4B to 0x4E and the
+    // delivery ledger a successor's journal carries.
+    all.push(bytes(
+        "net.reliable_handoff",
+        true,
+        regia_net::handoff::reliable::fuzz_reliable_fixture,
+        regia_net::handoff::reliable::fuzz_reliable,
+    ));
     all
 }
 

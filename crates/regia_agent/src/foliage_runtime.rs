@@ -3,10 +3,17 @@
 //! `book/agents/foliage-dynamics.md`): the foliage dynamics run time's tier, budgets and counters,
 //! and the edit of the tier and its budgets.
 //!
-//! - `foliage.dynamics` → `{ tier, device_tier, budgets, counts, gpu_ms, shadow, settings }`.
+//! - `foliage.dynamics` → `{ tier, device_tier, budgets, counts, gpu_ms, shadow, settings,
+//!   field_sway, passes }`; `field_sway` is `{ wind, sampled_at, tick }` (the wind the legacy sway
+//!   reads from the field this frame, `wind` null while `field_drives_sway` is off) or null without
+//!   it; `passes` is the per-pass frame probe `{ frame, completed, update_cpu_ms, trample_cpu_ms,
+//!   wind, pushers, modal, bones, contact, trample, bounds }`, each pass `{ ran, runs, items,
+//!   changed }` (`ran`: it ran in the last frame whose foliage update finished, `completed`), or
+//!   null without the probe.
 //!   `F0003` when the app has no `FoliageDynamicsState` (the hint says what to add).
-//! - `foliage.set_dynamics { tier?, budgets?, t1_distance_m?, t0_modes? }` → `{ before, after,
-//!   inserted }`: `tier` forces a tier by name (`null` returns to the device's); `budgets` replaces
+//! - `foliage.set_dynamics { tier?, budgets?, t1_distance_m?, t0_modes?, field_drives_sway? }` →
+//!   `{ before, after, inserted }`: `tier` forces a tier by name (`null` returns to the device's);
+//!   `field_drives_sway` switches the legacy sway onto the wind field (spec 141 § 11.1); `budgets` replaces
 //!   fields of the tier in effect (the project row of that name is written). Inserts the state
 //!   when missing. Errors: `F0002` names the parameter; `foliage_unknown_tier` for a tier name
 //!   that is neither a default row nor a project row.
@@ -17,10 +24,10 @@
 //!   `foliage_unknown_bone` (no such bone, or already broken off).
 
 use regia_app::prelude::*;
-use regia_render::foliage_dynamics::FoliageDynamicsState;
 use regia_render::foliage_dynamics::config::{DEFAULT_TIERS, FoliageTierBudget};
 use regia_render::foliage_dynamics::system::{FoliageClock, FoliageDynamicsRuntime};
 use regia_render::foliage_dynamics::t0::T0_MAX_MODES;
+use regia_render::foliage_dynamics::{FoliageDynamicsState, FoliageFieldSway, FoliagePassProbe};
 use regia_scene::GlobalTransform;
 use serde_json::{Map, Value, json};
 
@@ -101,13 +108,15 @@ pub(crate) fn dynamics(world: &mut World) -> Result<Value, RpcError> {
             "demoted": c.demoted,
             "fading": c.fading,
         },
+        // Unmeasured pass times read null, never 0 (a zero would claim the passes cost nothing).
         "gpu_ms": {
-            "wind": g.wind,
-            "pushers": g.pushers,
-            "modal": g.modal,
-            "bones": g.bones,
-            "trample": g.trample,
-            "bounds": g.bounds,
+            "measured": g.measured,
+            "wind": g.measured.then_some(g.wind),
+            "pushers": g.measured.then_some(g.pushers),
+            "modal": g.measured.then_some(g.modal),
+            "bones": g.measured.then_some(g.bones),
+            "trample": g.measured.then_some(g.trample),
+            "bounds": g.measured.then_some(g.bounds),
         },
         "shadow": {
             "foliage_moving": s.shadow.foliage_moving,
@@ -115,7 +124,34 @@ pub(crate) fn dynamics(world: &mut World) -> Result<Value, RpcError> {
             "foliage_pages": s.shadow.foliage_pages,
         },
         "settings": settings_json(s),
+        "field_sway": world.get_resource::<FoliageFieldSway>().map(|f| json!({
+            "wind": f.wind_m_per_s,
+            "sampled_at": f.sampled_at,
+            "tick": f.tick,
+        })),
+        "passes": world.get_resource::<FoliagePassProbe>().map(passes_json),
     }))
+}
+
+/// The per-pass frame probe: which foliage passes ran in the current frame and what they did.
+fn passes_json(p: &FoliagePassProbe) -> Value {
+    let mut out = Map::new();
+    out.insert("frame".into(), json!(p.frame));
+    out.insert("completed".into(), json!(p.completed));
+    out.insert("update_cpu_ms".into(), json!(p.update_cpu_ms));
+    out.insert("trample_cpu_ms".into(), json!(p.trample_cpu_ms));
+    for (name, r) in p.passes() {
+        out.insert(
+            name.into(),
+            json!({
+                "ran": p.ran(&r),
+                "runs": r.runs,
+                "items": r.items,
+                "changed": r.changed,
+            }),
+        );
+    }
+    Value::Object(out)
 }
 
 /// An optional integer in `0..=max`.
@@ -129,7 +165,7 @@ fn count(map: &Map<String, Value>, key: &str, max: u64) -> Result<Option<u32>, R
     }
 }
 
-/// `foliage.set_dynamics { tier?, budgets?, t1_distance_m?, t0_modes? }`.
+/// `foliage.set_dynamics { tier?, budgets?, t1_distance_m?, t0_modes?, field_drives_sway? }`.
 pub(crate) fn set_dynamics(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let empty = Map::new();
     let map = object(params, &empty)?;
@@ -152,6 +188,11 @@ pub(crate) fn set_dynamics(world: &mut World, params: &Value) -> Result<Value, R
         },
     };
     let t0_modes = count(map, "t0_modes", T0_MAX_MODES as u64)?;
+    let field_drives_sway = match map.get("field_drives_sway") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad("field_drives_sway", "a bool")),
+    };
     let inserted = !world.contains_resource::<FoliageDynamicsState>();
     if inserted {
         world.insert_resource(FoliageDynamicsState::default());
@@ -180,6 +221,9 @@ pub(crate) fn set_dynamics(world: &mut World, params: &Value) -> Result<Value, R
     }
     if let Some(m) = t0_modes {
         next.t0_modes = m;
+    }
+    if let Some(on) = field_drives_sway {
+        next.field_drives_sway = on;
     }
     if let Some(b) = budgets {
         let name = next.effective_tier(&s.device_tier).to_owned();
@@ -328,6 +372,45 @@ mod tests {
         ] {
             assert_eq!(d["counts"][key], 0, "{key}");
         }
+        // No timestamps yet: every pass time is unmeasured (null), never a zero cost.
+        assert_eq!(d["gpu_ms"]["measured"], false);
+        for key in ["wind", "pushers", "modal", "bones", "trample", "bounds"] {
+            assert!(
+                d["gpu_ms"][key].is_null(),
+                "gpu_ms.{key} unmeasured: {}",
+                d["gpu_ms"]
+            );
+        }
+        // Measured times are reported as they are.
+        world.resource_mut::<FoliageDynamicsState>().gpu_ms =
+            regia_render::foliage_dynamics::tiers::FoliageGpuMs {
+                measured: true,
+                modal: 0.25,
+                ..Default::default()
+            };
+        let d = dynamics(&mut world).expect("read");
+        assert_eq!(d["gpu_ms"]["measured"], true);
+        assert_eq!(d["gpu_ms"]["modal"], 0.25);
+        assert_eq!(d["gpu_ms"]["wind"], 0.0);
+        // No probe: `passes` is null; with one, each pass reports whether it ran in the last
+        // finished frame (read mid-frame: frame 8 began, frame 7 finished).
+        assert!(d["passes"].is_null());
+        let mut probe = FoliagePassProbe {
+            frame: 8,
+            completed: 7,
+            ..Default::default()
+        };
+        probe.modal.record(7, 3, 3);
+        probe.trample.record(6, 2, 2);
+        world.insert_resource(probe);
+        let d = dynamics(&mut world).expect("read");
+        assert_eq!(d["passes"]["frame"], 8);
+        assert_eq!(d["passes"]["completed"], 7);
+        assert_eq!(d["passes"]["modal"]["ran"], true);
+        assert_eq!(d["passes"]["modal"]["items"], 3);
+        assert_eq!(d["passes"]["trample"]["ran"], false);
+        assert_eq!(d["passes"]["trample"]["runs"], 1);
+        assert_eq!(d["passes"]["wind"]["runs"], 0);
         // Force the Deck tier, then shrink its T1 budget.
         let out = set_dynamics(
             &mut world,
@@ -371,6 +454,46 @@ mod tests {
             world.resource::<FoliageDynamicsState>().budget().t1_plants,
             65_536
         );
+    }
+
+    /// `foliage.set_dynamics { field_drives_sway }` and the `field_sway` report: off by default,
+    /// switched on and off by the param, a non-bool refused, and the report reads the resource the
+    /// plugin samples (the sampling itself is `regia_render/tests/foliage_dynamics.rs`).
+    #[test]
+    fn foliage_field_drives_sway_param_and_report() {
+        let mut world = World::new();
+        let out = set_dynamics(&mut world, &json!({})).expect("insert");
+        assert_eq!(out["after"]["field_drives_sway"], false, "default off");
+        let d = dynamics(&mut world).expect("read");
+        assert!(d["field_sway"].is_null(), "no plugin: no field sway");
+        let out = set_dynamics(&mut world, &json!({ "field_drives_sway": true })).expect("on");
+        assert_eq!(out["before"]["field_drives_sway"], false);
+        assert_eq!(out["after"]["field_drives_sway"], true);
+        assert!(world.resource::<FoliageDynamicsState>().config.field_drives_sway);
+        // Absent and null leave the setting alone.
+        let out = set_dynamics(&mut world, &json!({ "field_drives_sway": null })).expect("null");
+        assert_eq!(out["after"]["field_drives_sway"], true);
+        let e = set_dynamics(&mut world, &json!({ "field_drives_sway": 1 })).expect_err("not bool");
+        assert_eq!(code(&e), "F0002");
+        let named = e
+            .data
+            .as_ref()
+            .and_then(|d| d.get("param"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(named, "field_drives_sway");
+        world.insert_resource(FoliageFieldSway {
+            wind_m_per_s: Some([6.0, 2.0]),
+            sampled_at: [12.0, 1.5, -30.0],
+            tick: 9,
+        });
+        let d = dynamics(&mut world).expect("read");
+        assert_eq!(d["field_sway"]["wind"], json!([6.0, 2.0]));
+        assert_eq!(d["field_sway"]["sampled_at"], json!([12.0, 1.5, -30.0]));
+        assert_eq!(d["field_sway"]["tick"], 9);
+        let out = set_dynamics(&mut world, &json!({ "field_drives_sway": false })).expect("off");
+        assert_eq!(out["after"]["field_drives_sway"], false);
     }
 
     /// `foliage.break`: its parameter checks and codes (the break itself is

@@ -232,19 +232,29 @@ of another assistant can point it there. (Adding more client-specific files late
 Regia's MCP surface is unchanged [REG]: `regia mcp --project DIR [--attach|--headless]` over stdio, or
 `regia mcp --project DIR --http` with a bearer token (`book/agents/mcp-http.md`).
 
-`regia setup connect` writes the client configuration only after consent and only into the game project (never into a
-user-wide client configuration, which may hold the user's other servers):
+`regia setup connect` writes the client configuration only after consent. The default scope is the game project.
+`--scope user` writes a documented user file and is never the default (ADR-16420):
 
 | `--client` | File written | Content |
 |---|---|---|
 | `claude-code` | `<project>/.mcp.json` (Claude Code's project-scope MCP file; Claude Code asks the user to approve a project server before using it) | `{"mcpServers": {"regia": {"command": "<absolute path of regia>", "args": ["mcp", "--project", "<absolute project path>"]}}}` |
 | `generic-stdio` | nothing; prints the JSON block above and the command line | for any client that launches stdio servers |
 | `generic-http` | nothing; starts nothing; prints `regia mcp --project DIR --http` and how to read the URL and token with `regia mcp token` | for clients that cannot launch a process |
+| `codex` | `<project>/.codex/config.toml` (trusted projects only). `--scope user` writes `~/.codex/config.toml` | TOML table `[mcp_servers.regia]` with `command` `regia`, `args` `["agent", "--stdio"]`. Alternative: `codex mcp add regia -- regia agent --stdio` |
+| `gemini-cli` | `<project>/.gemini/settings.json`. `--scope user` writes `~/.gemini/settings.json` | JSON object `mcpServers.regia` with `command` and `args`. The client's docs warn against underscores in server names; the name is `regia`. Alternative: `gemini mcp add regia regia agent --stdio` |
+| `vscode` | `<project>/.mcp.json` (read only when `chat.mcp.workspaceRootConfig.enabled` is on). `--scope user` writes `$COPILOT_HOME/mcp-config.json`, or `~/.copilot/mcp-config.json` | JSON object `mcpServers.regia` with `type` `stdio`, `command` and `args`. Shares `.mcp.json` and the key `regia` with `claude-code`; writing one replaces that entry |
+| `vscode` with `--vscode-legacy` | `<project>/.vscode/mcp.json` only (not with `--scope user`) | older editor-managed file, top-level `servers`, `type` required. Deprecated; the vendor announced removal for 2027-02 |
 
-An existing `.mcp.json` is merged: Regia adds or replaces only its own `regia` entry and keeps the rest byte-for-byte in
-order (a test writes into a file with two other servers). `--remove` deletes only that entry. The absolute path of
-`regia` is written because a client's environment may not have the user's `PATH`. The template lives in the shipped
-tree at `dist/mcp/regia.mcp.json.example` with a comment-free JSON body and a sibling `README.md`.
+An existing client file is merged: Regia adds or replaces only its own `regia` entry and keeps the rest byte-for-byte in
+order (a test writes into a file with two other servers; TOML also keeps comments). `--remove` deletes only that entry
+and copies the previous file to `<name>.bak` first. `--dry-run` prints a diff and writes nothing. Claude Code still
+writes the absolute path of `regia` because a client's environment may not have the user's `PATH`. Codex, Gemini CLI
+and VS Code write the bare command `regia` with args `agent` and `--stdio`, which is the shape those clients document
+(`regia agent --stdio` serves the same stdio MCP server as `regia mcp` and does not pass `--headless`). The user can
+edit `command` to an absolute path. `~` is the home directory (`USERPROFILE` on Windows). User files are written only
+with `--scope user` (ADR-16420). Cursor has no writer: configure it by hand per the client's docs. The template for
+Claude Code lives in the shipped tree at `dist/mcp/regia.mcp.json.example` with a comment-free JSON body and a sibling
+`README.md`.
 
 The project's `.regia/agent.toml` profiles for the chosen mode (§ 3) are written by the same step, through the
 existing permission file format [REG]; no format change.
@@ -402,7 +412,7 @@ file), so an assistant that resumes a session does not ask again:
 | `engine_dir` | a path | Linux `~/.local/share/regia/engine-<version>`, macOS `~/Regia/engine-<version>` (no space in the path: some build scripts and the NDK break on one), Windows `%LOCALAPPDATA%\Regia\e<version>` (short, for the path-length limit); for a git clone: the clone itself |
 | `targets` | subset of `desktop`, `android`, `windows_cross`, `deck` | `desktop` |
 | `mode` | `local`, `copilot`, `orchestrate` | `local` |
-| `client` | `claude-code`, `generic-stdio`, `generic-http` | detected from the environment, else asked |
+| `client` | `claude-code`, `generic-stdio`, `generic-http`, `codex`, `gemini-cli`, `vscode` | detected from the environment, else asked |
 | `template` | a template id of `regia new` (`blank`, `first_person`, `third_person`, `top_down`, `net-game` (`net_game` also accepted), `quick`; `regia new --list-templates --json` is new, work item 41, with a one-line description per template) | `first_person` |
 | `projects_dir` | a path | `~/RegiaProjects` (Windows: `%USERPROFILE%\RegiaProjects`) |
 | `project_name` | a name | `My Game` |
@@ -817,6 +827,9 @@ About 28 work hours plus the per-release runs (about 1.5 h machine time per OS).
 - rustup documentation, "Installation" and "Overrides" (`rust-toolchain.toml`), `https://rust-lang.github.io/rustup/`.
 - Android SDK command-line tools (`sdkmanager`) documentation, `https://developer.android.com/tools/sdkmanager`.
 - Rust standard library, `std::io::IsTerminal`.
+- Codex CLI, Gemini CLI and VS Code / GitHub Copilot MCP configuration, shapes taken from each client's public
+  documentation as supplied on 2026-12-19 (ADR-16420). No URL is recorded here: the lane did not browse. Cursor's
+  pages were not available, so there is no Cursor writer.
 
 ## 16. Open questions for the owner
 
@@ -992,3 +1005,68 @@ Switch with `regia setup connect --mode ...` or back to 1 with `regia setup conn
 >
 > (new session) **Assistant:** Connected. The editor runs on your RTX 4070 at the High tier. Here is a screenshot of
 > your First Person project. What would you like to change?
+
+## 17. More assistant clients, copy-page and llms.txt in the book (ADR-16385)
+
+Status: built (ADR-16420). The writers use the client shapes supplied from each client's public docs on 2026-12-19.
+Where the paragraphs below disagree with that ADR, the ADR is the record: `regia agent --stdio` is the stdio server
+(bare command `regia`, not an absolute path); `--scope user` is explicit and off by default; Cursor and review have no
+writer; `--vscode-legacy` writes the older VS Code file.
+
+### 17.1 More `regia setup connect` clients
+
+`--client` gains `codex`, `cursor`, `gemini-cli`, `vscode` and `review`. For each, the § 5.3 rules hold unchanged:
+consent first, project scope only (never a user-wide file that may hold the user's other servers), merge that keeps
+every other entry byte-for-byte in order, `--remove` deletes only Regia's entry, the absolute path of `regia`, and the
+hand-off sentence of § 5.3 with the client's own wording for approving a server.
+
+| `--client` | Written when | Otherwise |
+|---|---|---|
+| each new client | the client documents a project-scope MCP file: the lane adds a row to the § 5.3 table with that file and content | the client has only a user-wide file: nothing is written; the command prints the block to paste and where, like `generic-stdio`, naming the client |
+
+The table rows are filled by the lane from the lead's brief, with the public page cited in § 15. A client whose
+documented shape changes later gets a new writer; old files are left as they are (they are the client's format, not
+Regia's). The `regia-connect-editor` skill body (§ 5.1) gains one line per client; `book/agents/onboarding.md`
+lists them.
+
+### 17.2 Copy page and Markdown beside each page
+
+- **Build step.** A post-build step after `mdbook build book` (a new `cargo xtask book-md`, run by the `docs` CI job and
+  the export) writes `<page>.md` beside each `<page>.html`:
+  the page's Markdown source after the book's preprocessors, with relative links rewritten to the published URLs. No
+  page is written twice; `SUMMARY.md` order is unchanged.
+- **Theme.** `book/theme/head.hbs` gains a small script: a "Copy page" button in the page header that copies the
+  sibling `.md` to the clipboard, and a "View as Markdown" link. Both use the existing theme tokens. With scripts off
+  the link still works. Labels are Regia's own ("Copy page", "View as Markdown").
+- **llms.txt in the book.** The book build copies `llms.txt` and `llms-full.txt` (§ 4.3) to the book output root, with
+  links rewritten to the published book URLs, so an assistant that is given only the book URL finds them. The
+  repository copies are unchanged.
+
+### 17.3 Not taken
+
+A hosted "ask the docs" box on the website is not taken: it needs a hosted model, sends the user's questions to a third
+party and costs per query. The in-editor Agent panel's Ask mode and `agent.guide` cover the same need with the user's
+own assistant.
+
+### 17.4 Formats, guide, tests
+
+**Frozen format impact.** None. Client configuration files belong to their clients and are not Regia formats; the
+book's `.md` siblings are build output.
+
+**Guide pages.** `book/agents/onboarding.md` (the client table and hand-off lines), `book/start/assistant-setup.md` (a
+line per client), COVERAGE rows for the new `--client` values in the setup section.
+
+**Tests and acceptance.**
+
+1. For each client with a project-scope file: write into a fixture file that already holds two other servers; the
+   other entries are byte-for-byte unchanged; `--remove` restores the fixture exactly.
+2. For each print-only client: nothing is written, the printed block parses as the client's documented shape.
+3. Book: after the build, every page listed in `SUMMARY.md` has a `.md` sibling whose text equals the preprocessed
+   source; `llms.txt` and `llms-full.txt` are at the output root and `cargo xtask llms-txt --check` passes against
+   them; the link checker passes.
+4. Theme: a headless browser test (the existing book test harness, if any; otherwise a static check that the button
+   markup and script are in every page) finds the button and link.
+5. Fresh-machine run (§ 12): one extra row per new client, run when the lead has that client on a test account.
+
+**Effort.** One lane, 4–6 h calendar on one work sessions, after the lead's brief arrives: writers 2 h, book build and
+theme 1–2 h, tests and pages 1 h, build waits. The book work does not need the client shapes and can start first.

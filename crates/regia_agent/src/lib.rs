@@ -40,6 +40,7 @@ mod audio_session;
 mod ambient_tint;
 mod audio_music;
 mod audio_program_loudness;
+mod audio_voice_selection;
 mod audio_zones;
 pub mod bake_export;
 mod baked_gi_visibility;
@@ -60,6 +61,7 @@ mod discovery;
 mod dispatch;
 mod draw_integrity;
 pub mod endpoint;
+mod endpoint_conflict;
 mod events;
 mod explosion;
 mod exposure;
@@ -95,6 +97,7 @@ mod hwrt;
 mod image;
 mod import_report;
 mod inspector;
+mod jpeg;
 mod level_baked_gi;
 mod level_baked_gi_stream;
 mod lightmaps;
@@ -103,6 +106,7 @@ mod look;
 mod mask_decals;
 mod material;
 mod material_clock;
+mod material_detail;
 mod material_rough_transmission;
 mod material_shading;
 mod material_thin_film;
@@ -119,6 +123,7 @@ mod nav_links_stream;
 mod nav_world;
 mod oit;
 mod pacing;
+mod parallel_encode;
 mod params;
 mod perf_overlay;
 mod physics;
@@ -240,6 +245,8 @@ mod terrain_debug;
 mod post_volumes;
 // The frame profiler: flame capture, the call tree, capture files (ADR-2323).
 mod profiler;
+// Ranked profiler causes (book/agents/profiler.md, ADR-16416).
+pub mod profiler_advise;
 // Montages, sync groups and motion warping (book/agents/montages.md, ADR-1465).
 mod anim_montage;
 mod anim_warps;
@@ -258,6 +265,8 @@ pub mod abilities;
 pub mod trace;
 // `update.status` / `update.check`: a game's self-update state (book/agents/update.md).
 pub mod update;
+// LAN bundle handoff (book/agents/companion-handoff.md, ADR-16512).
+mod handoff;
 // Ray-cast vehicles (book/agents/vehicles.md).
 mod vehicles;
 // Hover craft and `.vehicle.ron` (book/agents/vehicles.md, ADR-2301).
@@ -318,6 +327,8 @@ mod net_desync;
 mod net_lsreplay;
 // Published external replication stats: net.external_stats (book/agents/net-external-replication.md, ADR-8892).
 mod net_external_stats;
+// Published shared base stats: net.shared_base_stats (book/agents/net-shared-base.md, ADR-16965).
+mod net_shared_base_stats;
 // The net model and replication layer (book/agents/net-model.md, net-replication.md, ADR-1643).
 mod net_model;
 // State-tree compile / control / reload / debug (book/agents/state-tree.md, spec 38, ADR-1639).
@@ -439,6 +450,12 @@ mod debug_layers;
 // Bounded frame summary for a separate process (book/agents/remote-profiling.md, ADR-15242).
 mod frame_capture_remote;
 pub use frame_capture_remote::PreparedFrameSummary;
+// Playtest detectors and the replay evidence frame (spec 41 §§ 14.1 and 14.4, ADR-16403).
+mod play_detect;
+// Navmesh player driver through input bindings (spec 41 § 14.2, ADR-16452).
+mod play_driver;
+// Far-field horizon panorama (book/agents/horizon-backdrop.md, ADR-16492).
+mod horizon;
 
 use std::path::PathBuf;
 
@@ -448,11 +465,12 @@ use regia_app::prelude::*;
 pub use agent_tools::ProvidedMethods;
 pub use discovery::{GUIDE_TOPICS, GuideTopic, guide_mentions, mentions_token};
 pub use dispatch::AgentInbox;
+pub use dispatch::process_requests;
 pub use dispatch::{LocalReply, call_local};
 pub use events::AgentEventLog;
 pub use hitch::{HitchDrive, HitchSessions};
 pub use net_session::{stats_value as net_stats_value, traffic_value as net_traffic_value};
-pub use playtest::{AgentTimeControl, INJECTED_PAD_DEVICE, INJECTED_PADS};
+pub use playtest::{AgentTimeControl, INJECTED_PAD_DEVICE, INJECTED_PADS, evaluate_predicate};
 pub use procgen::{PlantExportHook, ProcGraphDocRoute, ProcGraphRouteDeny};
 pub use safety::params_hash;
 pub use safety::{AgentConfig, AgentPermissions};
@@ -492,7 +510,8 @@ pub struct AgentEndpoint {
 /// [`AgentExtension`](extension::AgentExtension) (ADR-1809): `curves.*` (spec 51 curve tables),
 /// `chooser.*` (spec 51 choosers), `abilities.*` (spec 53), `physics.cloth_stats`, and (ADR-2307)
 /// `render.breadcrumbs` plus the `telemetry.mark`/`range_open`/`range_close`/`trace`/
-/// `screenshot_mark` trace methods (spec 54), and `update.status`/`update.check` (ADR-14850). They live on
+/// `screenshot_mark` trace methods (spec 54), `update.status`/`update.check` (ADR-14850), and
+/// `handoff.serve` / `handoff.status` / `handoff.cancel` / `handoff.receive` (ADR-16512). They live on
 /// the extension (ADR-1649) rather than the runtime schema table, and answer
 /// `{ available: false }` (`{ plugin: false }` for cloth) in an app without their plugin.
 /// [`AgentPlugin`] calls this; calling it again (or a module's own installer) replaces the rows
@@ -508,6 +527,7 @@ pub fn install_builtin_extensions(world: &mut World) {
     trace::install_trace_methods(world);
     // Self-update state and a background check (ADR-14850); neither downloads nor installs.
     update::install_update_methods(world);
+    handoff::install_handoff_methods(world);
 }
 
 /// The names of the methods [`install_builtin_extensions`] registers, in registration order
@@ -594,6 +614,7 @@ impl Plugin for AgentPlugin {
                     playtest::advance_waiters,
                     procgen_tiles::advance_tile_waits,
                     hitch::advance_hitch_report,
+                    profiler_advise::advance_advise_verify,
                     seeing::advance_captures,
                     render_out::advance_render_out,
                     loading::advance_offscreen_warm,
@@ -646,6 +667,12 @@ impl Plugin for AgentPlugin {
         if !app.has_plugin(std::any::type_name::<startup_idle::StartupWorkPlugin>()) {
             app.add_plugins(startup_idle::StartupWorkPlugin);
         }
+        // Playtest detectors (spec 41 § 14.1). The sampler is idle until a detector is armed.
+        play_detect::install(app);
+        // Navmesh player driver (spec 41 § 14.2). Idle until playtest.drive starts.
+        play_driver::install(app);
+        // Live audio, water, display and look writes for the in-game settings panel (ADR-16502).
+        crate::settings_panel::install_host(app);
     }
 
     fn finish(&self, app: &mut App) {
@@ -713,6 +740,8 @@ impl Plugin for AgentPlugin {
         // The connection's identity and its `events.read` / `agent.changes` cursors stay valid.
         regia_app::stage::carry_resource::<safety::AgentSession>(app);
         regia_app::stage::carry_resource::<safety::ChangeLog>(app);
+        // A collision observed at startup stays on `agent.hello` after a stage change.
+        regia_app::stage::carry_resource::<endpoint_conflict::EndpointConflict>(app);
         events::AgentEventLog::carry_across_stages(app);
         // A running `play.step` is answered `stage_changed` before its world drops.
         playtest::answer_step_at_stage_change(app);
@@ -768,6 +797,11 @@ impl Plugin for AgentPlugin {
             token_file: dir.join("token").display().to_string(),
             app: regia_platform::paths::exe_stem(),
         };
+        // Read the previous file before this process replaces it. A live other pid, with
+        // `REGIA_AGENT_DIR` unset, is a collision; the write below still wins.
+        if let Some(pid) = endpoint_conflict::observe(&dir) {
+            app.insert_resource(endpoint_conflict::EndpointConflict { pid });
+        }
         if let Err(err) = endpoint::write(&dir, &advertised, &token) {
             tracing::warn!(target: "regia_agent", "cannot write {}: {err}", dir.display());
         }
@@ -924,6 +958,8 @@ pub use scene::require_not_feed_owned;
 pub mod req_path;
 // Post-volume format v3: per-volume LUT switch and gizmo outlines (book/agents/post-volumes.md, ADR-2323).
 mod post_volume_extras;
+// Photographic grade curve samples (book/agents/grade-tools.md, ADR-15276).
+mod grade_curve;
 pub use image::base64 as base64_encode;
 pub use render_out::{BOARD_ANSWER_AFTER, RenderOutBoard, RenderOutFileSync, SyncFile, run_product_job};
 pub use replay::ReplayRoots;
@@ -1152,6 +1188,7 @@ mod vehicle_fx;
 mod audio_mono;
 mod input_assists;
 mod input_haptics;
+mod input_joysticks;
 mod render_color_vision;
 // Culture formatting preview: ui.format_preview (book/agents/ui-localization.md, ADR-2698).
 mod ui_format;
@@ -1262,6 +1299,8 @@ mod texture_coverage;
 mod vehicle_track;
 // `input.glyph`: the button-prompt glyph per action and device family (book/agents/input.md, ADR-7070).
 mod input_glyph;
+// `input.state`: held, edge and held-across-focus keys (ADR-14498).
+mod input_state;
 // `render.lights`: directional lights and ambient volumes (book/agents/render-lights.md, ADR-7211).
 mod render_lights;
 // Parametric audio patches: `audio.patch_state`, `audio.patch_trigger` (ADR-7226).
@@ -1414,6 +1453,10 @@ mod net_relay;
 
 // `nav.det_agents`: the host's deterministic agents report (plan row S-03, ADR-8405).
 mod nav_det_agents;
+// `nav.det_cell_search`: a budgeted deterministic cell search (ADR-16454).
+mod nav_det_cell_search;
+// `nav.det_tunnel_layer`: deterministic tunnel layer from floor triangles (ADR-16508).
+mod nav_det_tunnel_layer;
 // `assets.ids_export` / `assets.ids_import`: the `.assetids.ron` asset id manifest (ADR-8460).
 mod asset_ids;
 // `assets.redirects` / `assets.remove_redirect`: the asset path redirect table (ADR-14445).
@@ -1453,6 +1496,9 @@ pub use exposure::BakedZoneList;
 mod keyboard_layout;
 // UI pointer claims: input.pointer_claims (book/agents/ui-input.md, ADR-7976).
 mod input_pointer_claims;
+// Input route trace: input.route_trace, input.route_query, input.route_why
+// (book/agents/ui-input.md, ADR-16405).
+mod input_route_trace;
 // `detsim.hover_*`: the lockstep hover on the protocol (book/agents/det-hover.md, plan row mp-hover-ecs-agent),
 // and `detsim.hover_hull_check`, the `.hoverhull.ron` load check (ADR-8512) in its `hull_check` submodule (ADR-8637).
 mod det_hover;
@@ -1583,6 +1629,8 @@ mod render_looks;
 mod platform_robustness;
 // `stage.current` / `stage.request`: in-process stage changes (book/agents/stages.md, ADR-11184).
 mod stage;
+// `agent.steps`: an ordered list of method calls in one call (book/agents/steps.md, ADR-16282).
+mod steps;
 // `material.graph_fallback` / `material.set_graph_fallback`: a graph draw while its set builds (ADR-13210).
 mod material_graph_fallback;
 // New-extension checks and templates shared by `regia plugin new` and the editor (ADR-13147).
@@ -1635,6 +1683,8 @@ mod feel;
 
 // Focus-loss audio policy: audio.state and audio.set_focus_policy (book/agents/audio-focus.md).
 mod audio_focus;
+// Synthesized surf: audio.surf_enable, audio.surf_levels, audio.surf_voices (book/agents/audio-surf.md, ADR-16501).
+mod audio_surf;
 mod material_tint;
 // Project-wide shared material values runtime methods (MAT-07, ADR-14897).
 mod shared_material_values;
@@ -1673,3 +1723,82 @@ mod detsim_character_family;
 mod presentation_world;
 // Physics recorder: record, seek and inspect captured steps (book/agents/physics-recorder.md, ADR-15296).
 mod physics_recorder;
+// Contact queries and report-only contacts: physics.overlap_contacts, physics.sweep_contacts,
+// physics.signed_distance, physics.report_only, physics.report_only_set (book/agents/physics-contact-queries.md, ADR-16082).
+mod physics_contacts;
+// Terrain display displacement: analytic display-only waves (book/agents/terrain-display-displacement.md, ADR-16086).
+mod terrain_display;
+// terrain.erode_grid and terrain.erode_thermal_aniso (book/agents/terrain-erosion-maps.md, ADR-15404).
+mod terrain_erosion_maps;
+// Playtest telemetry recorder switch and folder summary (book/agents/net-playtest-telemetry.md, ADR-16174).
+mod net_telemetry;
+// Spline cut-and-fill corridors: terrain.corridor_preview, terrain.corridor_apply,
+// terrain.corridor_volumes (book/agents/terrain-corridor.md, ADR-16089).
+mod terrain_corridor;
+// ECS-free replication byte profile: net.external_bandwidth, net.external_byte_profile
+// (book/agents/net-external-replication.md, ADR-16395).
+mod net_external_byte_profile;
+
+// Debounced MCP resource subscriptions for logs and diagnostics (specs/23 § 3.7, ADR-16399).
+pub mod diag_push;
+// Project brief: project.brief reads brief.md at the project root (book/agents/project-brief.md, ADR-16398).
+pub mod project_brief;
+// Drops audit and provenance writes during a staged preview (ADR-16409).
+mod audit_gate;
+pub use audit_gate::AuditWritesSuppressed;
+// Per-client encode jobs of the last host tick: net.encode_jobs (book/agents/net-encode-jobs.md, ADR-16441).
+mod net_encode_jobs;
+// Post-write checks after agent writes and `scene.check` (spec 32 § 14, ADR-16449).
+pub mod write_check;
+// Input device backends: which OS backends InputPlugin opened (book/agents/input.md, ADR-16463).
+mod input_devices;
+// The shared world displacement field: world_displacement.set_waves, set_tick, status
+// (book/agents/world-displacement.md, ADR-16462).
+mod world_displacement;
+// Live dials: tune.list through tune.ab_record and tune.panel_state
+// (book/agents/live-tuning.md, ADR-16389, ADR-16406, ADR-16413).
+pub mod tune;
+// View-model camera: render.view_model (book/agents/view-model.md, ADR-16445).
+mod view_model;
+// Rain and grit on the lens (book/agents/lens-weather.md, ADR-16458).
+mod lens_weather;
+// Mesh-to-impostor handoff score: scatter.impostor_check (book/agents/impostor-switch-check.md, ADR-16493).
+mod terrain_impostor_check;
+// Runtime impact craters: carve, state inspection, and aftermath save/load (book/agents/terrain-crater.md, ADR-15936).
+mod terrain_crater;
+// Transactional runtime terrain deformation: begin, submit, commit, restore, state, save/load (book/agents/terrain-deform.md, ADR-16495).
+mod terrain_deform;
+// Far-field canopy density clipmap: render.canopy_medium, render.set_canopy_medium
+// (book/agents/canopy-medium.md, ADR-16450).
+mod canopy_medium;
+// Hull water forces and the density sidecar (book/agents/water.md, ADR-16500).
+mod hull_water;
+// Shoreline sand wetness: terrain.sand_wet, terrain.sand_wet_step, terrain.sand_wet_write,
+// terrain.sand_shade, terrain.sand_footprint (book/agents/sand-wet.md, ADR-16499).
+mod sand_wet;
+// Crown sky and two-sided leaf light (book/agents/plant-light.md, ADR-16503).
+mod plant_light;
+// `render.upload_stats`: cumulative mesh, material and texture upload counters (ADR-16490).
+mod render_uploads;
+// `render.get_underwater` / `render.set_underwater`: the water-camera flag and the underwater
+// shafts and marine snow (book/agents/underwater.md, ADR-14838).
+mod underwater_view;
+// Screenshot overlay of entities an agent turn changed (`agent_changes`, spec 146 § 7, ADR-16516).
+pub mod agent_outline;
+pub use agent_outline::AgentChangeOutline;
+// In-game settings panel: settings.list_tabs, settings.apply_preset, panel paths (ADR-16502).
+mod settings_panel;
+// Moving-water wetness: terrain.wave_wet, terrain.wave_wet_set, terrain.wave_wet_step
+// (book/agents/wave-wet.md, ADR-16544).
+mod wave_wet;
+// Beach lab: sidecar load, pebble step cost, crater flood, driftwood roll (book/agents/beach-lab.md, ADR-16534).
+mod beach_lab;
+// Render-only contact ripples (book/agents/water.md, ADR-16548).
+mod contact_ripples;
+// Sand slump to the angle of repose (book/agents/terrain-sand.md, ADR-16530).
+mod terrain_sand;
+// Player-felt netcode status and metrics: net.play_feel (book/agents/net-play-feel.md, ADR-17195).
+mod net_play_feel;
+// Per-seat client health and host-side slow-seat degradation: net.seat_health
+// (book/agents/net-seat-health.md, ADR-17190).
+mod net_seat_health;

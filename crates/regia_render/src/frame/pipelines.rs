@@ -51,12 +51,13 @@ impl Pipes {
     /// The switches that change the forward bind group layouts' descriptors on one device: the
     /// view group's optional bindings 37 to 40, the texture-table group and the material
     /// constants' buffer type. Two `Pipes` of one device with equal answers built equal layouts.
-    fn layout_switches(&self) -> [bool; 6] {
+    fn layout_switches(&self) -> [bool; 7] {
         [
             self.many_light_binding,
             self.blue_noise_binding,
             self.forward_decals.is_some(),
             self.far_occluder_storage,
+            self.canopy_medium_binding,
             self.table_bgl.is_some(),
             self.material_ssbo,
         ]
@@ -224,6 +225,19 @@ pub(super) fn build_pipes(
             wgpu::ShaderStages::FRAGMENT,
             true,
         ));
+    }
+    // The far-field canopy density clipmap (ADR-16450): desktop devices with binding headroom.
+    let canopy_medium_binding = crate::canopy_medium::forward_binding_supported(&d.limits());
+    if canopy_medium_binding {
+        view_entries.push(storage_uniform(
+            crate::canopy_medium::CANOPY_UNIFORM_BINDING,
+            wgpu::ShaderStages::FRAGMENT,
+        ));
+        view_entries.push(super::layouts::tex_3d_entry(
+            crate::canopy_medium::CANOPY_TV_BINDING,
+        ));
+        view_entries.push(tex_array_entry(crate::canopy_medium::CANOPY_COL_BINDING));
+        view_entries.push(samp_entry(crate::canopy_medium::CANOPY_SAMP_BINDING));
     }
     let view_bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("lab view bgl"),
@@ -438,6 +452,7 @@ pub(super) fn build_pipes(
         blue_noise_binding,
         forward_decals: forward_decal_binding.then(|| crate::forward_decals::ForwardDecalBindings::new(d)),
         far_occluder_storage,
+        canopy_medium_binding,
         cluster_bgl,
         object_bgl,
         mat_bgl,
@@ -455,6 +470,7 @@ pub(super) fn build_pipes(
         mask: mask_decals_gpu::MaskPipes::default(),
         lightmap: lightmap_forward::LightmapPipes::default(),
         film: thin_film_gpu::FilmPipes::default(),
+        detail_uv1: detail_uv1::DetailUv1Pipes::default(),
         subsurface: subsurface_gpu::SubsurfacePipes::default(),
         oit: oit_gpu::OitPipes::default(),
         shadow_layout,

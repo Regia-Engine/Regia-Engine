@@ -576,6 +576,7 @@ fn aerial_haze(sun: GapSun) -> regia_render::FogSettings {
             GapSun::Noon => [0.58, 0.66, 0.78],
         },
         sky_inscatter: false,
+        ..regia_render::FogSettings::default()
     }
 }
 

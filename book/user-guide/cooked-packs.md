@@ -26,8 +26,9 @@ reads cooked data only:
 Two pieces of load-time work were still possible before cooked packs, and nothing told you about
 them: compact meshes (unpacked and given MikkTSpace tangents on every load) and textures the
 device cannot sample as stored. A desktop cook of BC1, BC3, BC4 unorm, BC5 unorm or BC7 copied to
-Android is decoded to RGBA8 on the CPU. BC2, signed BC4 and BC5, and BC6H stay unbound, as do
-ASTC HDR and signed EAC on a device that cannot sample them. ASTC LDR and unsigned ETC2 / EAC on
+Android is decoded to RGBA8 on the CPU. Signed BC4 and BC5, and BC6H stay unbound, as do
+ASTC HDR and signed EAC on a device that cannot sample them. The cook does not write BC2; a host
+KTX2 file of it decodes the same way as BC3 when the device has no BC support (ADR-16490). ASTC LDR and unsigned ETC2 / EAC on
 a desktop GPU take the same RGBA8 fallback. A cooked pack removes the first on desktop and makes
 the second a build error.
 

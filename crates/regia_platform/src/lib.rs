@@ -47,6 +47,8 @@ pub mod asset_packs;
 pub mod background;
 /// Byte cap for the user disk cache (ADR-8011).
 pub mod cache_cap;
+/// Android companion handoff JNI bridge (spec 146, ADR-16558).
+pub mod handoff;
 // Child processes that end with their parent (play-in-editor separate processes, ADR-2682).
 pub mod child_bind;
 pub mod console_ctrl;
@@ -79,6 +81,9 @@ mod wide;
 mod window;
 #[cfg(has_window)]
 mod window_os;
+// Custom OS cursor images: the runner-side queue, cache and OS calls (ADR-16514).
+#[cfg(has_window)]
+mod cursor_image;
 pub mod xr;
 // The screen-reader OS bridge, platform half (ADR-1998); documented by its inner docs.
 #[cfg(feature = "accesskit-adapters")]
@@ -112,6 +117,8 @@ pub mod web_lifecycle;
 pub mod keymap;
 // Launch arguments from the Android launching intent (ADR-14499).
 pub mod launch_args;
+// Skip acquire and present while a window is occluded or minimized (ADR-16437).
+mod present_skip;
 
 pub use process_memory::{
     MemoryFootprint, ProcessMemory, VmAccounting, memory_footprint, private_commit_bytes, process_memory,
@@ -124,17 +131,24 @@ pub use deliberate_exit::{
     DeliberateExit, begin_deliberate_exit, deliberate_exit_code, finish_deliberate_exit, finish_exit,
 };
 pub use events::{
-    BackPressed, ButtonState, ClosePolicy, CursorMoved, FileDropped, ImeEvent, InputTimestamp, InputTiming,
-    InputTimingPlugin, KeyboardInput, MouseButton, MouseButtonInput, MouseMotion, MouseWheel, QuitRequest,
-    SystemThemeChanged, TouchForce, TouchInput, TouchPhase, WheelUnit, WindowCloseRequested, WindowFocused,
-    WindowResized, WindowScaleFactorChanged, input_epoch, request_quit,
+    BackPressed, ButtonState, ClosePolicy, CursorMoved, FileDropped, FocusWindow, ImeEvent, InputTimestamp,
+    InputTiming, InputTimingPlugin, KeySynthetic, KeyboardInput, MouseButton, MouseButtonInput, MouseMotion,
+    MouseWheel, NativeKeyCode, NativeKeyInput, QuitRequest, SystemThemeChanged, TextTyped, TouchForce,
+    TouchInput, TouchPhase, WheelUnit, WindowCloseRequested, WindowFocused, WindowOccluded, WindowResized,
+    WindowScaleFactorChanged, input_epoch, request_quit,
 };
 #[cfg(has_window)]
 pub use exit::{
     CleanExitReport, CleanExitSettings, DoneHook, ExitHook, ExitHooks, ExitStep, ExitStepTiming,
-    ExitWatchdog, FullscreenWindow, arm_exit_watchdog, clean_exit_progress, leave_fullscreen,
-    request_clean_exit, run_clean_exit,
+    ExitWatchdog, FullscreenWindow, GpuStageTimer, StageCapture, arm_exit_watchdog, clean_exit_progress,
+    leave_fullscreen, request_clean_exit, run_clean_exit,
 };
+#[cfg(has_window)]
+pub use exit::{
+    GPU_SHUTDOWN_STAGES, GPU_STAGE_BUFFERS, GPU_STAGE_DEVICE, GPU_STAGE_PIPELINES, GPU_STAGE_SURFACE,
+};
+#[cfg(has_window)]
+pub use exit::{set_shutdown_stage_recording, shutdown_stage_recording};
 // The clean exit's timed teardown (ADR-10973).
 #[cfg(has_window)]
 pub use exit::{SLOW_DROPS_KEPT, WORLD_REST_DROP};
@@ -164,7 +178,7 @@ pub use single_instance::{
 pub struct CleanExitInProgress;
 pub use gamepad::{
     GamepadAxis, GamepadAxisChanged, GamepadButton, GamepadButtonChanged, GamepadConnected,
-    GamepadDisconnected, GamepadMotion, RumbleRequest,
+    GamepadDisconnected, GamepadMotion, NATIVE_PAD_AXES, NativePadAxes, RumbleRequest,
 };
 // GPU worker threads the end of the process waits for (ADR-287).
 pub use gpu_worker_registry::{
@@ -194,7 +208,7 @@ pub use platform::WaylandPhysicalKeyboard;
 pub use platform::{AndroidApp, AndroidAppHandle, ApkAssetMount, exit_process};
 /// Gamepad device discovery and rumble through the platform seam (Android: `InputManager` JNI;
 /// desktop: handled by gilrs in `regia_input`).
-pub use platform::{GamepadDeviceInfo, enumerate_gamepads, gamepad_rumble};
+pub use platform::{GamepadDeviceInfo, enumerate_gamepads, gamepad_rumble, native_pad_axes};
 #[cfg(has_window)]
 pub use runner::{FocusedWindow, RunnerSettings, SoftwareRenderer, SurfacesHidden, SystemSleepStats};
 #[cfg(has_window)]
@@ -211,6 +225,7 @@ pub use services::{
 pub use services::{
     MicrophonePermission, microphone_permission, request_microphone_permission, resolve_microphone_permission,
 };
+pub use services::{PickRequest, PickResult, pick_document};
 pub use vfs::{
     DirMount, MountPoint, Vfs, VfsDirEntry, VfsError, VfsMount, VfsPath, VfsPathError, VfsReader,
     is_reserved_device_name,
@@ -230,6 +245,8 @@ pub use window::{PrimaryWindowPresented, WindowReveal};
 pub use window::{MANIFEST_IOS_ORIENTATION, MobileScreen, ScreenOrientation};
 // The cursor hand-over to a system overlay and its call counts (ADR-7349).
 pub use window::{CursorCalls, CursorRelease};
+// A custom OS cursor image on a window (ADR-16514).
+pub use window::{CursorImage, CursorImageError, MAX_CURSOR_IMAGE_SIZE};
 #[cfg(has_window)]
 pub use window::{DisplayHandle, WindowHandles};
 /// The OS window behind a [`Window`] entity (see [`WindowHandles`]).
@@ -245,6 +262,10 @@ pub use window::{
 pub use window::{
     ExtraWindowRefusal, ExtraWindowRefused, WINDOW_EXTRA_CREATE_FAILED, WINDOW_EXTRA_FIXED_PLATFORM,
 };
+// The OS's last occlusion report for a window.
+pub use window::WindowOcclusion;
+// Present skip while occluded or minimized, and the skipped-frame counter (ADR-16437).
+pub use present_skip::{RenderFramesSkipped, WindowMinimized, WindowPresent, apply_present_skip};
 // Monitors, video modes, exclusive fullscreen and its fallbacks (ADR-10274).
 pub use display_modes::{
     EXCLUSIVE_MODE_REFUSED, EXCLUSIVE_NO_MONITOR, EXCLUSIVE_NO_VIDEO_MODES,
@@ -375,11 +396,13 @@ impl Plugin for PlatformPlugin {
         // The window half: without it a headless host drives the app itself.
         #[cfg(has_window)]
         app.init_resource::<WindowHandles>()
+            .init_resource::<cursor_image::PendingCursorImages>()
             .init_resource::<PrimaryWindowPresented>()
             .init_resource::<RunnerSettings>()
             .init_resource::<SurfacesHidden>()
             .init_resource::<OccludedAcquires>()
             .init_resource::<FocusedWindow>()
+            .add_systems(PreUpdate, present_skip::poll_minimized)
             .add_systems(
                 PostUpdate,
                 (
@@ -389,6 +412,8 @@ impl Plugin for PlatformPlugin {
                     // ADR-10274: the monitor list, and the exclusive window's focus hand-back.
                     window::refresh_monitors.after(window::apply_window_changes),
                     window::exclusive_focus.after(window::apply_window_changes),
+                    // `FocusWindow` requests, after the frame's mode and size changes.
+                    window::focus_windows::<WindowHandles>.after(window::apply_window_changes),
                 ),
             )
             .set_runner(runner::run);

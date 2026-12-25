@@ -30,9 +30,16 @@
 //! loads as version 4 with that list empty. [`migrate_cooked_motiondb`] rewrites version 1, 2
 //! or 3 at version 4. Arc lengths that need the clips stay absent until
 //! [`MotionDatabase::bake_arc_lengths`] or [`MotionDatabase::bake_named_distance_clips`].
+//!
+//! Source version 3 (ADR-15797) adds optional per-clip named custom feature channels
+//! ([`EntrySource::custom_features`]: scalar or vector values, each with a weight). A version-1
+//! or version-2 source is a valid version-3 source with no custom feature channels, so
+//! [`migrate_motiondb`] rewrites `format_version` to 3; `motiondb-cooked` stays version 4.
 
 // Source: the layout is this engine's own (spec 52 § 4); FNV-1a is Fowler, Noll and Vo's public
 // domain hash. Original code; nothing ported.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -40,14 +47,19 @@ use super::kd::KdParts;
 use super::warp::ArcLengthArrays;
 use super::{
     BuildWarning, ClipAnnotation, ClipRange, ContactSettings, FeatureSchema, FeatureWeights, Fnv1a,
-    FrameMeta, FrameRef, KdTree, MAX_TAGS, MirrorTable, MotionDatabase, MotionEntry, MotionMatchError,
-    NormalizationMode, PoseJoint, SampleWeights, Span, SpanKind, TagTable, normalize_in_place,
+    FrameMeta, FrameRef, KdTree, MAX_GROUP_WEIGHT, MAX_TAGS, MirrorTable, MotionDatabase, MotionEntry,
+    MotionMatchError, NormalizationMode, PoseJoint, SampleWeights, Span, SpanKind, TagTable,
+    normalize_in_place,
 };
 use crate::clip::AnimationClip;
 use crate::skeleton::Skeleton;
 
-/// The `.motiondb.ron` source format version.
-pub const MOTIONDB_FORMAT_VERSION: u32 = 2;
+/// The `.motiondb.ron` source format version. Version 2 (ADR-2858) adds contact settings and
+/// contact/phase weights; version 3 (ADR-15797) adds optional per-clip custom feature channels.
+pub const MOTIONDB_FORMAT_VERSION: u32 = 3;
+
+/// Maximum number of floats in one [`CustomFeatureValue::Vector`] channel.
+pub const MAX_CUSTOM_FEATURE_DIMS: usize = 64;
 
 /// The cooked motion-database payload version (distinct from the cooked container's version).
 /// Version 3 (ADR-7817) adds the optional arc-length and clip-speed arrays. Version 4
@@ -261,6 +273,39 @@ pub struct SpanSource {
     pub range: (f32, f32),
 }
 
+/// Value of a named custom feature channel on a clip entry (`.motiondb.ron` v3, ADR-15797).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomFeatureValue {
+    /// A single scalar value (1 dimension).
+    Scalar(f32),
+    /// A fixed-length vector value (1..=[`MAX_CUSTOM_FEATURE_DIMS`] finite floats).
+    Vector(Vec<f32>),
+}
+
+impl CustomFeatureValue {
+    /// Number of scalar dimensions carried by this value.
+    #[must_use]
+    pub fn dimensions(&self) -> usize {
+        match self {
+            Self::Scalar(_) => 1,
+            Self::Vector(values) => values.len(),
+        }
+    }
+}
+
+/// One named custom feature channel attached to a clip entry (`.motiondb.ron` v3, ADR-15797).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomFeatureChannel {
+    /// Channel name (non-empty, unique within the clip entry).
+    pub name: String,
+    /// Scalar or vector feature value.
+    pub value: CustomFeatureValue,
+    /// Relative search weight (default `1.0`, finite, in `0.0..=MAX_GROUP_WEIGHT`).
+    #[serde(default = "one")]
+    pub weight: f32,
+}
+
 /// One clip entry as written in the source.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EntrySource {
@@ -285,6 +330,9 @@ pub struct EntrySource {
     /// A stop, pivot or landing played by distance (the player's distance matching).
     #[serde(default)]
     pub distance_matched: bool,
+    /// Optional named custom feature channels for this clip (v3, ADR-15797). Empty by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_features: Vec<CustomFeatureChannel>,
 }
 
 /// A `.motiondb.ron` file.
@@ -307,15 +355,15 @@ pub struct MotionDatabaseSource {
     pub entries: Vec<EntrySource>,
 }
 
-/// `from` versions of the registered `.motiondb.ron` migrations (v1 → v2).
+/// `from` versions of the registered `.motiondb.ron` migrations (v1 → v2, v2 → v3).
 #[must_use]
 pub fn motiondb_migration_sources() -> Vec<u32> {
-    vec![1]
+    vec![1, 2]
 }
 
-/// Migrate `.motiondb.ron` text of any supported version to the current one (v1 → v2 adds
-/// nothing but the version: the contact settings and the new weights are optional with
-/// defaults that leave the database unchanged). `regia upgrade-project` calls this.
+/// Migrate `.motiondb.ron` text of any supported version to the current one (v1 → v2 adds the
+/// optional contact settings and weights; v2 → v3 adds optional per-clip `custom_features`,
+/// empty by default, ADR-15797). `regia upgrade-project` calls this.
 ///
 /// # Errors
 ///
@@ -328,7 +376,7 @@ pub fn migrate_motiondb(text: &str) -> Result<String, MotionMatchError> {
 /// The serde field-list fingerprint of `.motiondb.ron` (for `cargo xtask check-formats`).
 #[must_use]
 pub fn motiondb_schema_fingerprint() -> String {
-    use regia_core::schema::{join_field_lists, serde_field_names};
+    use regia_core::schema::{join_field_lists, serde_field_names, serde_variant_names};
     join_field_lists(&[
         serde_field_names::<MotionDatabaseSource>(),
         serde_field_names::<SchemaSource>(),
@@ -338,6 +386,8 @@ pub fn motiondb_schema_fingerprint() -> String {
         serde_field_names::<ContactSettings>(),
         serde_field_names::<EntrySource>(),
         serde_field_names::<SpanSource>(),
+        serde_field_names::<CustomFeatureChannel>(),
+        serde_variant_names::<CustomFeatureValue>(),
     ])
 }
 
@@ -388,8 +438,8 @@ pub fn cooked_motiondb_schema_fingerprint() -> String {
 }
 
 impl MotionDatabaseSource {
-    /// Parse `.motiondb.ron` text (a newer `format_version` is refused; an older one is read
-    /// as the current version, which only adds optional fields).
+    /// Parse `.motiondb.ron` text (a newer or zero `format_version` is refused; an older one is
+    /// read as the current version, which only adds optional fields).
     ///
     /// # Errors
     ///
@@ -397,7 +447,7 @@ impl MotionDatabaseSource {
     pub fn from_ron_str(text: &str) -> Result<Self, MotionMatchError> {
         let version = regia_core::version::peek_ron_version(text)
             .map_err(|e| MotionMatchError::BadSource(format!("cannot read format_version: {e}")))?;
-        if version > MOTIONDB_FORMAT_VERSION {
+        if version == 0 || version > MOTIONDB_FORMAT_VERSION {
             return Err(MotionMatchError::UnsupportedFormatVersion {
                 found: version,
                 supported: MOTIONDB_FORMAT_VERSION,
@@ -405,8 +455,94 @@ impl MotionDatabaseSource {
         }
         let mut source: MotionDatabaseSource =
             ron::from_str(text).map_err(|e| MotionMatchError::BadSource(e.to_string()))?;
+        if version < 3 && source.entries.iter().any(|e| !e.custom_features.is_empty()) {
+            return Err(MotionMatchError::BadSource(format!(
+                "a v{version} motiondb has `custom_features`, which format version 3 added; \
+                 fix its `format_version`"
+            )));
+        }
+        source.validate_custom_features()?;
         source.format_version = MOTIONDB_FORMAT_VERSION;
         Ok(source)
+    }
+
+    /// Validate per-clip custom feature channels: non-empty unique names per clip, finite
+    /// weights in `0..=MAX_GROUP_WEIGHT`, finite non-empty values capped at
+    /// [`MAX_CUSTOM_FEATURE_DIMS`], and consistent scalar/vector shape for any name shared
+    /// across entries.
+    ///
+    /// # Errors
+    ///
+    /// [`MotionMatchError::BadSource`] naming the offending entry and channel.
+    pub fn validate_custom_features(&self) -> Result<(), MotionMatchError> {
+        let mut shapes: BTreeMap<&str, (bool, usize)> = BTreeMap::new();
+        for (entry_index, entry) in self.entries.iter().enumerate() {
+            for (k, channel) in entry.custom_features.iter().enumerate() {
+                if channel.name.trim().is_empty() {
+                    return Err(MotionMatchError::BadSource(format!(
+                        "entry {entry_index}: custom_features[{k}] name must not be empty"
+                    )));
+                }
+                if entry.custom_features[..k]
+                    .iter()
+                    .any(|other| other.name == channel.name)
+                {
+                    return Err(MotionMatchError::BadSource(format!(
+                        "entry {entry_index}: duplicate custom feature channel {:?}",
+                        channel.name
+                    )));
+                }
+                if !(channel.weight.is_finite() && (0.0..=MAX_GROUP_WEIGHT).contains(&channel.weight)) {
+                    return Err(MotionMatchError::BadSource(format!(
+                        "entry {entry_index} channel {:?}: weight {} must be finite and in 0..={MAX_GROUP_WEIGHT}",
+                        channel.name, channel.weight
+                    )));
+                }
+                let shape = match &channel.value {
+                    CustomFeatureValue::Scalar(v) => {
+                        if !v.is_finite() {
+                            return Err(MotionMatchError::BadSource(format!(
+                                "entry {entry_index} channel {:?}: scalar value must be finite",
+                                channel.name
+                            )));
+                        }
+                        (false, 1usize)
+                    }
+                    CustomFeatureValue::Vector(values) => {
+                        if values.is_empty() || values.len() > MAX_CUSTOM_FEATURE_DIMS {
+                            return Err(MotionMatchError::BadSource(format!(
+                                "entry {entry_index} channel {:?}: vector length {} must be in 1..={MAX_CUSTOM_FEATURE_DIMS}",
+                                channel.name,
+                                values.len()
+                            )));
+                        }
+                        if values.iter().any(|v| !v.is_finite()) {
+                            return Err(MotionMatchError::BadSource(format!(
+                                "entry {entry_index} channel {:?}: vector values must be finite",
+                                channel.name
+                            )));
+                        }
+                        (true, values.len())
+                    }
+                };
+                if let Some(&expected) = shapes.get(channel.name.as_str()) {
+                    if expected != shape {
+                        return Err(MotionMatchError::BadSource(format!(
+                            "entry {entry_index} channel {:?}: shape mismatch across clips \
+                             (expected {} dims {}, found {} dims {})",
+                            channel.name,
+                            if expected.0 { "vector" } else { "scalar" },
+                            expected.1,
+                            if shape.0 { "vector" } else { "scalar" },
+                            shape.1
+                        )));
+                    }
+                } else {
+                    shapes.insert(channel.name.as_str(), shape);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Write the source at the current version.
@@ -477,6 +613,7 @@ impl MotionDatabaseSource {
         skeleton: &Skeleton,
         clips: impl Fn(&str) -> Option<&'c AnimationClip>,
     ) -> Result<MotionDatabase, MotionMatchError> {
+        self.validate_custom_features()?;
         let schema = self.resolve_schema(skeleton)?;
         let table = TagTable::new(self.tags.clone()).map_err(|e| MotionMatchError::BadSpan {
             entry: 0,

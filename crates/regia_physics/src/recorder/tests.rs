@@ -928,6 +928,53 @@ fn scene_queries_land_in_the_queries_channel() {
     );
 }
 
+fn batch_scene_queries(query: crate::PhysicsQuery) {
+    // More rays than one chunk, so worker threads answer them. Each has its own length.
+    let rays: Vec<crate::RayQuery> = (0..40)
+        .map(|i| crate::RayQuery::new(Vec3::new(0.0, 3.0, 0.0), Vec3::NEG_Y, 10.0 + i as f32))
+        .collect();
+    let _ = query.raycast_batch(&rays, &crate::BatchOptions::new().layers(0b1));
+}
+
+/// A batch records one query per ray in input order, whatever thread answered it.
+#[test]
+fn batched_queries_are_recorded_in_input_order() {
+    use regia_app::FixedUpdate;
+
+    let mut app = app(true);
+    ground(&mut app);
+    let channels = RecordChannels {
+        queries: true,
+        ..RecordChannels::default()
+    };
+    recorder_mut(&mut app).start(channels, "queries");
+    let channels = recorder(&app).capture().expect("capture").channels;
+    app.world()
+        .resource::<CaptureInbox>()
+        .sync_armed_flags(true, channels);
+    app.add_systems(
+        FixedUpdate,
+        batch_scene_queries.after(crate::PhysicsStep).before(sync_inbox),
+    );
+    run_steps(&mut app, 1);
+    let capture = recorder(&app).capture().expect("capture");
+    let recorded = capture
+        .frames
+        .iter()
+        .find(|frame| !frame.queries.is_empty())
+        .expect("a step with queries");
+    let lengths: Vec<f32> = recorded.queries.iter().map(|query| query.max_distance).collect();
+    let asked: Vec<f32> = (0..40).map(|i| 10.0 + i as f32).collect();
+    assert_eq!(lengths, asked);
+    assert!(
+        recorded
+            .queries
+            .iter()
+            .all(|query| query.filter_mask == 0b1 && query.kind == RecordedQueryKind::Ray),
+        "every record carries the batch's kind and mask"
+    );
+}
+
 #[test]
 fn canonical_physrec_matches_the_corpus_fixture() {
     let frozen =

@@ -371,6 +371,15 @@ impl RenderProfilePreset {
             .into_iter()
             .find(|p| p.name().to_lowercase() == key)
     }
+
+    /// Whether the local tone pass (highlights, shadows, clarity) runs for this preset.
+    ///
+    /// Off for `MobileLow`, `MobileHigh` and `Deck`. On for the desktop presets and
+    /// `Cinematic`. `gate_local_tone` applies this unless the grade forces the pass on or off.
+    #[must_use]
+    pub const fn allows_local_tone(self) -> bool {
+        !matches!(self, Self::MobileLow | Self::MobileHigh | Self::Deck)
+    }
 }
 
 /// Whether `device_model` (`regia_platform::OsInfo::device_model`: the DMI vendor and product
@@ -572,11 +581,23 @@ pub struct RenderProfile {
     /// CPU pipelining of the frame (ADR-2074, `book/agents/frame-pipelining.md`). Off in every
     /// preset; the frames are the same either way.
     pub frame_pipelining: crate::FramePipelining,
+    /// Record each shadow kind (sun cascade or local-light atlas) on its own command encoder on
+    /// the compute pool when the frame's shadow casters are many enough (ADR-16074,
+    /// `book/agents/parallel-encode.md`). The frames are the same either way. Off in every preset:
+    /// with GPU-driven instancing each kind records in microseconds, so waiting for the tasks costs
+    /// the frame thread more than recording in parallel saves. `RenderSettings::preset` ignores it,
+    /// so switching it does not change the preset.
+    pub parallel_encode: bool,
     /// Screen-space subsurface scattering for materials that ask for it ([`crate::subsurface`],
     /// ADR-2049). Off in every preset: the materials draw without the blur, and a frame costs
     /// nothing for it. On, a frame adds three pooled targets and two blur passes only while a
     /// scattering material is visible.
     pub subsurface_scattering: bool,
+    /// Screen-space blend where a mesh meets sand, terrain or another mesh (ADR-16524).
+    /// Off in every preset: the frame is unchanged and allocates nothing. On, a single-sample
+    /// frame blends a few pixels across edges whose material width is above 0.
+    /// `RenderSettings::preset` ignores it, so switching it does not change the preset.
+    pub mesh_blend: bool,
     /// Spatiotemporal blue noise (N5, ADR-2075, [`crate::blue_noise`]) for the frame's stochastic
     /// passes: stochastic SSR's ray directions and the spiral rotation of SSGI and SSAO, in place
     /// of interleaved gradient noise. Off in every preset. Off, a frame is unchanged and creates
@@ -813,6 +834,12 @@ pub struct RenderProfile {
     /// turns it on ([`crate::quality::QualityTier::very_low_columns`]), and a host may turn it on
     /// with any row ([`crate::RenderSettings::preset`] ignores it).
     pub lod_at_render_height: bool,
+    /// How many planar reflection views this profile may draw (`0` draws none). Mobile and Deck
+    /// presets are 0, Desktop Low is 1, and Desktop High, Ultra and Cinematic are 2.
+    /// [`crate::RenderSettings::preset`] ignores it, so a host may turn the views on for a tier
+    /// that ships them off. A [`crate::PlanarReflectionBudget`] resource replaces this cap and
+    /// the texel budget together.
+    pub max_planar_reflectors: u32,
 }
 
 /// Opt-in terrain shading cuts, each beyond a distance from the eye (measured on a partner game's maps at 1440p on an
@@ -965,6 +992,23 @@ impl RenderProfile {
         ((output_height as f32 * scale).round() as u32).max(1)
     }
 
+    /// Whether this profile runs the local tone pass.
+    ///
+    /// Matches [`RenderProfilePreset::allows_local_tone`] for every row
+    /// [`Self::from_preset`] builds. A Deck row is `frame_cap_fps` of
+    /// [`RenderProfilePreset::DECK_FRAME_CAP_FPS`] with `horizontal_plus`. A mobile row has
+    /// lens effects, motion blur and depth of field off and a render scale other than the
+    /// desktop-low `0.75`. Desktop Low stays on.
+    #[must_use]
+    pub fn allows_local_tone(&self) -> bool {
+        if self.frame_cap_fps == Some(RenderProfilePreset::DECK_FRAME_CAP_FPS) && self.horizontal_plus {
+            return false;
+        }
+        let mobile =
+            !self.lens_effects && !self.motion_blur && !self.depth_of_field && self.render_scale != 0.75;
+        !mobile
+    }
+
     /// Returns the table row for `preset`.
     #[must_use]
     pub fn from_preset(preset: RenderProfilePreset) -> Self {
@@ -1020,7 +1064,9 @@ impl RenderProfile {
                 visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
                 sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
                 frame_pipelining: crate::FramePipelining::OFF,
+                parallel_encode: false,
                 subsurface_scattering: false,
+                mesh_blend: false,
                 blue_noise: false,
                 order_independent_transparency: false,
                 oit_mode: crate::OitMode::Weighted,
@@ -1057,6 +1103,7 @@ impl RenderProfile {
                 lod_at_render_height: false,
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
+                max_planar_reflectors: 0,
             },
             RenderProfilePreset::MobileHigh => Self {
                 hdr_target: HdrTarget::Rg11B10,
@@ -1115,7 +1162,9 @@ impl RenderProfile {
                 visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
                 sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
                 frame_pipelining: crate::FramePipelining::OFF,
+                parallel_encode: false,
                 subsurface_scattering: false,
+                mesh_blend: false,
                 blue_noise: false,
                 order_independent_transparency: false,
                 oit_mode: crate::OitMode::Weighted,
@@ -1152,6 +1201,7 @@ impl RenderProfile {
                 lod_at_render_height: false,
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
+                max_planar_reflectors: 0,
             },
             RenderProfilePreset::DesktopLow => Self {
                 hdr_target: HdrTarget::Rgba16f,
@@ -1208,7 +1258,9 @@ impl RenderProfile {
                 visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
                 sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
                 frame_pipelining: crate::FramePipelining::OFF,
+                parallel_encode: false,
                 subsurface_scattering: false,
+                mesh_blend: false,
                 blue_noise: false,
                 order_independent_transparency: false,
                 oit_mode: crate::OitMode::Weighted,
@@ -1245,6 +1297,7 @@ impl RenderProfile {
                 lod_at_render_height: false,
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
+                max_planar_reflectors: 1,
             },
             RenderProfilePreset::DesktopHigh => Self {
                 hdr_target: HdrTarget::Rgba16f,
@@ -1302,7 +1355,9 @@ impl RenderProfile {
                 visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
                 sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
                 frame_pipelining: crate::FramePipelining::OFF,
+                parallel_encode: false,
                 subsurface_scattering: false,
+                mesh_blend: false,
                 blue_noise: false,
                 order_independent_transparency: false,
                 oit_mode: crate::OitMode::Weighted,
@@ -1339,6 +1394,7 @@ impl RenderProfile {
                 lod_at_render_height: false,
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
+                max_planar_reflectors: 2,
             },
             RenderProfilePreset::DesktopUltra => Self {
                 hdr_target: HdrTarget::Rgba16f,
@@ -1391,7 +1447,9 @@ impl RenderProfile {
                 visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
                 sun_shadow_trace: ULTRA_SUN_SHADOW_TRACE,
                 frame_pipelining: crate::FramePipelining::OFF,
+                parallel_encode: false,
                 subsurface_scattering: false,
+                mesh_blend: false,
                 blue_noise: false,
                 order_independent_transparency: false,
                 oit_mode: crate::OitMode::Weighted,
@@ -1428,6 +1486,7 @@ impl RenderProfile {
                 lod_at_render_height: false,
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
+                max_planar_reflectors: 2,
             },
             RenderProfilePreset::Deck => Self {
                 hdr_target: HdrTarget::Rgba16f,
@@ -1484,7 +1543,9 @@ impl RenderProfile {
                 visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
                 sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
                 frame_pipelining: crate::FramePipelining::OFF,
+                parallel_encode: false,
                 subsurface_scattering: false,
+                mesh_blend: false,
                 blue_noise: false,
                 order_independent_transparency: false,
                 oit_mode: crate::OitMode::Weighted,
@@ -1521,6 +1582,7 @@ impl RenderProfile {
                 lod_at_render_height: false,
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
+                max_planar_reflectors: 0,
             },
             RenderProfilePreset::Cinematic => crate::cinematic::cinematic_profile(),
         }
@@ -1724,8 +1786,12 @@ pub struct FrameQuality {
     pub sun_shadow_trace: crate::hwrt::RtShadowRequest,
     /// See [`RenderProfile::frame_pipelining`]. Off on every baseline.
     pub frame_pipelining: crate::FramePipelining,
+    /// See [`RenderProfile::parallel_encode`]. Off on every baseline.
+    pub parallel_encode: bool,
     /// See [`RenderProfile::subsurface_scattering`]. Off on every baseline.
     pub subsurface_scattering: bool,
+    /// See [`RenderProfile::mesh_blend`]. Off on every baseline.
+    pub mesh_blend: bool,
     /// See [`RenderProfile::blue_noise`]. Off on every baseline.
     pub blue_noise: bool,
     /// See [`RenderProfile::order_independent_transparency`]. Off on every baseline.
@@ -1826,7 +1892,9 @@ impl FrameQuality {
         visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
         sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
         frame_pipelining: crate::FramePipelining::OFF,
+        parallel_encode: false,
         subsurface_scattering: false,
+        mesh_blend: false,
         blue_noise: false,
         order_independent_transparency: false,
         oit_mode: crate::OitMode::Weighted,
@@ -1906,7 +1974,9 @@ impl FrameQuality {
         visibility_path: crate::visbuffer::VisibilityPath::DEFAULT,
         sun_shadow_trace: crate::hwrt::RtShadowRequest::Off,
         frame_pipelining: crate::FramePipelining::OFF,
+        parallel_encode: false,
         subsurface_scattering: false,
+        mesh_blend: false,
         blue_noise: false,
         order_independent_transparency: false,
         oit_mode: crate::OitMode::Weighted,
@@ -1997,7 +2067,9 @@ impl FrameQuality {
             visibility_path: profile.visibility_path,
             sun_shadow_trace: profile.sun_shadow_trace,
             frame_pipelining: profile.frame_pipelining,
+            parallel_encode: profile.parallel_encode,
             subsurface_scattering: profile.subsurface_scattering,
+            mesh_blend: profile.mesh_blend,
             blue_noise: profile.blue_noise,
             order_independent_transparency: profile.order_independent_transparency,
             oit_mode: profile.oit_mode,
@@ -2254,6 +2326,12 @@ impl FrameQuality {
     }
 }
 
+/// Fewest shadow casters, summed over a frame's shadow jobs, for which
+/// [`RenderProfile::parallel_encode`] records the shadow kinds on the compute pool (ADR-16074).
+/// Below it the fan-out's fixed cost (a scope, an encoder and a command buffer per kind) is
+/// larger than what recording in parallel saves, and the kinds record on the frame thread.
+pub const PARALLEL_ENCODE_MIN_CASTERS: usize = 256;
+
 /// Largest `max_lights_per_cluster` in the profile table. The cluster index buffer
 /// is allocated for this so a preset change does not rebuild it.
 pub const MAX_LIGHTS_PER_CLUSTER: u32 = 256;
@@ -2342,6 +2420,32 @@ impl RtReflectionsPlacement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-16074: parallel shadow recording is off in every preset, and `FrameQuality` carries
+    /// the profile's choice either way.
+    #[test]
+    fn parallel_encode_per_preset() {
+        for preset in RenderProfilePreset::WITH_OFFLINE {
+            let profile = RenderProfile::from_preset(preset);
+            let want = false;
+            assert_eq!(profile.parallel_encode, want, "{preset:?}");
+            assert_eq!(
+                FrameQuality::from_profile(&profile).parallel_encode,
+                want,
+                "{preset:?}"
+            );
+            let mut flipped = profile.clone();
+            flipped.parallel_encode = !want;
+            assert_eq!(
+                FrameQuality::from_profile(&flipped).parallel_encode,
+                !want,
+                "{preset:?}"
+            );
+        }
+        for (name, quality) in [("LAB", FrameQuality::LAB), ("EDITOR", FrameQuality::EDITOR)] {
+            assert!(!quality.parallel_encode, "{name}");
+        }
+    }
 
     #[test]
     fn terrain_anisotropy_per_preset() {
@@ -2682,6 +2786,29 @@ mod tests {
             ..RenderProfile::default()
         };
         assert!(FrameQuality::from_profile(&opted).subsurface_scattering);
+    }
+
+    /// Mesh blend is off on every preset and baseline, and a profile that turns it on keeps
+    /// its preset (ADR-16524).
+    #[test]
+    fn mesh_blend_is_off_on_every_preset_and_baseline() {
+        for preset in RenderProfilePreset::ALL {
+            let profile = RenderProfile::from_preset(preset);
+            assert!(!profile.mesh_blend, "{preset:?}");
+            assert!(!FrameQuality::from_profile(&profile).mesh_blend, "{preset:?}");
+        }
+        assert!(!RenderProfile::default().mesh_blend);
+        for baseline in [FrameQuality::LAB, FrameQuality::EDITOR] {
+            assert!(!baseline.mesh_blend);
+        }
+        let opted = RenderProfile {
+            mesh_blend: true,
+            ..RenderProfile::default()
+        };
+        assert!(FrameQuality::from_profile(&opted).mesh_blend);
+        let mut settings = crate::RenderSettings::from_profile(RenderProfilePreset::DesktopHigh);
+        settings.profile.mesh_blend = true;
+        assert_eq!(settings.preset(), Some(RenderProfilePreset::DesktopHigh));
     }
 
     /// Every preset and baseline runs weighted blended when it runs OIT (ADR-10993); a profile's
@@ -3378,5 +3505,23 @@ mod tests {
         assert!(P::ALL.iter().all(|p| *p == P::Default || !p.row_default()));
         assert_eq!(P::Default.row_default(), RT_REFLECTIONS_PRESET_DEFAULT);
         assert!(!RenderProfile::default().rt_reflections);
+    }
+
+    #[test]
+    fn local_tone_matches_every_preset() {
+        for preset in crate::RenderProfilePreset::WITH_OFFLINE {
+            let profile = crate::RenderProfile::from_preset(preset);
+            assert_eq!(
+                profile.allows_local_tone(),
+                preset.allows_local_tone(),
+                "{}",
+                preset.name()
+            );
+        }
+        assert!(!crate::RenderProfilePreset::Deck.allows_local_tone());
+        assert!(!crate::RenderProfilePreset::MobileLow.allows_local_tone());
+        assert!(!crate::RenderProfilePreset::MobileHigh.allows_local_tone());
+        assert!(crate::RenderProfilePreset::DesktopLow.allows_local_tone());
+        assert!(crate::RenderProfilePreset::Cinematic.allows_local_tone());
     }
 }

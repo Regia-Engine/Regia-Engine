@@ -866,6 +866,24 @@ fn provider_snapshot(world: &World) -> Vec<DocSnapshot> {
         .collect()
 }
 
+/// Snapshots every open inline asset document (`.material.ron`, `.physmat.ron`, `.data.ron`),
+/// clean or dirty, for project history markers (`crate::history_markers`).
+pub(crate) fn snapshot_all_open(world: &World) -> Vec<DocSnapshot> {
+    let (Some(root), Some(docs)) = (
+        crate::mesh_source::project_root(world),
+        world.get_resource::<InlineAssetDocs>(),
+    ) else {
+        return Vec::new();
+    };
+    docs.docs
+        .iter()
+        .map(|(rel, doc)| DocSnapshot {
+            key: doc_key(&root, rel),
+            bytes: doc.text.as_bytes().to_vec(),
+        })
+        .collect()
+}
+
 /// Reopens an autosaved data asset, material or physics material as an inline document with
 /// unsaved edits (a data asset's value is rebuilt through the registry, KI-ED-029).
 fn provider_restore(world: &mut World, key: &DocKey, bytes: &[u8]) -> Result<(), String> {

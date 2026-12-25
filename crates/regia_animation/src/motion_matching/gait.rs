@@ -231,6 +231,7 @@ pub fn gait_set() -> ProceduralLocomotion {
                 trim: (0.0, 0.0),
                 spans: Vec::new(),
                 distance_matched: false,
+                custom_features: Vec::new(),
             })
             .collect(),
     };

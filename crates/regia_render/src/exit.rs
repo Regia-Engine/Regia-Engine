@@ -178,8 +178,12 @@ impl RendererDrop {
         let (tx, done) = std::sync::mpsc::channel();
         let slot = Arc::new(Mutex::new(Some((renderer, parked))));
         let theirs = slot.clone();
+        // The helper is a different thread. Copy the event-loop thread's capture choice so
+        // its pipeline and buffer stages are recorded and a parallel test's drop is not.
+        let record_stages = regia_platform::shutdown_stage_recording();
         // Registered (ADR-287): the end of the process waits for these frees.
         let spawned = regia_platform::GpuWorkerBuilder::new("regia-exit-renderer").spawn(move |_| {
+            regia_platform::set_shutdown_stage_recording(record_stages);
             let renderers = theirs.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some((renderer, parked)) = renderers {
                 let _ = tx.send(drop_all(renderer, parked));
@@ -266,6 +270,12 @@ fn settings(world: &World) -> CleanExitSettings {
         .unwrap_or_default()
 }
 
+/// Logs the HAL's per-stage destroy time and clears those counters.
+fn log_driver_stages() {
+    let report = wgpu_hal::regia_exit::take_stage_report();
+    tracing::info!(target: "regia_render", "regia exit: gpu driver stages {}", report.line());
+}
+
 /// Adds the renderer's hooks to the app's [`ExitHooks`].
 pub(crate) fn register(app: &mut App) {
     app.on_run_cleanup(shutdown_all);
@@ -333,6 +343,17 @@ pub(crate) fn register(app: &mut App) {
 
     let s = state.clone();
     hooks.add(ExitStep::DropGpuResources, "renderers", move |world| {
+        // Arm the leak before any GPU object in this step is dropped. The world clear
+        // below and the renderer helper both destroy through wgpu-hal (ADR-16433).
+        wgpu_hal::regia_exit::reset_stage_counters();
+        let skip = settings(world).skip_gpu_teardown;
+        wgpu_hal::regia_exit::set_skip_gpu_teardown(skip);
+        if skip {
+            tracing::info!(
+                target: "regia_render",
+                "regia exit: GPU resource destruction skipped; process exit reclaims the device"
+            );
+        }
         let mut st = s.lock().unwrap_or_else(PoisonError::into_inner);
         st.device = world.remove_resource::<RenderDevice>();
         st.report.had_device = st.device.is_some();
@@ -377,8 +398,10 @@ pub(crate) fn register(app: &mut App) {
                  until they end (the process ends without waiting for them)"
             );
         }
+        let skip = settings(world).skip_gpu_teardown;
         let mut st = s.lock().unwrap_or_else(PoisonError::into_inner);
         // The cache's bytes come from the driver: read them while the device lives.
+        // This still runs when GPU destruction is skipped: it is user data, not a teardown.
         let t = Instant::now();
         st.pending_cache = crate::pipeline_cache::snapshot_installed();
         crate::pipeline_cache::uninstall();
@@ -386,10 +409,36 @@ pub(crate) fn register(app: &mut App) {
         let Some(device) = st.device.take() else {
             // No device of the world to destroy: the step cannot tell what else in the process
             // still uses the driver, so the driver pin stays (ADR-5794).
-            st.publish();
+            drop(st);
+            let _stage = regia_platform::GpuStageTimer::enter(regia_platform::GPU_STAGE_DEVICE);
+            log_driver_stages();
+            if renderer_dropped || !skip {
+                wgpu_hal::regia_exit::set_skip_gpu_teardown(false);
+            }
+            s.lock().unwrap_or_else(PoisonError::into_inner).publish();
             return;
         };
+        if skip {
+            // Forget the device and its allocator. Dropping it would free memory blocks that
+            // still back the leaked buffers (ADR-16433). The kernel reclaims them at process exit.
+            let _stage = regia_platform::GpuStageTimer::enter(regia_platform::GPU_STAGE_DEVICE);
+            std::mem::forget(device);
+            tracing::info!(
+                target: "regia_render",
+                "regia exit: GPU device leaked after the pipeline cache snapshot; process exit reclaims it \
+                 (renderer wait {renderer_ms:.1} ms, pipeline cache read {cache_ms:.1} ms)"
+            );
+            log_driver_stages();
+            st.report.device_dropped = false;
+            st.report.renderer_dropped = renderer_dropped;
+            st.publish();
+            if renderer_dropped {
+                wgpu_hal::regia_exit::set_skip_gpu_teardown(false);
+            }
+            return;
+        }
         let instance = device.instance.clone();
+        let _stage = regia_platform::GpuStageTimer::enter(regia_platform::GPU_STAGE_DEVICE);
         let t = Instant::now();
         let (done_tx, done) = std::sync::mpsc::channel();
         // wgpu waits for the queue without a bound when the device drops: drop it on a helper
@@ -451,6 +500,9 @@ pub(crate) fn register(app: &mut App) {
         st.report.renderer_dropped = renderer_dropped;
         st.report.live_after = live;
         st.publish();
+        drop(_stage);
+        log_driver_stages();
+        wgpu_hal::regia_exit::set_skip_gpu_teardown(false);
     });
 
     let s = state;
@@ -563,5 +615,100 @@ mod late_drop_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(()).expect("send");
         assert!(!late_drop_confirmed(None, &rx));
+    }
+}
+
+#[cfg(test)]
+mod shutdown_stage_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use regia_app::prelude::*;
+    use regia_platform::{
+        AppLifecycle, CleanExitSettings, GPU_SHUTDOWN_STAGES, LifecycleEvent, StageCapture, run_clean_exit,
+    };
+
+    use super::register;
+
+    /// The skip flag is process-wide. These two tests must not overlap.
+    static EXIT_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A stand-in for a save. Its destructor records whether the GPU leak was armed.
+    #[derive(Resource)]
+    struct Saved {
+        ran: Arc<AtomicBool>,
+        saw_skip: Arc<AtomicBool>,
+    }
+
+    impl Drop for Saved {
+        fn drop(&mut self) {
+            self.saw_skip
+                .store(wgpu_hal::regia_exit::skip_gpu_teardown(), Ordering::SeqCst);
+            self.ran.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn exiting_app(skip: bool) -> (App, Arc<AtomicBool>, Arc<AtomicBool>) {
+        let ran = Arc::new(AtomicBool::new(false));
+        let saw_skip = Arc::new(AtomicBool::new(false));
+        let mut app = App::new();
+        app.init_resource::<AppLifecycle>()
+            .add_message::<LifecycleEvent>();
+        app.add_systems(Lifecycle, || {});
+        if skip {
+            app.insert_resource(CleanExitSettings {
+                skip_gpu_teardown: true,
+                ..CleanExitSettings::default()
+            });
+        }
+        register(&mut app);
+        app.insert_resource(crate::RuntimeRenderer(crate::FrameRenderer::new()));
+        app.insert_resource(Saved {
+            ran: ran.clone(),
+            saw_skip: saw_skip.clone(),
+        });
+        (app, ran, saw_skip)
+    }
+
+    /// Headless clean exit, no device: each shutdown stage is entered once, in runner order,
+    /// and a resource destructor still runs. No wall-clock bound.
+    #[test]
+    fn headless_shutdown_records_each_stage_once_in_order() {
+        let _lock = EXIT_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let capture = StageCapture::start();
+        let (mut app, ran, saw_skip) = exiting_app(false);
+        let report = run_clean_exit(
+            &mut app,
+            &[LifecycleEvent::Suspended, LifecycleEvent::WillTerminate],
+        );
+        assert!(ran.load(Ordering::SeqCst), "user data still drops");
+        assert!(
+            !saw_skip.load(Ordering::SeqCst),
+            "the default path destroys GPU objects"
+        );
+        assert_eq!(capture.names(), GPU_SHUTDOWN_STAGES.to_vec());
+        assert_eq!(report.steps.len(), regia_platform::ExitStep::ALL.len());
+        assert!(!wgpu_hal::regia_exit::skip_gpu_teardown());
+    }
+
+    /// The opt-in leak is armed while user data drops, then cleared. The save still runs.
+    #[test]
+    fn skip_gpu_teardown_arms_the_leak_and_still_drops_user_data() {
+        let _lock = EXIT_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mut app, ran, saw_skip) = exiting_app(true);
+        let _report = run_clean_exit(&mut app, &[LifecycleEvent::WillTerminate]);
+        assert!(ran.load(Ordering::SeqCst), "user data still drops");
+        assert!(
+            saw_skip.load(Ordering::SeqCst),
+            "the leak is armed before the world drops"
+        );
+        assert!(
+            !wgpu_hal::regia_exit::skip_gpu_teardown(),
+            "the flag does not stay set after the device step"
+        );
     }
 }

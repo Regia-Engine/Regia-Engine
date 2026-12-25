@@ -426,7 +426,9 @@ forward-set key axes the renderer had no set for (`first_set`, `format`, `sample
 `sun_rt`, `studio_off`, `restir_di`). A late set with `new_axes: ["format"]` is an unregistered target; `["samples"]`
 an MSAA switch; `thread: warm_worker` was compiled off the frame thread (no stall, but the warm did not cover it).
 
-- Telemetry: the `pipeline_after_warmup` event lists `creates` with these fields; the frame summary's
+- Telemetry: the `pipeline_after_warmup` warning lists the frame-thread `creates` with these fields; a frame whose
+  late creations were all on warm workers raises the `pipeline_async_completed` info event instead (ADR-16325), so the
+  warning count is what play waited for. The frame summary's
   `created_after_warmup` has `sites` (per kind, label, format, samples and thread, with a count), `unnamed`
   (creations the 32-entry ring had overwritten), `frame_thread` and `warm_worker`. The counts are kept on every frame,
   so the rate-limited event loses nothing.

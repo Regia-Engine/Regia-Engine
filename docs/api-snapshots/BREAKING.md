@@ -7858,6 +7858,7 @@ Appended by `cargo xtask api-snapshot --update --breaking "<why>"` (see README.m
 | 0.8.3 | regia_editor.extension | changed | `extension::document_hooks::flush` | v0.9.1 editor-UI integration: effect tracks in the sequencer (TrackKind::Effect, Section::Effect, SectionEdit effect seed and parameter edits, SequenceIssue::UnknownEffect), two more AI engine tasks (ENGINE_TASKS), shared material parameter sets (CompiledGraph shared_param_sets, shared_params and warnings; SurfaceGraph shared_sets), the ReSTIR GI hit material source (RestirGiReport::hit_material) and the other public items the merged editor changes changed. Struct literals and exhaustive matches add the new fields and variants. |
 | 0.8.3 | regia_agent | changed | `toolsets::McpSettings` | ADR-15305 compact agent tools: McpSettings gains compact (struct literals add the field or use Default). ProvidedMethods and ToolHost::running_manifests are new. agent.find_tool, agent.describe_tool and agent.call_tool are new methods. |
 | 0.8.2 | regia_physics | changed | `CollisionStarted` | CollisionStarted gains closing_speed, the pre-solve approach speed of the pair (ADR-15070) |
+| 0.8.3 | regia_render | changed | `EyeShading` | EyeShading gained tear_roughness, tear_weight, meniscus_strength, meniscus_v and meniscus_width (ADR-15479) |
 | 0.8.2 | regia_physics | changed | `PhysicsWorld.bodies` | PhysicsWorld::bodies and ::colliders are TrackedBodySet and TrackedColliderSet, deref to the rapier sets (ADR-15225) |
 | 0.8.2 | regia_physics | changed | `PhysicsWorld.colliders` | PhysicsWorld::bodies and ::colliders are TrackedBodySet and TrackedColliderSet, deref to the rapier sets (ADR-15225) |
 | 0.9.0 | regia_physics | changed | `PhysicsWorld.broad_phase` | PhysicsWorld::broad_phase and ::islands are TrackedBroadPhase and TrackedIslandManager, deref to the rapier types; TrackedBodySet and TrackedColliderSet Default is hand-written for the lazy compat views (ADR-15468) |
@@ -7866,3 +7867,250 @@ Appended by `cargo xtask api-snapshot --update --breaking "<why>"` (see README.m
 | 0.9.0 | regia_physics | changed | `TrackedColliderSet impl Default` | PhysicsWorld::broad_phase and ::islands are TrackedBroadPhase and TrackedIslandManager, deref to the rapier types; TrackedBodySet and TrackedColliderSet Default is hand-written for the lazy compat views (ADR-15468) |
 | 0.9.0 | regia_framework | changed | `det_hover::DetHoverStats` | DetHoverStats gains contact_hulls and contact_events and step_det_hover_hulls skips hulls carrying DetHoverContact, which step through the contact seam (ADR-15613) |
 | 0.9.0 | regia_framework | changed | `det_hover::step_det_hover_hulls` | DetHoverStats gains contact_hulls and contact_events and step_det_hover_hulls skips hulls carrying DetHoverContact, which step through the contact seam (ADR-15613) |
+| 0.9.0 | regia_framework | changed | `buoyancy::apply_buoyancy` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `ColorGrade` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `FORWARD_EXTRA_BLOCKS` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `LabMaterial` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `PlanarReflectionSettings` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `PostOverrides` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `Reflection` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `RenderProfile` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `foliage_dynamics::system::update_foliage_dynamics` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `foliage_dynamics::tiers::FoliageGpuMs` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_render | changed | `render_planar_reflections` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_terrain | changed | `WaterSettings` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_terrain | changed | `grass::trample_run::update_grass_trample` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_terrain | changed | `water_body::WaterQuery::raycast` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_terrain | changed | `water_body::WaterQuery::surface` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_terrain | changed | `water_body::raycast_all` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.0 | regia_terrain | changed | `water_body::surface_at` | v0.9.2 M5-M13: planar reflections, photographic grade tools, water wakes/buoyancy, foliage pass probe, eye/skin and card map fields |
+| 0.9.2 | regia_input | changed | `poll_android_gamepads` | poll_android_gamepads is the Android backend system the InputPlugin schedules; it now also reads NativeKeyInput (numeric keycodes) and keeps controller-axis state, so its parameter list changed. Games add the system through InputPlugin and do not call it directly. |
+| 0.9.2 | regia_app | changed | `ScheduleExecutor` | ScheduleExecutor gained DeterministicParallel (ADR-16078) |
+| 0.9.2 | regia_physics | changed | `PhysicsSettings` | PhysicsSettings gains execution and PhysicsStats gains step_times (ADR-16071); full struct literals need the field or ..Default::default() |
+| 0.9.2 | regia_physics | changed | `PhysicsStats` | PhysicsSettings gains execution and PhysicsStats gains step_times (ADR-16071); full struct literals need the field or ..Default::default() |
+| 0.9.2 | regia_script_lua | changed | `LuaModManifest` | LuaModManifest gained parallel_tick (ADR-16075) |
+| 0.9.2 | regia_render | changed | `FrameQuality` | RenderProfile and FrameQuality gained parallel_encode (ADR-16074) |
+| 0.9.2 | regia_render | changed | `RenderProfile` | RenderProfile and FrameQuality gained parallel_encode (ADR-16074) |
+| 0.9.2 | regia_vfx | changed | `EmitterGpu` | particle art inputs: emitter art record, premultiplied blend, render texture/uv_rects/material, mesh attribute error (ADR-16083) |
+| 0.9.2 | regia_vfx | changed | `format::BlendMode` | particle art inputs: emitter art record, premultiplied blend, render texture/uv_rects/material, mesh attribute error (ADR-16083) |
+| 0.9.2 | regia_vfx | changed | `format::RenderModule` | particle art inputs: emitter art record, premultiplied blend, render texture/uv_rects/material, mesh attribute error (ADR-16083) |
+| 0.9.2 | regia_vfx | changed | `mesh_shape::VfxMeshError` | particle art inputs: emitter art record, premultiplied blend, render texture/uv_rects/material, mesh attribute error (ADR-16083) |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalClientCounters` | ExternalClientCounters gained multi_sends and merged_baselines; SiblingPlan, SnapshotEncoder::encode_sibling, ExternalReplication::set_multi_datagram, MAX_DATAGRAMS_PER_SEND, MIN_EXTRA_DATAGRAM_BYTES, MAX_MERGED_BASELINES (ADR-16291) |
+| 0.9.2 | regia_net | changed | `handoff::HandoffError` | relay: handoff successor routes (ADR-16153); RelayStatus gained send_dropped (ADR-16255) |
+| 0.9.2 | regia_net | changed | `handoff::HandoffSuccessorRow` | relay: handoff successor routes (ADR-16153); RelayStatus gained send_dropped (ADR-16255) |
+| 0.9.2 | regia_net | changed | `handoff::PromotionPlan` | relay: handoff successor routes (ADR-16153); RelayStatus gained send_dropped (ADR-16255) |
+| 0.9.2 | regia_net | changed | `handoff::ResumeTarget` | relay: handoff successor routes (ADR-16153); RelayStatus gained send_dropped (ADR-16255) |
+| 0.9.2 | regia_net | changed | `handoff::RosterEntry` | relay: handoff successor routes (ADR-16153); RelayStatus gained send_dropped (ADR-16255) |
+| 0.9.2 | regia_net | changed | `relay::RelayStatus` | relay: handoff successor routes (ADR-16153); RelayStatus gained send_dropped (ADR-16255) |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalError` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `external_replication::InterpolatorCounters` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `handoff::HandoffError` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `handoff::HandoffSuccessorRow` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `handoff::PromotionPlan` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `handoff::ResumeTarget` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `handoff::RosterEntry` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `migration::JournalError` | Host hand-off: successor routes in the roster, grant and plan, stream resets in the external interpolator, and refusal of acknowledgments past the newest journaled tick add fields and variants. |
+| 0.9.2 | regia_net | changed | `ServerConfig` | ServerConfig gains abuse, EndpointTotals gains abuse_strikes and abuse_bans, ServerEvent gains AbuseBanned (ADR-16173, ADR-16231) |
+| 0.9.2 | regia_net | changed | `ServerEvent` | ServerConfig gains abuse, EndpointTotals gains abuse_strikes and abuse_bans, ServerEvent gains AbuseBanned (ADR-16173, ADR-16231) |
+| 0.9.2 | regia_net | changed | `status::EndpointTotals` | ServerConfig gains abuse, EndpointTotals gains abuse_strikes and abuse_bans, ServerEvent gains AbuseBanned (ADR-16173, ADR-16231) |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalClientCounters` | ExternalConfig gains budget_order and ExternalClientCounters gains defer_sent (ADR-16250): struct literals add the field or use ..Default::default(); the default order is Priority, unchanged behavior |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalConfig` | ExternalConfig gains budget_order and ExternalClientCounters gains defer_sent (ADR-16250): struct literals add the field or use ..Default::default(); the default order is Priority, unchanged behavior |
+| 0.9.2 | regia_script_lua | changed | `EcsModWorld` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `EcsModWorld impl ModWorld` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `EcsModWorld impl ModWorldView` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `EcsModWorld::new` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `EcsModWorld::take_component_visits` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaComponent impl Component` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaComponent impl Reflect` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaMods impl Resource` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin impl Clone` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin impl Plugin` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::new` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_authority` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_host_commands` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_limits` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_parallel_ticks` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_seed` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_tick_workers` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaModsPlugin::with_watch` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaSpawned` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaSpawned impl Clone` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaSpawned impl Component` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaSpawned impl Debug` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaSpawned impl Eq` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaSpawned impl PartialEq` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `LuaValue impl Reflect` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `ModFiles::from_mods_vfs` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `fuzz` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_script_lua | changed | `fuzz::fuzz_targets` | regia_script_lua: the ECS adapter moved behind the default-on feature ecs (ADR-16218) |
+| 0.9.2 | regia_net | changed | `replication::GatheredConn` | StateCounters gains removal_frames/removal_runs/removal_ids and GatheredConn gains removal_runs for the removal runs of protocol 5 (ADR-16163); struct literals add the fields |
+| 0.9.2 | regia_net | changed | `replication::StateCounters` | StateCounters gains removal_frames/removal_runs/removal_ids and GatheredConn gains removal_runs for the removal runs of protocol 5 (ADR-16163); struct literals add the fields |
+| 0.9.2 | regia_net | changed | `replication::ClientStateCounters` | StateCounters gains template_spawns and template_bits_saved, ClientStateCounters gains template_spawns: the spawn template references of protocol 5 (ADR-16196); struct literals add the fields |
+| 0.9.2 | regia_net | changed | `replication::StateCounters` | StateCounters gains template_spawns and template_bits_saved, ClientStateCounters gains template_spawns: the spawn template references of protocol 5 (ADR-16196); struct literals add the fields |
+| 0.9.2 | regia_render | changed | `build_brdf_lut` | regia_render: build_brdf_lut returns BrdfLut (binary16-rounded f32 texels, Rgba16Float upload) instead of an RGBA8 IblImage; IblMaps::brdf is a BrdfLut (ADR-16237) |
+| 0.9.0 | regia_animation | changed | `SpringChain` | Format batch 3 data-shape fields: MaterialAssetRon real_size_mm/card_maps, SpringChain joint_limits, EntrySource custom_features (ADR-15797) |
+| 0.9.0 | regia_animation | changed | `motion_matching::EntrySource` | Format batch 3 data-shape fields: MaterialAssetRon real_size_mm/card_maps, SpringChain joint_limits, EntrySource custom_features (ADR-15797) |
+| 0.9.0 | regia_asset | changed | `MaterialAssetRon` | Format batch 3 data-shape fields: MaterialAssetRon real_size_mm/card_maps, SpringChain joint_limits, EntrySource custom_features (ADR-15797) |
+| 0.9.2 | regia_net | changed | `interp::StepApply` | review: bless NETAPPLY StepApply fn-pointer type and CLIDESPAWN PredictionStats resim fields |
+| 0.9.2 | regia_net | changed | `predict::PredictionStats` | review: bless NETAPPLY StepApply fn-pointer type and CLIDESPAWN PredictionStats resim fields |
+| 0.9.2 | regia_render | changed | `restir_di::cpu::Candidates` | Candidates gained Power and Tree variants (ADR-16315). An exhaustive match on Candidates must handle both. |
+| 0.9.2 | regia_terrain | changed | `LayerDesc` | LayerDesc gains optional aspect and curvature filters. Unset filters keep the previous weight. |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalClientStats` | ExternalClientStats gains join (ADR-16369) |
+| 0.9.2 | regia_render | changed | `DdgiSettings` | GiDenoiseSettings gains the fast_* change-detector fields and DdgiSettings the moving-caster hold fields; struct literals need ..Default::default() |
+| 0.9.2 | regia_render | changed | `gi_denoise::GiDenoiseSettings` | GiDenoiseSettings gains the fast_* change-detector fields and DdgiSettings the moving-caster hold fields; struct literals need ..Default::default() |
+| 0.9.2 | regia_render | changed | `gi_denoise::scenario::GiDenoiseReport` | GiDenoiseSettings gains the fast_* change-detector fields and DdgiSettings the moving-caster hold fields; struct literals need ..Default::default() |
+| 0.9.2 | regia_render | changed | `gi_denoise::scenario::GiScenario` | GiDenoiseSettings gains the fast_* change-detector fields and DdgiSettings the moving-caster hold fields; struct literals need ..Default::default() |
+| 0.9.2 | regia_render | changed | `gi_denoise::scenario::GiScenarioKind` | GiDenoiseSettings gains the fast_* change-detector fields and DdgiSettings the moving-caster hold fields; struct literals need ..Default::default() |
+| 0.9.2 | regia_render | changed | `gi_denoise::scenario::GiScenarioKind::ALL` | GiDenoiseSettings gains the fast_* change-detector fields and DdgiSettings the moving-caster hold fields; struct literals need ..Default::default() |
+| 0.9.2 | regia_net | changed | `PredictionSettings` | ADR-16447: add PredictionSettings::input_delay (config/net.ron v6, default off) |
+| 0.9.2 | regia_matgraph | changed | `CompiledGraph` | vfx .vfx.ron v10: ShapeDef::Ring, UpdateModule::ground_follow (ADR-16077), RenderModule art and graph (ADR-16083, ADR-16099); matgraph GraphDomain (ADR-16099) |
+| 0.9.2 | regia_matgraph | changed | `MaterialGraph` | vfx .vfx.ron v10: ShapeDef::Ring, UpdateModule::ground_follow (ADR-16077), RenderModule art and graph (ADR-16083, ADR-16099); matgraph GraphDomain (ADR-16099) |
+| 0.9.2 | regia_vfx | changed | `format::RenderModule` | vfx .vfx.ron v10: ShapeDef::Ring, UpdateModule::ground_follow (ADR-16077), RenderModule art and graph (ADR-16083, ADR-16099); matgraph GraphDomain (ADR-16099) |
+| 0.9.2 | regia_vfx | changed | `format::ShapeDef` | vfx .vfx.ron v10: ShapeDef::Ring, UpdateModule::ground_follow (ADR-16077), RenderModule art and graph (ADR-16083, ADR-16099); matgraph GraphDomain (ADR-16099) |
+| 0.9.2 | regia_vfx | changed | `format::UpdateModule` | vfx .vfx.ron v10: ShapeDef::Ring, UpdateModule::ground_follow (ADR-16077), RenderModule art and graph (ADR-16083, ADR-16099); matgraph GraphDomain (ADR-16099) |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalClientCounters` | ExternalClientCounters gained hidden (ADR-16135) |
+| 0.9.1 | regia_telemetry | changed | `LiveRunnerState` | ADR-15942 exposes the window acquire policy in LiveRunnerState; explicit literals supply surface_access. |
+| 0.9.1 | regia_telemetry | changed | `LiveRunnerState impl Default` | ADR-15942 exposes the window acquire policy in LiveRunnerState; explicit literals supply surface_access. |
+| 0.9.0 | regia_render | changed | `HitchFrame` | HitchFrame and HitchSpike gain acquire_ms and present_ms so play.hitch_report spikes name the swapchain acquire and present of the window frame that closed the interval (v0.9.1 deck acquire stall) |
+| 0.9.0 | regia_render | changed | `HitchSpike` | HitchFrame and HitchSpike gain acquire_ms and present_ms so play.hitch_report spikes name the swapchain acquire and present of the window frame that closed the interval (v0.9.1 deck acquire stall) |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalError` | ExternalError gained StaleStream and InterpolatorCounters gained stale and resets (ADR-16149) |
+| 0.9.2 | regia_net | changed | `external_replication::InterpolatorCounters` | ExternalError gained StaleStream and InterpolatorCounters gained stale and resets (ADR-16149) |
+| 0.9.2 | regia_app | removed | `det_parallel` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode impl Clone` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode impl Copy` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode impl Debug` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode impl Default` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode impl Eq` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode impl PartialEq` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetMode::as_str` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetPlanPass` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetPlanPass impl Debug` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetPlanPass impl ScheduleBuildPass` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus impl Clone` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus impl Copy` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus impl Debug` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus impl Default` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus impl Eq` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DetStatus impl PartialEq` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DeterministicParallelExecutor` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_app | removed | `det_parallel::DeterministicParallelExecutor impl SystemExecutor` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_asset | changed | `MaterialAssetRon` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_asset | changed | `bcn_decode::BcnKind` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_audio | changed | `AudioSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_audio | changed | `StealPolicy` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_audio | changed | `ambience_bed_sync` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_framework | changed | `season::SeasonLook` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_input | changed | `InputSource` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_input | changed | `Pad` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_input | changed | `evaluate_actions` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_input | changed | `evaluate_actions_unless_stepped` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_nav | changed | `det::grid::GridError` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `HitFilter` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `LagHit` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `LinkStats` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `NetStatus` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `ServerConfig` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `host_check::Reachability` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `lagcomp::HistoryTick` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `lagcomp::HitReport` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `lagcomp::QueryRecord` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `lobby::hub::HubClientConfig` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `lobby::hub::HubNotice` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `lobby::hub::HubSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `relay::RelayStatus` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_net | changed | `server_host::ServerSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_physics | changed | `debug_draw::collect_physics_debug` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_physics | changed | `step_physics` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_platform | changed | `CleanExitSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_platform | changed | `CursorCalls` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_platform | changed | `GamepadAxis` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_platform | changed | `GamepadButton` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_platform | changed | `Window` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_procgen | changed | `plant::ExportSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_procgen | changed | `plant::PlantMeshSlot` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_quick | changed | `draw2d::Draw2dGpuStats` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_quick | changed | `draw2d::Draw2dSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `AdapterProfile` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `CloudSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `DetailUv` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `DrawListStats` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `ExtractedFrame` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `FogSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `ForwardFamily` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `ForwardFamily::EVERY` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `FrameExtent` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `GpuTimings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `GraphSlot` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `HardSurfaceFactors` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `LabMaterial` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `OutdoorParams` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `PostSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `TextureViewSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `TextureViewStats` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `TonemapOperator` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `VolumetricFogSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `extract_frame` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `extract_render_overrides` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `hwrt::GpuAccelMesh` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_render | changed | `render_texture_views` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `FftOcean` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `ImpostorProto` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `ScatterFrameStats` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `WaterLook` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `WaterSettings` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `extract_runtime_scatter` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `gpu::shader_sources` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::ShoreBakeDesc` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::ShoreField` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::ShoreField::bake_terrain` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::WaterShore` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::gpu::ring_vertex_ocean` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::gpu::ring_vertex_snapped` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::plugin::sync_water` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::swell::SwellInstant::grid_offset_local_on` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::swell::SwellInstant::rest_point_on` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_terrain | changed | `water_body::swell::SwellInstant::sample_on` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_vfx | changed | `PrecipCounts` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_vfx | changed | `PrecipFrame` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_vfx | changed | `PrecipitationKind` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_vfx | changed | `PrecipitationRates` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_vfx | changed | `PrecipitationReport` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_vfx | changed | `WeatherConfig` | v0.9.3 integration rehearsal: merged post-INTEGTRIAL2 changes |
+| 0.9.2 | regia_asset | changed | `MaterialAssetRon` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_framework | changed | `buoyancy::apply_hull_buoyancy` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_render | changed | `FrameQuality` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_render | changed | `LabMaterial` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_render | changed | `RenderProfile` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_terrain | changed | `DeformOp` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_terrain | changed | `DeformOpMm` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_terrain | changed | `DeformTxError` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_terrain | changed | `gpu::shader_sources` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_terrain | changed | `water_body::float::SEA_WATER_DENSITY` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_terrain | changed | `water_body::plugin::sync_water` | INTEGTRIAL3 12-22 integration rehearsal snapshot refresh (merged SQUASHUI + 61 post-INTEGTRIAL2 changes through NDKTLS, WAVEWET, BEACHLAB, MESHBLEND, CONTACTRIPPLES, HANDOFFIOS, HANDOFFANDROID, SANDSLUMP, and KIB changes) |
+| 0.9.2 | regia_net | changed | `NetStatus` | NetStatus, PeerRow, ServerConfig and relay::RelayConfig gained fields for the flush budget, message compression and the relay limits; code that builds them without ..Default::default() must add the fields (ADR-16964) |
+| 0.9.2 | regia_net | changed | `PeerRow` | NetStatus, PeerRow, ServerConfig and relay::RelayConfig gained fields for the flush budget, message compression and the relay limits; code that builds them without ..Default::default() must add the fields (ADR-16964) |
+| 0.9.2 | regia_net | changed | `ServerConfig` | NetStatus, PeerRow, ServerConfig and relay::RelayConfig gained fields for the flush budget, message compression and the relay limits; code that builds them without ..Default::default() must add the fields (ADR-16964) |
+| 0.9.2 | regia_net | changed | `relay::RelayConfig` | NetStatus, PeerRow, ServerConfig and relay::RelayConfig gained fields for the flush budget, message compression and the relay limits; code that builds them without ..Default::default() must add the fields (ADR-16964) |
+| 0.9.2 | regia_framework | changed | `net_body::NetBodyReport` | Tiered prediction and pushed-prop prediction add fields to PredictionSettings, PredictionStats, ReplicatedBody, NetBodyRow, NetBodyReport and variants to PredictionFacadeError (ADR-16727, ADR-16963, ADR-17083) |
+| 0.9.2 | regia_framework | changed | `net_body::NetBodyRow` | Tiered prediction and pushed-prop prediction add fields to PredictionSettings, PredictionStats, ReplicatedBody, NetBodyRow, NetBodyReport and variants to PredictionFacadeError (ADR-16727, ADR-16963, ADR-17083) |
+| 0.9.2 | regia_framework | changed | `net_body::ReplicatedBody` | Tiered prediction and pushed-prop prediction add fields to PredictionSettings, PredictionStats, ReplicatedBody, NetBodyRow, NetBodyReport and variants to PredictionFacadeError (ADR-16727, ADR-16963, ADR-17083) |
+| 0.9.2 | regia_net | changed | `PredictionSettings` | Tiered prediction and pushed-prop prediction add fields to PredictionSettings, PredictionStats, ReplicatedBody, NetBodyRow, NetBodyReport and variants to PredictionFacadeError (ADR-16727, ADR-16963, ADR-17083) |
+| 0.9.2 | regia_net | changed | `predict::PredictionStats` | Tiered prediction and pushed-prop prediction add fields to PredictionSettings, PredictionStats, ReplicatedBody, NetBodyRow, NetBodyReport and variants to PredictionFacadeError (ADR-16727, ADR-16963, ADR-17083) |
+| 0.9.2 | regia_physics | changed | `prediction::PredictionFacadeError` | Tiered prediction and pushed-prop prediction add fields to PredictionSettings, PredictionStats, ReplicatedBody, NetBodyRow, NetBodyReport and variants to PredictionFacadeError (ADR-16727, ADR-16963, ADR-17083) |
+| 0.9.2 | regia_net | removed | `interp::InterpCounters impl Eq` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `LinkOptions` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `LinkStats` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `PeerRow` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalClientStats` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `interp::InterpCounters` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `predict::PredictionEvents` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `session::SessionSettings` | ADR-17190/ADR-17195/ADR-17220: additive fields on SessionSettings, InterpCounters, PredictionEvents, LinkStats, PeerRow, LinkOptions, ExternalClientStats |
+| 0.9.2 | regia_net | changed | `session::ClientSessionEvent` | ADR-17231: host-to-client gameplay rules transfer adds RulesBegin/RulesChunk/RulesAck to SessionMsg, PeerRulesAck/RulesActivated to ServerSessionEvent, RulesReceived/RulesApplied/RulesMismatch to ClientSessionEvent, and rules_transfer_max_bytes to SessionSettings |
+| 0.9.2 | regia_net | changed | `session::ServerSessionEvent` | ADR-17231: host-to-client gameplay rules transfer adds RulesBegin/RulesChunk/RulesAck to SessionMsg, PeerRulesAck/RulesActivated to ServerSessionEvent, RulesReceived/RulesApplied/RulesMismatch to ClientSessionEvent, and rules_transfer_max_bytes to SessionSettings |
+| 0.9.2 | regia_net | changed | `session::SessionMsg` | ADR-17231: host-to-client gameplay rules transfer adds RulesBegin/RulesChunk/RulesAck to SessionMsg, PeerRulesAck/RulesActivated to ServerSessionEvent, RulesReceived/RulesApplied/RulesMismatch to ClientSessionEvent, and rules_transfer_max_bytes to SessionSettings |
+| 0.9.2 | regia_net | changed | `session::SessionSettings` | ADR-17231: host-to-client gameplay rules transfer adds RulesBegin/RulesChunk/RulesAck to SessionMsg, PeerRulesAck/RulesActivated to ServerSessionEvent, RulesReceived/RulesApplied/RulesMismatch to ClientSessionEvent, and rules_transfer_max_bytes to SessionSettings |
+| 0.9.2 | regia_agent | changed | `net.play_feel` result | ADR-17233 adds nullable `soak_report`. Strict protocol decoders must accept this field. Rust callers retain existing struct literals. |
+| 0.9.2 | regia_net | changed | `external_replication::ExternalStats` | ADR-17261: ExternalStats adds join_wave to expose simultaneous-join work and delay |

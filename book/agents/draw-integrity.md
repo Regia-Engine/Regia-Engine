@@ -94,6 +94,24 @@ Call `render.draw_integrity` after a long play session (a partner game: several 
 after memory-pressure events: `healthy` must still be `true` (`skipped_draws_total`,
 `objects_rebuilt_total` and `cull_missed_draws_total` 0).
 
+## Short-lived meshes
+
+Compare `render.draw_integrity` before a burst, during steady turnover and after the
+effects end. Reusing an idle uniform and binding for a new object is normal. It leaves
+`objects_rebuilt_total` unchanged. A fully faded ordinary straight-alpha ghost can still
+be inside the camera frustum. Leaving it out of the draw queue leaves
+`skipped_draws_total` unchanged.
+
+If frames slow down while these totals stay flat, inspect `play.get_diagnostics`.
+In `propagation`, a rising `tracked` count with steady `changed` and `visited` counts
+can indicate that hidden entities still participate in snapshot comparisons.
+See [Transform propagation](transform-propagation.md) for the change detection
+contract before opting into `ChangeTicks`.
+
+For a session with many distinct errors, use the totals to count failures. Logging
+stops after 4,096 distinct IDs per error kind and a limit notice. The counters keep
+recording every occurrence.
+
 <!-- example-calls (ADR-12468) -->
 ## Example calls
 

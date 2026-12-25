@@ -17,13 +17,13 @@
             version: 3,
             file: "v3.ron",
             origin: "frozen copy of the fuzz-target registry fixture",
-            exercises: "version 3 still loads; upgrade-project rewrites it to version 4",
+            exercises: "version 3 still loads; upgrade-project rewrites it to version 5",
         ),
         (
             version: 4,
             file: "v4.ron",
             origin: "frozen copy of the fuzz-target registry fixture (ADR-7950 silence policy keys in [net])",
-            exercises: "the current version: what the loader writes today must stay readable; interrupt_ms, timeout_ms and start_grace_ms",
+            exercises: "version 4 still loads and migrates to version 5; interrupt_ms, timeout_ms and start_grace_ms",
         ),
         (
             version: 4,
@@ -36,6 +36,12 @@
             file: "v4-lockstep.ron",
             origin: "the default template with `[lockstep]` on (ADR-8558, folded into the unreleased v4 by ADR-7724)",
             exercises: "the additive `[lockstep]` section of version 4: a lockstep server with an observer",
+        ),
+        (
+            version: 5,
+            file: "v5.ron",
+            origin: "the default template of version 5 with `[net] port_mapping` turned off (ADR-15967)",
+            exercises: "the current version: what the loader writes today must stay readable; port_mapping = false",
         ),
     ],
 )

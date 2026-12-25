@@ -91,6 +91,18 @@ fn fake_child_entry() {
             }
             wait_for_stdin_close();
         }
+        "dump_env" => {
+            let text = format!(
+                "REGIA_SESSION_RENDER={}\nREGIA_AGENT_DIR={}\nREGIA_SESSION_DRIVER={}\nREGIA_SESSION_LIMIT_FRAMES={}\n",
+                std::env::var("REGIA_SESSION_RENDER").unwrap_or_default(),
+                std::env::var("REGIA_AGENT_DIR").unwrap_or_default(),
+                std::env::var("REGIA_SESSION_DRIVER").unwrap_or_default(),
+                std::env::var("REGIA_SESSION_LIMIT_FRAMES").unwrap_or_default(),
+            );
+            std::fs::write(instance_dir.join("env.txt"), text).expect("env");
+            publish();
+            wait_for_stdin_close();
+        }
         other => panic!("unknown fake mode {other}"),
     }
 }
@@ -1014,4 +1026,146 @@ fn audit_local_failure_is_captured_before_its_process_is_stopped() {
             .any(|call| call == "seeing.screenshot")
     );
     cleanup(&options);
+}
+
+fn fleet_request(dir: &Path, copies: u32, mode: &str) -> regia_cli::test_fleet::FleetRequest {
+    regia_cli::test_fleet::FleetRequest {
+        copies,
+        exe: fake_exe(),
+        args: ["--exact", "fake_child_entry", "--nocapture", "--test-threads=1"]
+            .map(String::from)
+            .to_vec(),
+        level: None,
+        project: dir.to_path_buf(),
+        driver: None,
+        detect: Vec::new(),
+        frames: 0,
+        artifacts_dir: dir.to_path_buf(),
+        session_name: "fleet".into(),
+        poll: Poll {
+            interval: Duration::ZERO,
+            max_attempts: 2_000_000,
+        },
+        env: vec![("REGIA_FAKE_MODE".into(), mode.into())],
+    }
+}
+
+#[test]
+fn fleet_four_copies_report_four_verdicts() {
+    let dir = regia_test_utils::unique_temp_dir("fleet_four");
+    let request = fleet_request(&dir, 4, "ok");
+    let report = regia_cli::test_fleet::run(&request).expect("four copies");
+    assert_eq!(report.exit_code(), 0);
+    assert_eq!(report.copies.len(), 4);
+    let lines = report.lines();
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    let mut pids = BTreeSet::new();
+    for (index, copy) in report.copies.iter().enumerate() {
+        assert_eq!(copy.instance, format!("game-{index}"));
+        assert_eq!(
+            copy.verdict,
+            regia_cli::test_fleet::FleetVerdict::Passed,
+            "{:?}",
+            copy.reasons
+        );
+        assert!(
+            lines[index].starts_with(&format!("game-{index} passed ")),
+            "{}",
+            lines[index]
+        );
+        for kind in ["dead_control", "soft_lock", "script_error", "silent_audio"] {
+            assert_eq!(copy.findings.get(kind).copied(), Some(0), "{kind}");
+        }
+        let agent = dir.join("fleet").join(&copy.instance).join("agent");
+        let (endpoint, token) = regia_agent::endpoint::read(&agent).expect("endpoint");
+        assert_eq!(token, "token");
+        pids.insert(endpoint.pid);
+    }
+    assert_eq!(pids.len(), 4, "four copies, four agent directories");
+    assert!(lines[4].starts_with("total passed "));
+    let json_path = dir.join("fleet-report.json");
+    report.write_json(&json_path).expect("json");
+    let value = read_json(&json_path);
+    assert_eq!(value["format_version"], 1);
+    assert_eq!(value["copies"].as_array().map(Vec::len), Some(4));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fleet_sets_render_zero_and_its_own_agent_directory() {
+    let dir = regia_test_utils::unique_temp_dir("fleet_env");
+    let mut request = fleet_request(&dir, 1, "dump_env");
+    request.driver = Some("walker".into());
+    request.frames = 3;
+    request.poll.max_attempts = 4_000;
+    let report = regia_cli::test_fleet::run(&request).expect("one copy");
+    // `--frames` above 0 calls `agent.hello`. This child publishes a URL that refuses it.
+    assert_eq!(report.exit_code(), 1, "{:?}", report.copies[0].reasons);
+    assert!(
+        report.copies[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.starts_with("agent.hello:")),
+        "{:?}",
+        report.copies[0].reasons
+    );
+    assert!(report.copies[0].max_step_cpu_seconds.is_none());
+    let text = std::fs::read_to_string(dir.join("fleet/game-0/env.txt")).expect("env");
+    assert!(text.contains("REGIA_SESSION_RENDER=0\n"), "{text}");
+    assert!(text.contains("REGIA_SESSION_DRIVER=walker\n"), "{text}");
+    assert!(text.contains("REGIA_SESSION_LIMIT_FRAMES=3\n"), "{text}");
+    let agent = dir.join("fleet/game-0/agent");
+    assert!(
+        text.contains(&format!("REGIA_AGENT_DIR={}\n", agent.display())),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fleet_rejects_a_bad_count_and_an_unknown_kind_before_spawn() {
+    let dir = regia_test_utils::unique_temp_dir("fleet_reject");
+    for copies in [0, 65] {
+        let mut request = fleet_request(&dir, copies, "ok");
+        request.exe = PathBuf::from("/no/such/fleet-exe");
+        let err = regia_cli::test_fleet::run(&request).expect_err("copies");
+        assert!(err.to_string().contains("1..=64"), "{copies}: {err}");
+    }
+    let mut request = fleet_request(&dir, 1, "ok");
+    request.exe = PathBuf::from("/no/such/fleet-exe");
+    request.detect = vec!["nope".into()];
+    let err = regia_cli::test_fleet::run(&request).expect_err("kind");
+    assert!(err.to_string().contains("detect_unknown_kind"), "{err}");
+    assert!(!dir.join("fleet").exists(), "nothing was started");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fleet_a_nonzero_exit_fails_that_copy() {
+    let dir = regia_test_utils::unique_temp_dir("fleet_exit");
+    let report = regia_cli::test_fleet::run(&fleet_request(&dir, 1, "nonzero_exit")).expect("ran");
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(
+        report.copies[0].verdict,
+        regia_cli::test_fleet::FleetVerdict::Failed
+    );
+    assert_eq!(report.copies[0].exit_code, Some(5));
+    assert!(
+        report.copies[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("exited with Some(5)")),
+        "{:?}",
+        report.copies[0].reasons
+    );
+    assert!(report.lines()[0].contains("exited with Some(5)"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fleet_a_child_that_never_becomes_ready_returns_an_error() {
+    let dir = regia_test_utils::unique_temp_dir("fleet_early");
+    let err = regia_cli::test_fleet::run(&fleet_request(&dir, 1, "early_exit")).expect_err("ready");
+    assert!(err.to_string().contains("exited before"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

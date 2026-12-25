@@ -95,13 +95,13 @@ fn height_fog_optical_depth(camera: vec3<f32>, world: vec3<f32>, params: vec4<f3
 fn fog_transmittance(camera: vec3<f32>, world: vec3<f32>, params: vec4<f32>) -> f32 {
 #ifdef FORWARD_TRIM
 #ifdef FORWARD_LITE_LOW
-    if (params.w > 1.5) {
+    if (params.w > 1.5 && params.w < 3.5) {
         return 1.0 - clamp((length(world - camera) - params.y) * params.x, 0.0, 1.0);
     }
     return exp(-height_fog_optical_depth(camera, world, params));
 #else
 #ifdef FORWARD_LITE_HIGH
-    if (params.w > 1.5) {
+    if (params.w > 1.5 && params.w < 3.5) {
         return 1.0 - clamp((length(world - camera) - params.y) * params.x, 0.0, 1.0);
     }
     return exp(-height_fog_optical_depth(camera, world, params));
@@ -112,7 +112,7 @@ fn fog_transmittance(camera: vec3<f32>, world: vec3<f32>, params: vec4<f32>) -> 
 #endif
 #endif
 #else
-    if (params.w > 1.5) {
+    if (params.w > 1.5 && params.w < 3.5) {
         return 1.0 - clamp((length(world - camera) - params.y) * params.x, 0.0, 1.0);
     }
     return exp(-height_fog_optical_depth(camera, world, params));

@@ -5,9 +5,16 @@
 //! adds each emitter's shape, kill and render readout to `vfx.describe` and `vfx.spawn_probe`:
 //! the spawn positions a seed gives, without spawning anything.
 //!
+//! `vfx.add_graph` registers a particle material graph asset for `.vfx.ron` v10 `render.graph`
+//! (ADR-16099).
+//!
+//! `vfx.parity` reports the CPU/GPU bound for each shared effect (ADR-16460). With no `system`
+//! and no `check` it returns that catalog and does not need a scene or a GPU.
+//!
 //! Refusals are `F0002` with `data.reason` (`missing_param`, `bad_source`, `path_escapes`,
-//! `asset_invalid`, `unknown_param`, `value_out_of_range`); a name or id that does not exist is
-//! `F0003`; a world without [`regia_vfx::VfxPlugin`] is `F0016`. See `book/agents/vfx.md`.
+//! `asset_invalid`, `graph_refused`, `unknown_param`, `value_out_of_range`, `no_gpu`,
+//! `parity_failed`); a name or id that does
+//! not exist is `F0003`; a world without [`regia_vfx::VfxPlugin`] is `F0016`. See `book/agents/vfx.md`.
 
 use regia_app::prelude::*;
 use regia_core::math::Vec3;
@@ -192,7 +199,7 @@ pub fn describe(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 "event_tail_s": def.event_tail(i),
                 "shape": shape_json(scene.library(), e),
                 "kill": kill_json(e),
-                "render": render_json(scene, e),
+                "render": with_graph(with_art(render_json(scene, e), scene, e), scene, e),
             })
         })
         .collect();
@@ -224,6 +231,7 @@ fn shape_json(library: &VfxLibrary, e: &EmitterDef) -> Value {
         ShapeDef::Sphere { .. } => "sphere",
         ShapeDef::Box { .. } => "box",
         ShapeDef::Cone { .. } => "cone",
+        ShapeDef::Ring { .. } => "ring",
         ShapeDef::MeshSurface { .. } => "mesh_surface",
         ShapeDef::SkinnedMesh { .. } => "skinned_mesh",
     };
@@ -276,7 +284,80 @@ fn kill_json(e: &EmitterDef) -> Value {
         "below": e.update.kill_below,
         "volume": volume,
         "depth_collision": e.update.depth_collision.map(|d| if d.kill { "kill" } else { "slide" }),
+        "ground_follow": e.update.ground_follow.map(|g| json!({ "reach": g.reach, "height": g.height })),
     })
+}
+
+/// Adds `art` to a render description when the emitter uses host art (`.vfx.ron` v10
+/// `render.texture` / `render.material`, ADR-16083): the texture's library name and
+/// `texture_status` (`ok`, `missing_texture`, `bad_texture` or `art_full`, the last three with the
+/// reason in `error`: the emitter draws the procedural sprite), `blend`, the flipbook grid, the
+/// explicit UV rect count, and the particle material (`none`, `unlit`, `lit`) with its normal map.
+fn with_art(mut render: Value, scene: &VfxScene, e: &EmitterDef) -> Value {
+    let r = &e.render;
+    if r.texture.is_none() && r.material.is_none() {
+        return render;
+    }
+    let mut art = json!({
+        "texture": r.texture.as_ref().map(|t| t.name.clone()),
+        "texture_status": "ok",
+        "blend": match r.blend {
+            regia_vfx::format::BlendMode::Additive => "additive",
+            regia_vfx::format::BlendMode::Alpha => "alpha",
+            regia_vfx::format::BlendMode::Premultiplied => "premultiplied",
+        },
+        "flipbook": r.flipbook.map(|f| json!({ "cols": f.cols, "rows": f.rows, "frames": f.frames })),
+        "uv_rects": r.uv_rects.len(),
+        "material": match &r.material {
+            None => "none",
+            Some(m) if m.shading == regia_vfx::format::ParticleShading::Lit => "lit",
+            Some(_) => "unlit",
+        },
+        "normal_map": r.material.as_ref().and_then(|m| m.normal_map.clone()),
+    });
+    let issues = scene.art_issues();
+    let names = r
+        .texture
+        .iter()
+        .map(|t| t.name.as_str())
+        .chain(r.material.as_ref().and_then(|m| m.normal_map.as_deref()));
+    for name in names {
+        if let Some((code, reason)) = issues.get(name) {
+            art["texture_status"] = json!(code);
+            art["error"] = json!(reason);
+            break;
+        }
+        if scene.library().texture(name).is_none() {
+            let err = regia_vfx::VfxArtError::Missing(name.to_string());
+            art["texture_status"] = json!(err.code());
+            art["error"] = json!(err.to_string());
+            break;
+        }
+    }
+    if r.texture.is_none() {
+        art["texture_status"] = json!("none");
+    }
+    render["art"] = art;
+    render
+}
+
+/// Adds `graph` and `graph_status` to a render description when the emitter draws with a
+/// particle material graph (`.vfx.ron` v10 `render.graph`, ADR-16099): `ok`, or `missing_graph` /
+/// `graph_full` with the reason in `graph_error` (the emitter draws nothing).
+fn with_graph(mut render: Value, scene: &VfxScene, e: &EmitterDef) -> Value {
+    let Some(name) = e.render.graph.as_deref() else {
+        return render;
+    };
+    render["graph"] = json!(name);
+    render["graph_status"] = json!("ok");
+    if let Some((code, reason)) = scene.graph_issues().get(name) {
+        render["graph_status"] = json!(code);
+        render["graph_error"] = json!(reason);
+    } else if scene.library().particle_graph(name).is_none() {
+        render["graph_status"] = json!("missing_graph");
+        render["graph_error"] = json!(format!("no particle graph is registered as '{name}'"));
+    }
+    render
 }
 
 /// An emitter's render mode, with the ribbon settings for a ribbon (v7).
@@ -489,6 +570,12 @@ fn confined(path: &str) -> bool {
 /// Reads and parses a project-relative `.vfx.ron`, refusing what leaves the project (a symlink
 /// included).
 fn load_asset(world: &World, path: &str) -> Result<VfxSystemDef, RpcError> {
+    let text = read_project_text(world, path)?;
+    VfxSystemDef::from_ron(&text).map_err(|err| refused("asset_invalid", format!("`{path}`: {err}")))
+}
+
+/// Reads a project-relative text file, refusing what leaves the project (a symlink included).
+fn read_project_text(world: &World, path: &str) -> Result<String, RpcError> {
     if !confined(path) {
         return Err(refused(
             "path_escapes",
@@ -508,8 +595,43 @@ fn load_asset(world: &World, path: &str) -> Result<VfxSystemDef, RpcError> {
             format!("`{path}` leads outside the project"),
         ));
     }
-    let text = std::fs::read_to_string(resolved).map_err(|_| missing())?;
-    VfxSystemDef::from_ron(&text).map_err(|err| refused("asset_invalid", format!("`{path}`: {err}")))
+    std::fs::read_to_string(resolved).map_err(|_| missing())
+}
+
+/// `vfx.add_graph`: loads the project-relative particle material graph `asset` (a
+/// `.matgraph.ron` with `domain: Particle`, ADR-16099), cooks it and registers it with the effect
+/// library as `name` (default: the asset path without `.matgraph.ron`), replacing a graph of that
+/// name. Emitters whose `render.graph` names it draw with it from their next upload.
+pub fn add_graph(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    if world.get_resource::<VfxScene>().is_none() {
+        return Err(no_scene("vfx.add_graph"));
+    }
+    let asset = string_param(params, "asset")?;
+    let name = match crate::params::opt_str(params, "name")? {
+        Some("") => {
+            return Err(refused("value_out_of_range", "`name` must not be empty"));
+        }
+        Some(name) => name.to_string(),
+        None => asset.strip_suffix(".matgraph.ron").unwrap_or(asset).to_string(),
+    };
+    let text = read_project_text(world, asset)?;
+    let graph = regia_matgraph::MaterialGraph::from_ron(&text)
+        .map_err(|err| refused("asset_invalid", format!("`{asset}`: {err}")))?;
+    let cooked = regia_matgraph::CookedParticleGraph::cook(&graph)
+        .map_err(|err| refused("graph_refused", format!("`{asset}`: {err}")))?;
+    let result = json!({
+        "name": name,
+        "asset": asset,
+        "graph": cooked.name,
+        "key": format!("{:016x}", cooked.key),
+        "uses_time": cooked.uses_time,
+        "params": cooked.params.len(),
+    });
+    let mut scene = world
+        .get_resource_mut::<VfxScene>()
+        .ok_or_else(|| no_scene("vfx.add_graph"))?;
+    scene.library_mut().add_particle_graph(&name, cooked);
+    Ok(result)
 }
 
 /// `vfx.spawn`: plays a loaded `system`, or loads the project-relative `asset` first (replacing a
@@ -767,6 +889,15 @@ fn caps_json(caps: &regia_vfx::significance::SignificanceCaps) -> Value {
     })
 }
 
+/// The default protection of a crowded scene: whether it is on, whether it ranks now, its caps.
+fn crowd_json(sig: &regia_vfx::significance::VfxSignificance) -> Value {
+    json!({
+        "enabled": sig.crowd_caps().is_some(),
+        "engaged": sig.crowd_engaged(),
+        "caps": sig.crowd_caps().map(caps_json),
+    })
+}
+
 /// Most ranked rows `vfx.significance` returns.
 const SIGNIFICANCE_LIMIT_MAX: u64 = 1000;
 
@@ -786,7 +917,7 @@ pub fn significance(world: &mut World, params: &Value) -> Result<Value, RpcError
         .ok_or_else(|| no_scene("vfx.significance"))?;
     let sig = scene.significance();
     let stats = sig.stats();
-    let enabled = sig.caps().is_active();
+    let enabled = sig.active_caps().is_active();
     let mut rows: Vec<(f32, u64, Value)> = scene
         .instances()
         .map(|instance| {
@@ -829,6 +960,7 @@ pub fn significance(world: &mut World, params: &Value) -> Result<Value, RpcError
     Ok(json!({
         "enabled": enabled,
         "caps": caps_json(sig.caps()),
+        "crowd": crowd_json(sig),
         "counts": {
             "full": stats.full,
             "reduced": stats.reduced,
@@ -943,16 +1075,25 @@ fn apply_caps(caps: &mut regia_vfx::significance::SignificanceCaps, patch: &Valu
 
 /// `vfx.significance_set`: applies, in this order, a `tier`'s caps (or `"off"`: no caps), a
 /// `caps` patch, a `system_cap` (`{ system, max_instances | null, steal }`) and a `priority`
-/// override (`{ system | instance, value | null }`). Returns `{ before, caps }`.
+/// override (`{ system | instance, value | null }`); `crowd` turns the default protection of a
+/// crowded scene on or off. Returns `{ before, caps, crowd }`.
 pub fn significance_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     use regia_vfx::significance::{SignificanceCaps, StealPolicy, SystemCap};
-    let known = ["tier", "caps", "system_cap", "priority"];
+    let known = ["tier", "caps", "system_cap", "priority", "crowd"];
     if !known.iter().any(|k| params.get(*k).is_some()) {
         return Err(refused(
             "missing_param",
-            "give at least one of `tier`, `caps`, `system_cap`, `priority`",
+            "give at least one of `tier`, `caps`, `system_cap`, `priority`, `crowd`",
         ));
     }
+    let crowd = match params.get("crowd") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_bool()
+                .ok_or_else(|| refused("value_out_of_range", "`crowd` must be a boolean"))?,
+        ),
+    };
     let scene = world
         .get_resource::<VfxScene>()
         .ok_or_else(|| no_scene("vfx.significance_set"))?;
@@ -1075,11 +1216,30 @@ pub fn significance_set(world: &mut World, params: &Value) -> Result<Value, RpcE
             Some((target, value))
         }
     };
+    // The plugin keeps the scene on the resource, so the switch goes there and to the scene now.
+    let crowd = crowd.map(|enabled| {
+        let profile = world
+            .get_resource::<regia_vfx::VfxSettings>()
+            .map(|settings| settings.profile)
+            .unwrap_or_default();
+        let next = regia_vfx::VfxCrowdCaps {
+            enabled,
+            caps: world
+                .get_resource::<regia_vfx::VfxCrowdCaps>()
+                .and_then(|crowd| crowd.caps.clone()),
+        };
+        let caps = next.resolve(&profile);
+        world.insert_resource(next);
+        caps
+    });
     let mut scene = world
         .get_resource_mut::<VfxScene>()
         .ok_or_else(|| no_scene("vfx.significance_set"))?;
     let sig = scene.significance_mut();
     sig.set_caps(caps);
+    if let Some(crowd) = crowd {
+        sig.set_crowd_caps(crowd);
+    }
     match priority {
         Some((Ok(system), value)) => {
             sig.set_system_priority(&system, value);
@@ -1089,7 +1249,154 @@ pub fn significance_set(world: &mut World, params: &Value) -> Result<Value, RpcE
         }
         None => {}
     }
-    Ok(json!({ "before": caps_json(&before), "caps": caps_json(sig.caps()) }))
+    Ok(json!({
+        "before": caps_json(&before),
+        "caps": caps_json(sig.caps()),
+        "crowd": crowd_json(sig),
+    }))
+}
+
+fn steps_param(params: &Value) -> Result<u32, RpcError> {
+    let Some(value) = params.get("steps") else {
+        return Ok(regia_vfx::parity::PARITY_STEPS);
+    };
+    if value.is_null() {
+        return Ok(regia_vfx::parity::PARITY_STEPS);
+    }
+    let number = value
+        .as_f64()
+        .ok_or_else(|| refused("value_out_of_range", "`steps` must be an integer from 1 to 120"))?;
+    if number.fract() != 0.0 || !(1.0..=120.0).contains(&number) {
+        return Err(refused(
+            "value_out_of_range",
+            "`steps` must be an integer from 1 to 120",
+        ));
+    }
+    Ok(number as u32)
+}
+
+fn unchecked_effect(entry: &regia_vfx::parity::CatalogEntry) -> Value {
+    json!({
+        "effect": entry.effect,
+        "path": entry.path,
+        "reference": entry.reference,
+        "tolerance_m": entry.tolerance_m,
+        "ground_height_tolerance_m": entry.ground_height_tolerance_m,
+        "tolerance_why": entry.tolerance_why,
+        "checked": false,
+        "pass": Value::Null,
+        "max_error_m": Value::Null,
+        "max_height_error_m": Value::Null,
+        "cpu_live": Value::Null,
+        "gpu_live": Value::Null,
+    })
+}
+
+fn checked_effect(report: &regia_vfx::parity::ParityReport) -> Value {
+    json!({
+        "effect": report.effect,
+        "path": report.path,
+        "reference": report.reference,
+        "tolerance_m": report.tolerance_m,
+        "ground_height_tolerance_m": report.ground_height_tolerance_m,
+        "tolerance_why": regia_vfx::parity::TOLERANCE_WHY,
+        "checked": true,
+        "pass": report.pass,
+        "max_error_m": report.max_error_m,
+        "max_height_error_m": report.max_height_error_m,
+        "cpu_live": report.cpu_live,
+        "gpu_live": report.gpu_live,
+    })
+}
+
+/// `vfx.parity`: the CPU/GPU bound for each effect that runs on both paths, and the draw path
+/// of a loaded system's emitters. `{}` is the catalog and does not touch a scene or a GPU.
+/// `check: true` runs the comparison (a headless device). `system` lists that system's emitters
+/// and, with `check`, compares it when every emitter is in the GPU pool.
+pub fn parity(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let check = match params.get("check") {
+        None | Some(Value::Null) => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| refused("value_out_of_range", "`check` must be a boolean"))?,
+    };
+    let steps = steps_param(params)?;
+    let system_name = match params.get("system") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| refused("value_out_of_range", "`system` must be a string"))?,
+        ),
+    };
+    let mut note = String::new();
+    let mut emitters = Vec::new();
+    let mut system_report = None;
+    if let Some(name) = system_name {
+        let owned = {
+            let scene = world
+                .get_resource::<VfxScene>()
+                .ok_or_else(|| no_scene("vfx.parity"))?;
+            let index = scene.library().index(name).ok_or_else(|| {
+                RpcError::not_found(format!("no vfx system `{name}` is loaded"), "use vfx.systems")
+            })?;
+            let def = scene.library().def(index);
+            let mut comparable = true;
+            for emitter in &def.emitters {
+                let path = regia_vfx::parity::emitter_path(emitter.render.mode);
+                if !path.compared {
+                    comparable = false;
+                }
+                emitters.push(json!({
+                    "name": emitter.name,
+                    "render": path.render,
+                    "path": path.path,
+                    "compared": path.compared,
+                }));
+            }
+            comparable.then(|| def.clone())
+        };
+        if check {
+            match owned {
+                None => {
+                    note = "a ribbon emitter is not in the GPU pool, so this system was not compared"
+                        .to_string();
+                }
+                Some(def) => {
+                    let device = regia_render::RenderDevice::shared_headless()
+                        .map_err(|err| refused("no_gpu", format!("no headless GPU: {err}")))?;
+                    let report = regia_vfx::parity::check_def(&device, name, &def, steps)
+                        .map_err(|err| refused("parity_failed", err))?;
+                    system_report = Some(checked_effect(&report));
+                }
+            }
+        }
+    }
+    let mut effects: Vec<Value> = if check && system_name.is_none() {
+        let device = regia_render::RenderDevice::shared_headless()
+            .map_err(|err| refused("no_gpu", format!("no headless GPU: {err}")))?;
+        let mut rows = Vec::new();
+        for entry in regia_vfx::parity::catalog() {
+            let report = regia_vfx::parity::check_named(&device, entry.effect, steps)
+                .map_err(|err| refused("parity_failed", err))?;
+            rows.push(checked_effect(&report));
+        }
+        rows
+    } else {
+        regia_vfx::parity::catalog()
+            .iter()
+            .map(unchecked_effect)
+            .collect()
+    };
+    if let Some(report) = system_report {
+        effects.push(report);
+    }
+    Ok(json!({
+        "effects": effects,
+        "system": system_name,
+        "emitters": emitters,
+        "note": note,
+    }))
 }
 
 #[cfg(test)]
@@ -1599,6 +1906,76 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// `vfx.add_graph` cooks a project particle graph into the library under the asset's stem, and
+    /// `vfx.describe` reports `render.graph_status` before (`missing_graph`) and after (`ok`).
+    #[test]
+    fn add_graph_registers_a_particle_graph_and_describe_reports_it() {
+        let dir = regia_test_utils::unique_temp_dir("vfx-agent-graph");
+        std::fs::create_dir_all(dir.join("fx")).expect("fx dir");
+        std::fs::write(
+            dir.join("fx/ramp.matgraph.ron"),
+            r#"(format_version: 8, name: "ramp", domain: Particle,
+                nodes: { "age": Input("age"), "a": OneMinus("age"),
+                         "c": Swizzle(input: "age", channels: "xxx") },
+                output: (base_color: Some("c"), alpha: Some("a")))"#,
+        )
+        .expect("write graph");
+        std::fs::write(
+            dir.join("fx/surface.matgraph.ron"),
+            r#"(format_version: 8, name: "surface", nodes: { "c": Float(0.5) },
+                output: (base_color: Some("c")))"#,
+        )
+        .expect("write surface graph");
+        let graph_effect = effect("graphed").replacen(
+            "render: (mode: Billboard),",
+            r#"render: (mode: Billboard, graph: Some("fx/ramp")),"#,
+            1,
+        );
+        let mut library = VfxLibrary::new();
+        library
+            .add(VfxSystemDef::from_ron(&graph_effect).expect("graph effect"))
+            .expect("add");
+        let mut app = App::new();
+        app.insert_resource(VfxScene::new(library));
+        app.insert_resource(crate::AgentSettings {
+            project_dir: Some(dir.clone()),
+        });
+        let world = app.world_mut();
+        let before = describe(world, &json!({ "system": "graphed" })).expect("describe");
+        let render = &before["emitters"][0]["render"];
+        assert_eq!(render["graph"], "fx/ramp");
+        assert_eq!(render["graph_status"], "missing_graph");
+        assert!(before["emitters"][1]["render"].get("graph").is_none());
+
+        let out = add_graph(world, &json!({ "asset": "fx/ramp.matgraph.ron" })).expect("add_graph");
+        assert_eq!(out["name"], "fx/ramp");
+        assert_eq!(out["graph"], "ramp");
+        assert_eq!(out["uses_time"], false);
+        assert_eq!(out["key"].as_str().map(str::len), Some(16));
+        let after = describe(world, &json!({ "system": "graphed" })).expect("describe");
+        assert_eq!(after["emitters"][0]["render"]["graph_status"], "ok");
+        assert!(after["emitters"][0]["render"].get("graph_error").is_none());
+
+        for (params, want) in [
+            (json!({ "asset": "../x.matgraph.ron" }), "path_escapes"),
+            (
+                json!({ "asset": "fx/ramp.matgraph.ron", "name": "" }),
+                "value_out_of_range",
+            ),
+            (json!({ "asset": "fx/surface.matgraph.ron" }), "graph_refused"),
+            (json!({}), "missing_param"),
+        ] {
+            let err = add_graph(world, &params).expect_err("refused");
+            assert_eq!(reason(&err), want, "{params}");
+        }
+        std::fs::write(dir.join("fx/bad.matgraph.ron"), "(format_version: ").expect("write bad");
+        let err = add_graph(world, &json!({ "asset": "fx/bad.matgraph.ron" })).expect_err("bad");
+        assert_eq!(reason(&err), "asset_invalid");
+        let err = add_graph(world, &json!({ "asset": "fx/none.matgraph.ron" })).expect_err("missing");
+        assert_eq!(err.code, protocol::NOT_FOUND);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn set_param_changes_instances_and_emitters() {
         let mut app = app();
@@ -1777,6 +2154,81 @@ mod tests {
         assert_eq!(off["caps"]["active"], false);
     }
 
+    /// The crowd caps protect a crowded scene by default, show in `vfx.significance` and turn off
+    /// and on with `crowd`.
+    #[test]
+    fn crowd_caps_show_in_significance_and_switch_off() {
+        let mut app = app();
+        // The test app has no `VfxPlugin`; give the scene the default caps the plugin keeps on it.
+        let caps = regia_vfx::VfxCrowdCaps::default().resolve(&Default::default());
+        app.world_mut()
+            .resource_mut::<VfxScene>()
+            .significance_mut()
+            .set_crowd_caps(caps);
+        step(&mut app, 1);
+        let quiet = significance(app.world_mut(), &json!({})).expect("report");
+        assert_eq!(quiet["crowd"]["enabled"], true);
+        assert_eq!(quiet["crowd"]["engaged"], false);
+        assert_eq!(quiet["enabled"], false);
+        let full = quiet["crowd"]["caps"]["full_instances"].as_u64().expect("count");
+        for i in 0..full + 8 {
+            spawn(
+                app.world_mut(),
+                &json!({ "system": "sparks", "origin": [0.0, 0.0, -(2.0 + i as f32)], "seed": i }),
+            )
+            .expect("no spawn is refused");
+        }
+        step(&mut app, 2);
+        let crowded = significance(app.world_mut(), &json!({ "limit": 1000 })).expect("report");
+        assert_eq!(crowded["crowd"]["engaged"], true);
+        assert_eq!(crowded["enabled"], true);
+        assert_eq!(crowded["caps"]["active"], false, "the host set no caps");
+        assert_eq!(crowded["counts"]["full"].as_u64(), Some(full));
+        assert_eq!(crowded["counts"]["reduced"], 8);
+
+        let off = significance_set(app.world_mut(), &json!({ "crowd": false })).expect("off");
+        assert_eq!(off["crowd"]["enabled"], false);
+        assert!(off["crowd"]["caps"].is_null());
+        step(&mut app, 2);
+        let out = significance(app.world_mut(), &json!({})).expect("report");
+        assert_eq!(out["crowd"]["engaged"], false);
+        assert_eq!(out["enabled"], false);
+        let on = significance_set(app.world_mut(), &json!({ "crowd": true })).expect("on");
+        assert_eq!(on["crowd"]["enabled"], true);
+        assert_eq!(on["crowd"]["caps"]["full_instances"].as_u64(), Some(full));
+    }
+
+    /// `vfx.stats` counts the live effects and reports what they cost the CPU.
+    #[test]
+    fn stats_report_live_effects_and_cpu_times() {
+        let mut app = app();
+        for i in 0..3u32 {
+            spawn(
+                app.world_mut(),
+                &json!({ "system": "sparks", "origin": [i, 0, 0], "seed": i }),
+            )
+            .expect("spawn");
+        }
+        step(&mut app, 2);
+        let out = crate::vfx::stats(app.world_mut(), &json!({})).expect("stats");
+        assert_eq!(out["live_effects"], 3);
+        for key in [
+            "spawn_ms",
+            "update_ms",
+            "lights_ms",
+            "upload_ms",
+            "record_ms",
+            "total_ms",
+            "average_ms",
+        ] {
+            assert!(
+                out["cpu"][key].as_f64().is_some_and(|ms| ms >= 0.0),
+                "{key}: {out}"
+            );
+        }
+        assert!(out["cpu"]["spawned"].is_u64());
+    }
+
     #[test]
     fn significance_set_refuses_what_it_should() {
         let mut app = app();
@@ -1789,6 +2241,7 @@ mod tests {
             (json!({ "caps": { "max_instances": -1 } }), "value_out_of_range"),
             (json!({ "caps": { "pause_offscreen": 1 } }), "value_out_of_range"),
             (json!({ "caps": 5 }), "value_out_of_range"),
+            (json!({ "crowd": "yes" }), "value_out_of_range"),
             (
                 json!({ "system_cap": { "system": "sparks", "max_instances": 2, "steal": "newest" } }),
                 "unknown_steal_policy",
@@ -1828,5 +2281,31 @@ mod tests {
         ] {
             assert_eq!(out.expect_err("no scene").code, protocol::UNSUPPORTED);
         }
+    }
+
+    #[test]
+    fn parity_lists_the_catalog_without_a_gpu() {
+        let mut bare = App::new();
+        let out = parity(bare.world_mut(), &json!({})).expect("catalog");
+        crate::contract::assert_result_named("vfx.parity", &out);
+        assert!(out["system"].is_null());
+        assert_eq!(out["note"], "");
+        let effects = out["effects"].as_array().expect("effects");
+        assert_eq!(effects.len(), 6);
+        assert!(
+            effects
+                .iter()
+                .all(|row| row["checked"] == false && row["path"] == "gpu")
+        );
+        let err = parity(bare.world_mut(), &json!({ "system": "sparks" })).expect_err("no scene");
+        assert_eq!(err.code, protocol::UNSUPPORTED);
+        let err = parity(bare.world_mut(), &json!({ "check": "yes" })).expect_err("bad check");
+        assert_eq!(reason(&err), "value_out_of_range");
+        let mut app = app();
+        let listed = parity(app.world_mut(), &json!({ "system": "sparks" })).expect("emitters");
+        crate::contract::assert_result_named("vfx.parity", &listed);
+        assert_eq!(listed["system"], "sparks");
+        assert!(listed["emitters"].as_array().is_some_and(|rows| !rows.is_empty()));
+        assert!(listed["effects"].as_array().is_some_and(|rows| rows.len() == 6));
     }
 }

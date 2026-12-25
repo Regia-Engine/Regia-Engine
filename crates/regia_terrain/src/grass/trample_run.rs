@@ -13,6 +13,7 @@ use regia_app::prelude::*;
 use regia_render::Camera;
 use regia_render::foliage_dynamics::config::FoliageConfig;
 use regia_render::foliage_dynamics::contact::{FoliagePusher, FoliagePushers, FoliageSyntheticPushers};
+use regia_render::foliage_dynamics::probe::FoliagePassProbe;
 use regia_render::foliage_dynamics::system::{FoliageClock, update_foliage_dynamics};
 use regia_scene::GlobalTransform;
 use regia_scene::wind_field::WindField;
@@ -243,6 +244,8 @@ impl GrassTrample {
 
 /// Each frame: re-centre on the first camera, stamp the elapsed ticks, hand the frame to the
 /// grass layer (`TerrainGrassHandle::set_trample`).
+// A system's parameters are its data access (ADR-10994 item 11, as the render systems).
+#[allow(clippy::too_many_arguments)]
 pub fn update_grass_trample(
     mut trample: ResMut<GrassTrample>,
     pushers: Option<Res<FoliagePushers>>,
@@ -250,9 +253,11 @@ pub fn update_grass_trample(
     clock: Option<Res<FoliageClock>>,
     field: Option<Res<WindField>>,
     handle: Option<Res<super::TerrainGrassHandle>>,
+    probe: Option<ResMut<FoliagePassProbe>>,
     cameras: Query<&GlobalTransform, With<Camera>>,
 ) {
     let _span = tracing::info_span!("grass_trample::update").entered();
+    let started = std::time::Instant::now();
     let t = &mut *trample;
     // The tick the foliage run time reaches this frame (it advances an auto clock itself).
     let (tick, fraction, hz) = match clock.as_deref() {
@@ -342,6 +347,14 @@ pub fn update_grass_trample(
         t.last_tick = Some(stamp_tick);
     }
     let frame = t.field.take_frame();
+    if let Some(mut probe) = probe {
+        // The trample pass's stamps this frame (spec 141 § 15): ticks stamped plus re-stamps of
+        // the texels entering the window.
+        let applied = (frame.stamps.len() + frame.restamps.len()) as u32;
+        let at = probe.frame;
+        probe.trample.record(at, applied, applied);
+        probe.trample_cpu_ms = started.elapsed().as_secs_f32() * 1000.0;
+    }
     let epoch = t.field.epoch();
     let now_ticks = (tick.saturating_sub(epoch) as f32 - (1.0 - fraction)).max(0.0);
     let shifted_prev = t.prev_ticks - frame.rebase_ticks as f32;

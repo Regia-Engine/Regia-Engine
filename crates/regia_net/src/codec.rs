@@ -55,6 +55,10 @@ pub struct CodecContext<'a> {
     stats: RefCell<CodecStats>,
     #[cfg(feature = "ecs")]
     asset_misses: RefCell<Vec<AssetMiss>>,
+    /// A decode asked for the asset context (a resolve can start a load, so its value is not
+    /// shared with a later decode of the same bits).
+    #[cfg(feature = "ecs")]
+    asked_assets: std::cell::Cell<bool>,
     #[cfg(not(feature = "ecs"))]
     lifetime: std::marker::PhantomData<&'a ()>,
 }
@@ -83,6 +87,8 @@ impl<'a> CodecContext<'a> {
             stats: RefCell::default(),
             #[cfg(feature = "ecs")]
             asset_misses: RefCell::default(),
+            #[cfg(feature = "ecs")]
+            asked_assets: std::cell::Cell::new(false),
             #[cfg(not(feature = "ecs"))]
             lifetime: std::marker::PhantomData,
         }
@@ -101,6 +107,8 @@ impl<'a> CodecContext<'a> {
             stats: RefCell::default(),
             #[cfg(feature = "ecs")]
             asset_misses: RefCell::default(),
+            #[cfg(feature = "ecs")]
+            asked_assets: std::cell::Cell::new(false),
             #[cfg(not(feature = "ecs"))]
             lifetime: std::marker::PhantomData,
         }

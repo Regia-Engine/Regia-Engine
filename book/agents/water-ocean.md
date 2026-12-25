@@ -84,6 +84,8 @@ compute path.
 | `foam_decay` | 0..=120 s | 0 | Lingering foam: seconds full foam takes to fade. 0 keeps the foam instantaneous and costs nothing. See [foam](#foam). |
 | `foam_growth` | 0..=30 s | 0.5 | Seconds a breaking crest takes to leave about two thirds of its foam behind. Only read with `foam_decay` on. |
 | `whitecap_rescale` | `true`, `false` | `false` | Keep the whitecaps' share of the surface in the distance. See [foam](#foam). |
+| `foam_look` | `true`, `false` | `false` | Break the drawn crest foam into lace and rafts. Off unless set. See [far-sea foam and tile blend](#far-sea-foam-and-tile-blend). |
+| `tile_blend` | `true`, `false` | `false` | Read each coarser FFT tile through a variance-preserving blend. Off unless set. See [far-sea foam and tile blend](#far-sea-foam-and-tile-blend). |
 
 Tiles that are not whole multiples of each other put off the repeat: the default bands, all prime,
 only line up every 17 000 km. Each band alone repeats on its own tile.
@@ -94,6 +96,9 @@ only line up every 17 000 km. Each band alone repeats on its own tile.
 a CPU copy of the compute pass: the same waves through the same inverse FFT, at 128². High draws exactly
 that surface. Ultra adds waves shorter than about 1 m. The answer does not depend on the tier, the frame
 rate or what is on screen: it is a function of the seed and the water clock's tick.
+
+A floater's wake ([wakes](water.md#wakes), ADR-15176) is added on top of the ocean surface in the queries
+and buoyancy, the same on every tier; it is not yet drawn on the GPU.
 
 **On Low a floater rides a surface that Low does not draw.** The stand-in swell has the same height and
 peak wavelength, but not the same crests. Keep this in mind for boats on Steam Deck and mobile.
@@ -208,17 +213,49 @@ measured numbers.
 With lingering foam on (`foam_decay` > 0), each row also counts the history: `history_bytes` (included in
 `gpu_bytes`) and `history_dispatches` (included in `dispatches`, three). Both are 0 with it off.
 
-`water.state` reports `bodies[].ocean` (with `foam_decay_s`, `foam_growth_s` and `whitecap_rescale`),
+`water.state` reports `bodies[].ocean` (with `foam_decay_s`, `foam_growth_s`, `whitecap_rescale`,
+`foam_look` and `tile_blend`),
 `ocean_draw`, `queries_follow_tier` and, under `last_frame`, `ocean_bodies`, `ocean_dropped`,
 `ocean_size`, `ocean_dispatches`, `ocean_evolves`, `ocean_history_bytes`, `ocean_history_steps` and
 `ocean_history_restarts`. `render.graph` lists the compute
 pass as `water_ocean_fft` at `after_opaque`, with its run count.
 
+## Far-sea foam and tile blend
+
+`foam_look` and `tile_blend` default to `false`. Leaving them out keeps the sea that shipped before
+them: the crest foam stays the fine-noise sheet, and each FFT tile stays one bilinear tap.
+`WaterLook::clear_stream`, `WaterLook::lake` and `WaterLook::ocean` are unchanged.
+`WaterLook::cove` is a separate preset. It is not the default.
+
+```json
+{ "method": "water.set", "params": { "ocean": { "foam_look": true, "tile_blend": true }, "look": { "preset": "cove" } } }
+```
+
+`look.preset` is one of `cove`, `clear_stream`, `lake`, `ocean`. It replaces the body's look, then
+any other look fields in the same object patch over that preset. The reply and `water.state` do
+not contain `preset`. An unknown name, or a value that is not a string, is `F0002` and changes nothing.
+
+`foam_look` breaks the existing crest-foam amount into lace (holes whose rank is an area share) and
+rafts (bubble caps). The foam scalar gameplay reads does not change. `tile_blend` reads each coarser
+band through three hash-offset taps. The weights are scaled so their squares sum to one, which keeps
+the variance of a zero-mean field, and the slope spread of those taps is added to the roughness the
+faded bands already contribute. The finest band stays one tap. The hash is locked to world metres, so
+the pattern does not swim with the camera. Both flags are off unless you set them.
+
+The cove preset is turquoise over shallow sand and deep blue past the reef because its absorption
+and scattering are depth-dependent Beer–Lambert coefficients, not a painted color. At 0.05 m depth
+transmittance stays above 0.93 across every channel and in-scatter stays below 0.003 so the sand
+bed reads nearly unchanged; by 5 m red is extinguished and the cove color takes over. Its
+`wet_width` is 0.8 m so shoreline foam stays near the waterline rather than blanketing shallow
+flats. Because `tile_blend` shifts coarser FFT bands by world-space hash offsets, give any coastal
+body a `ShoreField` so deep-ocean waves fade out inside `shore_start..shore_end` and dry flats
+stay dry.
+
 ## Errors
 
 | Code | When |
 |---|---|
-| `F0002` | A bad field: out of range, unknown, tiles not falling by a factor of two, a grid that is not 0, 128, 256, 512 or 1024, an ocean on a ribbon, an unknown mode, `grid` or `ocean` with mode `swell`, bad `grids` or `frames`. Nothing changes. |
+| `F0002` | A bad field: out of range, unknown, tiles not falling by a factor of two, a grid that is not 0, 128, 256, 512 or 1024, an ocean on a ribbon, an unknown mode, `grid` or `ocean` with mode `swell`, bad `grids` or `frames`, `foam_look` or `tile_blend` that is not a boolean, or a `look.preset` that is not the string `cove`, `clear_stream`, `lake` or `ocean`. Nothing changes. |
 | `F0003` | `water.ocean { entity }` or `water.ocean_cost { entity }` on a body with no ocean; `water.ocean_check` or `water.ocean_cost` with no water renderer; `water.set` or `water.set_mode` without `WaterPlugin` or without the body. |
 | `F0001` | Internal: the map readback of `water.ocean_check` or a `water.ocean_cost` measurement failed on the device, or a reply could not be serialized. Nothing changes. |
 

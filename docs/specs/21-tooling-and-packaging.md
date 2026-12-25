@@ -590,3 +590,89 @@ mean absolute RGB error / 255 against 0.03. Optional Linux syscall tracing obser
 outside AssetServer without a preload library. Every forbidden literal absent from the
 provided dev binary is reported as a dead rule and fails the player proof. Contracts,
 limits and platform requirements: `book/agents/crash-triage.md`, `book/agents/package-parity.md`.
+
+## 7. Launch, load and install-size measuring (ADR-16385)
+
+Status: proposed, not built. Lane SPEEDBARS.
+
+Regia records editor start-up in rounds (`docs/perf-log.md` "Start-up and editor launch": warm launch to first
+viewport picture 2.75 s median on the `third_person` project, the build server under load), has a level-load budget with no
+tool behind it (`docs/perf-budgets.md` `n150.load.sample_level`, tool gap G-01; spec 06 § 4: ≤ 1.5 s desktop, ≤ 4 s
+Android), and measures the shipped game binary (`cargo xtask binary-size`, ADR-3188, a `planned` nightly row). It does
+not measure launch-to-playing, does not track the editor install size, and runs none of these on a schedule. This
+section adds the tools and bars. Every bar records for three releases before it fails anything, and no bar is set
+from another engine's published numbers.
+
+### 7.1 Launch to playing
+
+- **Editor flags.** `regia editor --project P --play-on-start [--exit-after-play-frames N]` opens the project's
+  default level, starts play once the level is loaded, and exits N play frames after the first presented play frame
+  (default 1), saving nothing. With `--timing-stamp PATH` it writes:
+
+```json
+{"format": "launch-timing", "version": 1, "process_start_unix_ms": 0, "window_shown_ms": 0,
+ "level_loaded_ms": 0, "play_started_ms": 0, "first_play_present_ms": 0,
+ "binary": "<path>", "binary_hash": "<blake3>", "project": "<path>", "gpu": "<adapter name>", "cold": false}
+```
+
+  `process_start_unix_ms` is the OS's process start time (Linux `/proc/self/stat` start time; Windows
+  `GetProcessTimes`; macOS `proc_pidinfo`), so time before `main` counts. The other fields are milliseconds after it,
+  from a monotonic clock. The stamp is a measuring output, never read by the engine.
+- **Tool.** `cargo xtask launch-to-play [--project P] [--runs 7] [--cold] [--json] [--check]` runs the editor `runs + 1`
+  times (the first run warms the caches and is dropped), reads the stamps and reports the median and min-max of each
+  interval. `--cold` evicts the binary, its libraries and the project tree from the page cache before each run
+  (`posix_fadvise(POSIX_FADV_DONTNEED)` on every file, no root needed) and empties the engine pipeline cache and the
+  driver shader cache directories it knows; on Windows and macOS, where unprivileged eviction is not available, it
+  reports `cold_unavailable` and records nothing.
+- **Bar (proposed).** Warm launch to first presented play frame, `third_person` template, median of 7: ≤ 3.0 s on the
+  the test machine 5080 and on the test Mac. Cold: recorded only. Starting point: the 2.75 s warm launch to first viewport
+  recorded above plus spec 19's play-start budget. The bar is checked against `docs/ci/launch-baseline.toml` (one row per
+  host and GPU) only after three releases of records.
+
+### 7.2 Level load
+
+- The showcase stamp gains `level_load_wall_ms` (monotonic clock, from the load request to the first frame with every
+  streamed cell of the start region resident), beside the existing fixed-step counts. It is kept out of every
+  determinism hash and golden.
+- `cargo xtask level-load [--level L] [--runs 7] [--json] [--check]` loads the reference level with rendering on (load includes GPU
+  uploads, so a no-render run would under-count) and reports the median. This closes tool
+  gap G-01; `docs/perf-budgets.md` `n150.load.sample_level` gets its tool column.
+- **Bar.** The existing spec 06 § 4 values: ≤ 1.5 s desktop, ≤ 4 s Android (the TEST Pixel 9 Pro). Hosts: the test machine,
+  the test Mac, the TEST Pixel 9 Pro through its device lane.
+
+### 7.3 Install size
+
+- `cargo xtask dist-size [--target T] [--json] [--check] [--update]` builds the editor plus engine distribution
+  archive the release job builds, then reports the archive bytes, the unpacked install-tree bytes, and the 20 largest
+  files. Budgets live in `docs/ci/dist-size.toml` (`format_version = 1`, the same row shape and tolerance rules as
+  `docs/ci/size-budgets.toml`; registered the way that file is).
+- **Bar.** Per target (Linux, Windows; macOS on the Mac): the recorded size + 5 % per release, plus an absolute ceiling
+  set from the first recording and changed only with an ADR. The shipped game keeps ADR-3188's budgets and 3 %
+  tolerance.
+- `cargo xtask binary-size --check` moves from `planned` to an active row in `docs/ci/nightly-jobs.toml`, and
+  `dist-size --check` joins it, both on the build server CPU leg (Linux) and mini-windows (Windows).
+
+### 7.4 Formats, guide, tests
+
+**Frozen format impact.** None of the frozen content formats change. `launch-timing` v1 and `docs/ci/dist-size.toml`
+v1 are new measuring and CI files; if `cargo xtask check-formats` tracks CI files the lane registers both with their
+sample hashes. The showcase stamp gains an optional field (`#[serde(default)]`); if the stamp is a versioned format the
+lane bumps it under spec 12 § 4a.
+
+**Guide pages.** `book/agents/startup-idle.md` gains `launch-to-play` and the stamp; `book/user-guide/binary-size.md`
+gains `dist-size`; `book/agents/perf-budgets.md` links `level-load` from the G-01 row. COVERAGE rows for the new
+editor flags.
+
+**Tests and acceptance.**
+
+1. Unit: the stamp parser and the median/min-max code on fixed inputs; `--cold` on a temp tree evicts every file (read
+   back with `mincore` shows none resident).
+2. Integration: `regia editor --play-on-start --exit-after-play-frames 1 --timing-stamp` on the `third_person`
+   template exits 0 and writes a stamp whose intervals are in order.
+3. Recording: the lane runs `launch-to-play --runs 7` on the test machine and on the test Mac, `level-load --runs 7` on the
+   the test machine, and `dist-size` on Linux, and records the numbers and hosts in `docs/perf-log.md`.
+4. Nightly: both size rows run once on the nightly hosts and report green against the first recording.
+
+**Effort.** One lane, 5–7 h calendar on one work sessions, plus runs on the test machine (about 1 h), mini-windows (about 1 h
+for the Windows dist build) and the test Mac (about 1 h, owed as a Mac check if the Mac is away): editor flags and stamp
+2 h, the three xtask commands 2 h, tests and the nightly rows 1 h, the rest runs and build waits.

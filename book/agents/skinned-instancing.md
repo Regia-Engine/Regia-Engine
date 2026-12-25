@@ -32,7 +32,7 @@ makes.
     "skinned": { "instancing": true, "bounds": true, "draws": 170, "instanced": 170,
                  "per_object": 0, "batches": 2, "batches_possible": 2 },
     "mesh_cache": { "meshes": 41, "mesh_bytes": 18350080, "mesh_budget_bytes": 268435456,
-                    "evicted": 0, "adopted_meshes": 3, "adopted_mesh_bytes": 393216,
+                    "evicted": 0, "uploads": 41, "key_conflicts": 0, "adopted_meshes": 3, "adopted_mesh_bytes": 393216,
                     "adopted_skinned_meshes": 1 },
     "counted": { "texture_rebinds": 2, "lod_index_uploads": 4,
                  "vis": { "meshes": 2, "clusters": 38, "repacks": 2, "forward_fallbacks": 0,
@@ -43,6 +43,9 @@ makes.
 
 - `mesh_cache` (ADR-7330): the mesh cache as of its last eviction sweep. `meshes`, `mesh_bytes` and
   `mesh_budget_bytes` are its own entries against the mesh budget, `evicted` the evictions so far.
+  `uploads` counts the mesh uploads since the renderer was created; it stands still while only
+  transforms change. `key_conflicts` (ADR-16073) is the part of them that replaced a mesh of another
+  size drawn under the same key in the same frame ([what breaks batching](#what-breaks-batching)).
   `adopted_meshes` / `adopted_mesh_bytes` are counted meshes drawn from the asset server's uploads
   ([Assets](assets.md)): not in `mesh_bytes`, never evicted. `adopted_skinned_meshes` (ADR-8610)
   counts those uploaded with a skin: a skinned `MeshRenderer` on one skins on the vertex-shader path
@@ -80,6 +83,40 @@ makes.
 Telemetry frame summaries carry `counts.skinned_draws` and `counts.skinned_batches_possible`
 (`{mean, max}` over the window, [telemetry](../user-guide/telemetry.md)).
 
+## How a game gets instancing
+
+The renderer batches by itself: draws of one mesh and one material become one instanced draw in
+each pass (color, depth prepass, every shadow page and cascade), and with `gpu_driven` on the color
+and prepass draws are culled on the GPU and drawn indirect. No call asks for it. In a bench of 200,
+400 and 800 moving units built from a few shared meshes, the depth prepass and the opaque pass each
+record the same 13 draws at every unit count. A moving unit costs its instance data and its culling,
+never a mesh upload.
+
+- **ECS games** (`MeshRenderer`): clone one `Arc<CpuMesh>` and one `Arc<CpuMaterial>` into every unit.
+  The engine derives the keys from the `Arc`s. Two `Arc`s with equal contents are two meshes.
+- **Hosts that build `FrameMesh` themselves**: give each distinct mesh, each distinct material and
+  each object a key of its own that is not 0 and stays the same from frame to frame.
+  `regia_render::mesh_key(&arc)` returns one for a mesh held in an `Arc`.
+
+### What breaks batching
+
+| Cause | Effect | Fix |
+|---|---|---|
+| `mesh_key` 0 | The mesh uploads every frame. Rigid draws that borrow the same slices share one upload that frame, and copies do not. | A stable key per mesh. |
+| One `mesh_key` on several meshes | Each draw replaces the entry of the one before and uploads again: `mesh_cache.key_conflicts` climbs every frame. | One key per mesh, not per unit type or scene. |
+| A fresh key per frame or per unit | One upload and one batch per unit. | Key the mesh, not the unit. |
+| A material copy per unit (a team color, a damage tint) | One batch per material. | `RenderOverride` with a tint or an emissive: it is per-instance data. (A ghost or an x-ray unit draws in the blend pass.) |
+| `object_key` 0 | No motion vectors and no skin bound for the unit; a skinned one draws alone. | A stable key per object. |
+| Mask decals, thin film, subsurface or transmission on the material | The color pass draws the unit alone. | Keep these to the units that show them. |
+| Alpha-blended units | Drawn back to front in the blend pass. | Alpha-test, or an opaque material. |
+| An LOD cross-fade | The fading copies draw in a batch of their own until the fade ends. | Nothing: it is short. |
+| `gpu_driven` off, or a device without indirect first-instance draws | The color pass draws one by one; depth and shadow passes still instance. | Leave it on (the default on desktop). |
+
+To check a scene, move the units without adding any, read `render.stats` twice and compare: `mesh_cache.uploads`
+must not change, `key_conflicts` must not change, and `draws.per_object` should count only the units
+the table names. For the time, see
+[the render thread's spans](renderer-excellence.md#encode-counters-for-a-cpu-bench).
+
 ## Switch skinned instancing
 
 `render.set_skinned_instancing { enabled }` turns the batching off (every skinned mesh draws one
@@ -115,3 +152,8 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 ```json
 render.stats
 ```
+
+`render.stats` also reports `uploads` (instance, mesh and uniform bytes and milliseconds of the
+last main view) and `persist` (prepared draws kept, prepared again, and whether the index lists
+were copied). `mesh_cache.uploads` is still the upload count, not those bytes. See
+[Persistent draws](render-persist.md).

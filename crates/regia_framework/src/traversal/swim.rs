@@ -62,6 +62,9 @@ fn terrain_surface(world: &mut World, x: f32, z: f32) -> Option<f32> {
     let world = &*world;
     let clock = world.get_resource::<WaterClock>().copied().unwrap_or_default();
     let shore = world.get_resource::<WaterSettings>().is_none_or(|s| s.shore);
+    let wake = world
+        .get_resource::<regia_terrain::water_body::wake::WakeField>()
+        .filter(|_| world.get_resource::<WaterSettings>().is_none_or(|s| s.wake));
     let origin = world
         .get_resource::<regia_scene::streaming::OriginOffset>()
         .map_or([0.0; 3], |o| o.0.map(|axis| axis as f32));
@@ -70,7 +73,7 @@ fn terrain_surface(world: &mut World, x: f32, z: f32) -> Option<f32> {
         body,
         shore: field.map(|s| s.field.as_ref()),
     });
-    surface_at(bodies, x + origin[0], z + origin[2], &clock, shore)
+    surface_at(bodies, x + origin[0], z + origin[2], &clock, shore, wake)
         .map(|(_, surface)| surface.height - origin[1])
 }
 

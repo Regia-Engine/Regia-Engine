@@ -101,6 +101,17 @@ pub fn body(ui: &mut egui::Ui, world: &mut World) {
                 }
             });
         });
+    ui.selectable_value(
+        &mut display.view_mode,
+        ViewMode::ScatterLod,
+        tr!("ed-render-debug-panel-scatter-lod", "Scatter LOD"),
+    );
+    if display.view_mode == ViewMode::ScatterLod {
+        ui.label(tr!(
+            "ed-scatter-lod-legend",
+            "Green mesh LOD 0, yellow LOD 1, orange LOD 2, red LOD 3+, magenta fading, cyan impostor"
+        ));
+    }
     if display.view_mode == ViewMode::LightComplexity {
         ui.label(tr!(
             "ed-render-debug-panel-lights-per-cluster",
@@ -179,9 +190,11 @@ pub fn body(ui: &mut egui::Ui, world: &mut World) {
             ));
         }
     }
+    let scatter = layout.display(pane).view_mode == ViewMode::ScatterLod;
     if layout.panes[pane].display != before.panes[pane].display {
         world.insert_resource(layout);
     }
+    world.insert_resource(regia_terrain::ScatterLodDebug { enabled: scatter });
 }
 
 /// The selection's render overrides (`editor.set_render_override`).

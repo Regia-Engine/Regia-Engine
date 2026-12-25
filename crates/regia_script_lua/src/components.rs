@@ -29,6 +29,7 @@
 use std::collections::BTreeMap;
 
 use mlua::{Table, Value};
+#[cfg(feature = "ecs")]
 use regia_ecs::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -480,8 +481,9 @@ pub(crate) fn parse_decl(mod_id: &str, name: &str, table: &Table) -> mlua::Resul
 }
 
 /// A per-entity property value as stored on the ECS (the reflected form of [`ScriptValue`]):
-/// scene files persist it through the reflection codec.
-#[derive(Reflect, Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// scene files persist it through the reflection codec. Reflected with the `ecs` feature only.
+#[cfg_attr(feature = "ecs", derive(Reflect))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum LuaValue {
     /// No value (an `entity` property with no reference).
     Nil,
@@ -541,9 +543,11 @@ impl LuaValue {
 ///
 /// Attached by a mod's `e:add("name")`, edited per entity in the inspector, saved in the scene
 /// like any reflected component. `props` holds exactly the declared properties (reconciled
-/// against the declaration on load, hot reload and restart).
-#[derive(Component, Reflect, Clone, Default, Debug, PartialEq)]
-#[reflect(Component, Default, Clone)]
+/// against the declaration on load, hot reload and restart). A reflected ECS component with the
+/// `ecs` feature only.
+#[cfg_attr(feature = "ecs", derive(Component, Reflect))]
+#[cfg_attr(feature = "ecs", reflect(Component, Default, Clone))]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct LuaComponent {
     /// The declared component name.
     pub decl: String,

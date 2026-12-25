@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-// Rain streaks, snow flakes and splashes (spec 99 § 5). Stateless: each vertex rebuilds its drop
-// from the instance index, the same formulas as `rain_drop`, `snow_flake` and `splash` in
-// `precip.rs`. No storage buffers, no derivatives in the vertex stage, fixed loops (FXC-safe).
+// Rain streaks, snow flakes, particulate motes and splashes (spec 99 § 5). Stateless: each vertex
+// rebuilds its drop from the instance index, the same formulas as `rain_drop`, `snow_flake`,
+// `particulate_mote` and `splash` in `precip.rs`. No storage buffers, no derivatives in the
+// vertex stage, fixed loops (FXC-safe).
 
 struct Precip {
     // Eye-relative view-projection (the eye is at the origin), so precision holds far out.
@@ -25,7 +26,7 @@ struct Precip {
     drift_view: vec4<f32>,
     wind: vec4<f32>,
     eye_velocity: vec4<f32>,
-    // Drawn counts: rain, snow, splashes, unused.
+    // Drawn counts: rain, snow, splashes, particulate motes.
     counts: vec4<f32>,
     rain_fall: array<vec4<f32>, 2>,
     rain_speed: array<vec4<f32>, 2>,
@@ -44,6 +45,10 @@ struct Precip {
     // Exposure divisor, target mode (0 display bytes, 1 linear, 2 pre-exposure HDR), the
     // resolution divisor (1 full, 2 half, 4 quarter; ADR-3249), unused.
     target_info: vec4<f32>,
+    // Particulate motes: settled offset (m), fall speed (m/s), size (m), opacity. Tint (rgb) and
+    // the flake draw's first mote instance.
+    motes: vec4<f32>,
+    mote_tint: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> precip: Precip;
@@ -196,6 +201,9 @@ fn vs_rain(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u
 
 @vertex
 fn vs_snow(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u32) -> DropOut {
+    if (f32(index) >= precip.mote_tint.w) {
+        return mote(vertex, index - u32(precip.mote_tint.w));
+    }
     let k = index % 4u;
     let seed = precip_hash4(index);
     let box_place = wrapped(seed, vec3<f32>(precip.drift_view.x, -precip.snow_fall[k], precip.drift_view.y));
@@ -218,6 +226,31 @@ fn vs_snow(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u
     let wrap = 0.5 - 0.5 * dot(precip.sun_dir.xyz, view);
     let color = 0.85 * (precip.sun_color.rgb * wrap * precip.sun_dir.w + hemisphere_light());
     return ribbon(position, along, half_len, size_m, corner(vertex), color, alpha);
+}
+
+// A dust, ash or custom mote, `local` counted from the first mote: the flake's box, sway and
+// occlusion, its own settling, size, tint and opacity. Mirrored by `particulate_mote`.
+fn mote(vertex: u32, local: u32) -> DropOut {
+    let seed = precip_hash4(local ^ 0x68e31da4u);
+    let box_place = wrapped(seed, vec3<f32>(precip.drift_view.x, -precip.motes.x, precip.drift_view.y));
+    let period = 1.5 + 1.5 * seed.w;
+    let angle = (precip.shift_clock.w / period) * TAU + seed.x * TAU;
+    let position = box_place.position + vec3<f32>(SWAY_M * sin(angle), 0.0, SWAY_M * cos(angle));
+    var alpha = box_place.fade * count_fade(local, precip.counts.w) * precip.motes.w;
+    alpha *= sky_open(precip.eye.xyz + position);
+    if (alpha <= 0.0) {
+        return culled();
+    }
+    let size_m = precip.motes.z * (0.6 + 0.8 * seed.w);
+    let v = precip.wind.xyz - vec3<f32>(0.0, precip.motes.y, 0.0);
+    let v_rel = v - precip.eye_velocity.xyz;
+    let speed = length(v_rel);
+    let along = v_rel / max(speed, 1.0e-4);
+    let half_len = 0.5 * max(speed * precip.eye_mod.w, size_m);
+    let view = normalize(position);
+    let wrap = 0.5 - 0.5 * dot(precip.sun_dir.xyz, view);
+    let light = precip.sun_color.rgb * wrap * precip.sun_dir.w + hemisphere_light();
+    return ribbon(position, along, half_len, size_m, corner(vertex), precip.mote_tint.rgb * light, alpha);
 }
 
 @vertex

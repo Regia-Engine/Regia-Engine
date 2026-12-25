@@ -983,4 +983,41 @@ mod tests {
         .expect("millis is a field");
         assert_eq!(track.track().steps.len(), 2);
     }
+
+    /// The playtest key-track writer emits this text. The parser must accept it unchanged.
+    #[test]
+    fn key_track_parses_the_play_detect_writer_text() {
+        let text = "(\n    format_version: 1,\n    steps: [\n        Section(name: \"go\"),\n        \
+                    Press(target: \"input.jump\"),\n        Wait(millis: 16),\n        \
+                    Release(target: \"input.jump\"),\n    ],\n)\n";
+        let track = PreparedTrack::parse(text).expect("writer text");
+        assert_eq!(track.track().steps.len(), 4);
+        let empty = "(\n    format_version: 1,\n    steps: [],\n)\n";
+        let track = PreparedTrack::parse(empty).expect("empty writer text");
+        assert!(track.track().steps.is_empty());
+    }
+
+    #[test]
+    fn key_track_replays_player_driver_compass_and_interact_steps() {
+        let ron = "(\n    format_version: 1,\n    steps: [\n        \
+                    Section(name: \"spawn_b\"),\n        \
+                    Press(target: \"input.Move.forward\"),\n        \
+                    Wait(millis: 16),\n        \
+                    Press(target: \"input.Move.right\"),\n        \
+                    Wait(millis: 16),\n        \
+                    Release(target: \"input.Move.forward\"),\n        \
+                    Release(target: \"input.Move.right\"),\n        \
+                    Press(target: \"input.Interact\"),\n        \
+                    Wait(millis: 16),\n        \
+                    Release(target: \"input.Interact\"),\n    ],\n)\n";
+        let track = PreparedTrack::parse(ron).expect("parse driver v1 track");
+        let replay = track.replay(&[]);
+        assert!(replay.ok(), "{replay:?}");
+        assert_eq!(replay.keys.len(), 6);
+        assert_eq!(replay.keys[0].target, "input.Move.forward");
+        assert_eq!(replay.keys[0].at_millis, 0);
+        assert_eq!(replay.keys[4].target, "input.Interact");
+        assert_eq!(replay.keys[4].at_millis, 32);
+        assert_eq!(replay.keys[5].at_millis, 48);
+    }
 }

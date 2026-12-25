@@ -29,6 +29,9 @@ enable wgpu_binding_array;
 #import regia::ddgi
 #import regia::aerial
 #import regia::cloud_shadow
+#ifdef CANOPY_MEDIUM
+#import regia::canopy_medium::{CanopyMediumUniform, CanopySample, canopy_medium_sample, canopy_medium_indirect}
+#endif
 #import regia::forward::ltc::{safe_unit, ltc_edge, ltc_polygon, ltc_sphere}
 #import regia::forward::occluder_geometry::{FarOccluderBlob, MeshOccluder, MeshOccluders, OccLight, occ_acos, occ_edge, occ_unit, occ_disc_ff, occ_slab_hit, occ_blob}
 #import regia::forward::occlusion::{multi_bounce_ao, specular_occlusion, SPEC_CONE_MIN_ANGLE, bent_decode, bent_shading_normal, spec_cone_half_angle, cap_solid_angle, cap_intersection, cone_specular_occlusion}
@@ -200,8 +203,10 @@ struct LabMaterial {
     // 1 skin, 2 eye, 3 emission only), y = 1 with a sheen lobe. Skin: a = scatter scale, curvature radius override
     // (mm), normal blur, transmission; b = second-lobe roughness and weight, thickness per mm of
     // radius, mm per world unit. Eye: a = iris radius, limbus width, limbus darkening, iris depth
-    // (UV); b = pupil UV, cornea IOR, cornea roughness; c = socket occlusion and its UV radii.
-    // sheen = colour and roughness. All zero on a standard material.
+    // (UV); b = pupil UV, cornea IOR, cornea roughness; c = socket occlusion, its UV radii, and
+    // the tear line's v. On an eye, sheen holds the tear film (roughness, weight, meniscus
+    // strength, meniscus width) instead of a fabric sheen. On every other model sheen is colour
+    // and roughness. All zero on a standard material.
     shading: vec4<f32>,
     shading_a: vec4<f32>,
     shading_b: vec4<f32>,
@@ -253,6 +258,11 @@ struct VertexInput {
     // (buffer slot 1). Never with a material graph.
     @location(7) uv2: vec2<f32>,
 #endif
+#ifdef DETAIL_UV1
+    // The mesh's second UV set for `DetailUv::MeshUv1` detail maps (`frame::detail_uv1`): its own
+    // vertex stream (buffer slot 1). Never with a material graph or a lightmap receiver.
+    @location(7) detail_uv1: vec2<f32>,
+#endif
 }
 
 struct VertexOutput {
@@ -282,6 +292,10 @@ struct VertexOutput {
     // The forward decals' receiver layer (`forward_decals`, ADR-3255): 1 a rigid mesh, 2 a skinned
     // one (the decal receiver stamp's default layers).
     @location(11) @interpolate(flat) decal_layer: u32,
+#endif
+#ifdef DETAIL_UV1
+    // The second UV set the detail maps read (`DetailUv::MeshUv1`, ADR-16444).
+    @location(12) detail_uv1: vec2<f32>,
 #endif
 }
 
@@ -926,7 +940,8 @@ fn sphere_ltc_light(
 
 fn contact_shadow(pix: vec2<f32>) -> f32 {
     let dims = vec2<i32>(textureDimensions(contact_tex));
-    let texel = clamp(vec2<i32>(pix), vec2<i32>(0), dims - vec2<i32>(1));
+    let full = max(frame.screen.xy, vec2<f32>(1.0));
+    let texel = clamp(vec2<i32>(pix * (vec2<f32>(dims) / full)), vec2<i32>(0), dims - vec2<i32>(1));
     return textureLoad(contact_tex, texel, 0).r;
 }
 // Translucent shadow casters (colored shadow map, `translucent_shadow.wgsl`): per sun cascade
@@ -948,6 +963,16 @@ fn contact_shadow(pix: vec2<f32>) -> f32 {
 #ifdef MESH_OCCLUDER_FAR_STORAGE
 // Storage-backed far-band contact blobs (`FarOccluderBand`, ADR-14739).
 @group(0) @binding(40) var<storage, read> mesh_occ_far: array<FarOccluderBlob>;
+#endif
+#ifdef CANOPY_MEDIUM
+// Far-field canopy density clipmap (ADR-16450, ADR-16526).
+@group(0) @binding(41) var<uniform> canopy_medium: CanopyMediumUniform;
+@group(0) @binding(42) var canopy_tv_tex: texture_3d<f32>;
+@group(0) @binding(43) var canopy_col_tex: texture_2d_array<f32>;
+@group(0) @binding(44) var canopy_samp: sampler;
+var<private> canopy_far_w: f32 = 0.0;
+var<private> canopy_cached: CanopySample;
+var<private> canopy_cached_valid: bool = false;
 #endif
 
 // BEGIN mesh occluders (`regia_render::mesh_occluders`): the functions that read `mesh_occ`.
@@ -2207,12 +2232,28 @@ fn sample_csm_cascades(world: vec3<f32>, normal: vec3<f32>, l: vec3<f32>, rot: f
     }
     let band = max((hi - lo) * 0.15, 1e-3);
     let t = clamp((view_z - (hi - band)) / band, 0.0, 1.0);
-    // Past the shadow distance the last cascade has faded to lit: `mix(s0, 1.0, 1.0)` is 1
-    // whatever `s0` is, so skip its filter. The cascade's box reaches a radius past its split,
-    // and every receiver there (meshes beyond 400 m with an infinite far plane, 4 km on a
-    // vista) paid a full PCF or PCSS for nothing (ADR-1236).
+    // Past the shadow distance the last cascade has faded to far_sun (1.0 when canopy medium
+    // is off, or Beer-Lambert canopy sun transmittance when enabled, ADR-16450): skip its
+    // 16-tap filter.
+    var far_sun = 1.0;
+#ifdef CANOPY_MEDIUM
+    canopy_far_w = 0.0;
+    canopy_cached_valid = false;
+    if (canopy_medium.ctrl.w > 0.5 && cascade + 1u >= count && t > 0.0) {
+        canopy_far_w = t;
+        canopy_cached = canopy_medium_sample(
+            canopy_tv_tex,
+            canopy_col_tex,
+            canopy_samp,
+            canopy_medium,
+            world,
+        );
+        canopy_cached_valid = true;
+        far_sun = canopy_cached.sun_t;
+    }
+#endif
     if (t >= 1.0 && cascade + 1u >= count) {
-        return 1.0;
+        return far_sun;
     }
     let s0 = sample_cascade(cascade, world, normal, l, rot);
     if (t <= 0.0) {
@@ -2221,7 +2262,7 @@ fn sample_csm_cascades(world: vec3<f32>, normal: vec3<f32>, l: vec3<f32>, rot: f
     if (cascade + 1u < count) {
         return mix(s0, sample_cascade(cascade + 1u, world, normal, l, rot), t);
     }
-    return mix(s0, 1.0, t);
+    return mix(s0, far_sun, t);
 }
 
 // Depth bias of the translucency-map compare: the texel-scaled receiver bias the opaque sun
@@ -3174,8 +3215,8 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 #endif
 #ifdef MATERIAL_GRAPH_VERTEX
     let rest = (object.model * vec4<f32>(skinned.pos, 1.0)).xyz;
-    let nrm = (object.model * vec4<f32>(skinned.nrm, 0.0)).xyz;
-    let world = rest + material_vertex_offset(regia::pbr::surface::VertexOffsetInput(
+    var nrm = (object.model * vec4<f32>(skinned.nrm, 0.0)).xyz;
+    let position_offset = material_vertex_offset(regia::pbr::surface::VertexOffsetInput(
         rest,
         nrm * inverseSqrt(max(dot(nrm, nrm), 1e-12)),
         in.uv,
@@ -3184,11 +3225,48 @@ fn vs_main(in: VertexInput) -> VertexOutput {
         object.model[3].xyz,
         graph_clock().x,
     ));
+    let world = rest + position_offset;
 #else
     let world = (object.model * vec4<f32>(skinned.pos, 1.0)).xyz;
-    let nrm = (object.model * vec4<f32>(skinned.nrm, 0.0)).xyz;
+    var nrm = (object.model * vec4<f32>(skinned.nrm, 0.0)).xyz;
 #endif
-    let tan = (object.model * vec4<f32>(skinned.tan, 0.0)).xyz;
+    var tan = (object.model * vec4<f32>(skinned.tan, 0.0)).xyz;
+#ifdef MATERIAL_GRAPH_VERTEX
+#ifndef FORWARD_NO_CARD_MAPS
+    // Differentiate the position offset in the card frame so a baked direction follows bend.
+    // Symmetric central differences use a fixed 1/64 m binary step (span 1/32 m), shared with
+    // the CPU reference (ADR-15781).
+    if (card_flags() != 0u && length(tan) > 1e-5 && length(nrm) > 1e-5) {
+        let n0 = normalize(nrm);
+        let projected = tan - n0 * dot(n0, tan);
+        let t0 = projected * inverseSqrt(max(dot(projected, projected), 1e-12));
+        let b0 = cross(n0, t0) * in.tangent.w;
+        let step = 0.015625;
+        let span = 0.03125;
+        let dt = t0 * span + (
+            material_vertex_offset(regia::pbr::surface::VertexOffsetInput(
+                rest + t0 * step, n0, in.uv, uv1, in.color, object.model[3].xyz, graph_clock().x,
+            )) - material_vertex_offset(regia::pbr::surface::VertexOffsetInput(
+                rest - t0 * step, n0, in.uv, uv1, in.color, object.model[3].xyz, graph_clock().x,
+            ))
+        );
+        let db = b0 * span + (
+            material_vertex_offset(regia::pbr::surface::VertexOffsetInput(
+                rest + b0 * step, n0, in.uv, uv1, in.color, object.model[3].xyz, graph_clock().x,
+            )) - material_vertex_offset(regia::pbr::surface::VertexOffsetInput(
+                rest - b0 * step, n0, in.uv, uv1, in.color, object.model[3].xyz, graph_clock().x,
+            ))
+        );
+        let bent_normal = cross(dt, db) * in.tangent.w;
+        let dt_len = length(dt);
+        let bn_len = length(bent_normal);
+        if (dt_len > 1e-8 && bn_len > 1e-12) {
+            tan = dt / dt_len;
+            nrm = bent_normal / bn_len;
+        }
+    }
+#endif
+#endif
     return VertexOutput(
         frame.view_proj * vec4<f32>(world, 1.0),
         world,
@@ -3212,6 +3290,9 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 #endif
 #ifdef FRAME_FORWARD_DECALS
         select(1u, 2u, in.weights.x + in.weights.y + in.weights.z + in.weights.w >= 1e-5),
+#endif
+#ifdef DETAIL_UV1
+        in.detail_uv1,
 #endif
     );
 }
@@ -3364,6 +3445,46 @@ fn skin_transmitted(radius_eff: f32) -> vec3<f32> {
 // tangent frame the front frame negated (the glTF sample viewer's recipe), so a normal-mapped
 // back face shades with exactly the front's mapped normal reversed. Flipping the normal alone
 // mirrors the map's X slope.
+#ifdef DETAIL_UV1
+// The tangent frame of the second UV set at a pixel (`DetailUv::MeshUv1`, ADR-16444), from the
+// screen derivatives of the world position (`dp1` along x, `dp2` along y) and of the UV (`duv1`,
+// `duv2`): solving `dp = T du + B dv` for both pixel steps gives `T = dP/du` and `B = dP/dv`
+// on the triangle (Schüler, "Normal Mapping without Precomputed Tangents", ShaderX5 2006). The
+// tangent is `T` made orthogonal to the geometric normal; the bitangent is the normal cross the
+// tangent, signed to point up the image (toward smaller v, the glTF convention, where a
+// MikkTSpace frame of the same UV points), so a mirrored second UV keeps its handedness. On a back
+// face the normal, tangent and bitangent are all negated, as for the base normal map. `ok` is
+// false where the UV does not change across the pixel (degenerate mapping): the detail then
+// stays on UV0.
+struct DetailUv1Frame {
+    t: vec3<f32>,
+    b: vec3<f32>,
+    n: vec3<f32>,
+    ok: bool,
+}
+
+fn detail_uv1_frame(dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>, duv2: vec2<f32>, world_normal: vec3<f32>, front_facing: bool) -> DetailUv1Frame {
+    let geo_front = normalize(world_normal);
+    let det = duv1.x * duv2.y - duv1.y * duv2.x;
+    // `|det| / scale` is about the sine between the two UV steps: near zero the mapping folds.
+    let scale = max(dot(duv1, duv1), dot(duv2, duv2));
+    if (!(scale > 0.0) || !(abs(det) > 1e-6 * scale)) {
+        return DetailUv1Frame(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), geo_front, false);
+    }
+    let dpdu = (dp1 * duv2.y - dp2 * duv1.y) / det;
+    let dpdv = (dp2 * duv1.x - dp1 * duv2.x) / det;
+    let t_raw = dpdu - geo_front * dot(geo_front, dpdu);
+    if (!(dot(t_raw, t_raw) > 1e-12 * dot(dpdu, dpdu))) {
+        return DetailUv1Frame(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), geo_front, false);
+    }
+    let t_front = normalize(t_raw);
+    let handed = select(1.0, -1.0, dot(cross(geo_front, t_front), dpdv) > 0.0);
+    let b_front = cross(geo_front, t_front) * handed;
+    let s = select(-1.0, 1.0, front_facing);
+    return DetailUv1Frame(t_front * s, b_front * s, geo_front * s, true);
+}
+#endif
+
 fn back_face_tangent(t: vec3<f32>, front_facing: bool) -> vec3<f32> {
     return select(-t, t, front_facing);
 }
@@ -3466,7 +3587,13 @@ fn graph_surface_input(in: VertexOutput, front_facing: bool) -> regia::pbr::surf
 // hierarchy's residual has no peak.
 fn alpha_rejects(alpha: f32, cutoff: f32, minified: f32, frag: vec2<f32>) -> bool {
     let flags = u32(frame.interior_half.w + 0.5);
+#ifndef FORWARD_NO_CARD_MAPS
+    let hair_temporal = hair_on() && (flags & 256u) != 0u
+        && (material.hair_b.w < 1.5 || material.hair_b.w > 2.5);
+    if ((flags & 1u) == 0u && !hair_temporal) {
+#else
     if ((flags & 1u) == 0u) {
+#endif
         return alpha < cutoff;
     }
     var phase = fract(52.9829189 * fract(dot(frag, vec2<f32>(0.06711056, 0.00583715))));
@@ -3541,13 +3668,110 @@ fn hair_on() -> bool {
     return material.hair_b.w > 0.5;
 }
 
+#ifndef FORWARD_NO_CARD_MAPS
+// Card maps reuse the edge-wear constants and detail texture slots (ADR-15545).
+fn card_flags() -> u32 {
+    if (hair_on() && material.wear_tint.w == -15545.0) {
+        return u32(material.wear.x + 0.5);
+    }
+    return 0u;
+}
+
+fn card_strand(uv: vec2<f32>) -> vec4<f32> {
+    if ((card_flags() & 15u) != 0u) {
+#ifdef TEXTURE_TABLE
+        return sample_material_slot(4u, uv);
+#else
+        return sample_material(detail_tex, uv);
+#endif
+    }
+    return vec4<f32>(uv.y, 0.0, 0.5, 0.5);
+}
+
+fn card_root(uv: vec2<f32>) -> f32 {
+    if ((card_flags() & 1u) != 0u) {
+        return card_strand(uv).r;
+    }
+    return uv.y;
+}
+
+fn card_depth_visibility(uv: vec2<f32>) -> f32 {
+    if ((card_flags() & 2u) != 0u) {
+        return exp(-clamp(card_strand(uv).g, 0.0, 1.0) * material.wear.y);
+    }
+    return 1.0;
+}
+
+fn card_strand_color(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    if ((card_flags() & 4u) == 0u) {
+        return color;
+    }
+    let id = clamp(card_strand(uv).b, 0.0, 1.0);
+    let other = select(color.brg, color.gbr, id < 0.5);
+    let hue = abs(2.0 * id - 1.0) * material.wear_tint.x;
+    let gain = 1.0 + (2.0 * id - 1.0) * material.wear_tint.y;
+    return mix(color, other, hue) * gain;
+}
+
+fn card_lobe_exponents(uv: vec2<f32>) -> vec2<f32> {
+    if ((card_flags() & 8u) == 0u) {
+        return material.hair_a.zw;
+    }
+    let r = clamp(card_strand(uv).a, 0.04, 1.0);
+    let e = clamp(2.0 / (r * r * r * r) - 2.0, 1.0, 2048.0);
+    // Keep the authored ratio between the tight primary and broad secondary lobe.
+    let ratio = material.hair_a.w / max(material.hair_a.z, 1.0);
+    return mix(material.hair_a.zw, vec2<f32>(e, clamp(e * ratio, 1.0, 2048.0)), material.wear.w);
+}
+
+// Sample flow before discard or any per-pixel tangent-validity branch.
+fn card_flow_xy(uv: vec2<f32>) -> vec2<f32> {
+    if ((card_flags() & 16u) == 0u) {
+        return vec2<f32>(1.0, 0.0);
+    }
+#ifdef TEXTURE_TABLE
+    return sample_material_slot(5u, uv).xy * 2.0 - vec2<f32>(1.0);
+#else
+    return sample_material(detail_normal, uv).xy * 2.0 - vec2<f32>(1.0);
+#endif
+}
+
+// The flow is in the deformed tangent/bitangent frame, including mirrored UV handedness.
+fn card_flow_tangent(t: vec3<f32>, n: vec3<f32>, handedness: f32, xy: vec2<f32>) -> vec3<f32> {
+    let len = length(xy);
+    if (len < 0.01) {
+        return t;
+    }
+    return (t * xy.x + cross(n, t) * handedness * xy.y) / len;
+}
+
+#endif
+
+// Rank-one season map (ADR-16411). Six multiply-adds: the axis dot, then the scaled add.
+// Brightness is a separate scale. Hair owns these lanes, so a hair material skips the map.
+// Sentinel -16411.0 in hair_e.w disambiguates season remap from terrain detail overlay (ADR-16444).
+fn season_remap_on() -> bool {
+    return !hair_on() && material.hair_e.w == -16411.0;
+}
+
+fn season_remap_color(base_in: vec3<f32>) -> vec3<f32> {
+    if (season_remap_on()) {
+        let w = dot(material.hair_e.xyz, base_in);
+        return material.hair_d.w * max(base_in + material.hair_d.xyz * w, vec3<f32>(0.0));
+    }
+    return base_in;
+}
 // 0 at `ramp start`, 1 at `ramp end` along the card's v (a flat ramp is 0).
 fn hair_ramp_t(uv: vec2<f32>) -> f32 {
     let span = material.hair_d.y - material.hair_d.x;
     if (abs(span) < 1e-6) {
         return 0.0;
     }
+#ifndef FORWARD_NO_CARD_MAPS
+    return clamp((card_root(uv) - material.hair_d.x) / span, 0.0, 1.0);
+#else
     return clamp((uv.y - material.hair_d.x) / span, 0.0, 1.0);
+#endif
 }
 
 // Alpha multiplier root to tip (1 for a non-hair material).
@@ -3563,7 +3787,16 @@ fn hair_color_mul(uv: vec2<f32>) -> vec3<f32> {
     if (!hair_on()) {
         return vec3<f32>(1.0);
     }
+#ifndef FORWARD_NO_CARD_MAPS
+    let ramp = hair_ramp_t(uv);
+    var color = mix(material.hair_e.rgb, material.hair_c.rgb, ramp);
+    if ((card_flags() & 1u) != 0u) {
+        color *= 1.0 - material.wear.z * (1.0 - ramp);
+    }
+    return color;
+#else
     return mix(material.hair_e.rgb, material.hair_c.rgb, hair_ramp_t(uv));
+#endif
 }
 
 // The hashed strategies take the stochastic threshold wherever TSR runs (`alpha_rejects`'
@@ -3579,6 +3812,11 @@ fn hair_minified(minified: f32) -> f32 {
 
 // Per-strand jitter of the tangent shift (stable across a strand's width).
 fn hair_strand_shift(uv: vec2<f32>) -> f32 {
+#ifndef FORWARD_NO_CARD_MAPS
+    if ((card_flags() & 4u) != 0u) {
+        return (card_strand(uv).b - 0.5) * material.hair_d.w;
+    }
+#endif
     return (hair_hash(floor(uv.x * material.hair_e.w)) - 0.5) * material.hair_d.w;
 }
 
@@ -3602,11 +3840,20 @@ fn hair_kk(t: vec3<f32>, h: vec3<f32>, e: f32) -> f32 {
 
 // The two-lobe specular: the primary lobe takes the light's colour, the shifted secondary lobe
 // the hair colour. `jitter` is the strand's shift offset.
-fn hair_specular(t: vec3<f32>, n: vec3<f32>, h: vec3<f32>, hair_color: vec3<f32>, jitter: f32) -> vec3<f32> {
+fn hair_specular(t: vec3<f32>, n: vec3<f32>, h: vec3<f32>, hair_color: vec3<f32>, jitter: f32
+#ifndef FORWARD_NO_CARD_MAPS
+, exponents: vec2<f32>
+#endif
+) -> vec3<f32> {
     let t1 = normalize(t + n * (material.hair_a.x + jitter));
     let t2 = normalize(t + n * (material.hair_a.y + jitter));
+#ifndef FORWARD_NO_CARD_MAPS
+    let primary = material.hair_b.x * hair_kk(t1, h, exponents.x);
+    let secondary = material.hair_b.y * hair_kk(t2, h, exponents.y);
+#else
     let primary = material.hair_b.x * hair_kk(t1, h, material.hair_a.z);
     let secondary = material.hair_b.y * hair_kk(t2, h, material.hair_a.w);
+#endif
     return vec3<f32>(primary) + hair_color * secondary;
 }
 
@@ -3619,7 +3866,7 @@ fn fs_depth(in: VertexOutput, @builtin(front_facing) front_facing: bool) {
     let graph = material_surface(graph_surface_input(in, front_facing));
     // A graph has no single alpha texture: the hard cutoff (still resolved by TSR's jitter).
     let mode = u32(material.alpha.x + 0.5);
-    if (mode == 1u && alpha_rejects(graph.alpha, material.alpha.y, 0.0, in.clip_position.xy)) || lod_dither_discard(in.lod_dither, in.clip_position.xy) {
+    if (mode == 1u && alpha_rejects(graph.alpha * hair_alpha_mul(in.uv), material.alpha.y, hair_minified(0.0), in.clip_position.xy)) || lod_dither_discard(in.lod_dither, in.clip_position.xy) {
         discard;
     }
 #else
@@ -4322,6 +4569,160 @@ fn shadow_debug_view_color(code: u32, world: vec3<f32>, pix: vec2<f32>, n_in: ve
 }
 #endif
 
+#ifndef FORWARD_TRIM
+// Detail projections (ADR-16444). `detail_axis_weight` matches `regia_render::detail_blend`:
+// a (0, 0) axis stays at 1, a non-positive width is a step, and a positive width is Hermite
+// smoothstep. `graded` is uniform. The world-XZ projection passes mip gradients taken in
+// uniform control flow; UV0 and the second UV stay at level 0.
+fn detail_axis_weight(value: f32, start: f32, width: f32) -> f32 {
+    if (start == 0.0 && width == 0.0) {
+        return 1.0;
+    }
+    if (width <= 0.0) {
+        return select(0.0, 1.0, value >= start);
+    }
+    let t = clamp((value - start) / width, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn detail_set_b_weight(slope: f32, height: f32, scale_b: vec2<f32>, slope_start: f32, slope_width: f32, height_start: f32, height_width: f32) -> f32 {
+    if (scale_b.x == 0.0 && scale_b.y == 0.0) {
+        return 0.0;
+    }
+    return detail_axis_weight(slope, slope_start, slope_width) * detail_axis_weight(height, height_start, height_width);
+}
+
+// 0 keeps the planar projection. A zero threshold is the unauthored default (off), and a
+// threshold at or above π/2 never blends.
+fn triplanar_amount(slope: f32, start: f32, width: f32) -> f32 {
+    if ((start == 0.0 && width == 0.0) || start >= 1.5707963) {
+        return 0.0;
+    }
+    return detail_axis_weight(slope, start, width);
+}
+
+// Geiss weights, `(yz, xz, xy)`.
+fn geiss_weights(n: vec3<f32>) -> vec3<f32> {
+    let a = abs(n);
+    return a / max(a.x + a.y + a.z, 1e-5);
+}
+
+fn whiteout_in_frame(n: vec3<f32>, dn: vec3<f32>, t: vec3<f32>, b: vec3<f32>, frame_n: vec3<f32>, strength: f32) -> vec3<f32> {
+    let base_ts = vec3<f32>(dot(n, t), dot(n, b), dot(n, frame_n));
+    let n2 = vec3<f32>(dn.x * strength, dn.y * strength, dn.z);
+    let blended = normalize(vec3<f32>(base_ts.x + n2.x, base_ts.y + n2.y, base_ts.z * n2.z));
+    return normalize(t * blended.x + b * blended.y + frame_n * blended.z);
+}
+#endif
+
+#ifdef TEXTURE_TABLE
+fn sample_detail_map(slot: u32, uv: vec2<f32>, graded: bool, gx: vec2<f32>, gy: vec2<f32>) -> vec4<f32> {
+#ifdef FORWARD_TRIM
+    // The trim path samples level 0. The gradient arguments stay in the signature; a zero
+    // scale leaves the UV unchanged.
+    let keep = select(0.0, 0.0, graded) + gx.x * 0.0 + gy.y * 0.0;
+    return textureSampleLevel(texture_table[table_index(slot)], tex_samp, uv + vec2<f32>(keep), 0.0);
+#else
+    if (graded) {
+        return textureSampleGrad(texture_table[table_index(slot)], tex_samp, uv, gx, gy);
+    }
+    return textureSampleLevel(texture_table[table_index(slot)], tex_samp, uv, 0.0);
+#endif
+}
+#else
+fn sample_detail_map(t: texture_2d<f32>, uv: vec2<f32>, graded: bool, gx: vec2<f32>, gy: vec2<f32>) -> vec4<f32> {
+#ifdef FORWARD_TRIM
+    // The trim path samples level 0. The gradient arguments stay in the signature; a zero
+    // scale leaves the UV unchanged.
+    let keep = select(0.0, 0.0, graded) + gx.x * 0.0 + gy.y * 0.0;
+    return textureSampleLevel(t, tex_samp, uv + vec2<f32>(keep), 0.0);
+#else
+    if (graded) {
+        return textureSampleGrad(t, tex_samp, uv, gx, gy);
+    }
+    return textureSampleLevel(t, tex_samp, uv, 0.0);
+#endif
+}
+#endif
+
+#ifndef FORWARD_TRIM
+struct DetailTri {
+    albedo: vec3<f32>,
+    rough: f32,
+    mask: f32,
+}
+
+fn triplanar_detail_color(p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, origin: vec2<f32>, sc: vec2<f32>, geo: vec3<f32>) -> DetailTri {
+    let w = geiss_weights(geo);
+    let uv_yz = (vec2<f32>(p.z, p.y) - vec2<f32>(origin.y, 0.0)) * sc;
+    let uv_xz = (p.xz - origin) * sc;
+    let uv_xy = (p.xy - vec2<f32>(origin.x, 0.0)) * sc;
+    let gyz_x = vec2<f32>(dx.z, dx.y) * sc;
+    let gyz_y = vec2<f32>(dy.z, dy.y) * sc;
+    let gxz_x = vec2<f32>(dx.x, dx.z) * sc;
+    let gxz_y = vec2<f32>(dy.x, dy.z) * sc;
+    let gxy_x = vec2<f32>(dx.x, dx.y) * sc;
+    let gxy_y = vec2<f32>(dy.x, dy.y) * sc;
+#ifdef TEXTURE_TABLE
+    let a_yz = sample_detail_map(4u, uv_yz, true, gyz_x, gyz_y);
+    let a_xz = sample_detail_map(4u, uv_xz, true, gxz_x, gxz_y);
+    let a_xy = sample_detail_map(4u, uv_xy, true, gxy_x, gxy_y);
+    let m_yz = sample_detail_map(5u, uv_yz, true, gyz_x, gyz_y).a;
+    let m_xz = sample_detail_map(5u, uv_xz, true, gxz_x, gxz_y).a;
+    let m_xy = sample_detail_map(5u, uv_xy, true, gxy_x, gxy_y).a;
+#else
+    let a_yz = sample_detail_map(detail_tex, uv_yz, true, gyz_x, gyz_y);
+    let a_xz = sample_detail_map(detail_tex, uv_xz, true, gxz_x, gxz_y);
+    let a_xy = sample_detail_map(detail_tex, uv_xy, true, gxy_x, gxy_y);
+    let m_yz = sample_detail_map(detail_normal, uv_yz, true, gyz_x, gyz_y).a;
+    let m_xz = sample_detail_map(detail_normal, uv_xz, true, gxz_x, gxz_y).a;
+    let m_xy = sample_detail_map(detail_normal, uv_xy, true, gxy_x, gxy_y).a;
+#endif
+    let alb = a_yz * w.x + a_xz * w.y + a_xy * w.z;
+    return DetailTri(alb.rgb, alb.a, m_yz * w.x + m_xz * w.y + m_xy * w.z);
+}
+
+fn triplanar_detail_normal(p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, origin: vec2<f32>, sc: vec2<f32>, geo: vec3<f32>, n: vec3<f32>, fade: f32) -> vec3<f32> {
+    let w = geiss_weights(geo);
+    let uv_yz = (vec2<f32>(p.z, p.y) - vec2<f32>(origin.y, 0.0)) * sc;
+    let uv_xz = (p.xz - origin) * sc;
+    let uv_xy = (p.xy - vec2<f32>(origin.x, 0.0)) * sc;
+    let gyz_x = vec2<f32>(dx.z, dx.y) * sc;
+    let gyz_y = vec2<f32>(dy.z, dy.y) * sc;
+    let gxz_x = vec2<f32>(dx.x, dx.z) * sc;
+    let gxz_y = vec2<f32>(dy.x, dy.z) * sc;
+    let gxy_x = vec2<f32>(dx.x, dx.y) * sc;
+    let gxy_y = vec2<f32>(dy.x, dy.y) * sc;
+#ifdef TEXTURE_TABLE
+    let s_yz = sample_detail_map(5u, uv_yz, true, gyz_x, gyz_y);
+    let s_xz = sample_detail_map(5u, uv_xz, true, gxz_x, gxz_y);
+    let s_xy = sample_detail_map(5u, uv_xy, true, gxy_x, gxy_y);
+#else
+    let s_yz = sample_detail_map(detail_normal, uv_yz, true, gyz_x, gyz_y);
+    let s_xz = sample_detail_map(detail_normal, uv_xz, true, gxz_x, gxz_y);
+    let s_xy = sample_detail_map(detail_normal, uv_xy, true, gxy_x, gxy_y);
+#endif
+    let sx = select(-1.0, 1.0, geo.x >= 0.0);
+    let sy = select(-1.0, 1.0, geo.y >= 0.0);
+    let sz = select(-1.0, 1.0, geo.z >= 0.0);
+    let wy = whiteout_in_frame(n, s_yz.xyz * 2.0 - vec3<f32>(1.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(sx, 0.0, 0.0), fade * s_yz.a * material.detail.y);
+    let wx = whiteout_in_frame(n, s_xz.xyz * 2.0 - vec3<f32>(1.0), vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(0.0, sy, 0.0), fade * s_xz.a * material.detail.y);
+    let wz = whiteout_in_frame(n, s_xy.xyz * 2.0 - vec3<f32>(1.0), vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, sz), fade * s_xy.a * material.detail.y);
+    return normalize(wy * w.x + wx * w.y + wz * w.z);
+}
+
+// The planar world-XZ frame: red along +X projected onto the face, green toward -Z.
+fn world_xz_whiteout(n: vec3<f32>, dn: vec3<f32>, geo: vec3<f32>, strength: f32) -> vec3<f32> {
+    var tx = vec3<f32>(1.0, 0.0, 0.0) - geo * geo.x;
+    if (dot(tx, tx) < 1e-6) {
+        tx = cross(vec3<f32>(0.0, 0.0, 1.0), geo);
+    }
+    let t1 = normalize(tx);
+    let b1 = cross(geo, t1);
+    return whiteout_in_frame(n, dn, t1, b1, geo, strength);
+}
+#endif
+
 #ifdef VISBUFFER
 // The visibility-buffer resolve (`visbuffer/vis_resolve.wgsl`) rebuilds `in` for the pixel's
 // triangle and calls this body, so both paths share every lighting term. It is a full-screen
@@ -4349,8 +4750,11 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #ifdef MATERIAL_GRAPH
     // A graph material replaces the surface stage only; lighting below is the one code path.
     let graph = material_surface(graph_surface_input(in, front_facing));
-    var base = graph.base_color * override_tint(in.overrides).rgb;
-    let alpha = graph.alpha;
+    var base = season_remap_color(graph.base_color * override_tint(in.overrides).rgb * hair_color_mul(in.uv));
+#ifndef FORWARD_NO_CARD_MAPS
+    base = card_strand_color(base, in.uv);
+#endif
+    let alpha = graph.alpha * hair_alpha_mul(in.uv);
     // Per-vertex ambient occlusion (ADR-1512) is honored on graph materials too: the factor is
     // read from the vertex color alpha, the graph's own alpha output stays the opacity.
     let vertex_ao_on = (u32(material.alpha.w + 0.5) & 2u) != 0u;
@@ -4360,7 +4764,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     // after which a derivative in the same quad is undefined (ADR-265).
 #ifdef ALPHA_TEST
     let mode = u32(material.alpha.x + 0.5);
-    let alpha_rejected = (mode == 1u && alpha_rejects(alpha, material.alpha.y, 0.0, in.clip_position.xy)) || lod_dither_discard(in.lod_dither, in.clip_position.xy);
+    let alpha_rejected = (mode == 1u && alpha_rejects(alpha, material.alpha.y, hair_minified(0.0), in.clip_position.xy)) || lod_dither_discard(in.lod_dither, in.clip_position.xy);
 #else
     let alpha_rejected = false;
 #endif
@@ -4371,6 +4775,25 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     let emissive = graph.emissive;
 #else
     let uv = surface_uv(in, front_facing);
+#ifndef VISBUFFER
+#ifndef FORWARD_TRIM
+    // World-position derivatives for the planar detail mip gradient, in uniform control flow.
+    // The visibility resolve is a full-screen pass and keeps that projection at level 0.
+    let detail_world_dx = dpdx(in.world_position);
+    let detail_world_dy = dpdy(in.world_position);
+#endif
+#endif
+#ifdef DETAIL_UV1
+#ifndef FORWARD_TRIM
+    // Screen derivatives of the world position and the second UV for the detail maps' tangent
+    // frame, taken here in uniform control flow (the detail block below branches per material).
+    // The Adreno trim compiles the second-UV detail out, so it skips them.
+    let detail_dp1 = dpdx(in.world_position);
+    let detail_dp2 = dpdy(in.world_position);
+    let detail_duv1 = dpdx(in.detail_uv1);
+    let detail_duv2 = dpdy(in.detail_uv1);
+#endif
+#endif
     #ifdef RESIDENCY_FEEDBACK
     note_residency(in.clip_position.xy, uv);
     #endif
@@ -4396,10 +4819,18 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             alb = vec4<f32>(mix(alb.rgb, iris.rgb, mask.x), alb.a);
         }
         alb = vec4<f32>(alb.rgb * (1.0 - material.shading_a.z * mask.y), alb.a);
+#ifndef FORWARD_TRIM
+        // Tear line: a band of fluid at the lower lid darkens the base. Strength 0 is no change.
+        let meniscus = regia::pbr::shading_models::eye_meniscus(in.uv.y, material.shading_c.w, material.sheen.w, material.sheen.z);
+        alb = vec4<f32>(alb.rgb * (1.0 - regia::pbr::shading_models::MENISCUS_DARKEN * meniscus), alb.a);
+#endif
         eye_occlusion = 1.0 - material.shading_c.x * smoothstep(material.shading_c.y, material.shading_c.z, rho);
     }
     var base = alb.rgb * material.base_color.rgb * in.color.rgb * override_tint(in.overrides).rgb;
-    base = base * hair_color_mul(in.uv);
+    base = season_remap_color(base * hair_color_mul(in.uv));
+#ifndef FORWARD_NO_CARD_MAPS
+    base = card_strand_color(base, in.uv);
+#endif
     // Per-vertex ambient occlusion (`alpha.w` bit 1, opaque materials only; ADR-1512): the vertex
     // color's alpha is a 0..1 factor on the indirect light, not an opacity. Off (the default)
     // leaves the vertex alpha as the opacity, exactly as before.
@@ -4465,7 +4896,11 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     var metallic = regia::utils::saturate(material.factors.x * mr_scale.y);
     var perceptual = regia::utils::saturate(material.factors.y * mr_scale.x);
     // Edge wear consumes a curvature or AO channel. Intensity 0 leaves the sample unused.
+#ifndef FORWARD_NO_CARD_MAPS
+    if (card_flags() == 0u && material.wear.x > 1e-5 && material.wear.w > 0.5) {
+#else
     if (material.wear.x > 1e-5 && material.wear.w > 0.5) {
+#endif
         var wear_sample = 0.5;
         let source = u32(material.wear.w + 0.5);
         if (source == 1u) {
@@ -4485,59 +4920,163 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     // Detail maps. All three strengths at 0 skip the samples so a lab material stays bit-identical.
     if (material.detail.x > 1e-5 || material.detail.y > 1e-5 || material.detail.z > 1e-5) {
         let dist = length(frame.camera_pos.xyz - in.world_position);
-        // `DetailUv::WorldXz` (`alpha.w` bit 19, ADR-11442): the detail maps read a planar
-        // projection of the world XZ, `detail_fade.zw` is its origin and there is no fade.
-#ifdef FORWARD_TRIM
+        // Fade distances live in `detail_fade.zw` in every mode, including WorldXz (ADR-16444).
+        // `end <= start` leaves the weight at 1.
         var fade = 1.0;
         if (material.detail_fade.w > material.detail_fade.z) {
-#else
-        let world_xz_detail = (u32(material.alpha.w + 0.5) & 524288u) != 0u;
-        var fade = 1.0;
-        if (!world_xz_detail && material.detail_fade.w > material.detail_fade.z) {
-#endif
             fade = regia::utils::saturate((material.detail_fade.w - dist) / (material.detail_fade.w - material.detail_fade.z));
         }
-        // On Adreno (`FORWARD_TRIM`, ADR-12073) the world projection is compiled out: a `WorldXz`
-        // material reads its detail maps on UV0 in UV0's tangent frame, as a shader without the
-        // world projection reads them (its origin lanes act as the fade distances). A `let` there:
-        // a `var` costs a local and a load per read in the size the Adreno link counts.
 #ifdef FORWARD_TRIM
+        // Adreno trim (ADR-12073): the world projection, the second UV, the second set and
+        // triplanar are compiled out. A WorldXz material reads UV0. The fade lanes are the
+        // fade distances. A `let`: a `var` costs a local the Adreno link counts.
         let duv = uv * material.detail_fade.xy;
+        let graded = false;
+        let gx = vec2<f32>(0.0);
+        let gy = vec2<f32>(0.0);
 #else
+        // `DetailUv::WorldXz` (`alpha.w` bit 19). The origin is `hair_c.xy` while hair is off;
+        // a hair material clears the bit on the CPU and reads UV0.
+        let world_xz_detail = (u32(material.alpha.w + 0.5) & 524288u) != 0u;
+        let hair_off = material.hair_b.w < 0.5 && !season_remap_on();
+        let origin = select(vec2<f32>(0.0), material.hair_c.xy, hair_off);
+#ifdef DETAIL_UV1
+        // `DetailUv::MeshUv1` (`alpha.w` bit 20, ADR-16444): only this variant binds the second
+        // UV stream, so everywhere else the bit is ignored and the detail maps stay on UV0.
+        let uv1_detail = (u32(material.alpha.w + 0.5) & 1048576u) != 0u;
+        let uv1_frame = detail_uv1_frame(detail_dp1, detail_dp2, detail_duv1, detail_duv2, in.world_normal, front_facing);
+        let uv1_detail_on = uv1_detail && uv1_frame.ok;
+#else
+        let uv1_detail_on = false;
+#endif
         var duv = uv * material.detail_fade.xy;
         if (world_xz_detail) {
-            duv = (in.world_position.xz - material.detail_fade.zw) * material.detail_fade.xy;
+            duv = (in.world_position.xz - origin) * material.detail_fade.xy;
+        }
+#ifdef DETAIL_UV1
+        if (uv1_detail_on) {
+            duv = in.detail_uv1 * material.detail_fade.xy;
         }
 #endif
+        var graded = false;
+        var gx = vec2<f32>(0.0);
+        var gy = vec2<f32>(0.0);
+#ifndef VISBUFFER
+#ifdef DETAIL_UV1
+        let grade_world = world_xz_detail && !uv1_detail;
+#else
+        let grade_world = world_xz_detail;
+#endif
+        if (grade_world) {
+            graded = true;
+            gx = vec2<f32>(detail_world_dx.x, detail_world_dx.z) * material.detail_fade.xy;
+            gy = vec2<f32>(detail_world_dy.x, detail_world_dy.z) * material.detail_fade.xy;
+        }
+#endif
+        let scale_b = select(vec2<f32>(0.0), material.hair_e.xy, hair_off);
+        let set_b = scale_b.x != 0.0 || scale_b.y != 0.0;
+        let tri_start = select(0.0, material.hair_d.z, hair_off);
+        let tri_width = select(0.0, material.hair_d.w, hair_off);
+        let triplanar_on = tri_width > 0.0 || (tri_start > 0.0 && tri_start < 1.5707963);
+        var geo_detail = normalize(in.world_normal);
+        if (!front_facing) {
+            geo_detail = -geo_detail;
+        }
+        let slope = acos(clamp(abs(geo_detail.y), 0.0, 1.0));
+        let tri_t = triplanar_amount(slope, tri_start, tri_width);
+        let set_b_w = detail_set_b_weight(slope, in.world_position.y, scale_b, select(0.0, material.hair_c.z, hair_off), select(0.0, material.hair_c.w, hair_off), select(0.0, material.hair_d.x, hair_off), select(0.0, material.hair_d.y, hair_off));
+#ifndef VISBUFFER
+        let world_dx = detail_world_dx;
+        let world_dy = detail_world_dy;
+#else
+        let world_dx = vec3<f32>(0.0);
+        let world_dy = vec3<f32>(0.0);
+#endif
+        let base_in = base;
+        let rough_in = perceptual;
+        let n_in = n;
+#endif
         #ifdef TEXTURE_TABLE
-        let mask = textureSampleLevel(texture_table[table_index(5u)], tex_samp, duv, 0.0).a;
+        let mask = sample_detail_map(5u, duv, graded, gx, gy).a;
         #else
-        let mask = textureSampleLevel(detail_normal, tex_samp, duv, 0.0).a;
+        let mask = sample_detail_map(detail_normal, duv, graded, gx, gy).a;
         #endif
         if (material.detail.x > 1e-5) {
             #ifdef TEXTURE_TABLE
-            let detail_alb = textureSampleLevel(texture_table[table_index(4u)], tex_samp, duv, 0.0).rgb;
+            let detail_alb = sample_detail_map(4u, duv, graded, gx, gy).rgb;
             #else
-            let detail_alb = textureSampleLevel(detail_tex, tex_samp, duv, 0.0).rgb;
+            let detail_alb = sample_detail_map(detail_tex, duv, graded, gx, gy).rgb;
             #endif
             let w = fade * mask * material.detail.x;
             base = base * mix(vec3<f32>(1.0), detail_alb * 2.0, w);
+#ifndef FORWARD_TRIM
+            if (triplanar_on) {
+                let tri = triplanar_detail_color(in.world_position, world_dx, world_dy, origin, material.detail_fade.xy, geo_detail);
+                let tri_base = base_in * mix(vec3<f32>(1.0), tri.albedo * 2.0, fade * tri.mask * material.detail.x);
+                base = mix(base, tri_base, tri_t);
+            }
+            if (set_b) {
+                let duv_b = (in.world_position.xz - origin) * scale_b;
+                let gxb = vec2<f32>(world_dx.x, world_dx.z) * scale_b;
+                let gyb = vec2<f32>(world_dy.x, world_dy.z) * scale_b;
+#ifdef TEXTURE_TABLE
+                let alb_b = sample_detail_map(4u, duv_b, true, gxb, gyb);
+                let mask_b = sample_detail_map(5u, duv_b, true, gxb, gyb).a;
+#else
+                let alb_b = sample_detail_map(detail_tex, duv_b, true, gxb, gyb);
+                let mask_b = sample_detail_map(detail_normal, duv_b, true, gxb, gyb).a;
+#endif
+                var base_b = base_in * mix(vec3<f32>(1.0), alb_b.rgb * 2.0, fade * mask_b * material.detail.x);
+                if (triplanar_on) {
+                    let tri_b = triplanar_detail_color(in.world_position, world_dx, world_dy, origin, scale_b, geo_detail);
+                    let tri_base_b = base_in * mix(vec3<f32>(1.0), tri_b.albedo * 2.0, fade * tri_b.mask * material.detail.x);
+                    base_b = mix(base_b, tri_base_b, tri_t);
+                }
+                base = mix(base, base_b, set_b_w);
+            }
+#endif
         }
         if (material.detail.z > 1e-5) {
             #ifdef TEXTURE_TABLE
-            let detail_r = textureSampleLevel(texture_table[table_index(4u)], tex_samp, duv, 0.0).a;
+            let detail_r = sample_detail_map(4u, duv, graded, gx, gy).a;
             #else
-            let detail_r = textureSampleLevel(detail_tex, tex_samp, duv, 0.0).a;
+            let detail_r = sample_detail_map(detail_tex, duv, graded, gx, gy).a;
             #endif
             perceptual = mix(perceptual, detail_r, fade * mask * material.detail.z);
+#ifndef FORWARD_TRIM
+            if (triplanar_on) {
+                let tri = triplanar_detail_color(in.world_position, world_dx, world_dy, origin, material.detail_fade.xy, geo_detail);
+                let tri_rough = mix(rough_in, tri.rough, fade * tri.mask * material.detail.z);
+                perceptual = mix(perceptual, tri_rough, tri_t);
+            }
+            if (set_b) {
+                let duv_b = (in.world_position.xz - origin) * scale_b;
+                let gxb = vec2<f32>(world_dx.x, world_dx.z) * scale_b;
+                let gyb = vec2<f32>(world_dy.x, world_dy.z) * scale_b;
+#ifdef TEXTURE_TABLE
+                let rough_b = sample_detail_map(4u, duv_b, true, gxb, gyb).a;
+                let mask_b = sample_detail_map(5u, duv_b, true, gxb, gyb).a;
+#else
+                let rough_b = sample_detail_map(detail_tex, duv_b, true, gxb, gyb).a;
+                let mask_b = sample_detail_map(detail_normal, duv_b, true, gxb, gyb).a;
+#endif
+                var perc_b = mix(rough_in, rough_b, fade * mask_b * material.detail.z);
+                if (triplanar_on) {
+                    let tri_b = triplanar_detail_color(in.world_position, world_dx, world_dy, origin, scale_b, geo_detail);
+                    let tri_rough_b = mix(rough_in, tri_b.rough, fade * tri_b.mask * material.detail.z);
+                    perc_b = mix(perc_b, tri_rough_b, tri_t);
+                }
+                perceptual = mix(perceptual, perc_b, set_b_w);
+            }
+#endif
         }
         if (material.detail.y > 1e-5) {
-            // Level 0: the tangent test below is non-uniform, so textureSample is
-            // illegal here.
+            // UV0 and UV1 stay at level 0: the tangent test below is non-uniform, so an
+            // implicit `textureSample` is illegal. WorldXz passes explicit gradients.
             #ifdef TEXTURE_TABLE
-            let dn = textureSampleLevel(texture_table[table_index(5u)], tex_samp, duv, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+            let dn = sample_detail_map(5u, duv, graded, gx, gy).xyz * 2.0 - vec3<f32>(1.0);
             #else
-            let dn = textureSampleLevel(detail_normal, tex_samp, duv, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+            let dn = sample_detail_map(detail_normal, duv, graded, gx, gy).xyz * 2.0 - vec3<f32>(1.0);
             #endif
 #ifndef FORWARD_TRIM
             if (world_xz_detail) {
@@ -4545,23 +5084,20 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 // normal; the base normal (UV0 normal map included) is expressed in it and the
                 // detail joins it with the same whiteout blend, so the slopes stay with the map
                 // whatever the base UV does.
-                var geo = normalize(in.world_normal);
-                if !front_facing {
-                    geo = -geo;
-                }
-                var tx = vec3<f32>(1.0, 0.0, 0.0) - geo * geo.x;
-                if (dot(tx, tx) < 1e-6) {
-                    // A face along X: any tangent in its plane.
-                    tx = cross(vec3<f32>(0.0, 0.0, 1.0), geo);
-                }
-                let t1 = normalize(tx);
-                let b1 = cross(geo, t1);
-                let base_ts = vec3<f32>(dot(n, t1), dot(n, b1), dot(n, geo));
+                n = world_xz_whiteout(n, dn, geo_detail, fade * mask * material.detail.y);
+            }
+#ifdef DETAIL_UV1
+            if (uv1_detail_on) {
+                // The second UV's own frame, as for the planar projection: the base normal (UV0
+                // normal map included) is expressed in it and the detail joins it with the same
+                // whiteout blend.
+                let base_ts = vec3<f32>(dot(n, uv1_frame.t), dot(n, uv1_frame.b), dot(n, uv1_frame.n));
                 let strength = fade * mask * material.detail.y;
                 let n2 = vec3<f32>(dn.x * strength, dn.y * strength, dn.z);
                 let blended = normalize(vec3<f32>(base_ts.x + n2.x, base_ts.y + n2.y, base_ts.z * n2.z));
-                n = normalize(t1 * blended.x + b1 * blended.y + geo * blended.z);
+                n = normalize(uv1_frame.t * blended.x + uv1_frame.b * blended.y + uv1_frame.n * blended.z);
             }
+#endif
 #endif
             var n1 = vec3<f32>(0.0, 0.0, 1.0);
             if (normal_scale > 0.0) {
@@ -4575,7 +5111,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #ifdef FORWARD_TRIM
             if (length(in.world_tangent.xyz) > 1e-5) {
 #else
-            if (!world_xz_detail && length(in.world_tangent.xyz) > 1e-5) {
+            if (!world_xz_detail && !uv1_detail_on && length(in.world_tangent.xyz) > 1e-5) {
 #endif
                 var geo = normalize(in.world_normal);
                 if !front_facing {
@@ -4590,6 +5126,29 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 let blended = normalize(vec3<f32>(n1.x + n2.x, n1.y + n2.y, n1.z * n2.z));
                 n = normalize(mat3x3<f32>(t, b, geo) * blended);
             }
+#ifndef FORWARD_TRIM
+            if (triplanar_on) {
+                let n_tri = triplanar_detail_normal(in.world_position, world_dx, world_dy, origin, material.detail_fade.xy, geo_detail, n_in, fade);
+                n = normalize(mix(n, n_tri, tri_t));
+            }
+            if (set_b) {
+                let duv_b = (in.world_position.xz - origin) * scale_b;
+                let gxb = vec2<f32>(world_dx.x, world_dx.z) * scale_b;
+                let gyb = vec2<f32>(world_dy.x, world_dy.z) * scale_b;
+#ifdef TEXTURE_TABLE
+                let samp_b = sample_detail_map(5u, duv_b, true, gxb, gyb);
+#else
+                let samp_b = sample_detail_map(detail_normal, duv_b, true, gxb, gyb);
+#endif
+                let dn_b = samp_b.xyz * 2.0 - vec3<f32>(1.0);
+                var n_b = world_xz_whiteout(n_in, dn_b, geo_detail, fade * samp_b.a * material.detail.y);
+                if (triplanar_on) {
+                    let n_tri_b = triplanar_detail_normal(in.world_position, world_dx, world_dy, origin, scale_b, geo_detail, n_in, fade);
+                    n_b = normalize(mix(n_b, n_tri_b, tri_t));
+                }
+                n = normalize(mix(n, n_b, set_b_w));
+            }
+#endif
         }
     }
 #ifdef MASK_DECALS
@@ -4690,6 +5249,14 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #endif
     // Every implicit derivative of the surface (material samples, `dpdx(n)`, the shadow normal,
     // skin curvature) is behind us: reject the alpha-tested fragment now.
+#ifndef FORWARD_NO_CARD_MAPS
+    // Map derivatives must be evaluated before a discarded lane leaves its quad (ADR-265).
+    let card_flow = card_flow_xy(in.uv);
+    let hair_exponents = card_lobe_exponents(in.uv);
+    let card_visibility = card_depth_visibility(in.uv);
+    var hair_jitter = 0.0;
+    if (hair_on()) { hair_jitter = hair_strand_shift(in.uv); }
+#endif
     if alpha_rejected {
         discard;
     }
@@ -4767,6 +5334,19 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     let is_eye = shading_model == 2u;
     let coat_w = select(material.coat.x, 1.0, is_eye);
     let coat_r = select(material.coat.y, material.shading_b.w, is_eye);
+#ifndef FORWARD_TRIM
+    // The tear film and the tear line (ADR-15479, ADR-15773). Adreno's forward (`FORWARD_TRIM`)
+    // compiles them out: its shader links only under a fixed size (ADR-10754), so an eye there
+    // keeps the cornea clearcoat alone.
+    var tear_w = 0.0;
+    var tear_r = 0.02;
+    if (is_eye) {
+        // Water film on the cornea and the sclera, plus the meniscus band's extra weight.
+        tear_r = clamp(material.sheen.x, 0.0, 1.0);
+        let band = regia::pbr::shading_models::eye_meniscus(in.uv.y, material.shading_c.w, material.sheen.w, material.sheen.z);
+        tear_w = clamp(material.sheen.y + band, 0.0, 1.0);
+    }
+#endif
 #ifdef THIN_FILM
     // Thin film (`thin_film.wgsl`). The direct lobes take its Fresnel at l·h over the base's `f0`
     // (`film_base`); from here on `f0` is the proxy the Schlick-shaped terms take (the environment,
@@ -4826,14 +5406,20 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     // the strand's shift jitter. The lobes themselves are built per light.
     var hair_t = vec3<f32>(1.0, 0.0, 0.0);
     var hair_ok = 0.0;
+#ifdef FORWARD_NO_CARD_MAPS
     var hair_jitter = 0.0;
+#endif
     if (hair_on() && length(in.world_tangent.xyz) > 1e-5) {
         let raw = in.world_tangent.xyz;
         let t_perp = raw - n * dot(n, raw);
         if (length(t_perp) > 1e-5) {
+#ifndef FORWARD_NO_CARD_MAPS
+            hair_t = card_flow_tangent(normalize(t_perp), n, in.world_tangent.w, card_flow);
+#else
             hair_t = normalize(t_perp);
-            hair_ok = 1.0;
             hair_jitter = hair_strand_shift(in.uv);
+#endif
+            hair_ok = 1.0;
         }
     }
     // Split-sum DFG sample at n·v, shared across multi-scatter, area lights, IBL, probes,
@@ -4927,7 +5513,11 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             lobe_spec = mix(lobe_spec, spec2, material.shading_b.y);
         }
         if (hair_on() && hair_ok > 0.5) {
+#ifndef FORWARD_NO_CARD_MAPS
+            lobe_spec = hair_specular(hair_t, n, h, base, hair_jitter, hair_exponents);
+#else
             lobe_spec = hair_specular(hair_t, n, h, base, hair_jitter);
+#endif
         }
 #ifdef BRDF_ENERGY_COMPENSATED
         {
@@ -4955,6 +5545,11 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             lobe_spec = c.specular;
             lobe_att = c.coat_att;
         }
+#ifndef FORWARD_TRIM
+        if (shading_model == 2u && tear_w > 1e-4) {
+            lobe_spec += vec3<f32>(regia::pbr::shading_models::eye_tear_specular(no_v, no_l, no_h, lo_h, tear_r, tear_w));
+        }
+#endif
 #ifdef GLASS
         lobe_spec *= glass_spec;
 #endif
@@ -5039,6 +5634,25 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             sun_diffuse *= cloud_tint;
 #endif
         }
+#ifdef CANOPY_MEDIUM
+        if (!(frame.extra.x > 0.5) && canopy_medium.ctrl.w > 0.5) {
+            canopy_far_w = 1.0;
+            canopy_cached = canopy_medium_sample(
+                canopy_tv_tex,
+                canopy_col_tex,
+                canopy_samp,
+                canopy_medium,
+                in.world_position,
+            );
+            canopy_cached_valid = true;
+            let cm_sun = canopy_cached.sun_t;
+            sun *= cm_sun;
+#ifdef SUBSURFACE
+            sun_diffuse *= cm_sun;
+#endif
+            sun_visibility *= cm_sun;
+        }
+#endif
         lit += sun;
 #ifdef SUBSURFACE
         sss_diffuse += sun_diffuse;
@@ -5103,6 +5717,11 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 x_diff = x_c.diffuse;
                 x_spec = x_c.specular;
             }
+#ifndef FORWARD_TRIM
+            if (shading_model == 2u && tear_w > 1e-4) {
+                x_spec += vec3<f32>(regia::pbr::shading_models::eye_tear_specular(no_v, x_no_l, x_no_h, x_lo_h, tear_r, tear_w));
+            }
+#endif
 #ifdef GLASS
             x_spec *= glass_spec;
 #endif
@@ -5417,7 +6036,11 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 spec_l = mix(spec_l, iso2.specular, material.shading_b.y);
             }
             if (hair_on() && hair_ok > 0.5) {
-                spec_l = hair_specular(hair_t, n, hl, base, hair_jitter);
+    #ifndef FORWARD_NO_CARD_MAPS
+            spec_l = hair_specular(hair_t, n, hl, base, hair_jitter, hair_exponents);
+#else
+            spec_l = hair_specular(hair_t, n, hl, base, hair_jitter);
+#endif
             }
             // The lobe's energy term for the wider light, and its own cosine (the shared
             // `* nol` below is the centre's). The diffuse Fresnel goes back to the centre.
@@ -5473,6 +6096,17 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 }
                 att_l = c.coat_att;
             }
+#ifndef FORWARD_TRIM
+            if (shading_model == 2u && tear_w > 1e-4) {
+                var tear = regia::pbr::shading_models::eye_tear_specular(no_v, nol_spec, noh, loh, tear_r, tear_w);
+                if (src_r > 0.0) {
+                    let tear_a = max(tear_r * tear_r, regia::pbr::lighting::MIN_ALPHA);
+                    let tear_norm = regia::pbr::lighting::sphere_light_normalization(tear_a, src_r, dist);
+                    tear *= tear_norm * spec_cos;
+                }
+                spec_l += vec3<f32>(tear);
+            }
+#endif
             // Preserve the original arithmetic for every single-color light. Not on Adreno
             // (`FORWARD_TRIM`, ADR-12073): one color for both lobes, as before ADR-11038, and a
             // `let` (a `var` costs a local and a load per read in the size the Adreno link counts).
@@ -5733,6 +6367,9 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         var interior_spec = vec3<f32>(0.0);
         // The share of the sky the probe field says the receiver sees (1 without probes).
         var probe_visibility = 1.0;
+#ifdef CANOPY_MEDIUM
+        var canopy_probe_a = 0.0;
+#endif
         // Uniform branch: quality.y is 0 on the lab baseline.
         if (frame.quality.y > 1.5 && gi_grid.dims.w > 0u) {
             // In an interior view the field covers its volume up to the faces (the
@@ -5760,6 +6397,9 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 / max(regia::utils::luminance(interior_diffuse), 1e-6);
 #endif
             exterior_diffuse = mix(sky_diffuse, probe_gi.rgb, probe_gi.a);
+#ifdef CANOPY_MEDIUM
+            canopy_probe_a = max(canopy_probe_a, probe_gi.a);
+#endif
             // The probe/sky irradiance ratio estimates how much of the sky the
             // receiver sees; it occludes the sky reflection inside enclosures (folded into
             // the specular occlusion below, so it applies once).
@@ -5943,6 +6583,9 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 // The probes' sky share joins the specular occlusion below (applied once).
                 probe_visibility = min(probe_visibility, mix(mix(1.0, ratio, probes.a), 1.0, rough_share));
                 exterior_diffuse = mix(exterior_diffuse, probes.rgb, probes.a);
+#ifdef CANOPY_MEDIUM
+                canopy_probe_a = max(canopy_probe_a, probes.a);
+#endif
                 bounce_weight = 1.0 - probes.a;
                 // Compiled in only for a frame with a baked volume (`FORWARD_NO_INTERIOR_BAKE`,
                 // ADR-10767): live probes always have cascades, so the test below is false without one.
@@ -5966,6 +6609,30 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #endif
             }
         }
+#ifdef CANOPY_MEDIUM
+        if (canopy_medium.ctrl.w > 0.5 && interior_w < 1.0) {
+            let cm_w = max(1.0 - canopy_probe_a, canopy_far_w);
+            if (cm_w > 0.0) {
+                if (!canopy_cached_valid) {
+                    canopy_cached = canopy_medium_sample(
+                        canopy_tv_tex,
+                        canopy_col_tex,
+                        canopy_samp,
+                        canopy_medium,
+                        in.world_position,
+                    );
+                    canopy_cached_valid = true;
+                }
+                let cm_amb = canopy_medium_indirect(
+                    exterior_diffuse,
+                    dir_light.color * dir_light.illuminance,
+                    max(l.y, 0.0),
+                    canopy_cached,
+                );
+                exterior_diffuse = mix(exterior_diffuse, cm_amb, cm_w);
+            }
+        }
+#endif
         // Outdoors, plus the light the terrain bounces onto the ground here (a rock on a
         // shadowed trench floor gets what the floor gets from the sunlit walls).
         // Under glass the sky and the ground reach the receiver through it (`glass_enclosure`).
@@ -6140,6 +6807,20 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 indirect_spec = indirect_spec + coat_spec * coat_w;
             }
         }
+#ifndef FORWARD_TRIM
+        if (shading_model == 2u && tear_w > 1e-4 && have_ibl) {
+            let tear_rough = regia::utils::saturate(tear_r);
+            var pref_t = textureSampleLevel(prefilter_tex, ibl_samp, equirect_uv(refl), tear_rough * frame.extra.w).rgb * ibl_scale;
+#ifndef STUDIO_IBL_OFF
+            if (frame.env_ground_light.w > 0.5) {
+                pref_t = mix(pref_t, frame.env_ground_light.rgb, env_ground_reflection(in.world_position, refl, tear_rough, frame.env_ground));
+            }
+#endif
+            let env_t = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, tear_rough), 0.0).rg;
+            let tear_spec = pref_t * (vec3<f32>(regia::pbr::shading_models::eye_tear_f0()) * env_t.x + vec3<f32>(env_t.y));
+            indirect_spec += tear_spec * tear_w;
+        }
+#endif
         // Specular occlusion, applied once to the indirect specular (base, multi-scatter and
         // the coat lobe). Each estimate sees only some occluders, so the visible share is at
         // most each of them: the smallest of the AO form (contact scale; the always-on α form,
@@ -6384,7 +7065,11 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     // Scene-referred colour: lighting plus emissive, both in photometric units (lux / nits).
     // Exposure (EV100) is applied exactly once — here when the post stack is off, or in the
     // post exposure pass when it is on (the M13 terrain convention, `specs/13` § 6).
+#ifndef FORWARD_NO_CARD_MAPS
+    var scene_color = lit * card_visibility + emissive;
+#else
     var scene_color = lit + emissive;
+#endif
 #ifndef STUDIO_IBL_OFF
     if (frame.env_view.x > 0.5) {
         scene_color = lit;
@@ -6414,14 +7099,18 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #else
     let extinction_only = u32(material.alpha.x + 0.5) == 4u;
     if (media_on & extinction_only) {
-        var transmittance = 1.0 - regia::fog::fog_factor(
-            length(in.world_position - frame.camera_pos.xyz), in.world_position.y, frame.fog_params);
-        if (frame.fog_color.a > 0.5 && frame.fog_params.w > 0.5) {
-            // `fog_transmittance` honors the linear band (ADR-11644).
-            transmittance = regia::aerial::fog_transmittance(
-                frame.camera_pos.xyz, in.world_position, frame.fog_params);
+        let dist = length(in.world_position - frame.camera_pos.xyz);
+        if (regia::fog::fog_is_underwater(frame.fog_params)) {
+            scene_color *= regia::fog::underwater_transmittance(dist, frame.fog_params);
+        } else {
+            var transmittance = 1.0 - regia::fog::fog_factor(dist, in.world_position.y, frame.fog_params);
+            if (frame.fog_color.a > 0.5 && frame.fog_params.w > 0.5) {
+                // `fog_transmittance` honors the linear band (ADR-11644).
+                transmittance = regia::aerial::fog_transmittance(
+                    frame.camera_pos.xyz, in.world_position, frame.fog_params);
+            }
+            scene_color *= transmittance;
         }
-        scene_color *= transmittance;
     } else if (media_on & (frame.fog_color.a > 0.5)) {
 #endif
         // Aerial perspective (the default): in-scatter the horizon sky radiance, so
@@ -7292,12 +7981,17 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     } else if (background == 3u) {
         radiance = textureSampleLevel(background_tex, ibl_samp, equirect_uv(dir), 0.0).rgb * frame.post_exposure.z;
     }
-    // Linear distance fog (`FogMode::Linear`, ADR-11442) covers the sky as it covers a surface
-    // at the far plane (`params.y`): past the band's end the sky is the fog's colour, as a
-    // classic fogged sky dome. Exponential fog leaves the sky as it was.
-    // Not on Adreno (`FORWARD_TRIM`, ADR-12073), where a linear band draws no fog.
+    // Underwater Beer-Lambert medium (`UnderwaterFog`, ADR-14253) attenuates the sky at the far
+    // plane per channel toward the water in-scatter colour; linear distance fog (`FogMode::Linear`,
+    // ADR-11442) covers the sky at the far plane unless `airless` (`GPU_FOG_LINEAR_AIRLESS_FLAG`,
+    // ADR-14253) keeps sky pixels unfogged. Exponential fog leaves the sky as it was.
+    // Not on Adreno (`FORWARD_TRIM`, ADR-12073), where linear and underwater modes draw no fog.
 #ifndef FORWARD_TRIM
-    if (regia::fog::fog_is_linear(frame.fog_params)) {
+    if (regia::fog::fog_is_underwater(frame.fog_params)) {
+        let uw_radiance = frame.fog_color.rgb / max(frame.post_exposure.y, 1e-8);
+        let t = regia::fog::underwater_transmittance(frame.params.y, frame.fog_params);
+        radiance = mix(uw_radiance, radiance, t);
+    } else if (regia::fog::fog_linear_fogs_sky(frame.fog_params)) {
         let amount = regia::fog::linear_fog_amount(frame.params.y, frame.fog_params);
         radiance = mix(radiance, weather_inscatter(dir), amount);
     }

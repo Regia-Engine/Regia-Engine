@@ -64,6 +64,10 @@ struct GrassClassGpu {
     misc: vec4<f32>,
     // stream seed, mask layer, unused ×2.
     seed: vec4<u32>,
+    // xyz = season-map delta (c' - s), w = brightness. Zero with mode 0 leaves the colour.
+    season_delta: vec4<f32>,
+    // xyz = axis u, w = mode (above 0.5 runs the map on the blade colour).
+    season_axis: vec4<f32>,
 }
 
 struct GrassClasses {

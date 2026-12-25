@@ -22,7 +22,9 @@
 //! `JoinSocket`) and [`TestClock`] compile with `default-features = false` and no `ecs`, so a game
 //! that runs its own simulation can register with the relay and drive a member's
 //! [`crate::lobby::hub::JoinPlanDriver`] without linking `regia_ecs` (ADR-10376). `HostGame` and
-//! the `ServerHost` runtime stay behind `ecs`.
+//! the `ServerHost` runtime stay behind `ecs`. The `--relay` flow itself (local relay, registrar,
+//! port mapping, host check, relay report) is [`HostRelay`] in [`host_relay`], which `ServerHost`
+//! runs and which an ECS-free host runs beside `session::driver::SessionHostDriver` (ADR-16167).
 
 #[cfg(feature = "ecs")]
 pub mod config;
@@ -32,6 +34,7 @@ pub mod crash;
 mod ecs_host;
 #[cfg(feature = "ecs")]
 pub mod health;
+pub mod host_relay;
 pub mod join;
 #[cfg(feature = "ecs")]
 pub mod link_admin;
@@ -60,9 +63,14 @@ pub use config::{
     ServerSettings, resolve_config,
 };
 #[cfg(feature = "ecs")]
-pub use crash::{CrashCause, crash_exit_code, install_native_crash_exit};
+pub use crash::{
+    CRASH_RECORD_PREFIX, CrashCause, CrashVitals, crash_exit_code, crash_record_line, crash_vitals,
+    install_native_crash_exit, install_panic_exit, record_host_started, record_live_connections, record_tick,
+    write_crash_record,
+};
 #[cfg(feature = "ecs")]
 pub use health::{HealthServer, HealthSnapshot};
+pub use host_relay::{HostRelay, HostRelayError, HostRelayOptions};
 pub use join::{
     JoinError, JoinResolver, JoinTicket, LOCAL_RELAY_ALLOCATION_PORTS, LocalRelay, MappedCandidates,
     RelayRegistrar, RelaySpec, resolve_join_code,

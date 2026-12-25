@@ -687,3 +687,76 @@ fn full_body_ik_clears_clamped_when_the_root_moves_into_reach() {
         }
     }
 }
+
+/// Producer-to-consumer `FullBodyIk` graph evaluation + `anim.ik_report`: conflicting goals
+/// sharing `pelvis -> spine` settle on a symmetric compromise that is invariant when effector
+/// order is swapped, reports accurate worst residual and `clamped` through `graph_debug_with_ik`,
+/// and keeps deterministic output across repeated evaluations.
+#[test]
+fn kib_fullbody_ik_compromise_graph_eval_and_ik_report() {
+    let skeleton = rig();
+    let target_r = Vec3::new(-1.05, 1.15, -0.55);
+    let target_l = Vec3::new(1.05, 1.15, -0.55);
+
+    let graph_ab = AnimGraph {
+        parameters: params(),
+        root: body(
+            idle(),
+            vec![
+                effector("pelvis", "r_hand", "HandTarget", None),
+                effector("pelvis", "l_hand", "LeftTarget", None),
+            ],
+            8,
+        ),
+    };
+    let graph_ba = AnimGraph {
+        parameters: params(),
+        root: body(
+            idle(),
+            vec![
+                effector("pelvis", "l_hand", "LeftTarget", None),
+                effector("pelvis", "r_hand", "HandTarget", None),
+            ],
+            8,
+        ),
+    };
+    graph_ab.validate().expect("valid ab");
+    graph_ba.validate().expect("valid ba");
+
+    let mut p = graph_ab.default_parameters();
+    p.set_vec3("HandTarget", target_r);
+    p.set_vec3("LeftTarget", target_l);
+
+    let out_ab = run(&skeleton, &graph_ab, &p, true);
+    let out_ba = run(&skeleton, &graph_ba, &p, true);
+    assert_eq!(
+        out_ab.pose.rotations, out_ba.pose.rotations,
+        "graph evaluation must produce the same pose under swapped effector order"
+    );
+    assert_eq!(out_ab.pose.translations, input_pose(&skeleton).translations);
+    assert_eq!(out_ab.pose.scales, input_pose(&skeleton).scales);
+
+    let g = globals(&skeleton, &out_ab.pose);
+    let r_err = (position(g[R_HAND]) - target_r).length();
+    let l_err = (position(g[L_HAND]) - target_l).length();
+    assert!(
+        (r_err - l_err).abs() < 1e-3,
+        "symmetric conflicting goals must compromise equally: r={r_err}, l={l_err}"
+    );
+    let spine = position(g[SPINE]);
+    assert!(spine.x.abs() < 1e-3, "spine biased laterally: {spine:?}");
+    assert!(
+        spine.z < -0.05,
+        "spine should pitch forward toward centroid: {spine:?}"
+    );
+
+    let report_ab = graph_debug_with_ik(&graph_ab, &out_ab.instance, &p, &out_ab.reuse);
+    let report_ba = graph_debug_with_ik(&graph_ba, &out_ba.instance, &p, &out_ba.reuse);
+    let row_ab = report_ab.ik.first().expect("full_body_ik row");
+    let row_ba = report_ba.ik.first().expect("full_body_ik row");
+    assert_eq!(row_ab.kind, IkNodeKind::FullBodyIk);
+    assert!(row_ab.solved);
+    assert!((row_ab.residual - r_err.max(l_err)).abs() < 1e-5);
+    assert_eq!(row_ab.residual.to_bits(), row_ba.residual.to_bits());
+    assert_eq!(row_ab.clamped, row_ba.clamped);
+}

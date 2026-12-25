@@ -126,6 +126,13 @@ pub struct PlanarReflectionSettings {
     /// surface (a shore, a hull at the waterline, a displaced wave) does not leak a sliver of
     /// what lies under it into the reflection.
     pub clip_plane_bias: f32,
+    /// Draws the reflection with one cascade, a shadow map no larger than 512, half the local
+    /// shadow atlas, and no contact or extra directional shadows. The image is unchanged when
+    /// the main view already draws no shadows.
+    pub reduced_quality: bool,
+    /// Extra blur of the reflection, in screen radii per unit of perceptual roughness. `0`
+    /// keeps a single tap. A calm mirror stays sharp; a rougher surface softens.
+    pub roughness_blur: f32,
 }
 
 impl Default for PlanarReflectionSettings {
@@ -134,6 +141,8 @@ impl Default for PlanarReflectionSettings {
             resolution_scale: 0.5,
             max_distance: 150.0,
             clip_plane_bias: 0.02,
+            reduced_quality: false,
+            roughness_blur: 0.0,
         }
     }
 }
@@ -144,7 +153,7 @@ impl PlanarReflectionSettings {
 
     /// The settings with every value made usable: scale clamped to `MIN_SCALE..=1` (1 when not
     /// finite), distance at least 0 (0 when NaN, infinite means no limit), bias at least 0 (0
-    /// when not finite).
+    /// when not finite), blur at least 0 (0 when not finite). `reduced_quality` is kept.
     #[must_use]
     pub fn sanitized(self) -> Self {
         let finite_or = |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
@@ -157,6 +166,8 @@ impl PlanarReflectionSettings {
             resolution_scale: finite_or(self.resolution_scale, 1.0).clamp(Self::MIN_SCALE, 1.0),
             max_distance,
             clip_plane_bias: finite_or(self.clip_plane_bias, 0.0).max(0.0),
+            reduced_quality: self.reduced_quality,
+            roughness_blur: finite_or(self.roughness_blur, 0.0).max(0.0),
         }
     }
 
@@ -346,7 +357,9 @@ impl PlanarReflectionBudget {
 
     /// The budget of a render preset. Mobile and the Steam Deck draw none (a second view of
     /// the opaque world costs more than their frame has); Desktop Low draws one quarter-size
-    /// 1080p view's worth; High two full 1080p views; Ultra and Cinematic four.
+    /// 1080p view's worth; High, Ultra and Cinematic draw two full 1080p views. The profile's
+    /// `max_planar_reflectors` can lower or raise the view count; a `PlanarReflectionBudget`
+    /// resource replaces the whole row.
     #[must_use]
     pub fn for_preset(preset: crate::RenderProfilePreset) -> Self {
         use crate::RenderProfilePreset as Preset;
@@ -360,8 +373,8 @@ impl PlanarReflectionBudget {
                 max_texels: 2 * 1920 * 1080,
             },
             Preset::DesktopUltra | Preset::Cinematic => Self {
-                max_views: 4,
-                max_texels: 4 * 1920 * 1080,
+                max_views: 2,
+                max_texels: 2 * 1920 * 1080,
             },
             _ => Self::OFF,
         }
@@ -631,11 +644,21 @@ mod tests {
             resolution_scale: f32::NAN,
             max_distance: f32::NAN,
             clip_plane_bias: -1.0,
+            reduced_quality: true,
+            roughness_blur: f32::NAN,
         }
         .sanitized();
         assert_eq!(broken.resolution_scale, 1.0);
         assert_eq!(broken.max_distance, 0.0);
         assert_eq!(broken.clip_plane_bias, 0.0);
+        assert!(broken.reduced_quality);
+        assert_eq!(broken.roughness_blur, 0.0);
+        let negative = PlanarReflectionSettings {
+            roughness_blur: -2.0,
+            ..PlanarReflectionSettings::default()
+        }
+        .sanitized();
+        assert_eq!(negative.roughness_blur, 0.0);
     }
 
     fn request(id: u64, center: Vec3, half: f32, max_distance: f32) -> PlanarReflectionRequest {
@@ -645,9 +668,8 @@ mod tests {
             bounds_min: center - Vec3::new(half, 0.0, half),
             bounds_max: center + Vec3::new(half, 0.0, half),
             settings: PlanarReflectionSettings {
-                resolution_scale: 0.5,
                 max_distance,
-                clip_plane_bias: 0.02,
+                ..PlanarReflectionSettings::default()
             },
         }
     }
@@ -732,5 +754,38 @@ mod tests {
             PlanarReflectionBudget::OFF
         );
         assert!(PlanarReflectionBudget::for_preset(Preset::DesktopHigh).max_views > 0);
+        assert_eq!(
+            PlanarReflectionBudget::for_preset(Preset::DesktopUltra).max_views,
+            2
+        );
+        assert_eq!(
+            PlanarReflectionBudget::for_preset(Preset::Cinematic).max_texels,
+            2 * 1920 * 1080
+        );
+        assert_eq!(
+            crate::RenderProfile::from_preset(Preset::MobileLow).max_planar_reflectors,
+            0
+        );
+        assert_eq!(
+            crate::RenderProfile::from_preset(Preset::MobileHigh).max_planar_reflectors,
+            0
+        );
+        assert_eq!(
+            crate::RenderProfile::from_preset(Preset::Deck).max_planar_reflectors,
+            0
+        );
+        assert_eq!(
+            crate::RenderProfile::from_preset(Preset::DesktopLow).max_planar_reflectors,
+            1
+        );
+        assert_eq!(
+            crate::RenderProfile::from_preset(Preset::DesktopHigh).max_planar_reflectors,
+            2
+        );
+        assert_eq!(
+            crate::RenderProfile::from_preset(Preset::DesktopUltra).max_planar_reflectors,
+            2
+        );
+        assert_eq!(crate::cinematic::cinematic_profile().max_planar_reflectors, 2);
     }
 }

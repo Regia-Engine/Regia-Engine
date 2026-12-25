@@ -206,7 +206,7 @@ impl Compound {
 
         while top > 0 {
             top -= 1;
-            let node = self.nodes[stack[top]];
+            let node = &self.nodes[stack[top]];
             if !test_bounds_overlap(
                 node.bounds.lower,
                 node.bounds.upper,
@@ -234,12 +234,18 @@ impl Compound {
     /// Returns all overlapping child indices in ascending order.
     pub fn overlapping_children(&self, local_aabb: Aabb) -> Vec<usize> {
         let mut out = Vec::new();
+        self.overlapping_children_into(local_aabb, &mut out);
+        out
+    }
+
+    /// [`Compound::overlapping_children`] into a reused buffer, replacing its contents.
+    pub(crate) fn overlapping_children_into(&self, local_aabb: Aabb, out: &mut Vec<usize>) {
+        out.clear();
         self.visit_overlaps(local_aabb, &mut |idx| {
             out.push(idx);
             true
         });
         out.sort_unstable();
-        out
     }
 
     /// World AABB at `xf` (`b3ComputeCompoundAABB`).

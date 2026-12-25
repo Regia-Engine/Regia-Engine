@@ -1,0 +1,5 @@
+# Warm launch-to-play recordings (ADR-16417). One row per host, GPU and cold flag.
+# `--check` does not fail until three warm recordings exist. No rows are invented here.
+
+format_version = 1
+enforce_after = 3

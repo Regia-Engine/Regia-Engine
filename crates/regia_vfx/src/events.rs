@@ -202,6 +202,15 @@ pub fn child_init_for(emitter: &EmitterDef, instance: &VfxInstance, lod_scale: f
             // platform libm or the cone radii split between platforms.
             det_tan(angle.to_radians().clamp(0.0, 1.55)),
         ),
+        // The squared radii: the kernel draws the squared radius uniformly (uniform area).
+        ShapeDef::Ring { radius } => (
+            4.0,
+            0.0,
+            radius.min * radius.min,
+            radius.max * radius.max,
+            (0.0, 0.0, 0.0),
+            0.0,
+        ),
     };
     let (mode, cos_spread, speed, velocity2) = match &init.velocity.mode {
         VelocityMode::Radial { speed } => (0.0, 1.0, *speed, [0.0; 4]),
@@ -318,6 +327,12 @@ fn sample_local(init: &ChildInitGpu, s: u32) -> Vec3 {
             let phi = std::f32::consts::TAU * child_unit(s, 2);
             let (sin, cos) = det_sin_cos_f32(phi);
             Vec3::new(r * cos, r * sin, l)
+        }
+        4 => {
+            let r = lerp(init.shape[2], init.shape[3], child_unit(s, 0)).sqrt();
+            let phi = std::f32::consts::TAU * child_unit(s, 1);
+            let (sin, cos) = det_sin_cos_f32(phi);
+            Vec3::new(r * cos, r * sin, 0.0)
         }
         _ => Vec3::ZERO,
     }

@@ -347,6 +347,10 @@ pub(crate) fn scene_library() -> VfxLibrary {
             heat_haze: 0.0,
             ribbon: Default::default(),
             mesh: None,
+            texture: None,
+            uv_rects: Vec::new(),
+            material: None,
+            graph: None,
         },
     };
     let mut debris = emitter("debris", BlendMode::Alpha, 100.0, (1.0, 1.0));

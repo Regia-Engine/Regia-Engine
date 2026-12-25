@@ -112,7 +112,7 @@ rules for Windows:
 
 `.github/workflows/windows-dx12.yml` is defined for the owner's self-hosted runners and has not run:
 the `policy` job (no GPU, `WINDOWS_RUNNER=true`) runs these rules' tests and compiles the FXC and
-DXC paths; the `gpu` job (`WINDOWS_GPU_RUNNER=true`, a runner labeled `ferrite-gpu`) runs
+DXC paths; the `gpu` job (`WINDOWS_GPU_RUNNER=true`, a runner labeled `regia-gpu`) runs
 `cargo xtask windows-pass` and keeps the evidence folder, crash bundles and minidumps as an artifact.
 
 ## Native crash capture

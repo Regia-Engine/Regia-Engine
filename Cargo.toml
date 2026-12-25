@@ -2,10 +2,10 @@
 resolver = "3"
 members = ["crates/*", "xtask", "samples/*", "samples/*/android"]
 # Project templates (`regia new`) carry `{{placeholders}}` in `Cargo.toml.tmpl`: never workspace members.
-exclude = ["crates/regia_templates/templates", "vendor/lewton", "vendor/kira", "extensions/hello_panel", "vendor/naga", "vendor/wgpu-hal", "vendor/gilrs"]
+exclude = ["crates/regia_templates/templates", "vendor/lewton", "vendor/kira", "extensions/hello_panel", "vendor/naga", "vendor/wgpu-hal", "vendor/gilrs", "vendor/winit", "vendor/egui-wgpu", "vendor/egui"]
 
 [workspace.package]
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 rust-version = "1.98"
 license = "MPL-2.0"
@@ -101,6 +101,10 @@ regia_viewer_view = { path = "crates/regia_viewer_view" }
 regia_viewer_pack = { path = "crates/regia_viewer_pack" }
 regia_web = { path = "crates/regia_web" }
 regia_web_bridge = { path = "crates/regia_web_bridge" }
+# Live dials (ADR-16389): shipped baseline and a tick-queued overlay.
+regia_tune = { path = "crates/regia_tune" }
+# LAN bundle handoff (ADR-16512). Games depend on this crate directly.
+regia_handoff = { path = "crates/regia_handoff" }
 
 # --- ECS / reflection (pinned; see docs/03-workspace-and-dependencies.md "Upgrade policy") ---
 # Bevy 0.20 is the first line on glam 0.33, which rapier/kira require. Stable 0.20.0 (ADR-258).
@@ -395,6 +399,10 @@ csv = "1.4"
 opener = { version = "0.9", features = ["reveal"] }
 # LAN session discovery for co-editing (mDNS / DNS-SD). Its async and log features stay off.
 mdns-sd = { version = "0.22.1", default-features = false }
+# QR symbols for the pairing URI (ADR-16512). The `image` feature stays off.
+qrcode = { version = "0.14.1", default-features = false }
+# IPv4 addresses placed in the pairing URI. Same 0.15 line `mdns-sd` already requires.
+if-addrs = "0.15"
 # EBU R128 loudness (LUFS) meters. Pure Rust, so the runtime audio crates may use it too.
 ebur128 = "0.1.11"
 
@@ -483,3 +491,14 @@ wgpu-hal = { path = "vendor/wgpu-hal" }
 
 # ADR-11245: announce an unannounced backend pad before its input.
 gilrs = { path = "vendor/gilrs" }
+# Patched copy (ADR-15354): winit 0.30.13 plus the windowing fixes in
+# vendor/winit/REGIA-PATCHES.md. egui-winit builds this copy too.
+winit = { path = "vendor/winit" }
+
+# Patched copy (ADR-15385): fit the surface within the device's max 2D texture size and return
+# configure/renderer-creation errors instead of panicking, and skip (not panic on) a mesh upload
+# a lost device or full VRAM cannot stage; see vendor/egui-wgpu/REGIA-PATCHES.md.
+egui-wgpu = { path = "vendor/egui-wgpu" }
+# Patched copy (ADR-15385): re-requesting an already-focused widget keeps the in-progress IME
+# composition instead of interrupting it; see vendor/egui/REGIA-PATCHES.md.
+egui = { path = "vendor/egui" }

@@ -82,6 +82,7 @@ pub(crate) fn add_to_app(app: &mut App) {
     app.insert_resource(RenderStreamGate(gate));
     app.init_resource::<ProxyLoads>();
     app.init_resource::<VoxelProxyLoads>();
+    app.init_resource::<CanopyVoxelLoads>();
     app.init_resource::<HlodProxyShadows>();
     app.init_resource::<StreamRenderResidency>();
     app.add_systems(
@@ -92,6 +93,7 @@ pub(crate) fn add_to_app(app: &mut App) {
             shift_camera_history,
             load_proxies,
             load_voxel_proxies,
+            sync_canopy_medium_proxies.after(load_voxel_proxies),
             apply_proxy_shadows.after(load_proxies).after(load_voxel_proxies),
         )
             .after(PostUpdateSet::TransformPropagate),
@@ -371,6 +373,26 @@ fn load_proxies(
 #[derive(Resource, Default)]
 pub(crate) struct VoxelProxyLoads(Arc<Mutex<Vec<LoadedVoxelProxy>>>);
 
+/// One decoded `VoxelFarProxy` queued for the canopy density clipmap.
+type LoadedCanopyVoxel = (Entity, u32, Arc<crate::visbuffer::VoxelFarProxy>);
+
+/// Decoded `VoxelFarProxy` payloads queued alongside `VoxelProxyLoads` for the far-field canopy
+/// density clipmap (ADR-16450).
+#[derive(Resource, Default)]
+pub(crate) struct CanopyVoxelLoads(Arc<Mutex<Vec<LoadedCanopyVoxel>>>);
+
+/// Query filter for entities whose canopy proxy or transform changed.
+type ChangedCanopyProxy = Or<(
+    Added<CanopyVoxelProxy>,
+    Changed<CanopyVoxelProxy>,
+    Changed<GlobalTransform>,
+)>;
+
+/// Resident voxel far proxy attached to an HLOD voxel entity or canopy proxy entity for the
+/// far-field canopy density clipmap (ADR-16450).
+#[derive(Component, Clone, Debug)]
+pub struct CanopyVoxelProxy(pub Arc<crate::visbuffer::VoxelFarProxy>);
+
 /// A finished voxel proxy load: the entity, the tree node and the drawn surface, if it read.
 type LoadedVoxelProxy = (Entity, u32, Option<Arc<CpuMesh>>);
 
@@ -382,6 +404,7 @@ fn load_voxel_proxies(
     live: Query<&HlodProxyVoxels>,
     assets: Option<Res<AssetServer>>,
     loads: Res<VoxelProxyLoads>,
+    canopy_loads: Option<Res<CanopyVoxelLoads>>,
     mut residency: ResMut<HlodVoxelResidency>,
     mut commands: Commands,
 ) {
@@ -389,10 +412,18 @@ fn load_voxel_proxies(
         for (entity, proxy) in &added {
             let reader = assets.payload_reader();
             let (done, id, node) = (Arc::clone(&loads.0), AssetId(proxy.proxy), proxy.node);
+            let canopy_done = canopy_loads.as_ref().map(|c| Arc::clone(&c.0));
             regia_core::tasks::spawn_io(async move {
+                let mut decoded = None;
                 let mesh = match reader.read(id) {
                     Ok((bytes, _)) => match crate::visbuffer::VoxelFarProxy::from_cooked_file(&bytes) {
-                        Ok(voxels) => hlod_voxel_mesh(&voxels).map(Arc::new),
+                        Ok(voxels) => {
+                            let m = hlod_voxel_mesh(&voxels).map(Arc::new);
+                            if m.is_some() {
+                                decoded = Some(Arc::new(voxels));
+                            }
+                            m
+                        }
                         Err(error) => {
                             tracing::warn!(target: "regia_render", "HLOD voxel proxy {node}: {error}");
                             None
@@ -403,6 +434,12 @@ fn load_voxel_proxies(
                         None
                     }
                 };
+                if let (Some(c_done), Some(voxels)) = (canopy_done, decoded) {
+                    c_done
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((entity, node, voxels));
+                }
                 done.lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((entity, node, mesh));
@@ -426,6 +463,55 @@ fn load_voxel_proxies(
             proxy_shadow_pending(&mut commands, entity);
         }
     }
+    if let Some(canopy_loads) = canopy_loads {
+        let mut ready = std::mem::take(&mut *canopy_loads.0.lock().unwrap_or_else(PoisonError::into_inner));
+        ready.sort_by_key(|(entity, ..)| entity.index_u32());
+        for (entity, node, voxels) in ready {
+            if live.get(entity).is_ok_and(|proxy| proxy.node == node) {
+                commands.entity(entity).try_insert(CanopyVoxelProxy(voxels));
+            }
+        }
+    }
+}
+
+/// Publishes resident [`CanopyVoxelProxy`] entities to [`RuntimeRenderer`] whenever the resident
+/// set or their transforms change (ADR-16450).
+fn sync_canopy_medium_proxies(
+    all: Query<(Entity, &CanopyVoxelProxy, Option<&GlobalTransform>)>,
+    changed: Query<Entity, ChangedCanopyProxy>,
+    mut removed: RemovedComponents<CanopyVoxelProxy>,
+    mut renderer: Option<ResMut<RuntimeRenderer>>,
+    mut last_count: Local<usize>,
+) {
+    let Some(renderer) = renderer.as_mut() else {
+        return;
+    };
+    let count = all.iter().count();
+    let any_removed = removed.read().next().is_some();
+    let any_changed = changed.iter().next().is_some();
+    if !any_changed && !any_removed && count == *last_count {
+        return;
+    }
+    *last_count = count;
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut entries: Vec<(u32, crate::CanopyProxyInstance)> = all
+        .iter()
+        .map(|(entity, proxy, transform)| {
+            let model = transform.map_or(identity, |t| regia_core::glam::Mat4::from(t.0).to_cols_array_2d());
+            (
+                entity.index_u32(),
+                crate::CanopyProxyInstance::from_voxel_far_proxy(&proxy.0, model),
+            )
+        })
+        .collect();
+    entries.sort_by_key(|(idx, _)| *idx);
+    let proxies = entries.into_iter().map(|(_, p)| p).collect();
+    renderer.0.set_canopy_proxies(proxies);
 }
 
 /// The drawn surface of an HLOD voxel proxy (ADR-3253): its finest level as sub-voxel boxes (the
@@ -569,6 +655,13 @@ fn apply_proxy_shadows(
 #[cfg(test)]
 thread_local! {
     /// Vertices [`mesh_radius`] walked on this thread. A test resets it before a system run.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static MESH_RADIUS_VERTEX_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

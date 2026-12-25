@@ -188,6 +188,8 @@ pub mod editor_prefs;
 /// Prefab variants: create, register and edit `.variant.ron` files (ADR-2323).
 pub mod prefab_variant_edit;
 pub mod prefs_panel;
+/// Ranked causes in the Profiler window (ADR-16416).
+pub mod profiler_advise_list;
 /// The Profiler panel: flame view, GPU passes, capture files (ADR-2323).
 pub mod profiler_panel;
 pub mod project_settings_ext;
@@ -704,6 +706,8 @@ pub mod collab;
 pub mod agent_panel;
 /// Hosted agent session lifecycle and protocol.
 pub mod agent_sessions;
+/// Preview of a staged proposal: the calls run in an aborted transaction (ADR-16409).
+pub mod agent_staged_preview;
 // The project browser's per-project tags, thumbnails and search, and the New level dialog's
 // templates (`editor.recent_projects`, `editor.recent_projects_edit`, `editor.new_level`,
 // `editor.level_templates`; ADR-7856, `book/agents/project-browser.md`).
@@ -775,6 +779,8 @@ pub mod tool_windows;
 // Terrain ▸ Import source (ADR-8541): count-source preview, staged off-thread import, guarded apply,
 // cancel and reimport.
 pub mod terrain_source_import;
+// Terrain ▸ Erosion (ADR-16079): water carving and slope settling as a cancellable job, with its maps.
+pub mod terrain_erosion_job;
 // Terrain ▸ Overview (ADR-8596): registered overview bake as a cancellable job.
 pub mod terrain_overview_job;
 // The Match Rules panel: rule sets, playlists, the Game Rules picker (ADR-8738).
@@ -1066,3 +1072,65 @@ pub mod create_picks;
 pub mod dock_targets;
 // One-click conversion of mesh sources to virtual geometry (meshlets, ADR-15261).
 pub mod virtual_geometry;
+// Three-tier design tokens (primitives, semantic aliases, modes), hot-reload and WCAG 2.x contrast gate (ADR-15346).
+pub mod design_tokens;
+// Shared stroke sampler for every editor brush (ADR-15275).
+pub mod brush_stroke;
+// Linux pen probe: whether a pen should open through Xwayland (ADR-15275).
+pub mod pen_probe;
+
+pub mod terrain_cover;
+
+/// Input-driven terrain layer and scatter recipe tools.
+pub mod terrain_rules;
+
+// Token-styled buttons, text fields and status banners (ADR-16115).
+pub mod controls;
+
+// The editor line icons: house set plus editor additions, rasterized with resvg (`editor.icons`, ADR-16115).
+pub mod icons;
+
+// The main toolbar chrome: icon tool buttons, outlined clusters, the transform cluster and the
+// centered play cluster with an overflow menu (ADR-16180).
+pub mod toolbar_chrome;
+// Dock tab chrome from the theme tokens: strip, tab states, active indicator and quiet close
+// buttons (ADR-16180).
+pub mod dock_chrome;
+// Status bar meters: repaint rate, frame interval and resident memory in monospace numbers
+// (ADR-16180).
+pub mod status_chrome;
+// Filter chips: pill toggles with an optional icon for filter rows (ADR-16180).
+pub mod chip;
+// Spline cut-and-fill corridor tool in the Terrain panel (spec 82 § 16, ADR-16089).
+pub mod terrain_corridor;
+
+// Tree-row chrome: icon toggles, indent guides and the full-row hover and selection fill (ADR-16181).
+pub mod tree_rows;
+// Inspector chrome: section headers with component icons, vector axis tags and the number scrub track (ADR-16181).
+pub mod section_chrome;
+// Dialog chrome: the fixed dialog window, the footer row and its Primary, Secondary and Danger buttons (ADR-16181).
+pub mod dialog_chrome;
+// Diagnostics lines for hosted children that accept them (spec 146 § 10, ADR-16399).
+pub mod agent_diag_push;
+// Child-reported usage totals, the session budget gate, and provider quote estimates (ADR-16400).
+mod agent_usage;
+// Project brief: editor.brief_open and hosted brief lines (ADR-16398).
+pub mod project_brief;
+// Playtest checklists: manual and auto items, saved as an existing functional-test script (ADR-16410).
+pub mod playtest_checklist;
+// Launch-to-play stamp: process start through the first presented play frame (ADR-16417).
+pub mod launch_timing;
+// Per-entry before/after for edits applied outside staged review (`editor.activity_diff`).
+pub mod activity_diff;
+// Post-write checks after agent writes and Play hold (`validation.ron` v2, spec 32 § 14, ADR-16449).
+pub mod write_check;
+// Authored undo history entries, agent turns and project-wide history markers (spec 146 § 2, ADR-16448).
+pub mod agent_turns;
+pub mod history_author;
+pub mod history_markers;
+// Live Tuning dock: dials on a running game, through its agent server (ADR-16404).
+pub mod live_tuning;
+// Live Tuning pins: a field, script property, or setting stored as a user preset (ADR-16404).
+pub mod tune_pins;
+// Agent focus marker, changes outline and camera follow (spec 146 § 7, ADR-16516).
+pub mod agent_presence;

@@ -786,17 +786,19 @@ pub fn audio_mixer_panel(ui: &mut egui::Ui, world: &mut World) {
             e,
         );
     }
-    if program_rows(ui, &program) {
-        let mut panel = take_panel(world);
-        panel.request_program_reset();
-        world.insert_resource(panel);
-    }
-    crate::audio_acoustics_panel::acoustics_section(ui, world);
-    crate::audio_debug_panel::debug_section(ui, world);
     let mut requests: Vec<(String, EditRequest)> = Vec::new();
+    // The program, acoustics and debug sections scroll with the bus rows: in a short dock pane
+    // a separate rows area would be left only a sliver of height below them.
     egui::ScrollArea::vertical()
         .id_salt("audio-mixer-scroll")
         .show(ui, |ui| {
+            if program_rows(ui, &program) {
+                let mut panel = take_panel(world);
+                panel.request_program_reset();
+                world.insert_resource(panel);
+            }
+            crate::audio_acoustics_panel::acoustics_section(ui, world);
+            crate::audio_debug_panel::debug_section(ui, world);
             for (depth, bus, effective_muted, meter) in &rows {
                 ui.horizontal(|ui| {
                     ui.add_space(14.0 * *depth as f32);

@@ -43,6 +43,18 @@ pub struct EditorArgs {
     /// Exit after this many frames (a headless editor saves first, like on SIGTERM).
     #[arg(long, value_name = "N")]
     pub exit_after_frames: Option<u64>,
+    /// Open the project's default level and start play once it is loaded (ADR-16417).
+    #[arg(long)]
+    pub play_on_start: bool,
+    /// Presented play frames before exit, counting the first. Default 1. `0` acts as 1.
+    #[arg(long, value_name = "N")]
+    pub exit_after_play_frames: Option<u64>,
+    /// Write the launch-timing stamp here. The editor still exits after the play frames when this is omitted.
+    #[arg(long, value_name = "PATH")]
+    pub timing_stamp: Option<PathBuf>,
+    /// Record `cold: true` on the stamp. The page cache is dropped by a separate editor process.
+    #[arg(long)]
+    pub timing_cold: bool,
     /// The editor binary (default: `REGIA_EDITOR`, then `regia-editor` next to this `regia`, then
     /// on `PATH`).
     #[arg(long, value_name = "FILE")]
@@ -108,6 +120,20 @@ pub fn editor_argv(args: &EditorArgs, project: &Path) -> Vec<String> {
     if let Some(frames) = args.exit_after_frames {
         argv.push("--exit-after-frames".to_string());
         argv.push(frames.to_string());
+    }
+    if args.play_on_start {
+        argv.push("--play-on-start".to_string());
+    }
+    if let Some(frames) = args.exit_after_play_frames {
+        argv.push("--exit-after-play-frames".to_string());
+        argv.push(frames.to_string());
+    }
+    if let Some(stamp) = &args.timing_stamp {
+        argv.push("--timing-stamp".to_string());
+        argv.push(stamp.display().to_string());
+    }
+    if args.timing_cold {
+        argv.push("--timing-cold".to_string());
     }
     argv
 }
@@ -222,6 +248,10 @@ mod tests {
             no_gpu: false,
             game: None,
             exit_after_frames: None,
+            play_on_start: false,
+            exit_after_play_frames: None,
+            timing_stamp: None,
+            timing_cold: false,
             editor_bin: None,
         }
     }
@@ -274,6 +304,26 @@ mod tests {
                 "game",
                 "--exit-after-frames",
                 "3"
+            ]
+        );
+        let timed = EditorArgs {
+            play_on_start: true,
+            exit_after_play_frames: Some(1),
+            timing_stamp: Some("stamp.json".into()),
+            timing_cold: true,
+            ..args()
+        };
+        assert_eq!(
+            editor_argv(&timed, project),
+            [
+                "--project",
+                "/p",
+                "--play-on-start",
+                "--exit-after-play-frames",
+                "1",
+                "--timing-stamp",
+                "stamp.json",
+                "--timing-cold"
             ]
         );
     }

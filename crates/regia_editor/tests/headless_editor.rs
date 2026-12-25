@@ -457,7 +457,8 @@ fn parity16_launch_profiles_agent_smoke() {
     let profile = json!({
         "name":"Reuse", "target":"android", "build_profile":"dev", "cook":"incremental",
         "package":false, "device":"parity16-test-device", "start_level":null,
-        "extra_arguments":["--seed", "7"]
+        "extra_arguments":["--seed", "7"],
+        "program": null, "working_directory": null, "environment": []
     });
     let saved = call(
         &mut client,

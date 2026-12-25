@@ -18,6 +18,8 @@
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_ecs::prelude::*;
+use regia_net::NetExternalStats;
+use regia_net::external_replication::ExternalByteBy;
 use regia_net::session::NetSession;
 use regia_net::session::conditioner::{SESSION_CONDITIONER_PRESETS, SessionConditioner};
 use regia_net::session::lifecycle::HostOptions;
@@ -338,6 +340,7 @@ pub fn net_panel(ui: &mut egui::Ui, world: &mut World) {
     let mut net = world.remove_resource::<PieNet>().unwrap_or_default();
     let action = draw(ui, &mut net);
     world.insert_resource(net);
+    draw_external_byte_table(ui, world);
     crate::pie_instances::settings_panel(ui, world);
     match action {
         PanelAction::None => {}
@@ -372,6 +375,193 @@ pub fn net_panel_with(ui: &mut egui::Ui, world: &mut World, device: Option<&regi
             crate::pie_worlds::clients_panel(ui, world, device);
             crate::pie_packets::packets_panel(ui, world);
         });
+}
+
+/// One row of the external-replication byte table.
+#[derive(Clone, Debug, PartialEq)]
+struct ExternalByteTableRow {
+    label: String,
+    peer: u32,
+    key: String,
+    bits: u64,
+    est_bytes: u64,
+    records: u64,
+    share: f64,
+}
+
+/// Column the external-replication table sorts by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExternalByteColumn {
+    Label,
+    Peer,
+    Key,
+    Bits,
+    EstBytes,
+    Records,
+    Share,
+}
+
+/// Sort and `by` for the external-replication table. Kept on the world so it survives a repaint.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+struct ExternalByteTableSort {
+    column: ExternalByteColumn,
+    descending: bool,
+    by: ExternalByteBy,
+}
+
+impl Default for ExternalByteTableSort {
+    fn default() -> Self {
+        Self {
+            column: ExternalByteColumn::EstBytes,
+            descending: true,
+            by: ExternalByteBy::Field,
+        }
+    }
+}
+
+impl ExternalByteTableSort {
+    fn click(&mut self, column: ExternalByteColumn) {
+        if self.column == column {
+            self.descending = !self.descending;
+            return;
+        }
+        self.column = column;
+        self.descending = !matches!(
+            column,
+            ExternalByteColumn::Label | ExternalByteColumn::Peer | ExternalByteColumn::Key
+        );
+    }
+}
+
+/// Whether a published byte profile exists. The table stays hidden until one does.
+fn external_profile_published(stats: Option<&NetExternalStats>) -> bool {
+    stats.is_some_and(|stats| {
+        stats
+            .query_byte_profile(None, None, ExternalByteBy::Field, None)
+            .is_ok()
+    })
+}
+
+/// Sorts `rows` by `column`. Equal keys keep their previous order.
+fn sort_external_byte_rows(rows: &mut [ExternalByteTableRow], column: ExternalByteColumn, descending: bool) {
+    rows.sort_by(|a, b| {
+        let (primary, tie) = match column {
+            ExternalByteColumn::Label => (a.label.cmp(&b.label).then(a.peer.cmp(&b.peer)), a.key.cmp(&b.key)),
+            ExternalByteColumn::Peer => (a.peer.cmp(&b.peer), a.key.cmp(&b.key)),
+            ExternalByteColumn::Key => (a.key.cmp(&b.key), a.label.cmp(&b.label)),
+            ExternalByteColumn::Bits => (a.bits.cmp(&b.bits), a.key.cmp(&b.key)),
+            ExternalByteColumn::EstBytes => (a.est_bytes.cmp(&b.est_bytes), a.key.cmp(&b.key)),
+            ExternalByteColumn::Records => (a.records.cmp(&b.records), a.key.cmp(&b.key)),
+            ExternalByteColumn::Share => (a.share.total_cmp(&b.share), a.key.cmp(&b.key)),
+        };
+        let primary = if descending { primary.reverse() } else { primary };
+        primary.then(tie)
+    });
+}
+
+fn heading(base: String, column: ExternalByteColumn, sort: &ExternalByteTableSort) -> String {
+    if sort.column != column {
+        return base;
+    }
+    let mark = if sort.descending { "↓" } else { "↑" };
+    format!("{base} {mark}")
+}
+
+/// The "External replication" table. No-ops until a profile snapshot is published.
+fn draw_external_byte_table(ui: &mut egui::Ui, world: &mut World) {
+    if !external_profile_published(world.get_resource::<NetExternalStats>()) {
+        return;
+    }
+    if world.get_resource::<ExternalByteTableSort>().is_none() {
+        world.insert_resource(ExternalByteTableSort::default());
+    }
+    let mut sort = world
+        .remove_resource::<ExternalByteTableSort>()
+        .unwrap_or_default();
+    ui.separator();
+    ui.strong(tr!("ed-pie-net-ext-title", "External replication"));
+    ui.horizontal(|ui| {
+        ui.label(tr!("ed-pie-net-ext-by", "By"));
+        if ui
+            .selectable_label(
+                sort.by == ExternalByteBy::Field,
+                tr!("ed-pie-net-ext-field", "field"),
+            )
+            .clicked()
+        {
+            sort.by = ExternalByteBy::Field;
+        }
+        if ui
+            .selectable_label(
+                sort.by == ExternalByteBy::Class,
+                tr!("ed-pie-net-ext-class", "class"),
+            )
+            .clicked()
+        {
+            sort.by = ExternalByteBy::Class;
+        }
+        if ui
+            .selectable_label(
+                sort.by == ExternalByteBy::Kind,
+                tr!("ed-pie-net-ext-kind", "kind"),
+            )
+            .clicked()
+        {
+            sort.by = ExternalByteBy::Kind;
+        }
+    });
+    let by = sort.by;
+    let mut rows = Vec::new();
+    if let Some(stats) = world.get_resource::<NetExternalStats>()
+        && let Ok(views) = stats.query_byte_profile(None, None, by, None)
+    {
+        for (label, view) in views {
+            let peer = view.peer;
+            for row in view.rows {
+                rows.push(ExternalByteTableRow {
+                    label: label.clone(),
+                    peer,
+                    key: row.key,
+                    bits: row.bits,
+                    est_bytes: row.est_bytes,
+                    records: row.records,
+                    share: row.share,
+                });
+            }
+        }
+    }
+    sort_external_byte_rows(&mut rows, sort.column, sort.descending);
+    egui::Grid::new("pie-net-ext-bytes").striped(true).show(ui, |ui| {
+        let headers = [
+            (ExternalByteColumn::Label, tr!("ed-pie-net-ext-label", "Label")),
+            (ExternalByteColumn::Peer, tr!("ed-pie-net-ext-peer", "Peer")),
+            (ExternalByteColumn::Key, tr!("ed-pie-net-ext-key", "Key")),
+            (ExternalByteColumn::Bits, tr!("ed-pie-net-ext-bits", "Bits")),
+            (ExternalByteColumn::EstBytes, tr!("ed-pie-net-ext-bytes", "Bytes")),
+            (
+                ExternalByteColumn::Records,
+                tr!("ed-pie-net-ext-records", "Records"),
+            ),
+            (ExternalByteColumn::Share, tr!("ed-pie-net-ext-share", "Share")),
+        ];
+        for (column, title) in headers {
+            if ui.button(heading(title, column, &sort)).clicked() {
+                sort.click(column);
+            }
+        }
+        ui.end_row();
+        for row in &rows {
+            ui.label(&row.label);
+            ui.label(row.peer.to_string());
+            ui.label(&row.key);
+            ui.label(row.bits.to_string());
+            ui.label(row.est_bytes.to_string());
+            ui.label(row.records.to_string());
+            ui.label(format!("{:.1}", row.share * 100.0));
+            ui.end_row();
+        }
+    });
+    world.insert_resource(sort);
 }
 
 fn draw(ui: &mut egui::Ui, net: &mut PieNet) -> PanelAction {
@@ -937,5 +1127,39 @@ mod tests {
             world.resource::<PieNet>().running(),
             "drawing does not stop the session"
         );
+        assert!(
+            !external_profile_published(world.get_resource::<NetExternalStats>()),
+            "the headless session publishes no external byte profile"
+        );
+        assert!(world.get_resource::<ExternalByteTableSort>().is_none());
+    }
+
+    #[test]
+    fn external_byte_rows_sort_by_bytes_then_by_key() {
+        let row = |key: &str, bytes: u64| ExternalByteTableRow {
+            label: "sim".to_owned(),
+            peer: 4,
+            key: key.to_owned(),
+            bits: bytes,
+            est_bytes: bytes,
+            records: 1,
+            share: 0.0,
+        };
+        let mut rows = vec![row("a", 10), row("c", 30), row("b", 30)];
+        sort_external_byte_rows(&mut rows, ExternalByteColumn::EstBytes, true);
+        assert_eq!(rows[0].key, "b");
+        assert_eq!(rows[1].key, "c");
+        assert_eq!(rows[2].key, "a");
+        sort_external_byte_rows(&mut rows, ExternalByteColumn::Key, false);
+        assert_eq!(rows[0].key, "a");
+        assert_eq!(rows[2].key, "c");
+        let mut sort = ExternalByteTableSort::default();
+        assert!(sort.descending);
+        assert_eq!(sort.column, ExternalByteColumn::EstBytes);
+        sort.click(ExternalByteColumn::Key);
+        assert!(!sort.descending);
+        sort.click(ExternalByteColumn::EstBytes);
+        assert!(sort.descending);
+        assert!(!external_profile_published(None));
     }
 }

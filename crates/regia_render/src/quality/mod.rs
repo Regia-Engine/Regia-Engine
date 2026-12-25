@@ -13,10 +13,18 @@
 //!
 //! Persisting the choice and never overriding the player's own is the framework's job
 //! (`regia_framework::auto_quality`); this module is pure policy plus the render-side probe.
+//! On Android and iOS a total RAM of 4 GiB or less caps the detected tier at Mobile Low
+//! (`mobile_ram`, ADR-16401).
 
+mod mobile_ram;
 mod probe;
 mod profile_name;
 
+pub(crate) use mobile_ram::install as install_low_memory_step;
+pub use mobile_ram::{
+    IosQualityTier, LowMemoryClock, LowMemoryLedger, LowMemoryStepDown, RAM_CEILING_MIB, STEP_DOWN_EVENTS,
+    STEP_DOWN_WINDOW_MS, ios_quality_tier,
+};
 #[cfg(test)]
 use probe::ProbeRun;
 pub(crate) use probe::probe_start_allowed;
@@ -208,6 +216,19 @@ impl QualityTier {
             Self::VeryLow | Self::Low => RenderProfilePreset::DesktopLow,
             Self::Medium | Self::High => RenderProfilePreset::DesktopHigh,
             Self::Ultra => RenderProfilePreset::DesktopUltra,
+        }
+    }
+
+    /// Skin scatter path this tier is meant to use (ADR-15479): the screen-space separable blur
+    /// from Medium up, the in-shader pre-integrated falloff on Low, Mobile and Deck. Applying a
+    /// tier does not set it; the host passes it to [`crate::FrameRenderer::set_skin_scatter`]. The
+    /// blur still runs only when the profile's `subsurface_scattering` is on. Presets leave that
+    /// switch off, so selecting a tier does not turn the pass on by itself.
+    #[must_use]
+    pub const fn skin_scatter(self) -> crate::subsurface::SkinScatterPath {
+        match self {
+            Self::Medium | Self::High | Self::Ultra => crate::subsurface::SkinScatterPath::Screen,
+            _ => crate::subsurface::SkinScatterPath::PreIntegrated,
         }
     }
 
@@ -557,6 +578,17 @@ pub struct AdapterProfile {
     /// name and the serialized key stay `android`.
     #[serde(default)]
     pub android: bool,
+    /// Physical RAM in MiB, `None` when the OS did not report it (ADR-16401). The phone ceiling
+    /// reads this after the GPU table.
+    #[serde(default)]
+    pub total_ram_mib: Option<u64>,
+    /// The process is an iOS build. Distinct from [`Self::android`], which is set for every
+    /// phone OS (ADR-16401).
+    #[serde(default)]
+    pub ios: bool,
+    /// iOS Simulator (`target_abi = "sim"`). A Linux test sets this by hand (ADR-16401).
+    #[serde(default)]
+    pub ios_simulator: bool,
 }
 
 const fn default_texture_2d() -> u32 {
@@ -591,6 +623,9 @@ impl AdapterProfile {
             block_compression: true,
             timestamps: true,
             android: false,
+            total_ram_mib: None,
+            ios: false,
+            ios_simulator: false,
         }
     }
 
@@ -621,6 +656,10 @@ impl AdapterProfile {
             block_compression: features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
             timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
             android: crate::MOBILE_OS,
+            // Read once per process. A test that injects RAM sets `total_ram_mib` itself.
+            total_ram_mib: crate::low_memory::system_ram_mib().filter(|mib| *mib > 0),
+            ios: cfg!(target_os = "ios"),
+            ios_simulator: cfg!(all(target_os = "ios", target_abi = "sim")),
         }
     }
 
@@ -976,7 +1015,7 @@ pub struct Detection {
 /// Picks a tier for `adapter` from `table` (see [`GpuTierTable`]).
 #[must_use]
 pub fn detect(adapter: &AdapterProfile, table: &GpuTierTable) -> Detection {
-    let (mut tier, rule, evidence, note) = match table.rules.iter().find(|r| r.matches(adapter)) {
+    let (mut tier, mut rule, mut evidence, mut note) = match table.rules.iter().find(|r| r.matches(adapter)) {
         Some(row) => (
             row.tier,
             row.id.clone(),
@@ -1009,11 +1048,13 @@ pub fn detect(adapter: &AdapterProfile, table: &GpuTierTable) -> Detection {
             tier = lower;
         }
     }
-    let platform = tier.for_platform(adapter.android);
+    // `ios` is a phone OS even when a caller left the historical `android` flag unset.
+    let platform = tier.for_platform(adapter.android || adapter.ios);
     if platform != tier {
         caps.push(format!("{tier} → {platform}: platform"));
         tier = platform;
     }
+    mobile_ram::apply_mobile_caps(&mut tier, &mut rule, &mut evidence, &mut note, &mut caps, adapter);
     let mut what = adapter.name.clone();
     match (adapter.class, adapter.vram_label()) {
         (DeviceClass::Integrated | DeviceClass::Cpu | DeviceClass::Virtual, _) => {

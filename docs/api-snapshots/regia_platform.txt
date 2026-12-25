@@ -52,7 +52,7 @@ CleanExitReport impl Debug	#[cfg(has_window)] derive(Debug)
 CleanExitReport impl Default	#[cfg(has_window)] derive(Default)
 CleanExitReport impl Eq	#[cfg(has_window)] derive(Eq)
 CleanExitReport impl PartialEq	#[cfg(has_window)] derive(PartialEq)
-CleanExitSettings	#[cfg(has_window)] pub struct CleanExitSettings { pub gpu_idle_timeout: Duration, pub device_drop_timeout: Duration, pub watchdog: Option<Duration>, pub watchdog_exit_code: i32, pub hide_windows: bool, pub slow_drop_warning: Duration, pub world_drop_deadline: Option<Duration>, pub compile_wait: Duration }
+CleanExitSettings	#[cfg(has_window)] pub struct CleanExitSettings { pub gpu_idle_timeout: Duration, pub device_drop_timeout: Duration, pub watchdog: Option<Duration>, pub watchdog_exit_code: i32, pub hide_windows: bool, pub slow_drop_warning: Duration, pub world_drop_deadline: Option<Duration>, pub compile_wait: Duration, pub skip_gpu_teardown: bool }
 CleanExitSettings impl Clone	#[cfg(has_window)] derive(Clone)
 CleanExitSettings impl Debug	#[cfg(has_window)] derive(Debug)
 CleanExitSettings impl Default	#[cfg(has_window)] impl Default for CleanExitSettings
@@ -71,7 +71,7 @@ ClosePolicy impl Copy	derive(Copy)
 ClosePolicy impl Debug	derive(Debug)
 ClosePolicy impl Default	impl Default for ClosePolicy
 ClosePolicy impl Resource	derive(Resource)
-CursorCalls	pub struct CursorCalls { pub grab_calls: u64, pub last_grab: CursorGrab, pub visible_calls: u64, pub last_visible: bool }
+CursorCalls	pub struct CursorCalls { pub grab_calls: u64, pub last_grab: CursorGrab, pub visible_calls: u64, pub last_visible: bool, pub image_creates: u64, pub image_calls: u64, pub last_image_custom: bool }
 CursorCalls impl Clone	derive(Clone)
 CursorCalls impl Copy	derive(Copy)
 CursorCalls impl Debug	derive(Debug)
@@ -167,6 +167,25 @@ CursorGrabState::for_backend	pub const fn for_backend(_: CursorGrabBackend) -> S
 CursorGrabState::is_fallback	pub const fn is_fallback(&self) -> bool
 CursorGrabState::record_applied	pub fn record_applied(&mut self, _: CursorGrabApplied, _: bool)
 CursorGrabState::record_error	pub fn record_error(&mut self, _: CursorGrabError, _: bool)
+CursorImage	pub struct CursorImage { .. }
+CursorImage impl Clone	derive(Clone)
+CursorImage impl Debug	impl Debug for CursorImage
+CursorImage impl Eq	derive(Eq)
+CursorImage impl Hash	impl Hash for CursorImage
+CursorImage impl PartialEq	impl PartialEq for CursorImage
+CursorImage::hotspot	pub fn hotspot(&self) -> (u32, u32)
+CursorImage::new	pub fn new(_: impl Into<std::sync::Arc<[u8]>>, _: (u32, u32), _: (u32, u32)) -> Result<Self, CursorImageError>
+CursorImage::rgba	pub fn rgba(&self) -> &[u8]
+CursorImage::size	pub fn size(&self) -> (u32, u32)
+CursorImageError	pub enum CursorImageError { BadSize { size: (u32, u32) }, BadLength { expected: usize, actual: usize }, HotspotOutside { hotspot: (u32, u32), size: (u32, u32) } }
+CursorImageError impl Clone	derive(Clone)
+CursorImageError impl Copy	derive(Copy)
+CursorImageError impl Debug	derive(Debug)
+CursorImageError impl Display	impl Display for CursorImageError
+CursorImageError impl Eq	derive(Eq)
+CursorImageError impl Error	impl Error for CursorImageError
+CursorImageError impl PartialEq	derive(PartialEq)
+CursorImageError::code	pub fn code(&self) -> &'static str
 CursorMoved	pub struct CursorMoved { pub window: Entity, pub position: (f64, f64), pub timestamp: InputTimestamp }
 CursorMoved impl Clone	derive(Clone)
 CursorMoved impl Copy	derive(Copy)
@@ -317,6 +336,13 @@ FlushOutcome impl Clone	#[cfg(has_window)] derive(Clone)
 FlushOutcome impl Debug	#[cfg(has_window)] derive(Debug)
 FlushOutcome impl Eq	#[cfg(has_window)] derive(Eq)
 FlushOutcome impl PartialEq	#[cfg(has_window)] derive(PartialEq)
+FocusWindow	pub struct FocusWindow { pub window: Entity }
+FocusWindow impl Clone	derive(Clone)
+FocusWindow impl Copy	derive(Copy)
+FocusWindow impl Debug	derive(Debug)
+FocusWindow impl Eq	derive(Eq)
+FocusWindow impl Message	derive(Message)
+FocusWindow impl PartialEq	derive(PartialEq)
 FocusedWindow	#[cfg(has_window)] pub struct FocusedWindow(pub Option<Entity>);
 FocusedWindow impl Clone	#[cfg(has_window)] derive(Clone)
 FocusedWindow impl Copy	#[cfg(has_window)] derive(Copy)
@@ -334,7 +360,12 @@ FullscreenPlan impl Debug	derive(Debug)
 FullscreenPlan impl Eq	derive(Eq)
 FullscreenPlan impl PartialEq	derive(PartialEq)
 FullscreenWindow	#[cfg(has_window)] pub trait FullscreenWindow { fn is_fullscreen(&self) -> bool; fn leave_fullscreen(&self); .. }
-GamepadAxis	pub enum GamepadAxis { LeftStickX, LeftStickY, RightStickX, RightStickY, LeftTrigger, RightTrigger, DPadX, DPadY }
+GPU_SHUTDOWN_STAGES	#[cfg(has_window)] pub const GPU_SHUTDOWN_STAGES: [&str; 4]
+GPU_STAGE_BUFFERS	#[cfg(has_window)] pub const GPU_STAGE_BUFFERS: &str
+GPU_STAGE_DEVICE	#[cfg(has_window)] pub const GPU_STAGE_DEVICE: &str
+GPU_STAGE_PIPELINES	#[cfg(has_window)] pub const GPU_STAGE_PIPELINES: &str
+GPU_STAGE_SURFACE	#[cfg(has_window)] pub const GPU_STAGE_SURFACE: &str
+GamepadAxis	pub enum GamepadAxis { LeftStickX, LeftStickY, RightStickX, RightStickY, LeftTrigger, RightTrigger, DPadX, DPadY, Raw(u32) }
 GamepadAxis impl Clone	derive(Clone)
 GamepadAxis impl Copy	derive(Copy)
 GamepadAxis impl Debug	derive(Debug)
@@ -345,13 +376,14 @@ GamepadAxis impl Ord	derive(Ord)
 GamepadAxis impl PartialEq	derive(PartialEq)
 GamepadAxis impl PartialOrd	derive(PartialOrd)
 GamepadAxis impl Serialize	derive(Serialize)
+GamepadAxis::raw_code	pub const fn raw_code(self) -> Option<u32>
 GamepadAxisChanged	pub struct GamepadAxisChanged { pub device: u64, pub axis: GamepadAxis, pub value: f32 }
 GamepadAxisChanged impl Clone	derive(Clone)
 GamepadAxisChanged impl Copy	derive(Copy)
 GamepadAxisChanged impl Debug	derive(Debug)
 GamepadAxisChanged impl Message	derive(Message)
 GamepadAxisChanged impl PartialEq	derive(PartialEq)
-GamepadButton	pub enum GamepadButton { South, East, West, North, LeftShoulder, RightShoulder, LeftTrigger, RightTrigger, LeftStick, RightStick, DPadUp, DPadDown, DPadLeft, DPadRight, Start, Select, Mode }
+GamepadButton	pub enum GamepadButton { South, East, West, North, LeftShoulder, RightShoulder, LeftTrigger, RightTrigger, LeftStick, RightStick, DPadUp, DPadDown, DPadLeft, DPadRight, Start, Select, Mode, Raw(u32) }
 GamepadButton impl Clone	derive(Clone)
 GamepadButton impl Copy	derive(Copy)
 GamepadButton impl Debug	derive(Debug)
@@ -362,6 +394,7 @@ GamepadButton impl Ord	derive(Ord)
 GamepadButton impl PartialEq	derive(PartialEq)
 GamepadButton impl PartialOrd	derive(PartialOrd)
 GamepadButton impl Serialize	derive(Serialize)
+GamepadButton::raw_code	pub const fn raw_code(self) -> Option<u32>
 GamepadButtonChanged	pub struct GamepadButtonChanged { pub device: u64, pub button: GamepadButton, pub state: ButtonState, pub value: f32 }
 GamepadButtonChanged impl Clone	derive(Clone)
 GamepadButtonChanged impl Copy	derive(Copy)
@@ -390,6 +423,9 @@ GamepadMotion impl Copy	derive(Copy)
 GamepadMotion impl Debug	derive(Debug)
 GamepadMotion impl Message	derive(Message)
 GamepadMotion impl PartialEq	derive(PartialEq)
+GpuStageTimer	#[cfg(has_window)] pub struct GpuStageTimer { .. }
+GpuStageTimer impl Drop	#[cfg(has_window)] impl Drop for GpuStageTimer
+GpuStageTimer::enter	#[cfg(has_window)] pub fn enter(_: &'static str) -> Self
 GpuWorker	pub struct GpuWorker { .. }
 GpuWorker impl Debug	impl Debug for GpuWorker
 GpuWorker impl Drop	impl Drop for GpuWorker
@@ -464,6 +500,13 @@ KeepScreenOn impl Default	derive(Default)
 KeepScreenOn impl Eq	derive(Eq)
 KeepScreenOn impl PartialEq	derive(PartialEq)
 KeepScreenOn impl Resource	derive(Resource)
+KeySynthetic	pub struct KeySynthetic { pub window: Entity, pub input: bevy_ecs::message::MessageId<KeyboardInput> }
+KeySynthetic impl Clone	derive(Clone)
+KeySynthetic impl Copy	derive(Copy)
+KeySynthetic impl Debug	derive(Debug)
+KeySynthetic impl Eq	derive(Eq)
+KeySynthetic impl Message	derive(Message)
+KeySynthetic impl PartialEq	derive(PartialEq)
 KeyboardInput	pub struct KeyboardInput { pub window: Entity, pub physical_key: String, pub logical_key: String, pub state: ButtonState, pub repeat: bool, pub timestamp: InputTimestamp }
 KeyboardInput impl Clone	derive(Clone)
 KeyboardInput impl Debug	derive(Debug)
@@ -536,6 +579,7 @@ LocaleHints::flag_value	pub fn flag_value(&self) -> Option<String>
 LocaleHints::isolated	pub fn isolated() -> Self
 LocaleHints::os_value	pub fn os_value(&self) -> Option<String>
 MANIFEST_IOS_ORIENTATION	pub const MANIFEST_IOS_ORIENTATION: &str
+MAX_CURSOR_IMAGE_SIZE	pub const MAX_CURSOR_IMAGE_SIZE: u32
 MIN_WINDOW_LOGICAL_SIZE	pub const MIN_WINDOW_LOGICAL_SIZE: (f64, f64)
 MONITOR_NOT_FOUND	pub const MONITOR_NOT_FOUND: &str
 MemoryFootprint	pub struct MemoryFootprint { pub footprint_bytes: u64, pub available_bytes: Option<u64> }
@@ -632,6 +676,29 @@ MouseWheel impl Copy	derive(Copy)
 MouseWheel impl Debug	derive(Debug)
 MouseWheel impl Message	derive(Message)
 MouseWheel impl PartialEq	derive(PartialEq)
+NATIVE_PAD_AXES	pub const NATIVE_PAD_AXES: [u32; 12]
+NativeKeyCode	pub enum NativeKeyCode { Android(u32), MacOs(u16), Windows(u16), Xkb(u32), Unidentified }
+NativeKeyCode impl Clone	derive(Clone)
+NativeKeyCode impl Copy	derive(Copy)
+NativeKeyCode impl Debug	derive(Debug)
+NativeKeyCode impl Eq	derive(Eq)
+NativeKeyCode impl Hash	derive(Hash)
+NativeKeyCode impl PartialEq	derive(PartialEq)
+NativeKeyInput	pub struct NativeKeyInput { pub window: Entity, pub code: NativeKeyCode, pub state: ButtonState, pub repeat: bool, pub timestamp: InputTimestamp }
+NativeKeyInput impl Clone	derive(Clone)
+NativeKeyInput impl Copy	derive(Copy)
+NativeKeyInput impl Debug	derive(Debug)
+NativeKeyInput impl Eq	derive(Eq)
+NativeKeyInput impl Message	derive(Message)
+NativeKeyInput impl PartialEq	derive(PartialEq)
+NativePadAxes	pub struct NativePadAxes { pub device: i32, pub values: [f32; NATIVE_PAD_AXES.len()], pub flat: [f32; NATIVE_PAD_AXES.len()] }
+NativePadAxes impl Clone	derive(Clone)
+NativePadAxes impl Copy	derive(Copy)
+NativePadAxes impl Debug	derive(Debug)
+NativePadAxes impl PartialEq	derive(PartialEq)
+NativePadAxes::STRIDE	pub const STRIDE: usize
+NativePadAxes::axis	pub fn axis(&self, _: u32) -> Option<f32>
+NativePadAxes::from_snapshot	pub fn from_snapshot(_: &[f32]) -> Vec<Self>
 OCCLUDED_ACQUIRES_HIDE	#[cfg(has_window)] pub const OCCLUDED_ACQUIRES_HIDE: u32
 OccludedAcquires	#[cfg(has_window)] pub struct OccludedAcquires(pub u32);
 OccludedAcquires impl Clone	#[cfg(has_window)] derive(Clone)
@@ -650,6 +717,8 @@ OsInfo impl Eq	derive(Eq)
 OsInfo impl PartialEq	derive(PartialEq)
 OsInfo impl Resource	derive(Resource)
 OsInfo::detect	pub fn detect() -> Self
+OsInfo::total_ram_mib	pub fn total_ram_mib(&self) -> Option<u64>
+OsInfo::with_ram_bytes	pub fn with_ram_bytes(_: u64) -> Self
 OsKeymap	pub struct OsKeymap { .. }
 OsKeymap impl Clone	derive(Clone)
 OsKeymap impl Debug	derive(Debug)
@@ -672,6 +741,11 @@ PauseOnFocusLoss impl Default	derive(Default)
 PauseOnFocusLoss impl Eq	derive(Eq)
 PauseOnFocusLoss impl PartialEq	derive(PartialEq)
 PauseOnFocusLoss impl Resource	derive(Resource)
+PickRequest	pub struct PickRequest { .. }
+PickRequest impl Debug	derive(Debug)
+PickRequest::is_done	pub fn is_done(&self) -> bool
+PickRequest::poll	pub fn poll(&mut self) -> Option<PickResult>
+PickResult	pub type PickResult = Result<Option<(String, std::fs::File)>, ServiceError>
 PlatformCaps	#[non_exhaustive] pub struct PlatformCaps { .. }
 PlatformCaps impl Clone	derive(Clone)
 PlatformCaps impl Copy	derive(Copy)
@@ -745,6 +819,14 @@ QuitRequest impl Copy	derive(Copy)
 QuitRequest impl Debug	derive(Debug)
 QuitRequest impl Eq	derive(Eq)
 QuitRequest impl PartialEq	derive(PartialEq)
+RenderFramesSkipped	pub struct RenderFramesSkipped { pub frames: u64 }
+RenderFramesSkipped impl Clone	derive(Clone)
+RenderFramesSkipped impl Component	derive(Component)
+RenderFramesSkipped impl Copy	derive(Copy)
+RenderFramesSkipped impl Debug	derive(Debug)
+RenderFramesSkipped impl Default	derive(Default)
+RenderFramesSkipped impl Eq	derive(Eq)
+RenderFramesSkipped impl PartialEq	derive(PartialEq)
 RumbleRequest	pub struct RumbleRequest { pub device: u64, pub strength: f32, pub duration: std::time::Duration }
 RumbleRequest impl Clone	derive(Clone)
 RumbleRequest impl Copy	derive(Copy)
@@ -816,6 +898,10 @@ SoftwareRenderer impl Default	#[cfg(has_window)] derive(Default)
 SoftwareRenderer impl Eq	#[cfg(has_window)] derive(Eq)
 SoftwareRenderer impl PartialEq	#[cfg(has_window)] derive(PartialEq)
 SoftwareRenderer impl Resource	#[cfg(has_window)] derive(Resource)
+StageCapture	#[cfg(has_window)] pub struct StageCapture { .. }
+StageCapture impl Drop	#[cfg(has_window)] impl Drop for StageCapture
+StageCapture::names	#[cfg(has_window)] pub fn names(&self) -> Vec<&'static str>
+StageCapture::start	#[cfg(has_window)] pub fn start() -> Self
 SurfaceAudit	pub struct SurfaceAudit { .. }
 SurfaceAudit impl Clone	derive(Clone)
 SurfaceAudit impl Debug	derive(Debug)
@@ -870,6 +956,13 @@ SystemThemeChanged impl Debug	derive(Debug)
 SystemThemeChanged impl Eq	derive(Eq)
 SystemThemeChanged impl Message	derive(Message)
 SystemThemeChanged impl PartialEq	derive(PartialEq)
+TextTyped	pub struct TextTyped { pub window: Entity, pub text: String }
+TextTyped impl Clone	derive(Clone)
+TextTyped impl Debug	derive(Debug)
+TextTyped impl Eq	derive(Eq)
+TextTyped impl Message	derive(Message)
+TextTyped impl PartialEq	derive(PartialEq)
+TextTyped::from_key	pub fn from_key(_: Entity, _: Option<&str>, _: ButtonState, _: bool) -> Option<Self>
 ThermalOverride	pub struct ThermalOverride(pub Option<ThermalState>);
 ThermalOverride impl Clone	derive(Clone)
 ThermalOverride impl Copy	derive(Copy)
@@ -1027,7 +1120,7 @@ WheelUnit impl Copy	derive(Copy)
 WheelUnit impl Debug	derive(Debug)
 WheelUnit impl Eq	derive(Eq)
 WheelUnit impl PartialEq	derive(PartialEq)
-Window	pub struct Window { pub title: String, pub logical_size: (f64, f64), pub mode: WindowMode, pub monitor: Option<crate::MonitorSelector>, pub present_mode: PresentMode, pub resizable: bool, pub decorations: bool, pub cursor_visible: bool, pub cursor_grab: CursorGrab, pub ime_enabled: bool, pub app_id: Option<String>, pub physical_size: (u32, u32), pub scale_factor: f64 }
+Window	pub struct Window { pub title: String, pub logical_size: (f64, f64), pub mode: WindowMode, pub monitor: Option<crate::MonitorSelector>, pub present_mode: PresentMode, pub resizable: bool, pub decorations: bool, pub cursor_visible: bool, pub cursor_grab: CursorGrab, pub ime_enabled: bool, pub app_id: Option<String>, pub physical_size: (u32, u32), pub scale_factor: f64, pub cursor_image: Option<CursorImage> }
 Window impl Clone	derive(Clone)
 Window impl Component	derive(Component)
 Window impl Debug	derive(Debug)
@@ -1052,10 +1145,19 @@ WindowFocused impl PartialEq	derive(PartialEq)
 WindowHandles	#[cfg(has_window)] pub struct WindowHandles { .. }
 WindowHandles impl Clone	#[cfg(has_window)] derive(Clone)
 WindowHandles impl Default	#[cfg(has_window)] derive(Default)
+WindowHandles impl FocusOs	#[cfg(has_window)] impl FocusOs for WindowHandles
 WindowHandles impl Resource	#[cfg(has_window)] derive(Resource)
 WindowHandles::get	#[cfg(has_window)] pub fn get(&self, _: Entity) -> Option<&Arc<winit::window::Window>>
 WindowHandles::iter	#[cfg(has_window)] pub fn iter(&self) -> impl Iterator<Item = (Entity, &Arc<winit::window::Window>)>
 WindowHandles::request_user_attention	#[cfg(has_window)] pub fn request_user_attention(&self, _: Entity) -> bool
+WindowMinimized	pub struct WindowMinimized { pub minimized: bool }
+WindowMinimized impl Clone	derive(Clone)
+WindowMinimized impl Component	derive(Component)
+WindowMinimized impl Copy	derive(Copy)
+WindowMinimized impl Debug	derive(Debug)
+WindowMinimized impl Default	derive(Default)
+WindowMinimized impl Eq	derive(Eq)
+WindowMinimized impl PartialEq	derive(PartialEq)
 WindowMode	pub enum WindowMode { Windowed, BorderlessFullscreen, ExclusiveFullscreen(crate::VideoModeRequest) }
 WindowMode impl Clone	derive(Clone)
 WindowMode impl Copy	derive(Copy)
@@ -1066,6 +1168,32 @@ WindowMode impl PartialEq	derive(PartialEq)
 WindowMode impl Reflect	derive(Reflect)
 WindowMode::is_fullscreen	pub fn is_fullscreen(self) -> bool
 WindowMode::name	pub fn name(self) -> &'static str
+WindowOccluded	pub struct WindowOccluded { pub window: Entity, pub occluded: bool }
+WindowOccluded impl Clone	derive(Clone)
+WindowOccluded impl Copy	derive(Copy)
+WindowOccluded impl Debug	derive(Debug)
+WindowOccluded impl Eq	derive(Eq)
+WindowOccluded impl Message	derive(Message)
+WindowOccluded impl PartialEq	derive(PartialEq)
+WindowOcclusion	pub struct WindowOcclusion { pub occluded: bool }
+WindowOcclusion impl Clone	derive(Clone)
+WindowOcclusion impl Component	derive(Component)
+WindowOcclusion impl Copy	derive(Copy)
+WindowOcclusion impl Debug	derive(Debug)
+WindowOcclusion impl Default	derive(Default)
+WindowOcclusion impl Eq	derive(Eq)
+WindowOcclusion impl PartialEq	derive(PartialEq)
+WindowPresent	pub struct WindowPresent { .. }
+WindowPresent impl Clone	derive(Clone)
+WindowPresent impl Component	derive(Component)
+WindowPresent impl Copy	derive(Copy)
+WindowPresent impl Debug	derive(Debug)
+WindowPresent impl Default	derive(Default)
+WindowPresent impl Eq	derive(Eq)
+WindowPresent impl PartialEq	derive(PartialEq)
+WindowPresent::consume_reconfigure	pub fn consume_reconfigure(&mut self) -> bool
+WindowPresent::note_occluded_acquire	pub fn note_occluded_acquire(&mut self, _: &mut RenderFramesSkipped)
+WindowPresent::skip	pub fn skip(&self) -> bool
 WindowRefusal	pub struct WindowRefusal { pub code: &'static str, pub requested_size: (f64, f64), pub requested_mode: WindowMode }
 WindowRefusal impl Clone	derive(Clone)
 WindowRefusal impl Debug	derive(Debug)
@@ -1205,6 +1333,7 @@ alt_menu	pub mod alt_menu
 alt_menu::install	#[cfg(has_window)] pub fn install(_: &winit::window::Window) -> std::io::Result<()>
 alt_menu::swallows_message	pub fn swallows_message(_: u32, _: usize, _: isize) -> bool
 apply_cursor_grab	#[cfg(has_window)] pub fn apply_cursor_grab(_: &crate::OsWindow, _: CursorGrab) -> Result<CursorGrabApplied, CursorGrabError>
+apply_present_skip	pub fn apply_present_skip(_: Query<(&WindowOcclusion, Option<&WindowMinimized>, &mut WindowPresent, &mut RenderFramesSkipped)>)
 apply_transition	pub fn apply_transition(_: &mut App, _: LifecycleEvent)
 arm_exit_watchdog	#[cfg(has_window)] pub fn arm_exit_watchdog(_: Duration, _: i32) -> ExitWatchdog
 asset_packs	pub mod asset_packs
@@ -1627,6 +1756,31 @@ gamepad_rumble	#[cfg(target_arch = "wasm32")] pub fn gamepad_rumble(_: i32, _: f
 gamepad_rumble	#[cfg(target_os = "android")] pub fn gamepad_rumble(_: i32, _: f32, _: Duration) -> Result<(), ServiceError>
 gpu_suspended	pub fn gpu_suspended() -> bool
 gpu_workers	pub fn gpu_workers() -> &'static GpuWorkers
+handoff	pub mod handoff
+handoff::EXTRA_MANIFEST	pub const EXTRA_MANIFEST: &str
+handoff::IMPORT_BUNDLE_ACTION	pub const IMPORT_BUNDLE_ACTION: &str
+handoff::PendingImportIntent	pub struct PendingImportIntent { pub uri: String, pub manifest_json: Option<String> }
+handoff::PendingImportIntent impl Clone	derive(Clone)
+handoff::PendingImportIntent impl Debug	derive(Debug)
+handoff::PendingImportIntent impl Eq	derive(Eq)
+handoff::PendingImportIntent impl PartialEq	derive(PartialEq)
+handoff::ScannerState	pub enum ScannerState { Idle, Scanning, Scanned, Cancelled, Failed }
+handoff::ScannerState impl Clone	derive(Clone)
+handoff::ScannerState impl Copy	derive(Copy)
+handoff::ScannerState impl Debug	derive(Debug)
+handoff::ScannerState impl Default	derive(Default)
+handoff::ScannerState impl Eq	derive(Eq)
+handoff::ScannerState impl PartialEq	derive(PartialEq)
+handoff::ScannerState::as_str	pub const fn as_str(self) -> &'static str
+handoff::ScannerState::from_code	pub const fn from_code(_: i32) -> Self
+handoff::inbox_dir	pub fn inbox_dir() -> Option<PathBuf>
+handoff::open_content_uri	pub fn open_content_uri(_: &str) -> Result<std::fs::File, ServiceError>
+handoff::reset_scanner	pub fn reset_scanner() -> Result<(), ServiceError>
+handoff::scanner_error	pub fn scanner_error() -> Result<Option<String>, ServiceError>
+handoff::scanner_state	pub fn scanner_state() -> Result<ScannerState, ServiceError>
+handoff::start_code_scanner	pub fn start_code_scanner() -> Result<(), ServiceError>
+handoff::take_import_intent	pub fn take_import_intent() -> Result<Option<PendingImportIntent>, ServiceError>
+handoff::take_scanned_code	pub fn take_scanned_code() -> Result<Option<String>, ServiceError>
 hid	#[cfg(not(target_os = "android"))] pub mod hid
 hid::HidDevice	#[cfg(not(target_os = "android"))] pub struct HidDevice { .. }
 hid::HidDevice impl Debug	#[cfg(not(target_os = "android"))] derive(Debug)
@@ -1845,6 +1999,9 @@ native_crash::start_records	#[cfg(target_os = "macos")] pub fn start_records(_: 
 native_crash::take_collected	#[cfg(target_os = "android")] pub fn take_collected() -> Option<CollectedRecord>
 native_crash::take_collected	#[cfg(target_os = "macos")] pub fn take_collected() -> Option<CollectedRecord>
 native_crash::thread_name	#[cfg(windows)] pub fn thread_name(_: u32) -> Option<String>
+native_pad_axes	#[cfg(not(any(target_os = "android", target_arch = "wasm32")))] pub fn native_pad_axes() -> Option<Vec<crate::NativePadAxes>>
+native_pad_axes	#[cfg(target_arch = "wasm32")] pub fn native_pad_axes() -> Option<Vec<crate::NativePadAxes>>
+native_pad_axes	#[cfg(target_os = "android")] pub fn native_pad_axes() -> Option<Vec<crate::NativePadAxes>>
 network	pub mod network
 network::active_network_metered	pub fn active_network_metered() -> Result<Option<bool>, ServiceError>
 note_exit_started	pub fn note_exit_started()
@@ -1893,6 +2050,7 @@ paths::saved_games_dir	#[cfg(not(target_os = "android"))] pub fn saved_games_dir
 paths::set_data_dir	pub fn set_data_dir(_: Option<PathBuf>)
 paths::user_dir	#[cfg(not(target_os = "android"))] pub fn user_dir() -> Option<PathBuf>
 paths::user_dir	#[cfg(target_os = "android")] pub fn user_dir() -> Option<PathBuf>
+pick_document	pub fn pick_document(_: &[&str]) -> PickRequest
 plan_cursor_grab	pub const fn plan_cursor_grab(_: CursorGrab, _: CursorGrabBackend) -> CursorGrabPlan
 plan_fullscreen	pub fn plan_fullscreen(_: WindowMode, _: Option<&MonitorSelector>, _: bool, _: Option<&'static str>, _: &[MonitorInfo], _: Option<usize>) -> Result<FullscreenPlan, &'static str>
 plan_window_mode	pub fn plan_window_mode(_: WindowMode, _: bool) -> Result<WindowMode, &'static str>
@@ -1948,7 +2106,9 @@ run_fast_exit_flush	#[cfg(has_window)] pub fn run_fast_exit_flush(_: &mut World)
 run_headless_with_fast_exit	#[cfg(has_window)] pub fn run_headless_with_fast_exit(_: App) -> AppExit
 set_access_observer	pub fn set_access_observer(_: VfsAccessObserver) -> bool
 set_gpu_suspended	pub fn set_gpu_suspended(_: bool)
+set_shutdown_stage_recording	#[cfg(has_window)] pub fn set_shutdown_stage_recording(_: bool)
 set_web_canvas	#[cfg(target_arch = "wasm32")] pub fn set_web_canvas(_: Option<web_sys::HtmlCanvasElement>)
+shutdown_stage_recording	#[cfg(has_window)] pub fn shutdown_stage_recording() -> bool
 sleep	pub mod sleep
 sleep::ClockReading	pub struct ClockReading { pub awake: Duration, pub boot: Duration }
 sleep::ClockReading impl Clone	derive(Clone)

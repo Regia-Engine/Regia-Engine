@@ -37,10 +37,31 @@ struct Counting;
 thread_local! {
     /// Whether this thread's allocations count toward the frame: the drawing thread and the
     /// renderer's encode workers.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static COUNTED: Cell<bool> = const { Cell::new(false) };
     /// Depth of the layer calls this thread is inside (its allocations are the layer's).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static IN_LAYER: Cell<u32> = const { Cell::new(0) };
     /// The layer call this thread is inside (an index into [`CALLS`]).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CALL: Cell<usize> = const { Cell::new(0) };
 }
 /// The layer's calls, for the per-call breakdown the test prints.

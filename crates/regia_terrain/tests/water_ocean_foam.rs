@@ -380,7 +380,7 @@ fn lingering_foam_and_the_rescale_show_in_the_frame() {
 fn floater_height(world: &mut World, x: f32, z: f32) -> Option<f32> {
     let mut state: SystemState<WaterQuery> = SystemState::new(world);
     let query = state.get(world).ok()?;
-    query.surface(x, z).map(|(_, s)| s.height)
+    query.surface(x, z, None).map(|(_, s)| s.height)
 }
 
 /// On Low a floater rides the drawn water when queries follow the tier: at every vertex near the

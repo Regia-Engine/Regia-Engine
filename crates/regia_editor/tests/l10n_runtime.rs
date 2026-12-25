@@ -1038,6 +1038,217 @@ fn rtl_inspector_mirrors_columns_and_anchors_tooltips() {
     );
 }
 
+/// The text runs of the row labeled `label`, left to right, each with its bounds and clip
+/// rectangle: every run in the label's panel on the label's line.
+fn row_runs(shapes: &[egui::epaint::ClippedShape], label: &str) -> Vec<(String, egui::Rect, egui::Rect)> {
+    let mut runs: Vec<(String, egui::Rect, egui::Rect)> = shapes
+        .iter()
+        .flat_map(|clipped| {
+            collect_texts(std::slice::from_ref(clipped))
+                .into_iter()
+                .map(|(text, rect)| (text, rect, clipped.clip_rect))
+        })
+        .collect();
+    let Some((_, line, pane)) = runs.iter().find(|(text, _, _)| text == label).cloned() else {
+        return Vec::new();
+    };
+    runs.retain(|(_, rect, clip)| *clip == pane && (rect.center().y - line.center().y).abs() < 8.0);
+    runs.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+    runs
+}
+
+/// The Inspector's button rows wrap, so they do not stretch the panel past its pane, and the
+/// three rows of a Transform show whole in the default layout, in both reading directions: no text
+/// of a row is cut at the pane's edge or drawn over its neighbor.
+#[test]
+fn inspector_vector_lanes_stay_inside_the_pane() {
+    let size = egui::vec2(1600.0, 1000.0);
+    let mut ed = Editor::new("l10n_inspector_lanes", false);
+    let entity = ed
+        .world()
+        .spawn((
+            regia_scene::prelude::Name::new("Hero"),
+            regia_scene::transform::Transform::from_translation(regia_core::math::Vec3::new(1.25, 2.5, 3.75)),
+        ))
+        .id();
+    ed.world()
+        .get_resource_or_insert_with(regia_editor::selection::Selection::default)
+        .select_only(&[entity]);
+    ed.shell.open_panel(regia_editor::shell::Panel::Inspector);
+    for language in ["en", "ar-XB"] {
+        ed.call("editor.set_language", json!({ "language": language }))
+            .expect("set_language");
+        let mut shapes = Vec::new();
+        for _ in 0..4 {
+            shapes = ed.pass_shapes(size, Vec::new());
+        }
+        for (label, values) in [
+            ("translation", ["1.25", "2.50", "3.75"]),
+            ("rotation", ["rx", "ry", "rz"]),
+            ("scale", ["1.00", "1.00", "1.00"]),
+        ] {
+            let row = row_runs(&shapes, label);
+            let drawn: Vec<&str> = row
+                .iter()
+                .map(|(text, _, _)| text.trim())
+                .filter(|text| values.contains(text))
+                .collect();
+            assert_eq!(drawn, values, "{language}: the lanes of {label}: {row:?}");
+            for (text, rect, clip) in &row {
+                assert!(
+                    rect.left() >= clip.left() - 0.5 && rect.right() <= clip.right() + 0.5,
+                    "{language}: `{text}` of {label} is cut at the pane's edge: {row:?}"
+                );
+            }
+            for pair in row.windows(2) {
+                assert!(
+                    pair[0].1.right() <= pair[1].1.left() + 0.5,
+                    "{language}: `{}` of {label} is drawn over `{}`: {row:?}",
+                    pair[0].0,
+                    pair[1].0
+                );
+            }
+        }
+    }
+}
+
+/// The narrowest a docked pane gets by dragging its separator: egui_dock keeps each side of a split
+/// at least `SeparatorStyle::extra` points wide, and the editor keeps that default.
+const NARROWEST_DOCK_PANE: f32 = 175.0;
+
+/// Wheels the scroll area under the first run `label` until that run sits at the top of its clip
+/// rectangle (or the area stops moving), letting each scroll settle; the shapes of the last pass.
+fn scroll_run_to_top(ed: &mut Editor, size: egui::Vec2, label: &str) -> Vec<egui::epaint::ClippedShape> {
+    let wheel = |dy: f32| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let find = |shapes: &[egui::epaint::ClippedShape]| {
+        shapes.iter().find_map(|clipped| {
+            collect_texts(std::slice::from_ref(clipped))
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| (rect, clipped.clip_rect))
+        })
+    };
+    let mut shapes = ed.pass_shapes(size, Vec::new());
+    let mut last_top = f32::NAN;
+    for _ in 0..8 {
+        let Some((rect, clip)) = find(&shapes) else {
+            break;
+        };
+        let need = rect.top() - clip.top() - 4.0;
+        if need <= 0.5 || rect.top() == last_top {
+            break;
+        }
+        last_top = rect.top();
+        // Over the label column, clear of the value fields.
+        let at = egui::pos2(clip.left() + 4.0, clip.center().y);
+        ed.pass_shapes(size, vec![egui::Event::PointerMoved(at)]);
+        ed.pass_shapes(size, vec![egui::Event::PointerMoved(at), wheel(-need)]);
+        for _ in 0..30 {
+            ed.pass_shapes(size, Vec::new());
+        }
+        ed.pass_shapes(size, vec![egui::Event::PointerGone]);
+        shapes = ed.pass_shapes(size, Vec::new());
+    }
+    shapes
+}
+
+/// A Transform's three rows show whole in a narrow Inspector: at 1280x800 (the pane is about 240
+/// points wide) and in a window where the Inspector's dock leaf is at the narrowest a separator
+/// drag leaves it, in both reading directions, every lane's prefix and number lies inside the pane
+/// and no two overlap. Rows that stack their lanes make the Transform taller than the pane shows,
+/// so the Inspector is scrolled to put the Transform's first row at its top.
+#[test]
+fn inspector_transform_rows_fit_a_narrow_inspector() {
+    let mut ed = Editor::new("l10n_inspector_narrow", false);
+    let entity = ed
+        .world()
+        .spawn((
+            regia_scene::prelude::Name::new("Hero"),
+            regia_scene::transform::Transform::from_translation(regia_core::math::Vec3::new(1.25, 2.5, 3.75)),
+        ))
+        .id();
+    ed.world()
+        .get_resource_or_insert_with(regia_editor::selection::Selection::default)
+        .select_only(&[entity]);
+    ed.shell.open_panel(regia_editor::shell::Panel::Inspector);
+    // The default layout gives the Inspector 0.24 of the 0.83 the Outliner leaves: 880 points of
+    // window put its leaf at the dock's minimum.
+    for (size, narrowest) in [
+        (egui::vec2(1280.0, 800.0), false),
+        (egui::vec2(880.0, 700.0), true),
+    ] {
+        for language in ["en", "ar-XB"] {
+            ed.call("editor.set_language", json!({ "language": language }))
+                .expect("set_language");
+            for _ in 0..4 {
+                ed.pass_shapes(size, Vec::new());
+            }
+            let shapes = scroll_run_to_top(&mut ed, size, "translation");
+            let runs: Vec<(String, egui::Rect, egui::Rect)> = shapes
+                .iter()
+                .flat_map(|clipped| {
+                    collect_texts(std::slice::from_ref(clipped))
+                        .into_iter()
+                        .map(|(text, rect)| (text, rect, clipped.clip_rect))
+                })
+                .collect();
+            let Some((_, _, pane)) = runs.iter().find(|(text, _, _)| text == "translation").cloned() else {
+                panic!("{language} at {size:?}: the Inspector draws no translation row");
+            };
+            if narrowest {
+                assert!(
+                    pane.width() <= NARROWEST_DOCK_PANE,
+                    "{language}: the Inspector is {} points wide, wider than the narrowest dock pane",
+                    pane.width()
+                );
+            }
+            let lanes = ["x", "y", "z", "rx", "ry", "rz", "1.25", "2.50", "3.75", "1.00"];
+            let drawn: Vec<&(String, egui::Rect, egui::Rect)> = runs
+                .iter()
+                .filter(|(text, _, clip)| *clip == pane && lanes.contains(&text.trim()))
+                .collect();
+            for (lane, count) in [
+                ("x", 2),
+                ("y", 2),
+                ("z", 2),
+                ("rx", 1),
+                ("ry", 1),
+                ("rz", 1),
+                ("1.25", 1),
+                ("2.50", 1),
+                ("3.75", 1),
+                ("1.00", 3),
+            ] {
+                let found = drawn.iter().filter(|(text, _, _)| text.trim() == lane).count();
+                assert_eq!(
+                    found, count,
+                    "{language} at {size:?}: `{lane}` is drawn {found} times in the Inspector: {drawn:?}"
+                );
+            }
+            for (text, rect, _) in &drawn {
+                assert!(
+                    pane.expand(0.5).contains_rect(*rect),
+                    "{language} at {size:?}: `{text}` leaves the {:?} pane: {rect:?}",
+                    pane.size()
+                );
+            }
+            for (index, (text, rect, _)) in drawn.iter().enumerate() {
+                for (other, other_rect, _) in &drawn[index + 1..] {
+                    assert!(
+                        !rect.shrink(0.5).intersects(other_rect.shrink(0.5)),
+                        "{language} at {size:?}: `{text}` {rect:?} is drawn over `{other}` {other_rect:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Removes every bracketed `[…]` span (a pseudo-localized message, placeables included) from
 /// `text`; what is left was not resolved through the editor catalog.
 fn outside_brackets(text: &str) -> String {

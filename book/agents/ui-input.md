@@ -316,3 +316,70 @@ app.add_systems(Update, vi_nav_keys.before(regia_ui::focus::ui_focus_navigation)
 
 The arrows and Enter keep working beside it. Reading the `Menu` input context for navigation is a later item. Tested by
 `crates/regia_ui/tests/nav_keymap.rs`.
+
+## Who took my input
+
+`input.route_trace`, `input.route_query` and `input.route_why` read a session ring of press, release and stick-threshold
+edges (spec 11 § 11, ADR-16405). The ring is off until a caller turns it on. It lives in memory for this session.
+Recordings and replays do not store the rows. There is no format change.
+
+`input.route_trace { enable, frames?, devices? }` turns recording on or off. Mutating; permission `edit_scene`.
+
+- `enable` (boolean, required): `true` starts recording. `false` drops the buffer, so a later query sees no rows and
+  the buffer's capacity is back at zero.
+- `frames` (integer): how many frames to keep. Default 600. `1` to `3600`.
+- `devices` (list of strings): `keyboard`, `gamepad`, `pointer`, `touch`. Absent records all four. An empty list or an
+  unknown name is `input_trace_bad_params`. Injection is recorded whenever the ring is on. It is not a device name and
+  is not filtered by `devices`.
+
+Returns `{ enabled, frames, devices, records }`. `records` is how many rows are stored, not the rows. `devices` is the
+filter in the order keyboard, gamepad, pointer, touch.
+
+`input.route_query { since_frame?, until_frame?, action?, physical?, limit? }` returns rows. Read; permission `read`.
+`since_frame` and `until_frame` are inclusive. `action` keeps a row whose action is that name, whose physical source
+is bound to it, or whose physical is `inject:<action>`. `physical` is an exact physical name. `limit` is the most
+recent rows to return, oldest first. Default 200. `0` or a value above 200 is `input_trace_bad_params`. A query while
+the ring is off is `input_trace_off`.
+
+A row is `{ frame, step, device, physical, edge, route, action, consumer }`. `edge` is `pressed` or `released`. `route`
+is a list of hops in evaluation order. Each hop is `{ stage, name, result, priority, mode, widget }`. Unused fields are
+null.
+
+| Stage | When it is written | `result` |
+|---|---|---|
+| `pointer_gate` | Every recorded edge | `passed`, or `consumed` when pointer claims or the pointer gate hid the device from the contexts that ran |
+| `ui_layer` | After the focus pass, when UI is installed | `passed`. `mode` is `ui_only`, `ui_and_game` or `game_only`. `name` is the top layer's accessible label, or `layer` |
+| `ui_focus` | Same pass | `consumed` when focus navigation took that physical this frame, otherwise `passed`. `widget` is the focused entity id when something is focused |
+| `context` | One hop per enabled context, highest priority first | `matched`, `unbound`, `blocked_by_consume_lower` or `not_reached`. `priority` is the context priority. A context that is not enabled is absent, not an `unbound` hop |
+| `action` | When a context matched, or the edge is an injection | The phase written into `Actions`: `started`, `ongoing`, `triggered`, `completed`, `canceled` or `idle` |
+
+`consumer` is `{ stage, name, widget }` for the stage that stopped the edge, or null when the edge reached no binding
+and nothing else took it. A UI-only layer does not stop the action map. It can take the edge at `ui_focus` and a
+higher context can still match. A pause screen stops gameplay by disabling the `Gameplay` context, so that context
+does not appear in `route`.
+
+`input.route_why { action, frames? }` returns the newest edge in the last `frames` frames that concerns `action`, and
+one line of `text`. `action` is required and must be a name the input config declares. `frames` defaults to 120 and
+uses the same `1` to `3600` cap. Read; permission `read`.
+
+When an edge is in the window, the answer is `{ seen: true, text, record, bindings }`. `record` has the same shape as a
+query row. `text` names the physical, the frame, the action that was set, the UI layer and its mode (the layer does
+not stop the action map), a focus hop only when focus consumed the edge, each context hop with its result, and the
+action phase. If `Gameplay` binds `action`, that context is not a hop, and player 0 does not have it enabled, the line
+says the context was not enabled. When nothing in the window concerns `action`, the answer is
+`{ seen: false, text: null, record: null, bindings }`. `bindings` lists the physical sources the config binds to
+`action` (not injection).
+
+An unknown `action` is `unknown_action` even while the ring is off. A declared action while the ring is off is
+`input_trace_off`.
+
+| Code | Meaning |
+|---|---|
+| `input_trace_bad_params` | Parameters are the wrong shape, `frames` or `limit` is out of range, `devices` is empty or names an unknown device, or `since_frame` is after `until_frame`. JSON-RPC `-32602`. |
+| `input_trace_not_installed` | No `RouteTrace` resource: the app has no `InputPlugin`. JSON-RPC `-32001`. |
+| `input_trace_off` | `input.route_query` or `input.route_why` while recording is off. JSON-RPC `-32602`. |
+| `unknown_action` | `input.route_why` names an action the input config does not declare. JSON-RPC `-32001`. |
+
+Only edges are stored: a key or button press or release, and a stick axis crossing 0.5. Held state is not a row per
+frame. Player 0 is the player the ring records. With recording off, action evaluation takes one enabled check and does
+not allocate a row.

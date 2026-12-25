@@ -33,7 +33,9 @@ fn to_json<T: serde::Serialize>(value: &T) -> Value {
 
 /// `quality.get_detected`: the saved preset and who set it, the saved detection (tier, reason,
 /// GPU, probe), what ran in this launch, the render tier in effect, the live adapter and the
-/// host's own detection ([`HostQualityDetection`]).
+/// host's own detection ([`HostQualityDetection`]). `ram_mib` is the adapter's total RAM, or the
+/// host's when the adapter does not carry one. `ceiling` is `ram_ceiling`, `ios_class` or
+/// `ios_simulator` when that rule lowered the tier, and null otherwise.
 pub(crate) fn get_detected(world: &mut World) -> Result<Value, RpcError> {
     let settings = world.get_resource::<GameSettings>();
     let setting = settings.map(|s| {
@@ -93,6 +95,17 @@ pub(crate) fn get_detected(world: &mut World) -> Result<Value, RpcError> {
     let step_down = settings
         .and_then(|s| s.graphics.detected.as_ref())
         .and_then(step_down_report);
+    let live = current_adapter(world);
+    let ram_mib = live
+        .as_ref()
+        .and_then(|adapter| adapter.total_ram_mib)
+        .or_else(|| regia_platform::OsInfo::detect().total_ram_mib());
+    let ceiling = match live.as_ref() {
+        Some(adapter) => ceiling_rule(&detect(adapter, &GpuTierTable::builtin()).rule).map(str::to_owned),
+        None => settings
+            .and_then(|s| s.graphics.detected.as_ref())
+            .and_then(|saved| ceiling_rule(&saved.rule).map(str::to_owned)),
+    };
     Ok(json!({
         "setting": setting,
         "configuration": crate::render_profile::configuration(world),
@@ -101,7 +114,9 @@ pub(crate) fn get_detected(world: &mut World) -> Result<Value, RpcError> {
         "this_launch": this_launch,
         "render_tier": render_tier,
         "probe_active": probe_active,
-        "adapter": current_adapter(world).as_ref().map(to_json),
+        "adapter": live.as_ref().map(to_json),
+        "ram_mib": ram_mib,
+        "ceiling": ceiling,
         "host": world.get_resource::<HostQualityDetection>().and_then(|h| h.0.clone()),
         "menu": world.get_resource::<regia_framework::auto_quality::menu_runtime::MenuQuality>().map(|m| json!({
             "phase": format!("{:?}", m.phase).to_lowercase(), "scene_ready": m.scene_ready,
@@ -115,6 +130,12 @@ pub(crate) fn get_detected(world: &mut World) -> Result<Value, RpcError> {
                 "bytes": r.bytes, "backed_off": r.backed_off, "waiting_for_warm": r.waiting_for_warm,
             })),
     }))
+}
+
+/// Names the ceiling that lowered the detected tier: `ram_ceiling`, `ios_class` or
+/// `ios_simulator`. `ios_gpu_unsupported` stays on the detection rule and is not a ceiling.
+fn ceiling_rule(rule: &str) -> Option<&str> {
+    matches!(rule, "ram_ceiling" | "ios_class" | "ios_simulator").then_some(rule)
 }
 
 /// `quality.get_detected`'s `step_down` (ADR-7882): why the saved tier is below the table's pick or
@@ -438,6 +459,27 @@ mod tests {
         let got = get_detected(app.world_mut())?;
         assert_eq!(got["setting"]["preset"], "High");
         assert_eq!(got["this_launch"]["detections"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn phone_ram_ceiling_is_reported_and_a_desktop_is_not() -> Result<(), RpcError> {
+        let mut phone = AdapterProfile::named("Adreno (TM) 740", 0x5143, None);
+        phone.android = true;
+        phone.total_ram_mib = Some(3800);
+        let mut world = World::new();
+        world.insert_resource(AdapterOverride(phone));
+        let got = get_detected(&mut world)?;
+        assert_eq!(got["ram_mib"], 3800u64);
+        assert_eq!(got["ceiling"], "ram_ceiling");
+
+        let mut desktop = AdapterProfile::named("NVIDIA GeForce RTX 3080 Ti", 0x10de, Some(12_288));
+        desktop.total_ram_mib = Some(2048);
+        let mut world = World::new();
+        world.insert_resource(AdapterOverride(desktop));
+        let got = get_detected(&mut world)?;
+        assert_eq!(got["ram_mib"], 2048u64);
+        assert_eq!(got["ceiling"], Value::Null);
         Ok(())
     }
 

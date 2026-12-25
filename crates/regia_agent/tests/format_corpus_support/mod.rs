@@ -62,6 +62,7 @@ pub const COVERED_ELSEWHERE: &[&str] = &[
     "editor-theme",
     "editor-view-state",
     "editor-window-state",
+    "history-markers",
     "engine-release",
     "fracture",
     "generator",
@@ -89,6 +90,8 @@ pub const COVERED_ELSEWHERE: &[&str] = &[
     "release-chunks",
     // ADR-8890: crates/regia_net/tests/format_corpus.rs.
     "netcapture",
+    // ADR-16174: crates/regia_net/tests/format_corpus.rs.
+    "playtest-telemetry",
     // ADR-10356: the reader is a pipeline crate the runtime registry must not link;
     // crates/regia_release_chunks/tests/format_corpus.rs.
     "release-signature",
@@ -97,6 +100,10 @@ pub const COVERED_ELSEWHERE: &[&str] = &[
     // ADR-10789: the modeling document (`.model.ron`) lives in the editor-side regia_asset_pipeline;
     // crates/regia_asset_pipeline/tests/format_corpus.rs.
     "modeling-document",
+    // ADR-16153: crates/regia_net/tests/format_corpus.rs.
+    "handoff-route",
+    // ADR-16560: the handoff crate has no engine dependency; crates/regia_handoff/src/tests.rs.
+    "regiabundle",
 ];
 
 /// Loaders that only parse (they accept the older layout and keep its stored version number) and whose
@@ -214,6 +221,10 @@ pub const NO_VERSION_FIELD: &[(&str, &str)] = &[
         "ies-profile",
         "an .ies profile is the IESNA LM-63 standard text; it has no Regia version field (the format version is the engine's cook reader, not anything in the file)",
     ),
+    (
+        "compressed-payload",
+        "a compressed game payload frame carries no version field; the connection negotiates the version before the first frame (ADR-16964)",
+    ),
 ];
 
 /// Formats whose refusal of a future version can legitimately name something else first.
@@ -284,6 +295,8 @@ pub const BINARY_VERSION: &[(&str, usize, usize)] = &[
     ("terrain-mesh-layers-cooked", 4, 1),
     // ADR-8890: the `.netcapture` header (`RNETCAPT` and a little-endian u32).
     ("netcapture", 8, 4),
+    // ADR-16174: the `.rgnt` header (`RGNT` and a little-endian u16).
+    ("playtest-telemetry", 4, 2),
     // ADR-8513: the `.lsreplay` header (`RGLSRPLY` and a little-endian u32).
     ("lsreplay", 8, 4),
     // ADR-10372: `RMSV` then a little-endian u16 container version.
@@ -298,6 +311,10 @@ pub const BINARY_VERSION: &[(&str, usize, usize)] = &[
     ("pipeline-manifest", 4, 4),
     // ADR-15324: the `.physrec` header (`RGPR` and a little-endian u32).
     ("physrec", 4, 4),
+    // ADR-16100: the range delta (`RGRD` and a little-endian u32).
+    ("range-delta", 4, 4),
+    // ADR-16560: the `.regiabundle` header (`RGBNDL`, two zero bytes and a little-endian u32).
+    ("regiabundle", 8, 4),
 ];
 
 /// JSON formats whose version key is named after the format rather than `version` / `format_version`
@@ -501,12 +518,49 @@ fn jewelry_build_schema_span(text: &str) -> Option<(usize, usize, u32)> {
     }
 }
 
+/// The optional route tail of a `handoff-route` payload (ADR-16153): it follows the version 1 layout and starts
+/// with the marker byte `R` and the version byte. A payload that stops where the version 1 layout ends has no
+/// version field: a direct route is written that way at every version.
+fn handoff_route_tail(bytes: &[u8]) -> Option<usize> {
+    const KEY: usize = 32;
+    const TICKET: usize = 16;
+    match bytes.first()? {
+        // An announcement: the kind byte, the key and a u16 port.
+        b'H' => Some(1 + KEY + 2),
+        // A roster: the kind byte, four u32 words, the successor count, then per successor a u32 peer, an address
+        // (its family byte 4 or 6, the IP and a u16 port), the key and the ticket.
+        b'J' => {
+            let mut at = 1 + 4 * 4;
+            let successors = *bytes.get(at)?;
+            at += 1;
+            for _ in 0..successors {
+                at += 4;
+                let ip = match bytes.get(at)? {
+                    4 => 4,
+                    6 => 16,
+                    _ => return None,
+                };
+                at += 1 + ip + 2 + KEY + TICKET;
+            }
+            Some(at)
+        }
+        _ => None,
+    }
+    .filter(|at| *at <= bytes.len())
+}
+
 /// The version a file is at, when it can be read: the first `version` or `format_version` key of a text file
 /// (the format's own key for [`JSON_VERSION_KEY`] formats), or the header word of a binary one.
 pub fn version_of(format: &str, bytes: &[u8]) -> Option<u32> {
     if format == "jewelry-build" {
         let text = std::str::from_utf8(bytes).ok()?;
         return jewelry_build_schema_span(text).map(|(_, _, major)| major);
+    }
+    if format == "handoff-route" {
+        return match bytes.get(handoff_route_tail(bytes)?..)? {
+            [b'R', version, ..] => Some(u32::from(*version)),
+            _ => None,
+        };
     }
     if let Some(&(_, at, width)) = BINARY_VERSION.iter().find(|(f, _, _)| *f == format) {
         let word = bytes.get(at..at + width)?;
@@ -530,6 +584,20 @@ pub fn with_version(format: &str, bytes: &[u8], version: u32) -> Option<Vec<u8>>
         let text = std::str::from_utf8(bytes).ok()?;
         let (start, end, _) = jewelry_build_schema_span(text)?;
         return Some(format!("{}\"jewelry.build/{version}\"{}", &text[..start], &text[end..]).into_bytes());
+    }
+    if format == "handoff-route" {
+        // Without a tail there is no version to overwrite, so the probe gains the start of one.
+        let version = u8::try_from(version).ok()?;
+        let tail = handoff_route_tail(bytes)?;
+        let mut out = bytes.to_vec();
+        if tail == bytes.len() {
+            out.extend_from_slice(&[b'R', version]);
+        } else if bytes[tail] == b'R' {
+            *out.get_mut(tail + 1)? = version;
+        } else {
+            return None;
+        }
+        return Some(out);
     }
     if let Some(&(_, at, width)) = BINARY_VERSION.iter().find(|(f, _, _)| *f == format) {
         let mut out = bytes.to_vec();
@@ -881,6 +949,26 @@ mod tests {
         let b = [b'F', b'L', b'M', b'P', 5, 0, 0, 0, 9];
         assert_eq!(version_of("lightmap", &b), Some(5));
         assert_eq!(with_version("lightmap", &b, 6).expect("patches")[4], 6);
+    }
+
+    #[test]
+    fn reads_and_patches_the_handoff_route_tail() {
+        let dir = corpus_dir().join("handoff-route");
+        for (file, tail, version) in [
+            ("v1.bin", 35, None),
+            ("v2.bin", 35, Some(2)),
+            ("v1-roster.bin", 77, None),
+            ("v2-roster.bin", 77, Some(2)),
+        ] {
+            let bytes = std::fs::read(dir.join(file)).expect("read a fixture");
+            assert_eq!(handoff_route_tail(&bytes), Some(tail), "{file}");
+            assert_eq!(version_of("handoff-route", &bytes), version, "{file}");
+            let patched = with_version("handoff-route", &bytes, 3).expect("patches");
+            assert_eq!(version_of("handoff-route", &patched), Some(3), "{file}");
+            assert_eq!(patched[..tail], bytes[..tail], "{file}");
+        }
+        assert_eq!(version_of("handoff-route", b"H short"), None);
+        assert_eq!(with_version("handoff-route", b"H short", 3), None);
     }
 
     #[test]

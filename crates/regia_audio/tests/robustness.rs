@@ -679,9 +679,10 @@ impl kira::sound::streaming::Decoder for GatedDecoder {
     }
 }
 
-/// A 1 s 480 Hz stream whose decoder only hands out what `gate` allows.
-fn gated_stream(gate: &std::sync::Arc<Gate>) -> SoundAsset {
-    let frames: std::sync::Arc<[kira::Frame]> = (0..RATE as usize)
+/// A `seconds`-long 480 Hz stream whose decoder only hands out what `gate` allows.
+fn gated_stream_seconds(gate: &std::sync::Arc<Gate>, seconds: f64) -> SoundAsset {
+    let len = (seconds * f64::from(RATE)) as usize;
+    let frames: std::sync::Arc<[kira::Frame]> = (0..len)
         .map(|i| {
             kira::Frame::from_mono(((i as f32 / RATE as f32) * 480.0 * std::f32::consts::TAU).sin() * 0.25)
         })
@@ -697,19 +698,27 @@ fn gated_stream(gate: &std::sync::Arc<Gate>) -> SoundAsset {
                 },
             ))
         },
-        1.0,
+        seconds,
         "gated",
     )
 }
 
+/// A 1 s 480 Hz stream whose decoder only hands out what `gate` allows.
+fn gated_stream(gate: &std::sync::Arc<Gate>) -> SoundAsset {
+    gated_stream_seconds(gate, 1.0)
+}
+
 /// A stream whose decoder falls behind is held silent by the mixer; the watch counts the
 /// underrun once, reports it starved while it lasts, and clears it when the decoder catches up.
-/// Deterministic: the decoder is blocked at a known frame before any audio is rendered.
+/// Deterministic: the prefill fills the buffer at start, then the decoder is blocked at a known
+/// frame, so the stream starves exactly once the buffered audio has played.
 #[test]
 fn a_starved_stream_is_counted_once_and_recovers() {
     let gate = std::sync::Arc::new(Gate::default());
-    gate.allow(1);
-    let asset = gated_stream(&gate);
+    // Enough chunks for the prefill to fill the 1.5 s buffer (15 chunks of 0.1 s), and no more,
+    // so the decoder blocks on the next chunk once the buffer starts to drain.
+    gate.allow(15);
+    let asset = gated_stream_seconds(&gate, 4.0);
     assert!(asset.is_streaming());
     assert!(
         asset.decode_to_memory().is_err(),
@@ -719,17 +728,18 @@ fn a_starved_stream_is_counted_once_and_recovers() {
     let id = audio
         .start_asset(&asset, PlaybackParams::default())
         .expect("the stream starts");
-    // Exactly the first 0.1 s is buffered; the decoder now waits for the second chunk.
-    gate.wait_requested(1);
+    // The prefill filled the buffer synchronously; the decoder is now held on chunk 15.
+    gate.wait_requested(14);
 
     let mut out = Vec::new();
-    for _ in 0..20 {
+    // Drain the buffered 1.5 s (90 ticks) plus a little, so the stream then starves.
+    for _ in 0..100 {
         audio.tick(DT);
         out.extend_from_slice(&audio.render_offline(TICK_FRAMES).expect("offline backend"));
     }
     assert_finite(&out, "starved stream");
-    let (head, tail) = out.split_at(4 * TICK_FRAMES * 2);
-    assert!(level(head, 480.0) > 0.05, "the buffered 0.1 s played");
+    let (head, tail) = out.split_at(90 * TICK_FRAMES * 2);
+    assert!(level(head, 480.0) > 0.05, "the buffered 1.5 s played");
     assert!(
         rms(&tail[tail.len() - 6 * TICK_FRAMES * 2..]) < 1e-6,
         "then the stream is silent"
@@ -742,7 +752,7 @@ fn a_starved_stream_is_counted_once_and_recovers() {
 
     // The decoder catches up: at least two more chunks are buffered before rendering resumes.
     gate.open();
-    gate.wait_requested(3);
+    gate.wait_requested(16);
     let mut resumed = Vec::new();
     for _ in 0..8 {
         audio.tick(DT);
@@ -752,6 +762,49 @@ fn a_starved_stream_is_counted_once_and_recovers() {
     let after = audio.stream_stats();
     assert_eq!(after.underruns, 1, "one stretch, one underrun: {after:?}");
     assert_eq!(after.starved_voices, 0, "{after:?}");
+
+    audio.stop_voice(id, Duration::ZERO);
+    for _ in 0..3 {
+        audio.tick(DT);
+        let _ = audio.render_offline(TICK_FRAMES);
+    }
+}
+
+/// A stream that starts while its decode feed is blocked for 700 ms must not underrun: the
+/// prefill fills the 1.5 s buffer before playback begins, so the mixer drains buffered audio the
+/// whole time the decoder is starved (a load hitch saturates the machine and stalls the decode
+/// thread exactly this way). The feed is blocked right after start, before the worker thread can
+/// fill the buffer, so a larger buffer alone would not help.
+#[test]
+fn a_stream_started_under_a_700ms_blocked_feed_does_not_underrun() {
+    let gate = std::sync::Arc::new(Gate::default());
+    // Enough chunks for the prefill (1.5 s = 15 chunks), and no more: the decoder is blocked the
+    // moment playback begins.
+    gate.allow(15);
+    let asset = gated_stream_seconds(&gate, 4.0);
+    let mut audio = headless();
+    let id = audio
+        .start_asset(&asset, PlaybackParams::default())
+        .expect("the stream starts");
+    gate.wait_requested(14);
+
+    // Render 700 ms (42 ticks) while the feed stays blocked.
+    let mut out = Vec::new();
+    for _ in 0..42 {
+        audio.tick(DT);
+        out.extend_from_slice(&audio.render_offline(TICK_FRAMES).expect("offline backend"));
+    }
+    assert_finite(&out, "blocked-feed stream");
+    assert!(
+        level(&out, 480.0) > 0.05,
+        "the stream stays audible through the block"
+    );
+    let stats = audio.stream_stats();
+    assert_eq!(
+        stats.underruns, 0,
+        "no underrun over a 700 ms blocked feed: {stats:?}"
+    );
+    assert_eq!(stats.starved_voices, 0, "{stats:?}");
 
     audio.stop_voice(id, Duration::ZERO);
     for _ in 0..3 {

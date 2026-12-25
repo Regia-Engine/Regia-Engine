@@ -162,6 +162,7 @@ pub(crate) fn rates_json(rates: &PrecipitationRates) -> Value {
         "snow_depth_mm_per_h": rates.snow_depth_mm_per_h,
         "drop_lambda_per_mm": rates.drop_lambda_per_mm,
         "visibility_m": rates.visibility_m.is_finite().then_some(rates.visibility_m),
+        "particulate": rates.particulate,
     })
 }
 
@@ -192,11 +193,13 @@ fn precipitation_json(world: &World) -> Value {
             "rain": report.map_or(0, |r| r.rain_drawn),
             "snow": report.map_or(0, |r| r.snow_drawn),
             "splashes": report.map_or(0, |r| r.splashes),
+            "particulates": report.map_or(0, |r| r.particulates_drawn),
         },
         "wanted": {
             "rain": PrecipCounts::instances(counts.rain),
             "snow": PrecipCounts::instances(counts.snow),
             "splashes": PrecipCounts::instances(counts.splashes),
+            "particulates": PrecipCounts::instances(counts.particulate),
         },
         "budget": {
             "rain": budget.rain,

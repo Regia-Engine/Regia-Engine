@@ -29,6 +29,7 @@ fn settings(spp: u32, bounces: u32) -> PtSettings {
         rr_start: 3,
         jitter: true,
         samples_per_submit: 8,
+        pick_light: Default::default(),
     }
 }
 

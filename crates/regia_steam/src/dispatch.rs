@@ -24,6 +24,13 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 thread_local! {
     /// Set on the thread running [`engine_pump`].
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static IN_ENGINE_PUMP: Cell<bool> = const { Cell::new(false) };
 }
 

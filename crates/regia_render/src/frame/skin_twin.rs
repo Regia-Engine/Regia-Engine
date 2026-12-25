@@ -127,9 +127,11 @@ impl FrameRenderer {
             static_bound: false,
             uv_span: source.uv_span,
             last_used: now,
+            settled_at: Default::default(),
             dithered: source.dithered,
             generation: source.generation,
             content_rev: 0,
+            index_hash: source.index_hash,
         };
         let (key, vb) = self.skin_compute.prepare(device, q, &request)?;
         self.meshes.insert(key, MeshEntry { vb, ..entry });

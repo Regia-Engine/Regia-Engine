@@ -3,7 +3,7 @@
 //! (`docs/specs/21-tooling-and-packaging.md` § 1, ADR-7217).
 //!
 //! While the mode is on, everything a command would print for a person goes to stderr
-//! ([`line`]), child processes (cargo, gradle, the game) write their stdout to stderr too
+//! ([`crate::json_out::line`]), child processes (cargo, gradle, the game) write their stdout to stderr too
 //! ([`child_stdout`]), and the command ends with exactly one compact JSON object on one stdout
 //! line ([`emit`]): `ok: true` and the command's result, or `ok: false` and an `error` object
 //! with a lowercase `code` and a `message` ([`failure`]). A tool can read stdout whole, or take
@@ -11,7 +11,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// `println!` for a person's line: stdout normally, stderr in the one-object mode ([`line`]).
+/// `println!` for a person's line: stdout normally, stderr in the one-object mode ([`crate::json_out::line`]).
 macro_rules! outln {
     ($($arg:tt)*) => {
         $crate::json_out::line(format_args!($($arg)*))

@@ -2,8 +2,8 @@
 
 Play-in-editor runs the game inside the editor. A **launch** runs it the way a player does, as its
 own process built from the open project (`docs/specs/19-editor.md` § 4, ADR-8980). The Output Log has
-a launch bar at its top: pick **Standalone** or **Android device** (and a device), press **Launch
-standalone** / **Launch on device**, and **Stop launch** ends it. While a launch builds or runs the
+a launch bar at its top: pick **Standalone**, **Android device** (and a device) or **External program**, press **Launch
+standalone** / **Launch on device** / **External program**, and **Stop launch** ends it. While a launch builds or runs the
 bar shows a spinner with the launch id, its state and the pid.
 
 Every line the build, adb or the game writes goes to the Output Log under the target
@@ -30,6 +30,7 @@ and to the launch's own tail, which `editor.launch_status` returns.
   the host URL as `agent` (ADR-8594), and the editor's remote Outliner and Inspector reach the game on
   the device through it. From outside, point an agent client at that directory (`Client::connect`
   with the `endpoint.json` and `token` there).
+- **External program** (ADR-16404). `target` is `external` on a saved profile. The launch does not cook and does not build. It runs `program` with `extra_arguments` as tokens (never a shell), `working_directory` or the open project as the working directory, and the profile's `environment` pairs. The launcher then sets `REGIA_AGENT_DIR` to `<project>/.regia/launch/agent-<id>`, replacing a profile value of that name. The program's stdout and stderr go to the Output Log. Stop kills the process tree and removes that agent directory. Code reload is refused: an external program is not built by the editor.
 
 `adb` is found the way `regia doctor` finds it: `$ANDROID_HOME`, `$ANDROID_SDK_ROOT` or the Android
 Studio default SDK's `platform-tools/adb`, else `adb` on `PATH`. The `regia` CLI is `$REGIA_CLI`, the
@@ -59,7 +60,7 @@ next one starts.
 ## `editor.launch`
 
 Mutating, permission `build`. Params: `target` (`"standalone"`, the default, `"android"`,
-`"ios-simulator"` or `"ios-device"`; the iOS targets on a Mac only, see "iOS Simulator and iOS
+`"ios-simulator"`, `"ios-device"` or `"external"`; the iOS targets on a Mac only, see "iOS Simulator and iOS
 device" below), `device` (Android: an adb serial from `editor.launch_devices`; default the only
 usable device. iOS: a UDID from `editor.launch_devices` with the same `target`),
 `wait` (wait up to 1 s for the launch to run or fail; default false), `timeout_ms` (with `wait`:
@@ -160,7 +161,7 @@ only: a device's own name can hold a person's name, so it is never read or retur
 | Code | When |
 |---|---|
 | `launch_no_project` | No project is open. |
-| `launch_bad_target` | `target` is not `standalone`, `android`, `ios-simulator` or `ios-device` (`editor.launch_devices`: not `android` or an iOS target). |
+| `launch_bad_target` | `target` is not `standalone`, `android`, `ios-simulator`, `ios-device` or `external` (`editor.launch_devices`: not `android` or an iOS target). |
 | `launch_busy` | A launch is building or running; `editor.launch_stop` first. |
 | `launch_no_adb` | adb was not found (no SDK platform-tools, nothing on `PATH`) or did not answer. |
 | `launch_no_device` | No usable device is attached, or the named serial is not attached or not authorized. |
@@ -250,7 +251,7 @@ saved recipe. Delete removes the selected saved name.
 `editor.launch_profiles` takes `op` (`list`, the default; `save`; `delete`), `profile`
 (the complete object for save), `name` (exact name for delete), and optional `open`
 (boolean, shows/hides the dialog). It requires `assets` permission. The result is
-`{ format_version: 1, profiles: [...] }`; save and delete atomically replace
+`{ format_version: 2, profiles: [...] }`; save and delete atomically replace
 `config/launch_profiles.ron`. An absent file lists no recipes. Malformed or future-version
 files are refused and never replaced. Names are case-sensitive, unique and at most
 128 bytes; at most 256 profiles are supported. `launch_profiles_invalid` describes
@@ -269,13 +270,16 @@ Recipe fields:
 | Field | Meaning |
 |---|---|
 | `name` | Display name and exact lookup key. |
-| `target` | `standalone` or `android`. |
+| `target` | `standalone`, `android` or `external`. |
 | `build_profile` | `dev`, `shipping`, or a project `[profiles.<name>]` build profile. Standalone builds use its base and feature flags; packaged builds use the existing CLI profile resolver. |
 | `cook` | `incremental`, `full` or `skip`. Full forces an explicit recook. Skip omits the explicit cook; packaging still cooks required content through the existing CLI. |
 | `package` | Standalone: build a directory package before running its binary. False cooks/builds/runs directly. Android currently requires true. |
 | `device` | Android adb serial, or null to use the only usable device. |
 | `start_level` | Path under `assets/`, or null to use the current launch behavior. Explicit source levels are retained after Stop. |
 | `extra_arguments` | Array of application argument tokens; spaces and shell punctuation remain literal. No shell is used. |
+| `program` | Program path when `target` is `external`. 1–4096 bytes, no control characters. Absolute paths are allowed. |
+| `working_directory` | Working directory of an external program, or null to use the open project. |
+| `environment` | Pairs of `key` and `value` for an external program. At most 64. `key` is `[A-Za-z_][A-Za-z0-9_]*` and is not `REGIA_AGENT_DIR`. The launcher sets `REGIA_AGENT_DIR` after these pairs. Cook and package are stored and ignored for an external target. |
 
 `editor.launch { "profile": "Desktop review" }` re-reads the saved recipe and uses it.
 Do not combine `profile` with `target` or `device`; that is `launch_profile_invalid`.

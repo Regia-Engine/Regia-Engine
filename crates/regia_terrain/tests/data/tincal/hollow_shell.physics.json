@@ -1,0 +1,27 @@
+{
+  "format": "tincal-physics/1",
+  "notes_unknown": { "kept": true },
+  "bodies": {
+    "hollow_shell": {
+      "material": "shell",
+      "density": 2700,
+      "mass": 0.18,
+      "mass_source": "hollow",
+      "volume": 0.0008,
+      "volume_source": "mesh",
+      "motion": "dynamic",
+      "center_of_mass": [0, 0.012, 0],
+      "future_proxy": "ignored",
+      "scatter_count_per_m2": 4,
+      "surface": "gloss",
+      "hulls": [
+        {
+          "node": "collision_hollow_shell",
+          "triangles": 12,
+          "vertices": 8,
+          "volume": 0.0004
+        }
+      ]
+    }
+  }
+}

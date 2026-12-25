@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::grid::{NavGrid, Profile};
-use super::layer::TUNNEL_COST_PCT;
+use super::layer::{TUNNEL_COST_PCT, TunnelLayer, layer_for};
 use super::region_graph::RegionGraph;
 use super::search::{self, Plan, PlanArgs, PlanKind, RouteCache, Scratch};
 
@@ -173,12 +173,77 @@ impl RequestCounters {
     }
 }
 
+/// Parameters for a cross-layer route request over the surface grid and a [`TunnelLayer`]
+/// (KI-WD-031, ADR-16508).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayeredQuery {
+    /// Start world XZ (m).
+    pub from: [f32; 2],
+    /// Start tunnel node when the mover is underground ([`TunnelLayer::locate`]), else `None`.
+    pub from_tunnel: Option<u32>,
+    /// Goal world XZ (m).
+    pub to: [f32; 2],
+    /// Goal tunnel node when the goal is underground, else `None`.
+    pub goal_tunnel: Option<u32>,
+    /// Movement profile.
+    pub profile: Profile,
+    /// Share (percent, clamped to 10..=100) of a tunnel meter's cost against open ground
+    /// ([`TUNNEL_COST_PCT`] or [`crate::layer::FLANK_COST_PCT`]).
+    pub tunnel_pct: u32,
+    /// Optional maximum size class allowed to enter tunnels (for example
+    /// [`crate::layer::PRESET_TUNNEL_SIZE_LIMIT`]); `None` lets this request use the layer
+    /// regardless of size class.
+    pub size_limit: Option<u8>,
+}
+
+impl LayeredQuery {
+    /// A cross-layer request between two surface points using [`TUNNEL_COST_PCT`] and no size cap.
+    pub const fn new(from: [f32; 2], to: [f32; 2], profile: Profile) -> Self {
+        Self {
+            from,
+            from_tunnel: None,
+            to,
+            goal_tunnel: None,
+            profile,
+            tunnel_pct: TUNNEL_COST_PCT,
+            size_limit: None,
+        }
+    }
+
+    /// Set the underground start and goal tunnel nodes (from [`TunnelLayer::locate`]).
+    #[must_use]
+    pub const fn with_tunnels(mut self, from_tunnel: Option<u32>, goal_tunnel: Option<u32>) -> Self {
+        self.from_tunnel = from_tunnel;
+        self.goal_tunnel = goal_tunnel;
+        self
+    }
+
+    /// Set the tunnel meter cost share in percent (clamped to 10..=100 when served).
+    #[must_use]
+    pub const fn with_tunnel_pct(mut self, tunnel_pct: u32) -> Self {
+        self.tunnel_pct = tunnel_pct;
+        self
+    }
+
+    /// Cap which size classes may enter the tunnel layer (see [`layer_for`]).
+    #[must_use]
+    pub const fn with_size_limit(mut self, size_limit: u8) -> Self {
+        self.size_limit = Some(size_limit);
+        self
+    }
+}
+
 /// One queued request.
 #[derive(Debug, Clone, Copy)]
 struct Queued {
     from: [f32; 2],
     to: [f32; 2],
     profile: Profile,
+    layered: bool,
+    from_tunnel: Option<u32>,
+    goal_tunnel: Option<u32>,
+    tunnel_pct: u32,
+    size_limit: Option<u8>,
 }
 
 /// The queue. Sim state: pending requests, results and the route cache (which decides shared
@@ -195,9 +260,13 @@ pub struct PathRequests {
     keys: BTreeMap<u64, (u64, u32)>,
     done: BTreeMap<u64, PathResult>,
     graph: RegionGraph,
-    /// Coarse routes at `cache_gen`; emptied when the grid generation moves.
+    /// Surface coarse routes at `cache_gen`; emptied when the grid generation moves.
     cache: RouteCache,
+    /// Cross-layer coarse routes per clamped `tunnel_pct`, emptied when the grid generation or the
+    /// tunnel layer's [`TunnelLayer::bits_hash`] moves.
+    layered_cache: BTreeMap<u32, RouteCache>,
     cache_gen: u64,
+    layered_stamp: u64,
     totals: RequestCounters,
     last: RequestCounters,
 }
@@ -214,7 +283,9 @@ impl PathRequests {
             done: BTreeMap::new(),
             graph: RegionGraph::default(),
             cache: RouteCache::new(),
+            layered_cache: BTreeMap::new(),
             cache_gen: 0,
+            layered_stamp: 0,
             totals: RequestCounters::default(),
             last: RequestCounters::default(),
         }
@@ -239,10 +310,44 @@ impl PathRequests {
     /// served in unit id order (then ticket order for one unit's several requests), after every
     /// request of earlier ticks.
     pub fn request(&mut self, unit_id: u32, from: [f32; 2], to: [f32; 2], profile: Profile) -> Ticket {
+        self.enqueue(
+            unit_id,
+            Queued {
+                from,
+                to,
+                profile,
+                layered: false,
+                from_tunnel: None,
+                goal_tunnel: None,
+                tunnel_pct: TUNNEL_COST_PCT,
+                size_limit: None,
+            },
+        )
+    }
+
+    /// Queue a cross-layer route for `unit` over the surface grid and a [`TunnelLayer`] (served
+    /// with [`Self::serve_layered`]; falls back to the surface grid if served with `None` or if
+    /// `query.size_limit` excludes `query.profile`).
+    pub fn request_layered(&mut self, unit_id: u32, query: LayeredQuery) -> Ticket {
+        self.enqueue(
+            unit_id,
+            Queued {
+                from: query.from,
+                to: query.to,
+                profile: query.profile,
+                layered: true,
+                from_tunnel: query.from_tunnel,
+                goal_tunnel: query.goal_tunnel,
+                tunnel_pct: query.tunnel_pct,
+                size_limit: query.size_limit,
+            },
+        )
+    }
+
+    fn enqueue(&mut self, unit_id: u32, queued: Queued) -> Ticket {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
-        self.pending
-            .insert((self.tick, unit_id, ticket), Queued { from, to, profile });
+        self.pending.insert((self.tick, unit_id, ticket), queued);
         self.keys.insert(ticket, (self.tick, unit_id));
         self.totals.requests += 1;
         Ticket(ticket)
@@ -311,11 +416,20 @@ impl PathRequests {
         }
     }
 
-    /// Serve this tick's share of the queue on `grid`, then advance the tick. Requests are taken
-    /// in `(submit tick, unit id, ticket)` order while budget is left; each charges its
-    /// [`PathResult::work`]. The region graph is synced to the grid first, so call this after the
-    /// tick's [`NavGrid::sync_stamps`].
+    /// Serve this tick's share of the queue on `grid` (surface-only), then advance the tick.
+    /// Equivalent to [`Self::serve_layered`]`(grid, None, scratch)`.
     pub fn serve(&mut self, grid: &NavGrid, scratch: &mut Scratch) {
+        self.serve_layered(grid, None, scratch);
+    }
+
+    /// Serve this tick's share of the queue on `grid` and an optional [`TunnelLayer`], then
+    /// advance the tick (KI-WD-031, ADR-16508).
+    ///
+    /// Surface-only requests ([`Self::request`]) keep planning on the surface grid and reuse the
+    /// surface route cache. Cross-layer requests ([`Self::request_layered`]) plan over `layer`
+    /// (filtered by `LayeredQuery::size_limit` via [`layer_for`]) and share coarse routes per
+    /// clamped `tunnel_pct` while both `grid.generation()` and `layer.bits_hash()` hold.
+    pub fn serve_layered(&mut self, grid: &NavGrid, layer: Option<&TunnelLayer>, scratch: &mut Scratch) {
         let _span = tracing::trace_span!("det_path_requests_serve", pending = self.pending.len()).entered();
         let tick = self.tick;
         let mut now = RequestCounters {
@@ -323,9 +437,15 @@ impl PathRequests {
             ..RequestCounters::default()
         };
         now.graph_repairs = self.graph.sync(grid) as u64;
+        let layer_stamp = layer.map_or(0, TunnelLayer::bits_hash);
         if self.cache_gen != grid.generation() || !self.settings.share_routes {
             self.cache.clear();
+            self.layered_cache.clear();
             self.cache_gen = grid.generation();
+            self.layered_stamp = layer_stamp;
+        } else if self.layered_stamp != layer_stamp {
+            self.layered_cache.clear();
+            self.layered_stamp = layer_stamp;
         }
         let mut left = self.settings.tick_budget.unwrap_or(i64::MAX);
         while left > 0 {
@@ -333,22 +453,58 @@ impl PathRequests {
                 break;
             };
             self.keys.remove(&ticket);
-            let args = PlanArgs {
-                layer: None,
-                profile: q.profile,
-                from: q.from,
-                from_tunnel: None,
-                goal: q.to,
-                goal_tunnel: None,
-                tunnel_pct: TUNNEL_COST_PCT,
-            };
-            if self.cache.len() >= MAX_CACHED_ROUTES {
-                self.cache.clear();
-            }
-            let share = if self.settings.share_routes {
-                Some(&mut self.cache)
+            let effective_layer = if q.layered {
+                match q.size_limit {
+                    Some(limit) => layer_for(grid, layer, q.profile, limit),
+                    None => layer,
+                }
             } else {
                 None
+            };
+            let pct = q.tunnel_pct.clamp(10, 100);
+            let (args, share) = if effective_layer.is_some() {
+                let total_layered: usize = self.layered_cache.values().map(BTreeMap::len).sum();
+                if total_layered >= MAX_CACHED_ROUTES {
+                    self.layered_cache.clear();
+                }
+                let share = if self.settings.share_routes {
+                    Some(self.layered_cache.entry(pct).or_default())
+                } else {
+                    None
+                };
+                (
+                    PlanArgs {
+                        layer: effective_layer,
+                        profile: q.profile,
+                        from: q.from,
+                        from_tunnel: q.from_tunnel,
+                        goal: q.to,
+                        goal_tunnel: q.goal_tunnel,
+                        tunnel_pct: pct,
+                    },
+                    share,
+                )
+            } else {
+                if self.cache.len() >= MAX_CACHED_ROUTES {
+                    self.cache.clear();
+                }
+                let share = if self.settings.share_routes {
+                    Some(&mut self.cache)
+                } else {
+                    None
+                };
+                (
+                    PlanArgs {
+                        layer: None,
+                        profile: q.profile,
+                        from: q.from,
+                        from_tunnel: None,
+                        goal: q.to,
+                        goal_tunnel: None,
+                        tunnel_pct: TUNNEL_COST_PCT,
+                    },
+                    share,
+                )
             };
             let found = search::plan_core(grid, Some(&self.graph), scratch, &args, share);
             let (plan, shared_route) = match found {
@@ -399,6 +555,19 @@ impl PathRequests {
             h.u64(*pi as u64);
             h.u64(*generation);
         }
+        if !self.layered_cache.is_empty() {
+            h.u64(0x4c41_5952);
+            h.u64(self.layered_stamp);
+            for (pct, cache) in &self.layered_cache {
+                h.u64(u64::from(*pct));
+                for (from, to, pi, generation) in cache.keys() {
+                    h.u64(u64::from(*from));
+                    h.u64(u64::from(*to));
+                    h.u64(*pi as u64);
+                    h.u64(*generation);
+                }
+            }
+        }
         for ((tick, unit, ticket), q) in &self.pending {
             h.u64(*tick);
             h.u64(u64::from(*unit));
@@ -407,6 +576,13 @@ impl PathRequests {
                 h.u64(u64::from(v.to_bits()));
             }
             h.u64(u64::from(q.profile.0));
+            if q.layered {
+                h.u64(0x4c41_5951);
+                h.u64(q.from_tunnel.map_or(u64::MAX, u64::from));
+                h.u64(q.goal_tunnel.map_or(u64::MAX, u64::from));
+                h.u64(u64::from(q.tunnel_pct));
+                h.u64(q.size_limit.map_or(u64::MAX, u64::from));
+            }
         }
         for (ticket, r) in &self.done {
             h.u64(*ticket);

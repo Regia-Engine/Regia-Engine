@@ -106,6 +106,11 @@ validation (`F0014`) and nothing is applied. There is no runtime undo: `dry_run:
 and reports without applying. If an edit fails while it is being applied after every edit
 validated, earlier edits of that call stay (`applied_all: false`, `failed_at`).
 
+When `config/validation.ron` `write_check.mode` is not `Off`, mutating scene writes (`scene.apply_edits`,
+`scene.spawn`, `scene.set_property`, `scene.add_component` — including `dry_run: true` previews)
+return an optional `check` object with inline findings; call `scene.check` for a wider scope
+([Checks on every write](asset-validators.md#checks-on-every-write)).
+
 ## Whole-scene snapshot
 
 `scene.serialize` returns the whole scene as canonical RON (also served as the MCP resource

@@ -557,6 +557,12 @@ pub fn menu_tree() -> Vec<MenuItem> {
             LAUNCH_PROFILES_OPEN.label,
             json!({"open":true}),
         ),
+        item_with(
+            "Window",
+            &LIVE_TUNING_OPEN,
+            LIVE_TUNING_OPEN.label,
+            json!({"open":true}),
+        ),
     ]);
     // Window ▸ Utility Panels (ADR-8189). The shell draws one row per scanned sidecar.
     // The static tree lists the starter, which every project shows. A project's extra
@@ -593,7 +599,11 @@ pub(crate) fn action_enabled(world: &World, action: &EditorAction) -> bool {
     let selection = world
         .get_resource::<crate::selection::Selection>()
         .is_some_and(|s| !s.is_empty());
-    let project = crate::mesh_source::project_root(world).is_some();
+    // Presence only: the native menu bar asks this for every item each frame, so the root path
+    // is not cloned just to test it.
+    let project = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .is_some_and(|project| project.root.is_some());
     let busy = crate::package_job::busy_reason(world).is_some();
     let undo = world.get_resource::<crate::command::UndoStack>();
     let prefab_mode = world
@@ -1180,23 +1190,25 @@ pub fn windows(ctx: &egui::Context, world: &mut World) -> Option<String> {
     }
     let mut toast = None;
     let mut close = false;
-    egui::Window::new(tr!("ed-menus-clear-caches", "Clear caches?"))
-        .collapsible(false)
-        .resizable(false)
+    crate::dialog_chrome::dialog(tr!("ed-menus-clear-caches", "Clear caches?"))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             ui.label(
                 tr!("ed-menus-delete-the-cook-cache-the", "Delete the cook cache, the asset database and the shader and pipeline caches of this project? Sources and assets/ are kept; the next cook and launch rebuild the caches."),
             );
-            ui.horizontal(|ui| {
+            crate::dialog_chrome::footer(ui, |ui| {
                 let actions = if crate::window_session::accept_first(world) {
                     [true, false]
                 } else {
                     [false, true]
                 };
                 for accept in actions {
-                    let action = if accept { &parity::TOOLS_CLEAR_CACHES_CONFIRM } else { &parity::TOOLS_CLEAR_CACHES_CANCEL };
-                    if parity::action_button(ui, action).clicked() {
+                    let (action, kind) = if accept {
+                        (&parity::TOOLS_CLEAR_CACHES_CONFIRM, crate::controls::ButtonKind::Danger)
+                    } else {
+                        (&parity::TOOLS_CLEAR_CACHES_CANCEL, crate::controls::ButtonKind::Secondary)
+                    };
+                    if parity::action_button_styled(ui, action, kind, None).clicked() {
                         if accept {
                             toast = Some(match crate::package_job::start_clear_caches(world) {
                                 Ok(job) => format!("Clearing caches ({})", job.id),

@@ -12,7 +12,8 @@ use anyhow::{Context, Result, bail};
 use regia_asset::content::{ContentManifest, Delivery, pack_name};
 
 use super::versions::{
-    AGP_VERSION, APPCOMPAT_VERSION, ASSET_DELIVERY_VERSION, GAMES_ACTIVITY_VERSION, KOTLIN_VERSION,
+    AGP_VERSION, APPCOMPAT_VERSION, ASSET_DELIVERY_VERSION, CODE_SCANNER_VERSION, GAMES_ACTIVITY_VERSION,
+    KOTLIN_VERSION,
 };
 use super::{ACTIVITY_CLASS, NATIVE_LIB_NAME};
 use crate::manifest::{AndroidPlatform, Manifest};
@@ -565,6 +566,7 @@ pub fn render_project(
         ("games_activity_version", GAMES_ACTIVITY_VERSION.to_owned()),
         ("appcompat_version", APPCOMPAT_VERSION.to_owned()),
         ("kotlin_version", KOTLIN_VERSION.to_owned()),
+        ("code_scanner_version", CODE_SCANNER_VERSION.to_owned()),
         // The id is validated as a Java package name, so it needs no escaping in any of the files.
         ("id", project.id.clone()),
         ("app_name", android_string_escape(&project.name)),
@@ -1623,6 +1625,73 @@ mod tests {
         Ok(())
     }
 
+    /// A key or D-pad press before launch must not leave Android's default focus highlight over
+    /// the game's surface: the theme and the activity both turn it off, and the activity keeps
+    /// focus (it never makes a view unfocusable).
+    #[test]
+    fn the_generated_activity_and_theme_turn_off_the_focus_highlight() -> Result<()> {
+        let files = render_project(&manifest("")?, &toolchain(), &[])?;
+        let themes = file(&files, "app/src/main/res/values/themes.xml");
+        assert!(
+            themes.contains(
+                "<item name=\"android:defaultFocusHighlightEnabled\" tools:targetApi=\"26\">false</item>"
+            ),
+            "{themes}"
+        );
+        let java = file(&files, "app/src/main/java/com/example/hello/RegiaActivity.java");
+        assert!(java.contains("setDefaultFocusHighlightEnabled(false)"));
+        assert!(java.contains("protected void onCreate(Bundle savedInstanceState)"));
+        assert!(java.contains("import android.os.Bundle;"));
+        assert!(
+            !java.contains("setFocusable(false)"),
+            "focus must stay for key input"
+        );
+        Ok(())
+    }
+
+    /// The GameActivity native glue drops joystick motion events, so the activity records the
+    /// controller axes and exposes them to the engine's poll; the event still goes to the
+    /// framework so hat motion becomes D-pad keys.
+    #[test]
+    fn the_generated_activity_records_controller_axes_for_the_engine() -> Result<()> {
+        let files = render_project(&manifest("")?, &toolchain(), &[])?;
+        let java = file(&files, "app/src/main/java/com/example/hello/RegiaActivity.java");
+        assert!(
+            java.contains("public float[] regiaPadAxes()"),
+            "native_pad_axes calls this by name"
+        );
+        assert!(java.contains("public boolean dispatchGenericMotionEvent(MotionEvent event)"));
+        assert!(java.contains("return super.dispatchGenericMotionEvent(event);"));
+        // The axis order is the one regia_platform reads.
+        let order = [
+            "AXIS_X",
+            "AXIS_Y",
+            "AXIS_Z",
+            "AXIS_RX",
+            "AXIS_RY",
+            "AXIS_RZ",
+            "AXIS_HAT_X",
+            "AXIS_HAT_Y",
+            "AXIS_LTRIGGER",
+            "AXIS_RTRIGGER",
+            "AXIS_GAS",
+            "AXIS_BRAKE",
+        ];
+        let table_at = java.find("REGIA_PAD_AXES = {").expect("axis table");
+        let table = &java[table_at..table_at + java[table_at..].find("};").expect("table end")];
+        let mut cursor = 0;
+        for name in order {
+            let needle = format!("MotionEvent.{name},");
+            let at = table[cursor..]
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{name} out of order: {table}"));
+            cursor += at + needle.len();
+        }
+        // regia_platform::NATIVE_PAD_AXES has these twelve ids in this order.
+        assert_eq!(order.len(), 12);
+        Ok(())
+    }
+
     /// The values of `attr="..."` in `xml`.
     fn attr_values<'a>(xml: &'a str, attr: &str) -> Vec<&'a str> {
         let key = format!("{attr}=\"");
@@ -1913,6 +1982,52 @@ mod tests {
         .android;
         let err = render_signing_config(&android).expect_err("unset env key password must fail");
         assert!(err.to_string().contains("key_password"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn companion_handoff_shim_declares_import_intent_and_code_scanner_without_camera_permission() -> Result<()>
+    {
+        let files = render_project(&manifest("")?, &toolchain(), &[])?;
+        let xml = file(&files, "app/src/main/AndroidManifest.xml");
+        assert!(
+            xml.contains("android:name=\"org.regiaengine.companion.IMPORT_BUNDLE\""),
+            "manifest lacks IMPORT_BUNDLE intent filter:\n{xml}"
+        );
+        assert!(
+            xml.contains("android:scheme=\"content\""),
+            "manifest lacks content URI data scheme:\n{xml}"
+        );
+        assert!(
+            !xml.contains("android.permission.CAMERA"),
+            "code scanner must not declare CAMERA permission:\n{xml}"
+        );
+        let app = file(&files, "app/build.gradle.kts");
+        assert!(
+            app.contains("com.google.android.gms:play-services-code-scanner:16.1.0"),
+            "app/build.gradle.kts lacks play-services-code-scanner:\n{app}"
+        );
+        let java = file(&files, "app/src/main/java/com/example/hello/RegiaActivity.java");
+        for needle in [
+            "org.regiaengine.companion.IMPORT_BUNDLE",
+            "org.regiaengine.companion.EXTRA_MANIFEST",
+            "GmsBarcodeScanning.getClient",
+            "public void regiaHandoffStartScan()",
+            "public int regiaHandoffScanState()",
+            "public String regiaHandoffTakeScanResult()",
+            "public String regiaHandoffScanError()",
+            "public void regiaHandoffResetScan()",
+            "public String[] regiaHandoffTakeImportIntent()",
+            "public int regiaHandoffOpenContentFd(String uriString)",
+            "protected void onNewIntent(Intent intent)",
+        ] {
+            assert!(java.contains(needle), "activity lacks `{needle}`");
+        }
+        assert_eq!(
+            java.matches('{').count(),
+            java.matches('}').count(),
+            "balanced braces"
+        );
         Ok(())
     }
 }

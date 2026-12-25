@@ -347,6 +347,41 @@ fn a_successor_that_cannot_promote_passes_its_turn() {
     assert_eq!(bare.poll_event(), Some(HandoffEvent::NoSuccessor));
 }
 
+/// A first successor that cannot promote resumes to the second at once and stays with it until the
+/// second's turn is over: the second waits `takeover_ms` for the first before it takes over, so
+/// the first may not give up in that same instant.
+#[test]
+fn a_successor_that_passes_its_turn_waits_for_the_next_ones_whole_turn() {
+    let (_host, mut clients) = scripted(3);
+    let heard = 10_000;
+    let lost = heard + 1_500;
+    let first = clients.get_mut(&1).expect("first");
+    let Some(HandoffAction::Resume(t)) = first.poll(lost, link(heard), false) else {
+        panic!("a cold first successor resumes to the second");
+    };
+    assert_eq!((t.rank, t.peer, t.takeover_ms), (1, PeerId(2), 6_000));
+    assert_eq!(t.client_config(ClientConfig::default()).connect_timeout_ms, 6_000);
+    // The second gives the first its 3 s, then takes over with the first's ticket in its plan.
+    let second = clients.get_mut(&2).expect("second");
+    assert!(matches!(
+        second.poll(lost, link(heard), true),
+        Some(HandoffAction::Resume(_))
+    ));
+    assert!(second.poll(lost + 2_999, link(heard), true).is_none());
+    let Some(HandoffAction::Promote(plan)) = second.poll(lost + 3_000, link(heard), true) else {
+        panic!("the second successor takes over at 3 s");
+    };
+    assert!(plan.adopt.contains(&(PeerId(1), t.ticket)));
+    let first = clients.get_mut(&1).expect("first");
+    assert!(first.poll(lost + 3_000, link(heard), false).is_none());
+    assert!(first.poll(lost + 5_999, link(heard), false).is_none());
+    // Nobody answered: its turn is over 3 s after it began.
+    assert!(matches!(
+        first.poll(lost + 6_000, link(heard), false),
+        Some(HandoffAction::ReturnToHost)
+    ));
+}
+
 /// The roster follows the journal's successors and their order: when the journal makes the second
 /// successor the first, the roster does; a successor that leaves is dropped from it; a new
 /// player gets the current roster and every grant lists it; a player that did not change is not
@@ -420,6 +455,7 @@ fn the_roster_follows_the_successors_and_the_players() {
     let announce = Announce {
         key: identity(40).public(),
         port: 7777,
+        route: None,
     }
     .encode();
     assert_eq!(
@@ -527,6 +563,7 @@ fn hostile_handoff_payloads_are_refused_with_codes_and_mutations_never_panic() {
     let announce = Announce {
         key: identity(5).public(),
         port: 9,
+        route: None,
     }
     .encode();
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
@@ -1189,4 +1226,76 @@ fn a_grant_without_spectators_keeps_the_rc_bytes_both_ways() {
         Grant::decode(&mut r).map_err(|e| e.code()),
         Err("handoff_malformed")
     );
+}
+
+/// A follower whose first pass through the roster found nobody (its own connection was down) goes
+/// round again from the first successor while the lost host stays silent, until the successors'
+/// seat hold runs out. An ended host link and a host heard again never retry.
+#[test]
+fn a_follower_that_found_nobody_goes_round_the_roster_again() {
+    let (_host, mut clients) = scripted(4);
+    let heard = 10_000;
+    let lost = heard + 1_500;
+    for i in [2, 4] {
+        let c = clients.get_mut(&i).expect("client");
+        assert!(matches!(
+            c.poll(lost, link(heard), true),
+            Some(HandoffAction::Resume(_))
+        ));
+    }
+    let c4 = clients.get_mut(&4).expect("client 4");
+    assert!(
+        !c4.retry_roster(lost, link(heard)),
+        "only after a pass that found nobody"
+    );
+    c4.resume_failed(lost + 100);
+    assert!(matches!(
+        c4.poll(lost + 100, link(heard), true),
+        Some(HandoffAction::Resume(_))
+    ));
+    c4.resume_failed(lost + 200);
+    assert!(matches!(
+        c4.poll(lost + 200, link(heard), true),
+        Some(HandoffAction::ReturnToHost)
+    ));
+    assert!(!c4.retry_roster(
+        lost + 300,
+        HostLink {
+            last_heard_ms: heard,
+            ended: true
+        }
+    ));
+    assert!(
+        !c4.retry_roster(lost + 300, link(lost + 250)),
+        "the host was heard again"
+    );
+    assert!(c4.retry_roster(lost + 300, link(heard)));
+    assert_eq!(c4.status().state, "resuming");
+    let _ = std::iter::from_fn(|| c4.poll_event()).count();
+    let Some(HandoffAction::Resume(t)) = c4.poll(lost + 300, link(heard), true) else {
+        panic!("the new pass starts at the first successor");
+    };
+    assert_eq!((t.rank, t.peer), (0, PeerId(1)));
+    assert_eq!(
+        c4.poll_event(),
+        Some(HandoffEvent::Resuming {
+            rank: 0,
+            peer: PeerId(1)
+        })
+    );
+    c4.resume_failed(lost + 400);
+    assert!(matches!(
+        c4.poll(lost + 400, link(heard), true),
+        Some(HandoffAction::Resume(_))
+    ));
+    c4.resume_failed(lost + 500);
+    assert!(matches!(
+        c4.poll(lost + 500, link(heard), true),
+        Some(HandoffAction::ReturnToHost)
+    ));
+    assert!(
+        !c4.retry_roster(lost + HANDOFF_RESUME_GRACE_MS, link(heard)),
+        "the promoted successor no longer holds the seat"
+    );
+    assert_eq!(c4.status().state, "abandoned");
 }

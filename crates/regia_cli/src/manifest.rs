@@ -294,6 +294,13 @@ pub struct IosPlatform {
     /// `NSMicrophoneUsageDescription` text when the game enables voice chat. Unset: a default
     /// sentence. Ignored when voice chat is off (the key is then absent).
     pub microphone_usage: Option<String>,
+    /// Whether the app embeds the companion handoff QR/LAN receiver (`NSCameraUsageDescription`,
+    /// `NSLocalNetworkUsageDescription`, and `_regia-handoff._tcp` in `NSBonjourServices`). Unset:
+    /// auto-detected from `regia_handoff` in `Cargo.toml`.
+    pub handoff: Option<bool>,
+    /// `NSCameraUsageDescription` text when companion handoff QR scanning is enabled. Unset: a
+    /// plain US-English default sentence.
+    pub camera_usage: Option<String>,
 }
 
 /// `[platforms.ios] orientation`.
@@ -500,6 +507,13 @@ pub struct MacosPlatform {
     /// `NSMicrophoneUsageDescription` text when the game enables voice chat. Unset: a default
     /// sentence. Ignored when voice chat is off (the key is then absent).
     pub microphone_usage: Option<String>,
+    /// Whether the app embeds the companion handoff QR/LAN receiver (`NSCameraUsageDescription`,
+    /// `NSLocalNetworkUsageDescription`, and `_regia-handoff._tcp` in `NSBonjourServices`). Unset:
+    /// auto-detected from `regia_handoff` in `Cargo.toml`.
+    pub handoff: Option<bool>,
+    /// `NSCameraUsageDescription` text when companion handoff QR scanning is enabled. Unset: a
+    /// plain US-English default sentence.
+    pub camera_usage: Option<String>,
 }
 
 /// `[platforms.linux]`.

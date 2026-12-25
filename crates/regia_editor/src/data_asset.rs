@@ -646,6 +646,16 @@ impl EditorCommand for DataAssetEdit {
             format!("Edit {}.{}", self.path, self.field)
         }
     }
+
+    fn asset_rewrite(&self) -> Option<crate::command::AssetRewrite> {
+        Some(crate::command::AssetRewrite {
+            path: self.path.clone(),
+            before_text: Some(self.before.clone()),
+            after_text: Some(self.after.clone()),
+            bytes_before: u64::try_from(self.before.len()).unwrap_or(u64::MAX),
+            bytes_after: u64::try_from(self.after.len()).unwrap_or(u64::MAX),
+        })
+    }
 }
 
 fn push_edit(world: &mut World, edit: DataAssetEdit) {

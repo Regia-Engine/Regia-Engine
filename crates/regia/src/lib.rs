@@ -132,6 +132,9 @@ pub mod lagcomp_bridge;
 pub mod logic_bridge;
 #[cfg(feature = "net")]
 pub mod net_relevance_bridge;
+// The underwater audio snapshot follows the under-water camera flag (ADR-14838).
+#[cfg(feature = "client")]
+pub mod underwater_audio;
 // Montage commands over the network (spec 34 § 9, ADR-9370); opt-in plugin.
 #[cfg(feature = "net")]
 pub mod montage_net;
@@ -148,10 +151,10 @@ pub mod prelude {
     pub use regia_platform::RunnerSettings;
     pub use regia_platform::{
         AppLifecycle, BackPressed, ButtonState, ClosePolicy, CursorMoved, FileDropped, ImeEvent,
-        InputTimestamp, InputTiming, KeyboardInput, LifecycleEvent, LifecycleState, MouseButton,
-        MouseButtonInput, MouseMotion, MouseWheel, PresentMode, PrimaryWindow, SystemThemeChanged,
-        TouchInput, TouchPhase, Window, WindowCloseRequested, WindowFocused, WindowMode, WindowResized,
-        WindowScaleFactorChanged, WindowSettings,
+        InputTimestamp, InputTiming, KeySynthetic, KeyboardInput, LifecycleEvent, LifecycleState,
+        MouseButton, MouseButtonInput, MouseMotion, MouseWheel, PresentMode, PrimaryWindow,
+        SystemThemeChanged, TextTyped, TouchInput, TouchPhase, Window, WindowCloseRequested, WindowFocused,
+        WindowMode, WindowResized, WindowScaleFactorChanged, WindowSettings,
     };
     pub use regia_platform::{
         Clipboard, Haptics, KeepScreenOn, OsInfo, SafeArea, Vfs, VfsPath, open_url, system_locale,
@@ -309,6 +312,9 @@ impl Plugin for DefaultPlugins {
         ));
         // `[runtime]` of `Regia.toml`: pause on focus loss and keep-screen-on (spec 11 §§ 2-3, ADR-7070).
         app.add_plugins(regia_framework::project_runtime::ProjectRuntimePlugin::default());
+        // `[render] low_memory_step_down` (ADR-16401). After the renderer, so a `true` key
+        // replaces the default-off flag the renderer inserted.
+        app.add_plugins(regia_framework::mobile_ram::MobileRamPlugin::default());
         // `[game]` of `Regia.toml`: the pause key and the Paused screen, off until the game sets
         // `pause = true` (ADR-10104).
         app.add_plugins(regia_framework::game_pause::GamePausePlugin::default());
@@ -388,6 +394,7 @@ impl Plugin for DefaultPlugins {
             regia_audio::AudioPlugin,
             audio_occlusion::PhysicsAudioOcclusionPlugin,
             audio_listener::CameraAudioListenerPlugin,
+            underwater_audio::UnderwaterAudioPlugin,
         ));
         // The project's DSP graph `config/audio_graph.ron` (spec 130 § 6, ADR-10768): a no-op
         // without the file.
@@ -1184,11 +1191,41 @@ fn flush_json_log() {
 /// [`run_with`] and refuses to start with a clear message.
 pub const SERVER_BUILD: bool = cfg!(feature = "server");
 
+/// `true` when `value` is the session harness's off switch (`REGIA_SESSION_RENDER=0`).
+///
+/// Unset, empty, and every other string stay on the windowed path. The comparison is exact:
+/// the harness writes `0` or `1`, and a value such as `false` must not drop the window.
+#[cfg(any(not(feature = "server"), test))]
+#[must_use]
+pub(crate) fn session_render_value_is_off(value: Option<&str>) -> bool {
+    value == Some("0")
+}
+
+/// Whether this process was started with `REGIA_SESSION_RENDER=0` (the legacy `FERRITE_` name too).
+#[cfg(not(feature = "server"))]
+fn session_render_off() -> bool {
+    session_render_value_is_off(regia_core::brand::env_var("REGIA_SESSION_RENDER").ok().as_deref())
+}
+
+#[cfg(test)]
+mod session_render_tests {
+    use super::session_render_value_is_off;
+
+    #[test]
+    fn only_zero_turns_session_render_off() {
+        assert!(session_render_value_is_off(Some("0")));
+        assert!(!session_render_value_is_off(None));
+        assert!(!session_render_value_is_off(Some("")));
+        assert!(!session_render_value_is_off(Some("1")));
+        assert!(!session_render_value_is_off(Some("false")));
+    }
+}
+
 /// Runs the game: logging, the engine plugins, the game's plugin(s), then the host loop.
 /// `configure` may adjust the app before it runs.
 #[cfg_attr(
     not(feature = "server"),
-    doc = "On a client build this opens a window ([`DefaultPlugins`], then the platform runner).\n\nAfter a deliberate exit (a lost GPU device: exit code 3, no window surface: 4; ADR-276) this does not return: once the app has exited and dropped, the log is flushed and the process ends with that code without running process-exit handlers, which can crash in a GPU driver whose device is already lost ([`regia_platform::finish_deliberate_exit`]).\n\nAfter any other exit it waits for the engine's GPU worker threads (ADR-287, [`regia_platform::finish_exit`]) and returns once they have ended. If one is still running after the shared budget (30 s from the start of the exit, `REGIA_EXIT_WORKER_WAIT_MS`), it may be inside the GPU driver: the process then ends with the app's exit code the same way, without running process-exit handlers."
+    doc = "On a client build this opens a window ([`DefaultPlugins`], then the platform runner), unless `REGIA_SESSION_RENDER` is exactly `0`. That value runs with no window, no surface and no GPU device; the simulation and the agent server still run. Unset, empty, or any other value keeps the window. The game's `configure` closure still runs, so a sample that inserts [`platform::WindowSettings`] does not open a window when the variable is `0` (ADR-16423).\n\nAfter a deliberate exit (a lost GPU device: exit code 3, no window surface: 4; ADR-276) this does not return: once the app has exited and dropped, the log is flushed and the process ends with that code without running process-exit handlers, which can crash in a GPU driver whose device is already lost ([`regia_platform::finish_deliberate_exit`]).\n\nAfter any other exit it waits for the engine's GPU worker threads (ADR-287, [`regia_platform::finish_exit`]) and returns once they have ended. If one is still running after the shared budget (30 s from the start of the exit, `REGIA_EXIT_WORKER_WAIT_MS`), it may be inside the GPU driver: the process then ends with the app's exit code the same way, without running process-exit handlers."
 )]
 #[cfg_attr(
     feature = "server",
@@ -1221,7 +1258,11 @@ pub fn run_with(game: impl Plugins, configure: impl FnOnce(&mut App)) -> AppExit
     }
     #[cfg(not(feature = "server"))]
     {
-        run_client(game, configure)
+        if session_render_off() {
+            run_client_session_headless(game, configure)
+        } else {
+            run_client(game, configure)
+        }
     }
 }
 
@@ -1241,6 +1282,40 @@ fn run_client(game: impl Plugins, configure: impl FnOnce(&mut App)) -> AppExit {
         // `App::run` starts with `finish_plugins` (a no-op once done), so finishing here first
         // changes nothing but lets `app_ready` follow every `finish` and `cleanup`, including
         // those of plugins added from another plugin's `finish` or `cleanup` (ADR-10800).
+        app.finish_plugins();
+        regia_render::boot::mark_named("app_ready");
+    }
+    let exit = app.run();
+    regia_platform::finish_exit(exit_code(&exit), || {
+        if let Some(log) = &_log {
+            log.flush();
+        }
+        flush_json_log();
+    });
+    exit
+}
+
+/// [`run_client`] with the platform runner replaced after `configure`.
+///
+/// `PlatformPlugin` installs the window runner while plugins build, which is before `configure`.
+/// Setting [`regia_platform::run_headless_with_fast_exit`] afterwards is what the app runs, so a
+/// `WindowSettings` inserted by the game never creates an OS window. No OS window means the
+/// renderer never creates a surface or a GPU device. The rest of the client setup matches
+/// [`run_client`], including the agent server.
+#[cfg(not(feature = "server"))]
+fn run_client_session_headless(game: impl Plugins, configure: impl FnOnce(&mut App)) -> AppExit {
+    let _log = init_logging();
+    let mut app = App::new();
+    app.insert_resource(Profiler(profiler()));
+    app.add_plugins(DefaultPlugins).add_plugins(game);
+    #[cfg(all(feature = "net", feature = "client"))]
+    dev_client::install(&mut app);
+    configure(&mut app);
+    app.set_runner(regia_platform::run_headless_with_fast_exit);
+    #[cfg(feature = "client")]
+    {
+        app.add_plugins(StartupMarks);
+        // Same boot marks as `run_client`: they name steps and do not open a device.
         app.finish_plugins();
         regia_render::boot::mark_named("app_ready");
     }
@@ -1281,6 +1356,8 @@ fn exit_code(exit: &AppExit) -> i32 {
 
 /// Runs a desktop game with default settings. See [`run_with`].
 ///
+/// `REGIA_SESSION_RENDER=0` takes the same headless path as [`run_with`].
+///
 /// ```no_run
 /// use regia::prelude::*;
 ///
@@ -1313,7 +1390,9 @@ pub fn run(game: impl Plugins) -> AppExit {
 /// window keeps its size and place.
 ///
 /// A dedicated-server build (`server` feature) runs the first stage only; its stage requests are
-/// ignored. The exit and the exit codes are [`run_with`]'s.
+/// ignored. A client build with `REGIA_SESSION_RENDER=0` does the same and opens no window: the
+/// headless runner does not carry an OS window into the next stage, so later [`app::stage::RequestStage`]
+/// values are ignored the way a server build ignores them. The exit and the exit codes are [`run_with`]'s.
 ///
 /// ```no_run
 /// use regia::prelude::*;
@@ -1334,27 +1413,24 @@ pub fn run(game: impl Plugins) -> AppExit {
 /// assert!(matches!(exit, AppExit::Success));
 /// ```
 pub fn run_stages(first: &str, stage: impl FnMut(&str, &mut App) + 'static) -> AppExit {
+    // Unset (and every value other than `0`) keeps the windowed stage runner, including its
+    // carried window. `0` falls through to the first-stage body below.
     #[cfg(all(feature = "client", not(feature = "server")))]
-    {
-        run_client_stages(first, stage)
+    if !session_render_off() {
+        return run_client_stages(first, stage);
     }
-    #[cfg(not(all(feature = "client", not(feature = "server"))))]
-    {
-        let mut stage = stage;
-        let first = first.to_owned();
-        run_with(FirstStageOnly, move |app| {
-            regia_app::stage::install(app, &first, 0);
-            stage(&first, app);
-        })
-    }
+    let mut stage = stage;
+    let first = first.to_owned();
+    run_with(FirstStageOnly, move |app| {
+        regia_app::stage::install(app, &first, 0);
+        stage(&first, app);
+    })
 }
 
 /// The game plugin of a server or headless [`run_stages`]: the first stage is built by the
 /// configure step instead.
-#[cfg(not(all(feature = "client", not(feature = "server"))))]
 struct FirstStageOnly;
 
-#[cfg(not(all(feature = "client", not(feature = "server"))))]
 impl Plugin for FirstStageOnly {
     fn build(&self, _app: &mut App) {}
 }
@@ -1405,6 +1481,20 @@ pub fn run_android_stages(
     first: &str,
     stage: impl FnMut(&str, &mut App) + 'static,
 ) {
+    if session_render_off() {
+        run_android_stages_headless(android, first, stage);
+    } else {
+        run_android_stages_windowed(android, first, stage);
+    }
+}
+
+/// The windowed body of [`run_android_stages`]. Unchanged when `REGIA_SESSION_RENDER` is not `0`.
+#[cfg(all(target_os = "android", feature = "client", not(feature = "server")))]
+fn run_android_stages_windowed(
+    android: regia_platform::AndroidApp,
+    first: &str,
+    stage: impl FnMut(&str, &mut App) + 'static,
+) -> ! {
     let _log = start_logging(regia_platform::paths::default_log_dir(&android), None);
     let mut app = App::new();
     // Every stage's world keeps the activity handle (the platform carries it).
@@ -1430,6 +1520,16 @@ pub fn run_android_stages(
 /// process ends when the game exits (ADR-013).
 #[cfg(all(target_os = "android", feature = "client"))]
 pub fn run_android(android: regia_platform::AndroidApp, game: impl Plugins) {
+    if session_render_off() {
+        run_android_headless(android, game);
+    } else {
+        run_android_windowed(android, game);
+    }
+}
+
+/// The windowed body of [`run_android`]. Unchanged when `REGIA_SESSION_RENDER` is not `0`.
+#[cfg(all(target_os = "android", feature = "client"))]
+fn run_android_windowed(android: regia_platform::AndroidApp, game: impl Plugins) -> ! {
     let _log = start_logging(regia_platform::paths::default_log_dir(&android), None);
     let mut app = App::new();
     app.insert_resource(regia_platform::AndroidAppHandle(android));
@@ -1442,6 +1542,53 @@ pub fn run_android(android: regia_platform::AndroidApp, game: impl Plugins) {
     }
     flush_json_log();
     // The process must end with the game (one winit event loop per process); see `exit_process`.
+    regia_platform::exit_process(match exit {
+        AppExit::Success => 0,
+        AppExit::Error(code) => i32::from(code.get()),
+    })
+}
+
+/// [`run_android`] when `REGIA_SESSION_RENDER=0`: the activity handle and the game plugins stay,
+/// and the headless runner replaces the window runner `PlatformPlugin` installed.
+#[cfg(all(target_os = "android", feature = "client"))]
+fn run_android_headless(android: regia_platform::AndroidApp, game: impl Plugins) -> ! {
+    let _log = start_logging(regia_platform::paths::default_log_dir(&android), None);
+    let mut app = App::new();
+    app.insert_resource(regia_platform::AndroidAppHandle(android));
+    app.insert_resource(Profiler(profiler()));
+    app.add_plugins(DefaultPlugins).add_plugins(game);
+    app.set_runner(regia_platform::run_headless_with_fast_exit);
+    let exit = app.run();
+    end_android_process(&_log, exit)
+}
+
+/// [`run_android_stages`] when `REGIA_SESSION_RENDER=0`: the first stage only, with no window.
+/// Later stage requests are ignored, matching a server build and headless [`run_stages`].
+#[cfg(all(target_os = "android", feature = "client", not(feature = "server")))]
+fn run_android_stages_headless(
+    android: regia_platform::AndroidApp,
+    first: &str,
+    stage: impl FnMut(&str, &mut App) + 'static,
+) -> ! {
+    let _log = start_logging(regia_platform::paths::default_log_dir(&android), None);
+    let mut app = App::new();
+    app.insert_resource(regia_platform::AndroidAppHandle(android));
+    let mut build = stage_builder(stage);
+    regia_app::stage::install(&mut app, first, 0);
+    build(first, &mut app);
+    app.set_runner(regia_platform::run_headless_with_fast_exit);
+    let exit = app.run();
+    end_android_process(&_log, exit)
+}
+
+/// Flushes and ends the process the way [`run_android`] does after `app.run`.
+#[cfg(all(target_os = "android", feature = "client"))]
+fn end_android_process(log: &Option<regia_core::log::LogGuard>, exit: AppExit) -> ! {
+    tracing::info!(target: "regia", "game exited ({exit:?}); ending the process");
+    if let Some(log) = log {
+        log.flush();
+    }
+    flush_json_log();
     regia_platform::exit_process(match exit {
         AppExit::Success => 0,
         AppExit::Error(code) => i32::from(code.get()),

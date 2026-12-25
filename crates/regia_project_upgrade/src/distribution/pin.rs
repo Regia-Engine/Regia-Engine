@@ -17,8 +17,9 @@ use super::{DistError, EngineSource, is_absolute_text, is_engine_tree, slash_pat
 /// The crates the engine's root `Cargo.toml` replaces through `[patch.crates-io]` with its copies in
 /// `vendor/<crate>` and that no engine crate names by path (ADR-12561). Cargo applies `[patch]` only
 /// from the root manifest of the build, so a game's root carries these too (the `regia new` templates
-/// do); [`rewrite_pin`] repoints them with the engine dependencies.
-pub const ENGINE_PATCHES: &[&str] = &["naga", "wgpu-hal"];
+/// do); [`rewrite_pin`] repoints them with the engine dependencies. Each copy is the directory
+/// `vendor/<crate>` named after its crate, so one path rule serves every entry. Sorted by name.
+pub const ENGINE_PATCHES: &[&str] = &["egui", "egui-wgpu", "naga", "wgpu-hal", "winit"];
 
 /// The keys of a dependency that name where it comes from; a rewrite replaces exactly these.
 const SOURCE_KEYS: &[&str] = &["path", "git", "tag", "branch", "rev", "version", "registry"];
@@ -729,8 +730,8 @@ pub enum PatchAddition {
         /// The crates whose patch line is added, in [`ENGINE_PATCHES`] order.
         crates: Vec<&'static str>,
     },
-    /// The engine comes from a registry, which ships no `vendor/` tree: the game builds upstream
-    /// `naga` and `wgpu-hal`.
+    /// The engine comes from a registry, which ships no `vendor/` tree: the game builds the upstream
+    /// [`ENGINE_PATCHES`] crates.
     Registry,
     /// Nothing to add, and nothing to report beyond `why` (no root manifest, no engine
     /// dependency, mixed sources, or a path engine without `vendor/` copies).
@@ -770,8 +771,9 @@ fn path_patch_entries(project: &Path, root: &Path) -> PatchFrom {
         .collect();
     if entries.is_empty() {
         PatchFrom::Skipped(format!(
-            "{} has no vendor/ copies of naga or wgpu-hal",
-            dir.display()
+            "{} has no vendor/ copies of {}",
+            dir.display(),
+            ENGINE_PATCHES.join(", ")
         ))
     } else {
         PatchFrom::Entries(entries)
@@ -842,8 +844,8 @@ fn patch_from_dependencies(project: &Path) -> Result<PatchFrom, DistError> {
 }
 
 /// The comment line above a `[patch.crates-io]` table [`engine_patch_addition`] appends.
-pub const ENGINE_PATCH_COMMENT: &str = "# The engine's copies of naga and wgpu-hal (ADR-12561): Cargo applies [patch] only from the \
-     build root.";
+pub const ENGINE_PATCH_COMMENT: &str = "# The engine's patched copies of its dependencies (ADR-12561): Cargo applies [patch] only \
+     from the build root.";
 
 /// The engine patch lines the root manifest (text `root`) lacks, as a new text.
 ///
@@ -932,7 +934,7 @@ pub fn engine_patch_addition(
     } else if patched.is_some() {
         return Ok(PatchAddition::Manual(
             "Cargo.toml writes [patch.crates-io] as dotted keys or an inline table; add the engine's \
-             naga and wgpu-hal lines to it by hand"
+             patch lines to it by hand"
                 .into(),
         ));
     } else {
@@ -1607,13 +1609,16 @@ regia = { git = \"https://example.com/regia.git\", branch = \"stable\" }\n";
         else {
             panic!("lines to add");
         };
-        assert_eq!(crates, ["naga", "wgpu-hal"]);
+        assert_eq!(crates, ["egui", "egui-wgpu", "naga", "wgpu-hal", "winit"]);
         assert_eq!(
             text,
             format!(
                 "{root}\n{ENGINE_PATCH_COMMENT}\n[patch.crates-io]\n\
+egui = {{ git = \"https://example.com/regia.git\", branch = \"stable\" }}\n\
+egui-wgpu = {{ git = \"https://example.com/regia.git\", branch = \"stable\" }}\n\
 naga = {{ git = \"https://example.com/regia.git\", branch = \"stable\" }}\n\
-wgpu-hal = {{ git = \"https://example.com/regia.git\", branch = \"stable\" }}\n"
+wgpu-hal = {{ git = \"https://example.com/regia.git\", branch = \"stable\" }}\n\
+winit = {{ git = \"https://example.com/regia.git\", branch = \"stable\" }}\n"
             )
         );
         assert_eq!(
@@ -1626,11 +1631,14 @@ wgpu-hal = {{ git = \"https://example.com/regia.git\", branch = \"stable\" }}\n"
         else {
             panic!("the missing line");
         };
-        assert_eq!(crates, ["wgpu-hal"]);
+        assert_eq!(crates, ["egui", "egui-wgpu", "wgpu-hal", "winit"]);
         assert_eq!(
             text,
             "[workspace]\r\nmembers = [\"game\"]\r\n\r\n[patch.crates-io]\r\n\
+egui = { git = \"https://example.com/regia.git\", branch = \"stable\" }\r\n\
+egui-wgpu = { git = \"https://example.com/regia.git\", branch = \"stable\" }\r\n\
 wgpu-hal = { git = \"https://example.com/regia.git\", branch = \"stable\" }\r\n\
+winit = { git = \"https://example.com/regia.git\", branch = \"stable\" }\r\n\
 naga = { path = \"forks/naga\" }\r\n"
         );
         let dotted =
@@ -1653,9 +1661,13 @@ naga-fork = { path = \"forks/naga\", package = \"naga\" }\n";
         let dir = project(&[("game/Cargo.toml", game), ("Cargo.toml", renamed)]);
         let PatchAddition::Add { text, crates } = engine_patch_addition(&dir, renamed, None).expect("plan")
         else {
-            panic!("the wgpu-hal line");
+            panic!("the lines naga-fork does not cover");
         };
-        assert_eq!(crates, ["wgpu-hal"], "naga is patched as naga-fork");
+        assert_eq!(
+            crates,
+            ["egui", "egui-wgpu", "wgpu-hal", "winit"],
+            "naga is patched as naga-fork"
+        );
         let parsed: toml::Table = text.parse().expect("TOML");
         let patches = parsed["patch"]["crates-io"]
             .as_table()
@@ -1667,11 +1679,13 @@ naga-fork = { path = \"forks/naga\", package = \"naga\" }\n";
             "the game's entry stays"
         );
 
-        let both = "[workspace]\nmembers = [\"game\"]\n\n[patch.crates-io]\n\
-my-naga = { path = \"forks/naga\", package = \"naga\" }\n\
-my-hal = { path = \"forks/hal\", package = \"wgpu-hal\" }\n";
+        let every: String = ENGINE_PATCHES
+            .iter()
+            .map(|krate| format!("my-{krate} = {{ path = \"forks/{krate}\", package = \"{krate}\" }}\n"))
+            .collect();
+        let every = format!("[workspace]\nmembers = [\"game\"]\n\n[patch.crates-io]\n{every}");
         assert_eq!(
-            engine_patch_addition(&dir, both, None).expect("plan"),
+            engine_patch_addition(&dir, &every, None).expect("plan"),
             PatchAddition::Current
         );
         std::fs::remove_dir_all(&dir).ok();

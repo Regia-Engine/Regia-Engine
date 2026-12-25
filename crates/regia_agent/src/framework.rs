@@ -343,6 +343,11 @@ pub fn settings_get(world: &mut World, params: &Value) -> Result<Value, RpcError
     {
         return extension_settings_get(world, path, id, access, rest);
     }
+    // An extension id named `panel` wins (the branch above). The settings panel is the rest.
+    let panel_path = crate::params::opt_str(params, "path")?.unwrap_or("");
+    if crate::settings_panel::is_panel_path(panel_path) {
+        return crate::settings_panel::panel_get(world, panel_path);
+    }
     let Some(settings) = world.get_resource::<regia_framework::settings::GameSettings>() else {
         return Err(RpcError::not_found(
             "no GameSettings resource in this app",
@@ -577,6 +582,9 @@ pub fn settings_set(world: &mut World, params: &Value) -> Result<Value, RpcError
     let dry_run = crate::params::opt_bool(params, "dry_run")?.unwrap_or(false);
     if let Some(target) = extension_settings(world, path) {
         return extension_settings_set(world, path, target, value, dry_run);
+    }
+    if crate::settings_panel::is_panel_path(path) {
+        return crate::settings_panel::panel_set(world, path, value, dry_run);
     }
 
     let registry = world.resource::<AppTypeRegistry>().clone();

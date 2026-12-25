@@ -2481,3 +2481,210 @@ fn record_contact_pass_times() {
         p + b + f
     );
 }
+
+// ---- `foliage.field_drives_sway` and adoption (spec 141 § 11, ADR-14802) ----
+
+use regia_render::FoliageSway;
+use regia_render::foliage_dynamics::config::FoliageConfig;
+use regia_render::foliage_dynamics::field_sway::field_mean_wind;
+use regia_render::foliage_dynamics::{FoliageDynamicsState, FoliageFieldSway};
+
+/// A plain app with a camera at `eye`, a scene wind, the extraction and optionally the dynamics
+/// plugin and a wind field (no GPU: these checks read the extracted frame).
+fn sway_app(scene_wind: [f32; 2], field: Option<WindField>, plugin: bool, eye: [f32; 3]) -> App {
+    let mut app = App::new();
+    app.init_resource::<ExtractedFrame>();
+    app.insert_resource(LodViewport {
+        width: 64,
+        height: 48,
+    });
+    app.insert_resource(SceneWind::manual(scene_wind));
+    if let Some(field) = field {
+        app.insert_resource(field);
+    }
+    app.add_systems(PostUpdate, propagate_transforms);
+    app.add_systems(Render, extract_frame);
+    if plugin {
+        app.add_plugins(FoliageDynamicsPlugin);
+    }
+    app.world_mut().spawn((
+        Transform::from_translation(regia_core::math::Vec3::from(eye)),
+        Camera::default(),
+    ));
+    app
+}
+
+fn extracted_scene_wind(app: &App) -> Option<Option<[f32; 2]>> {
+    app.world().resource::<ExtractedFrame>().outdoor.scene_wind
+}
+
+/// The project defaults (spec 141 § 12): field-driven sway off, T1 out to 120 m, four T0 modes; a
+/// project without `config/foliage.ron` gets exactly the defaults.
+#[test]
+fn foliage_config_defaults_and_missing_file() {
+    let d = FoliageConfig::default();
+    assert!(!d.field_drives_sway, "field-driven sway is off by default");
+    assert_eq!(d.t1_distance_m.to_bits(), 120.0f32.to_bits());
+    assert_eq!(d.t0_modes, 4);
+    let root = regia_test_utils::unique_temp_dir("foliage-config-missing");
+    let loaded = FoliageConfig::load(&root).expect("a missing file is the defaults");
+    assert_eq!(loaded, d);
+    let reparsed = FoliageConfig::from_ron_str(&d.to_ron_string().expect("writes")).expect("reads");
+    assert_eq!(reparsed, d, "the defaults round-trip");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Off (the default) the frame reads the scene wind bit for bit, with or without the plugin and a
+/// wind field: old projects do not move (spec 141 § 11.1).
+#[test]
+fn field_drives_sway_off_keeps_the_scene_wind() {
+    let scene = [3.25, -1.5];
+    let mut plain = sway_app(scene, None, false, [0.0, 1.7, 0.0]);
+    let mut field_no_plugin = sway_app(
+        scene,
+        Some(WindField::with_mean([9.0, 4.0])),
+        false,
+        [0.0, 1.7, 0.0],
+    );
+    let mut plugin_off = sway_app(
+        scene,
+        Some(WindField::with_mean([9.0, 4.0])),
+        true,
+        [0.0, 1.7, 0.0],
+    );
+    for _ in 0..3 {
+        plain.update();
+        field_no_plugin.update();
+        plugin_off.update();
+    }
+    let expected = extracted_scene_wind(&plain);
+    assert_eq!(expected, Some(Some(scene)));
+    assert_eq!(extracted_scene_wind(&field_no_plugin), expected);
+    assert_eq!(extracted_scene_wind(&plugin_off), expected);
+    assert_eq!(
+        *plugin_off.world().resource::<FoliageFieldSway>(),
+        FoliageFieldSway::default(),
+        "off: nothing sampled"
+    );
+    let state = plugin_off.world().resource::<FoliageDynamicsState>();
+    assert!(!state.config.field_drives_sway);
+    // The renderer reads the same foliage wind as the plain app.
+    let mut a = FrameRenderer::new();
+    a.set_outdoor(plain.world().resource::<ExtractedFrame>().outdoor.clone());
+    let mut b = FrameRenderer::new();
+    b.set_outdoor(plugin_off.world().resource::<ExtractedFrame>().outdoor.clone());
+    assert_eq!(a.foliage_wind(), b.foliage_wind());
+}
+
+/// On, the field's mean at the eye replaces the scene wind the sway reads (graph slot 0 `zw`):
+/// over open ground the 10 m profile is 1, so it is the field's mean exactly; a field switched off
+/// gives calm air; switching the setting back off restores the scene wind.
+#[test]
+fn field_drives_sway_on_feeds_the_sway_from_the_field() {
+    let scene = [3.25, -1.5];
+    let eye = [12.0, 1.7, -30.0];
+    let mut app = sway_app(scene, Some(WindField::with_mean([6.0, 2.0])), true, eye);
+    app.world_mut()
+        .resource_mut::<FoliageDynamicsState>()
+        .config
+        .field_drives_sway = true;
+    app.update();
+    let sway = *app.world().resource::<FoliageFieldSway>();
+    assert_eq!(
+        sway.wind_m_per_s,
+        Some([6.0, 2.0]),
+        "the field's mean over open ground"
+    );
+    assert_eq!(sway.sampled_at, eye, "sampled at the camera");
+    let field = app.world().resource::<WindField>().clone();
+    assert_eq!(sway.wind_m_per_s, Some(field_mean_wind(&field, eye)));
+    assert_eq!(extracted_scene_wind(&app), Some(Some([6.0, 2.0])));
+    let mut renderer = FrameRenderer::new();
+    renderer.set_outdoor(app.world().resource::<ExtractedFrame>().outdoor.clone());
+    assert_eq!(
+        renderer.foliage_wind(),
+        Some([6.0, 2.0]),
+        "the sway reads the field"
+    );
+    // Deterministic: a second app gives the same bits.
+    let mut twin = sway_app(scene, Some(WindField::with_mean([6.0, 2.0])), true, eye);
+    twin.world_mut()
+        .resource_mut::<FoliageDynamicsState>()
+        .config
+        .field_drives_sway = true;
+    twin.update();
+    assert_eq!(*twin.world().resource::<FoliageFieldSway>(), sway);
+    // A rougher column with a canopy weakens it (the profile at 10 m drops below 1).
+    let mut rough = WindField::with_mean([6.0, 2.0]);
+    rough.canopy_height_m = 20.0;
+    let weak = field_mean_wind(&rough, eye);
+    assert!(
+        weak[0] > 0.0 && weak[0] < 6.0 && (weak[1] / weak[0] - 2.0 / 6.0).abs() < 1e-5,
+        "a canopy over the reference height scales the mean, same direction: {weak:?}"
+    );
+    // An off field is calm air for the sway.
+    app.world_mut().resource_mut::<WindField>().off = true;
+    app.update();
+    assert_eq!(extracted_scene_wind(&app), Some(Some([0.0, 0.0])));
+    // Back off: the scene wind again.
+    app.world_mut()
+        .resource_mut::<FoliageDynamicsState>()
+        .config
+        .field_drives_sway = false;
+    app.update();
+    assert_eq!(extracted_scene_wind(&app), Some(Some(scene)));
+    assert_eq!(app.world().resource::<FoliageFieldSway>().wind_m_per_s, None);
+}
+
+/// A plant the dynamics run time drives loses its legacy sway stage (no double bend, spec 141
+/// § 11.2); a plant without the component keeps it.
+#[test]
+fn adopted_plant_drops_the_legacy_sway() {
+    let (mut app, plant) = plant_app([8.0, 0.0], true);
+    let base = CpuMaterial {
+        base_color: [0.3, 0.7, 0.2, 1.0],
+        ..CpuMaterial::default()
+    };
+    let swaying = FoliageSway::default()
+        .adopt(&base)
+        .expect("adopts a plain material");
+    assert!(FoliageSway::of_material(&swaying).is_some());
+    let swaying = Arc::new(swaying);
+    app.world_mut()
+        .get_mut::<MeshRenderer>(plant)
+        .expect("renderer")
+        .material = swaying.clone();
+    let bystander = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(regia_core::math::Vec3::new(2.0, -1.0, -4.0)),
+            MeshRenderer::new(
+                Arc::new(CpuMesh {
+                    vertices: Vec::new(),
+                    indices: Vec::new(),
+                }),
+                swaying.clone(),
+            ),
+        ))
+        .id();
+    app.update();
+    let drawn = app.world().get::<MeshRenderer>(plant).expect("renderer");
+    assert!(
+        FoliageSway::of_material(&drawn.material).is_none(),
+        "the dynamics plant draws without the vertex sway"
+    );
+    assert_eq!(drawn.material.base_color, base.base_color, "the surface stays");
+    let kept = app.world().get::<MeshRenderer>(bystander).expect("renderer");
+    assert!(
+        FoliageSway::of_material(&kept.material).is_some(),
+        "a plant without dynamics keeps its sway"
+    );
+    // A material swapped back in later is stripped again.
+    app.world_mut()
+        .get_mut::<MeshRenderer>(plant)
+        .expect("renderer")
+        .material = swaying;
+    app.update();
+    let drawn = app.world().get::<MeshRenderer>(plant).expect("renderer");
+    assert!(FoliageSway::of_material(&drawn.material).is_none());
+}

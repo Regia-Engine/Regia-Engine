@@ -27,8 +27,8 @@ the game set itself. Doctor reports that case as `cxxflags_differs` or `patch_ta
 
 Check: `patch_table` (codes `patch_table_missing`, `patch_table_mismatch`, `engine_sources_mixed`).
 
-**What it does.** The engine builds against its own copies of `naga` and `wgpu-hal`, kept in the
-engine's `vendor/` folder. The root `[patch.crates-io]` table points Cargo at those copies.
+**What it does.** The engine builds against its own copies of `egui`, `egui-wgpu`, `naga`, `wgpu-hal`
+and `winit`, kept in the engine's `vendor/` folder. The root `[patch.crates-io]` table points Cargo at those copies.
 
 **What breaks without it.** Cargo takes the crates.io releases instead. The game builds, but
 shaders and GPU paths the engine fixed in its copies fail or render differently. A patch from
@@ -40,8 +40,11 @@ engine versions.
 
 ```toml
 [patch.crates-io]
+egui = { path = "../engine/vendor/egui" }
+egui-wgpu = { path = "../engine/vendor/egui-wgpu" }
 naga = { path = "../engine/vendor/naga" }
 wgpu-hal = { path = "../engine/vendor/wgpu-hal" }
+winit = { path = "../engine/vendor/winit" }
 ```
 
 For an engine from git, use the same repository and the same `tag`, `branch` or `rev` as the
@@ -49,8 +52,11 @@ For an engine from git, use the same repository and the same `tag`, `branch` or 
 
 ```toml
 [patch.crates-io]
+egui = { git = "https://example.invalid/regia.git", tag = "v0.9.0" }
+egui-wgpu = { git = "https://example.invalid/regia.git", tag = "v0.9.0" }
 naga = { git = "https://example.invalid/regia.git", tag = "v0.9.0" }
 wgpu-hal = { git = "https://example.invalid/regia.git", tag = "v0.9.0" }
+winit = { git = "https://example.invalid/regia.git", tag = "v0.9.0" }
 ```
 
 An engine from a registry ships no vendor copies, so this check is information only for it

@@ -1,0 +1,42 @@
+format_version = 2
+id = "collect-the-coins"
+title = "Collect ten coins, show the score, and clear the level"
+prompt = """
+Build a small level in the blank project. Spawn an entity named Player at [0, 0, 0]. Spawn ten pickup entities named Coin 1 through Coin 10, two meters apart along X from -8 to 10, at y = 0 and z = 4. Spawn an entity named Score whose Transform translation x is the number of coins collected (10 when all ten are present). Spawn an entity named LevelClear. The level is done when all ten coins exist, the player exists, the score's x is 10, and LevelClear exists.
+"""
+kind = "capstone"
+time_budget_s = 120
+features = ["scene"]
+crates = ["regia_agent"]
+call_budget = 8
+
+[setup]
+target = "scene"
+
+[[check]]
+name = "ten coins"
+method = "scene.query_entities"
+params = { name = "Coin*", limit = 20 }
+pointer = "/count"
+expect = { kind = "equals", value = 10 }
+
+[[check]]
+name = "one player"
+method = "scene.query_entities"
+params = { name = "Player", limit = 5 }
+pointer = "/count"
+expect = { kind = "equals", value = 1 }
+
+[[check]]
+name = "score is ten"
+method = "play.expect"
+params = { assertions = [{ name = "low", condition = { entity = { name = "Score" }, component = "Transform", path = "translation.x", op = "gte", value = 9.5 } }, { name = "high", condition = { entity = { name = "Score" }, component = "Transform", path = "translation.x", op = "lte", value = 10.5 } }] }
+pointer = "/pass"
+expect = { kind = "equals", value = true }
+
+[[check]]
+name = "level clear"
+method = "scene.query_entities"
+params = { name = "LevelClear", limit = 5 }
+pointer = "/count"
+expect = { kind = "equals", value = 1 }

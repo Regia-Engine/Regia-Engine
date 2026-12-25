@@ -687,6 +687,8 @@ pub enum ViewMode {
     LightComplexity,
     /// Overlapping surfaces as a heat map.
     Overdraw,
+    /// Lit shading, with each scatter instance colored by mesh LOD, fade, or impostor (ADR-16494).
+    ScatterLod,
     /// One of the renderer's buffer views ([`BUFFER_VIEWS`]).
     Buffer(regia_render::DebugViewMode),
 }
@@ -751,6 +753,7 @@ impl ViewMode {
             Self::Wireframe | Self::LitWireframe => D::Wireframe,
             Self::LightComplexity => D::LightComplexity,
             Self::Overdraw => D::Overdraw,
+            Self::ScatterLod => D::Lit,
             Self::Buffer(mode) => mode,
         }
     }
@@ -773,7 +776,7 @@ impl ViewMode {
     }
 
     /// Stable name (`lit`, `unlit`, `wireframe_only`, `lit_wireframe`, `lighting_only`,
-    /// `light_complexity`, `overdraw`, or a [`BUFFER_VIEWS`] name).
+    /// `light_complexity`, `overdraw`, `scatter_lod`, or a [`BUFFER_VIEWS`] name).
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -784,6 +787,7 @@ impl ViewMode {
             Self::LightingOnly => "lighting_only",
             Self::LightComplexity => "light_complexity",
             Self::Overdraw => "overdraw",
+            Self::ScatterLod => "scatter_lod",
             Self::Buffer(mode) => BUFFER_VIEWS
                 .iter()
                 .find(|(name, _)| {
@@ -805,6 +809,7 @@ impl ViewMode {
             Self::LightingOnly => "Lighting only",
             Self::LightComplexity => "Light complexity",
             Self::Overdraw => "Overdraw",
+            Self::ScatterLod => "Scatter LOD",
             Self::Buffer(_) => {
                 let name = self.name();
                 BUFFER_VIEWS
@@ -833,6 +838,7 @@ impl ViewMode {
             "lighting_only" => Self::LightingOnly,
             "light_complexity" => Self::LightComplexity,
             "overdraw" => Self::Overdraw,
+            "scatter_lod" => Self::ScatterLod,
             other => Self::Buffer(regia_render::DebugView::mode_from_params(
                 other,
                 tile_m,
@@ -1819,6 +1825,14 @@ mod tests {
         assert_eq!(
             ViewMode::LightingOnly.surface_for(regia_render::DebugViewMode::Unlit),
             None
+        );
+        let scatter = ViewMode::from_name("scatter_lod").expect("scatter lod");
+        assert_eq!(scatter, ViewMode::ScatterLod);
+        assert_eq!(scatter.debug_view(), regia_render::DebugViewMode::Lit);
+        assert!(!scatter.label().is_empty());
+        assert_ne!(
+            ViewMode::of_debug_view(regia_render::DebugViewMode::Lit),
+            ViewMode::ScatterLod
         );
     }
 

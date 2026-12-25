@@ -30,6 +30,7 @@ fn render(scene: &PtScene, spp: u32, bounces: u32, jitter: bool) -> PtImage {
         rr_start: 3,
         jitter,
         samples_per_submit: 64,
+        pick_light: Default::default(),
     };
     tracer().render(scene, &settings).expect("render")
 }

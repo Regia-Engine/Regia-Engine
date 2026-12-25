@@ -1103,3 +1103,289 @@ fn net_session_start_grace_keeps_an_admitted_slow_loader() {
     }
     assert_eq!(server.server().expect("server").peer_state(peer), None);
 }
+
+#[test]
+fn peer_timeout_never_and_ms_are_isolated_and_clear_on_reuse() {
+    use regia_net::PeerTimeout;
+    use regia_net::session::{HealthPolicy, Session};
+    let mut s = Session::new(3, HealthPolicy::default());
+    let mut add = |port| {
+        s.add_peer(addr(port), "player".into(), PeerRole::Player, 0)
+            .expect("slot")
+    };
+    let local = add(1);
+    let remote = add(2);
+    let slow = add(3);
+    for id in [local, remote, slow] {
+        s.peer_mut(id).expect("peer").started = true;
+    }
+    assert!(s.set_peer_timeout(local, PeerTimeout::Never));
+    assert!(s.set_peer_timeout(slow, PeerTimeout::Ms(45_000)));
+    assert!(!s.set_peer_timeout(PeerId(999), PeerTimeout::Never));
+    assert!(s.timed_out(19_999).is_empty());
+    assert_eq!(s.timed_out(20_000), [remote]);
+    assert_eq!(s.timed_out(44_999), [remote]);
+    assert_eq!(s.timed_out(45_000), [remote, slow]);
+    assert_eq!(s.timed_out(60_000), [remote, slow]);
+    assert_eq!(s.timed_out(u64::MAX), [remote, slow]);
+    assert!(s.remove_peer(local).is_some());
+    assert_eq!(s.peer_timeout(local), PeerTimeout::Default);
+    s.reserve(local);
+    assert!(!s.set_peer_timeout(local, PeerTimeout::Never));
+    assert!(s.add_peer_as(local, addr(4), "resumed".into(), PeerRole::Player, 60_000));
+    assert_eq!(s.peer_timeout(local), PeerTimeout::Default);
+    assert_eq!(s.timed_out(90_000), [local, remote, slow]);
+}
+
+#[test]
+fn peer_timeout_policy_clamps_interrupt_and_preserves_start_grace() {
+    use regia_net::{PeerTimeout, TimeoutPolicy};
+    let base = TimeoutPolicy {
+        interrupt_ms: 5_000,
+        timeout_ms: 20_000,
+        start_grace_ms: 30_000,
+    };
+    assert_eq!(PeerTimeout::Default.apply(base), Some(base));
+    assert_eq!(PeerTimeout::Never.apply(base), None);
+    let short = PeerTimeout::Ms(0).apply(base).expect("finite policy");
+    assert_eq!(short.timeout_ms, 1_000);
+    assert_eq!(short.interrupt_ms, 999);
+    assert_eq!(short.start_grace_ms, 30_000);
+    assert!(!short.expired(29_999, 0, 0, false));
+    assert!(short.expired(30_000, 0, 0, false));
+    assert_eq!(
+        PeerTimeout::Ms(45_000).apply(base).expect("finite").interrupt_ms,
+        5_000
+    );
+}
+
+#[test]
+fn peer_timeout_local_pair_survives_twenty_five_second_host_stall() {
+    use regia_net::PeerTimeout;
+    let mut p = Pair::new(20_000, true);
+    assert!(p.server.set_peer_timeout(p.peer, PeerTimeout::Never));
+    p.client.set_server_timeout(PeerTimeout::Never);
+    p.gate.store(true, Ordering::Relaxed);
+    p.step();
+    p.now += 25_000;
+    p.step();
+    p.assert_alive();
+    assert_eq!(event_count(&p.client_events, "PeerInterrupted"), 0);
+    assert_eq!(event_count(&p.server_events, "PeerInterrupted"), 0);
+    p.now += 35_000;
+    p.step();
+    p.assert_alive();
+    p.gate.store(false, Ordering::Relaxed);
+    for _ in 0..100 {
+        p.step();
+    }
+    p.assert_alive();
+}
+
+#[test]
+fn peer_timeout_default_still_expires_after_a_host_stall() {
+    let mut p = Pair::new(20_000, true);
+    p.gate.store(true, Ordering::Relaxed);
+    p.step();
+    p.now += 25_000;
+    p.step();
+    assert!(!p.client.is_connected());
+    assert!(p.server.session().peer(p.peer).is_none());
+}
+
+#[test]
+fn peer_timeout_ms_applies_to_client_poll_gap_and_can_be_reset() {
+    use regia_net::PeerTimeout;
+    let mut p = Pair::new(20_000, true);
+    assert!(p.server.set_peer_timeout(p.peer, PeerTimeout::Ms(45_000)));
+    p.client.set_server_timeout(PeerTimeout::Ms(45_000));
+    p.gate.store(true, Ordering::Relaxed);
+    p.step();
+    p.now += 25_000;
+    p.step();
+    p.assert_alive();
+    assert!(p.server.set_peer_timeout(p.peer, PeerTimeout::Default));
+    p.client.set_server_timeout(PeerTimeout::Default);
+    p.step();
+    assert!(!p.client.is_connected());
+    assert!(p.server.session().peer(p.peer).is_none());
+}
+
+#[test]
+fn peer_timeout_never_still_honors_goodbye_kick_ban_and_shutdown() {
+    use regia_net::PeerTimeout;
+    use regia_net::handshake::DisconnectReason;
+    for action in 0..5 {
+        let mut p = Pair::new(20_000, true);
+        p.server.set_peer_timeout(p.peer, PeerTimeout::Never);
+        p.client.set_server_timeout(PeerTimeout::Never);
+        match action {
+            0 => p.client.disconnect(),
+            1 => assert!(p.server.kick(p.peer, DisconnectReason::Kicked)),
+            2 => assert!(p.server.ban(p.peer, "test", 60)),
+            3 => p.server.shutdown(),
+            _ => assert!(p.server.drop_quietly(p.peer, DisconnectReason::Left)),
+        }
+        for _ in 0..10 {
+            p.step();
+        }
+        assert!(p.server.session().peer(p.peer).is_none(), "action {action}");
+        assert_eq!(p.server.peer_timeout(p.peer), PeerTimeout::Default);
+        if action != 4 {
+            assert!(!p.client.is_connected(), "action {action}");
+        }
+    }
+}
+
+#[test]
+fn peer_timeout_replay_uses_the_same_explicit_override() {
+    use regia_net::PeerTimeout;
+    use regia_net::capture::{CaptureRecord, CaptureTap, ReplayFeed, ReplaySocket};
+    let net = LoopbackNet::new();
+    let mut server: NetServer<Game, _> = NetServer::with_secret(
+        net.bind(addr(7000)).expect("server"),
+        ServerConfig::default(),
+        [3; 32],
+    );
+    let mut client: NetClient<Game, _> = NetClient::connect(
+        net.bind(addr(0)).expect("client"),
+        addr(7000),
+        ClientConfig::default(),
+        &(),
+    )
+    .expect("connect");
+    let tap = CaptureTap::new(1024 * 1024).expect("capture");
+    client.set_capture(Some(tap.clone()));
+    for now in (0..1_000).step_by(10) {
+        client.receive(now);
+        server.receive(now);
+        client.flush(now);
+        server.flush(now);
+    }
+    assert!(client.is_connected());
+    let mut records = tap.lock().records();
+    records.extend([
+        CaptureRecord::Receive { at_ms: 26_000 },
+        CaptureRecord::Receive { at_ms: 46_000 },
+    ]);
+    for timeout in [PeerTimeout::Default, PeerTimeout::Ms(45_000), PeerTimeout::Never] {
+        let mut replay: NetClient<Game, _> = NetClient::replay(
+            ReplaySocket::new(),
+            ClientConfig::default(),
+            ReplayFeed::new(records.clone()).expect("feed"),
+        )
+        .expect("replay");
+        replay.set_server_timeout(timeout);
+        for now in (0..1_000).step_by(10) {
+            replay.receive(now);
+        }
+        assert!(replay.is_connected());
+        replay.receive(26_000);
+        assert_eq!(replay.is_connected(), timeout != PeerTimeout::Default);
+        replay.receive(46_000);
+        assert_eq!(replay.is_connected(), timeout == PeerTimeout::Never);
+        assert_eq!(replay.replay_feed().expect("feed").time_mismatches(), 0);
+    }
+}
+
+#[test]
+fn peer_timeout_resolves_unclamped_thresholds_identically_on_both_ends() {
+    use regia_net::{NetAgentState, PeerTimeout};
+    let mut p = Pair::new(1_000, true);
+    let mut state = NetAgentState::default();
+    p.server.set_peer_timeout(p.peer, PeerTimeout::Ms(45_000));
+    p.client.set_server_timeout(PeerTimeout::Ms(45_000));
+    p.server.publish("server", &mut state);
+    p.client.publish("client", &mut state);
+    let server = state.peer_silence("server")[0].effective.expect("finite");
+    let client = state.peer_silence("client")[0].effective.expect("finite");
+    assert_eq!(server, client);
+    assert_eq!(client.interrupt_ms, 1_500);
+    assert_eq!(client.timeout_ms, 45_000);
+}
+
+#[test]
+fn peer_timeout_never_does_not_disable_connection_attempt_deadlines() {
+    let net = LoopbackNet::new();
+    let mut client: NetClient<Game, _> = NetClient::connect(
+        net.bind(addr(0)).expect("client"),
+        addr(7000),
+        ClientConfig {
+            connect_timeout_ms: 2_000,
+            ..ClientConfig::default()
+        },
+        &(),
+    )
+    .expect("connect");
+    client.set_server_timeout(regia_net::PeerTimeout::Never);
+    for now in [0, 1_000, 2_000] {
+        client.receive(now);
+        client.flush(now);
+    }
+    assert!(matches!(
+        client.state(),
+        ClientState::Ended(ClientEnd::ConnectTimeout)
+    ));
+}
+
+#[test]
+fn peer_timeout_server_expires_each_connected_peer_on_its_own_policy() {
+    use regia_net::PeerTimeout;
+    use regia_net::session::HealthPolicy;
+    let net = LoopbackNet::new();
+    let mut server: NetServer<Game, _> = NetServer::with_secret(
+        net.bind(addr(7000)).expect("server"),
+        ServerConfig {
+            health: HealthPolicy {
+                start_grace_ms: 0,
+                ..HealthPolicy::default()
+            },
+            ..ServerConfig::default()
+        },
+        [7; 32],
+    );
+    let mut clients: Vec<NetClient<Game, _>> = (0..3)
+        .map(|_| {
+            NetClient::connect(
+                net.bind(addr(0)).expect("client"),
+                addr(7000),
+                ClientConfig::default(),
+                &(),
+            )
+            .expect("connect")
+        })
+        .collect();
+    for now in (0..1_000).step_by(10) {
+        for client in &mut clients {
+            client.receive(now);
+            client.flush(now);
+        }
+        server.update(now);
+    }
+    server.receive(1_000);
+    let peers: Vec<_> = clients
+        .iter()
+        .map(|client| client.peer_id().expect("connected"))
+        .collect();
+    server.set_peer_timeout(peers[0], PeerTimeout::Never);
+    server.set_peer_timeout(peers[2], PeerTimeout::Ms(45_000));
+    let remote_seen = server.session().peer(peers[1]).expect("peer").last_seen_ms;
+    let slow_seen = server.session().peer(peers[2]).expect("peer").last_seen_ms;
+    server.receive(remote_seen + 19_999);
+    assert!(server.session().peer(peers[1]).is_some());
+    server.receive(remote_seen + 20_000);
+    assert!(server.session().peer(peers[1]).is_none());
+    server.receive(slow_seen + 44_999);
+    assert!(server.session().peer(peers[2]).is_some());
+    server.receive(slow_seen + 45_000);
+    assert!(server.session().peer(peers[2]).is_none());
+    server.receive(61_000);
+    assert!(
+        !server
+            .session()
+            .peer(peers[0])
+            .expect("never peer remains")
+            .interrupted
+    );
+    assert_eq!(server.session().peers().count(), 1);
+}

@@ -289,7 +289,7 @@ pub(super) fn pack_light(light: &crate::LabLocalLight, shadow_tile: i32) -> GpuL
 }
 
 pub(super) fn pack_material(mat: &LabMaterial) -> GpuMaterial {
-    GpuMaterial {
+    let mut packed = GpuMaterial {
         base_color: mat.base_color,
         factors: [
             mat.metallic,
@@ -322,7 +322,15 @@ pub(super) fn pack_material(mat: &LabMaterial) -> GpuMaterial {
                 + mat.weather.packed_bits() as f32
                 + match mat.hard_surface.detail_uv {
                     crate::DetailUv::Uv0Scaled => 0.0,
-                    crate::DetailUv::WorldXz { .. } => crate::DETAIL_WORLD_XZ_FLAG as f32,
+                    // Hair keeps `hair_c` for its tip color, so the projection falls back to UV0.
+                    crate::DetailUv::WorldXz { .. } => {
+                        if mat.hair.enabled {
+                            0.0
+                        } else {
+                            crate::DETAIL_WORLD_XZ_FLAG as f32
+                        }
+                    }
+                    crate::DetailUv::MeshUv1 => crate::DETAIL_MESH_UV1_FLAG as f32,
                 },
         ],
         detail: [
@@ -331,21 +339,13 @@ pub(super) fn pack_material(mat: &LabMaterial) -> GpuMaterial {
             mat.hard_surface.detail_roughness_strength,
             0.0,
         ],
-        detail_fade: match mat.hard_surface.detail_uv {
-            crate::DetailUv::Uv0Scaled => [
-                mat.hard_surface.detail_uv_scale[0],
-                mat.hard_surface.detail_uv_scale[1],
-                mat.hard_surface.detail_fade_start,
-                mat.hard_surface.detail_fade_end,
-            ],
-            // The planar projection's origin in the fade lanes (`DetailUv::WorldXz`).
-            crate::DetailUv::WorldXz { origin } => [
-                mat.hard_surface.detail_uv_scale[0],
-                mat.hard_surface.detail_uv_scale[1],
-                origin[0],
-                origin[1],
-            ],
-        },
+        // Scale and fade in every mode. The WorldXz origin rides in `hair_c.xy` (ADR-16444).
+        detail_fade: [
+            mat.hard_surface.detail_uv_scale[0],
+            mat.hard_surface.detail_uv_scale[1],
+            mat.hard_surface.detail_fade_start,
+            mat.hard_surface.detail_fade_end,
+        ],
         coat: [
             mat.hard_surface.clearcoat,
             mat.hard_surface.clearcoat_roughness,
@@ -390,8 +390,52 @@ pub(super) fn pack_material(mat: &LabMaterial) -> GpuMaterial {
             block
         },
         // Rough transmission (ADR-2075) rides in `hair_a.x` of a material without hair.
-        hair: crate::rough_transmission::pack_into_hair(mat, crate::hair::pack_hair(&mat.hair)),
+        // WorldXz origin, the second detail set and the triplanar threshold ride in the
+        // remaining hair lanes while hair is off (ADR-16444), and an active season map
+        // (ADR-16411) takes them when set (stamped in `hair_e.w`).
+        hair: crate::season_remap::pack_into_hair(
+            mat,
+            overlay_detail_on_hair(
+                mat,
+                crate::rough_transmission::pack_into_hair(mat, crate::hair::pack_hair(&mat.hair)),
+            ),
+        ),
+    };
+    if mat.hair.enabled && mat.card_maps.flags() != 0 {
+        (packed.wear, packed.wear_tint) = mat.card_maps.pack();
+        packed.detail[..3].fill(0.0);
     }
+    packed
+}
+
+/// Writes detail-projection parameters into the hair block of a material without hair.
+///
+/// `hair_a.x` (transmission roughness) and `hair_b` (the "not hair" strategy, 0) stay as
+/// [`pack_into_hair`](crate::rough_transmission::pack_into_hair) left them. `hair_c.xy` is the
+/// WorldXz origin, `hair_c.zw` the slope axis, `hair_d.xy` the height axis, `hair_d.zw` the
+/// triplanar threshold, `hair_e.xy` the second set's UV scale. A plain material stores nothing
+/// but zeros there: the triplanar default is π/2, which the shader reads as "off" from a zero
+/// lane, and a zero scale leaves the second set unsampled.
+fn overlay_detail_on_hair(mat: &LabMaterial, mut hair: crate::hair::HairUniform) -> crate::hair::HairUniform {
+    if mat.hair.enabled {
+        return hair;
+    }
+    let hs = &mat.hard_surface;
+    if let crate::DetailUv::WorldXz { origin } = hs.detail_uv {
+        hair[2][0] = origin[0];
+        hair[2][1] = origin[1];
+    }
+    hair[2][2] = hs.detail_slope_start;
+    hair[2][3] = hs.detail_slope_width;
+    hair[3][0] = hs.detail_height_start;
+    hair[3][1] = hs.detail_height_width;
+    if hs.detail_triplanar_slope != std::f32::consts::FRAC_PI_2 || hs.detail_triplanar_width != 0.0 {
+        hair[3][2] = hs.detail_triplanar_slope;
+        hair[3][3] = hs.detail_triplanar_width;
+    }
+    hair[4][0] = hs.detail_uv_scale_b[0];
+    hair[4][1] = hs.detail_uv_scale_b[1];
+    hair
 }
 
 pub(crate) use crate::dielectric_response::ior_f0 as dielectric_f0;
@@ -458,11 +502,10 @@ mod detail_uv_packing {
     use super::pack_material;
     use crate::{DETAIL_WORLD_XZ_FLAG, DetailUv, LabMaterial};
 
-    /// R32 (ADR-11442): `DetailUv::WorldXz` sets `alpha.w` bit 19 and puts its origin in the fade
-    /// lanes; the default keeps the scale and fade as before and leaves the bit clear, and the
-    /// bit never disturbs the weather bits below it.
+    /// `DetailUv::WorldXz` sets `alpha.w` bit 19, keeps the fade distances in `detail_fade.zw`
+    /// and stores the origin in `hair_c.xy` (ADR-16444). The default leaves the bit clear.
     #[test]
-    fn world_xz_detail_packs_its_flag_and_origin() {
+    fn world_xz_detail_packs_its_flag_and_keeps_the_fade() {
         let mut mat = LabMaterial::default();
         mat.hard_surface.detail_normal_strength = 1.0;
         mat.hard_surface.detail_uv_scale = [1.0 / 640.0, 1.0 / 480.0];
@@ -471,11 +514,16 @@ mod detail_uv_packing {
         let uv0 = pack_material(&mat);
         assert_eq!(uv0.detail_fade, [1.0 / 640.0, 1.0 / 480.0, 10.0, 30.0]);
         assert_eq!(uv0.alpha[3] as u32 & DETAIL_WORLD_XZ_FLAG, 0);
+        assert_eq!(uv0.hair, [[0.0; 4]; 5]);
         mat.hard_surface.detail_uv = DetailUv::WorldXz {
             origin: [-320.0, -240.0],
         };
         let planar = pack_material(&mat);
-        assert_eq!(planar.detail_fade, [1.0 / 640.0, 1.0 / 480.0, -320.0, -240.0]);
+        assert_eq!(planar.detail_fade, [1.0 / 640.0, 1.0 / 480.0, 10.0, 30.0]);
+        assert_eq!(planar.hair[2][0], -320.0);
+        assert_eq!(planar.hair[2][1], -240.0);
+        assert_eq!(planar.hair[2][2], 0.0);
+        assert_eq!(planar.hair[0], [0.0; 4], "transmission roughness stays in hair_a");
         let bits = planar.alpha[3] as u32;
         assert_ne!(bits & DETAIL_WORLD_XZ_FLAG, 0);
         assert_eq!(
@@ -484,5 +532,124 @@ mod detail_uv_packing {
             "the other flags are unchanged"
         );
         assert!(planar.alpha[3] < (1 << 24) as f32, "exact in an f32");
+    }
+
+    /// Hair owns `hair_c`, so a WorldXz material with hair clears the projection bit and
+    /// leaves the tip color in place.
+    #[test]
+    fn world_xz_on_hair_keeps_the_tip_color_and_clears_the_flag() {
+        let mut mat = LabMaterial::default();
+        mat.hair.enabled = true;
+        mat.hair.tip_color = [0.2, 0.3, 0.4];
+        mat.hard_surface.detail_uv = DetailUv::WorldXz { origin: [3.0, 4.0] };
+        mat.hard_surface.detail_uv_scale_b = [2.0, 2.0];
+        let packed = pack_material(&mat);
+        assert_eq!(packed.alpha[3] as u32 & DETAIL_WORLD_XZ_FLAG, 0);
+        assert_eq!(packed.hair[2][0], 0.2);
+        assert_eq!(packed.hair[2][1], 0.3);
+        assert_eq!(packed.hair[2][2], 0.4);
+        // `hair_e.xy` is the root color while hair is on. The authored second-set scale is 2,
+        // so a 1 here means that scale was not written over the root.
+        assert_eq!(
+            packed.hair[4][0], 1.0,
+            "the second set is not packed over root color"
+        );
+        assert_eq!(packed.hair[4][1], 1.0);
+    }
+
+    /// The second set and the triplanar threshold occupy the hair lanes only when authored.
+    #[test]
+    fn the_second_set_and_triplanar_pack_beside_hair() {
+        let mut mat = LabMaterial::default();
+        mat.hard_surface.detail_uv_scale_b = [0.5, 0.25];
+        mat.hard_surface.detail_slope_start = 0.4;
+        mat.hard_surface.detail_slope_width = 0.15;
+        mat.hard_surface.detail_height_start = 12.0;
+        mat.hard_surface.detail_height_width = 4.0;
+        mat.hard_surface.detail_triplanar_slope = 0.8;
+        mat.hard_surface.detail_triplanar_width = 0.2;
+        let packed = pack_material(&mat);
+        assert_eq!(packed.hair[2][2], 0.4);
+        assert_eq!(packed.hair[2][3], 0.15);
+        assert_eq!(packed.hair[3][0], 12.0);
+        assert_eq!(packed.hair[3][1], 4.0);
+        assert_eq!(packed.hair[3][2], 0.8);
+        assert_eq!(packed.hair[3][3], 0.2);
+        assert_eq!(packed.hair[4][0], 0.5);
+        assert_eq!(packed.hair[4][1], 0.25);
+        assert_eq!(packed.hair[0], [0.0; 4]);
+    }
+
+    /// `DetailUv::MeshUv1` sets `alpha.w` bit 20 alone and keeps the UV0 scale and fade lanes,
+    /// with every weather bit still representable exactly in the f32.
+    #[test]
+    fn mesh_uv1_detail_packs_its_flag_and_keeps_the_fade() {
+        use crate::DETAIL_MESH_UV1_FLAG;
+        let mut mat = LabMaterial::default();
+        mat.hard_surface.detail_normal_strength = 1.0;
+        mat.hard_surface.detail_uv_scale = [4.0, 2.0];
+        mat.hard_surface.detail_fade_start = 10.0;
+        mat.hard_surface.detail_fade_end = 30.0;
+        let uv0 = pack_material(&mat);
+        assert_eq!(uv0.alpha[3] as u32 & DETAIL_MESH_UV1_FLAG, 0);
+        mat.hard_surface.detail_uv = DetailUv::MeshUv1;
+        let second = pack_material(&mat);
+        assert_eq!(second.detail_fade, [4.0, 2.0, 10.0, 30.0]);
+        let bits = second.alpha[3] as u32;
+        assert_ne!(bits & DETAIL_MESH_UV1_FLAG, 0);
+        assert_eq!(bits & DETAIL_WORLD_XZ_FLAG, 0, "not the planar projection");
+        assert_eq!(bits & !DETAIL_MESH_UV1_FLAG, uv0.alpha[3] as u32);
+        mat.weather = crate::WeatherResponse {
+            porosity: Some(1.0),
+            wet: 0.0,
+            snow: 0.0,
+            puddles: true,
+        };
+        let full = pack_material(&mat);
+        let bits = full.alpha[3] as u32;
+        assert_eq!(bits & DETAIL_MESH_UV1_FLAG, DETAIL_MESH_UV1_FLAG);
+        assert_eq!(bits & DETAIL_WORLD_XZ_FLAG, 0, "the weather stays below bit 19");
+        assert!(full.alpha[3] < (1 << 24) as f32, "exact in an f32");
+    }
+}
+
+#[cfg(test)]
+mod card_map_packing {
+    use crate::hair::cards::{ALL, BLOCK_MARKER, CardMaps};
+    use crate::{GraphTexture, LabTexture};
+
+    #[test]
+    fn inactive_and_unavailable_maps_leave_the_original_material_block() {
+        use super::pack_material;
+        let mut material = crate::LabMaterial::EMPTY;
+        material.hair = crate::HairFactors::strands();
+        let before = pack_material(&material);
+        material.card_maps.strand = Some(GraphTexture::default());
+        assert_eq!(
+            material.card_maps.flags(),
+            0,
+            "empty texture takes the original fallbacks"
+        );
+        assert_eq!(pack_material(&material).wear, before.wear);
+        assert_eq!(size_of_val(&before), 22 * 16, "GPU material record stays fixed");
+        material.card_maps.strand = Some(GraphTexture::rgba(
+            LabTexture {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+            },
+            false,
+        ));
+        let mapped = pack_material(&material);
+        assert_eq!(mapped.wear[0], f32::from(ALL));
+        assert_eq!(mapped.wear_tint[3], BLOCK_MARKER);
+        material.hair.enabled = false;
+        let off = pack_material(&material);
+        material.card_maps = CardMaps::EMPTY;
+        assert_eq!(
+            off.wear,
+            pack_material(&material).wear,
+            "hair off ignores card constants"
+        );
     }
 }

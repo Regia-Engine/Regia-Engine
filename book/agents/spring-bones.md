@@ -34,6 +34,7 @@ time passed, not on the frame rate.
       "chains": [ { "name": "ponytail", "joints": ["tail_0", "tail_1", "tail_2"], "enabled": true,
                     "bound": true, "stiffness": 0.15, "damping": 0.1, "gravity_dir": [0, -1, 0],
                     "gravity_power": 9.81, "hit_radius": 0.02, "colliders": ["head"],
+                    "joint_limits": [ { "joint": "tail_0", "cone_half_angle": 0.6, "twist_min": -0.25, "twist_max": 0.25 } ],
                     "positions": [ [0.0, 1.7, 0.0], [0.0, 1.62, -0.05], [0.0, 1.55, -0.1] ] } ] } ] }
 ```
 
@@ -57,6 +58,36 @@ component. Bad values return `INVALID_PARAMS` and change nothing. An entity with
 
 `anim.spring_reset` re-seeds the chains from the animated pose next frame; call it after teleporting a rig.
 
+## Angle limits
+
+Per-joint cone and twist angle limits (`.spring.ron` v2, ADR-15797, ADR-15980) constrain each
+named joint during the fixed Verlet step while preserving bone lengths. Chains with no limits
+simulate bit-identically to v1.
+
+`anim.spring_limits_get` reads the angle limits (radians) on a rig, one chain, or one `(chain, joint)`:
+
+```json
+anim.spring_limits_get { "entity": 4294967310, "chain": "ponytail", "joint": "tail_0" }
+```
+
+Omit `joint` to inspect every limited joint on `chain`, or omit both `chain` and `joint` to list every
+chain on the rig. Passing `joint` without `chain` returns `INVALID_PARAMS`.
+
+`anim.spring_limits_set` sets or clears limits on one joint without losing simulation state:
+
+```json
+anim.spring_limits_set { "entity": 4294967310, "chain": "ponytail", "joint": "tail_0", "cone_half_angle": 0.6, "twist_min": -0.25, "twist_max": 0.25 }
+```
+
+Fields: `cone_half_angle` in `0..=PI` radians (`null` clears it), `twist_min` and `twist_max` in
+`-PI..=PI` radians with `twist_min <= twist_max` (`null` clears either bound), or `clear: true` to
+remove every limit on that joint (cannot be combined with angle fields). Invalid ranges or
+`twist_min > twist_max` return `INVALID_PARAMS` and change nothing; an unknown entity, chain, or
+joint returns `F0003`.
+
+For out-of-process authoring tools writing `.spring.ron` files and cooking them through the asset
+pipeline, see [Authoring spring-bone setups](../how-to/create/spring-bones-authoring.md).
+
 ## Verify
 
 Step a few frames, then `anim.spring_list` and check `positions` against where the hair should hang, or take a
@@ -79,4 +110,6 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 
 ```json
 anim.spring_list
+anim.spring_limits_get { "entity": 4294967310, "chain": "ponytail" }
+anim.spring_limits_set { "entity": 4294967310, "chain": "ponytail", "joint": "tail_0", "cone_half_angle": 0.6, "twist_min": -0.25, "twist_max": 0.25 }
 ```

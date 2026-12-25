@@ -1991,6 +1991,7 @@ pub fn component_ui_multi_filtered(
             }
             let row_edits = !context.take_changes().is_empty();
             let pin_requests = context.take_pin_requests();
+            let live_tune = context.take_live_tune_requests();
             drop(context);
             drop(registry);
             // A pin pick is one input event and setting a pin is idempotent, including on the
@@ -2006,6 +2007,7 @@ pub fn component_ui_multi_filtered(
             if ui.ctx().will_discard() {
                 return changes;
             }
+            crate::tune_pins::pin_inspector_fields(world, sample, component, &live_tune);
             if !changes.is_empty()
                 && let Err(err) = commit_widget_changes(world, &holders, component, edited.as_ref(), &changes)
             {
@@ -2077,10 +2079,12 @@ pub fn component_ui_multi_filtered(
         component,
         context.take_field_requests(),
     );
+    let live_tune = context.take_live_tune_requests();
     // See the extension path above: a discarded layout pass must not touch the world.
     if ui.ctx().will_discard() {
         return changes;
     }
+    crate::tune_pins::pin_inspector_fields(world, sample, component, &live_tune);
     for path in context.take_api_reference_requests() {
         if crate::api_reference_panel::open_field(world, component, &path).is_none() {
             tracing::debug!(target: "regia_editor", "api reference: no page for {component}");

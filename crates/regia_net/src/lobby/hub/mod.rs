@@ -33,6 +33,7 @@
 //!
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
@@ -59,8 +60,8 @@ pub use binding::{
     encode_binding_payload, grace_in_range, verify_binding, verify_server_presence,
 };
 pub use client::{
-    HUB_CLOSED, HubClientConfig, HubClock, HubLinkState, HubListOnce, HubLobbyBackend, HubNotice,
-    LocalBinding, ReachAsk, ServerRegister,
+    HUB_CLOSED, HubClientConfig, HubClientLimits, HubClock, HubLinkState, HubListOnce, HubLobbyBackend,
+    HubMirrorDrops, HubNotice, LocalBinding, ReachAsk, ServerRegister,
 };
 pub use config::{
     DEFAULT_HUB_PORT, DEFAULT_HUB_TOML, DEFAULT_PEERS_PER_ADDRESS, DEFAULT_PER_ADDRESS_CEILING_PER_SEC,
@@ -95,16 +96,45 @@ pub use soak::{
     run_hub_soak_1000,
 };
 pub use wire::{
-    BindingState, ChatScope, DirectoryPage, HUB_GAME_ID, HUB_WIRE_VERSION, HUB_WIRE_VERSION_V1, HubEvent,
-    HubMessage, HubRequest, HubWire, LobbyKind, MAX_CODE_BYTES, MAX_HUB_MESSAGE_BYTES, MAX_PAGE_LOBBIES,
-    MAX_PAGE_ROWS, RoomState, ServerCard, ServerNotice, gate_request, hub_wire_from_game_version,
-    request_is_v2_only, sample_messages, v2_call_allowed,
+    BindingState, ChatScope, DirectoryPage, HUB_GAME_ID, HUB_WIRE_VERSION, HUB_WIRE_VERSION_V1,
+    HUB_WIRE_VERSION_V3, HubEvent, HubMessage, HubRequest, HubWire, LobbyKind, MAX_CODE_BYTES,
+    MAX_HUB_MESSAGE_BYTES, MAX_NOTICE_BYTES, MAX_PAGE_LOBBIES, MAX_PAGE_ROWS, RoomState, ServerCard,
+    ServerNotice, check_notice, gate_request, hub_wire_from_game_version, request_is_v2_only,
+    sample_messages, v2_call_allowed,
 };
 
 /// Longest handle the wire carries, whatever the settings say (the handshake's name limit).
 pub const HANDLE_LIMIT_BYTES: usize = 32;
 /// Most friends one `SetFriends` carries, whatever the settings say.
 pub const FRIENDS_LIMIT: usize = 256;
+/// Refusals [`HubServer::take_refusals`] keeps by default before it drops the oldest (ADR-16453).
+pub const REFUSAL_LOG_CAPACITY: usize = 256;
+/// The most refusals [`HubServer::set_refusal_capacity`] lets the log keep.
+pub const MAX_REFUSAL_LOG: usize = 65_536;
+
+/// One refused request or message, as [`HubServer::take_refusals`] and
+/// [`HubHost::take_refusals`] return it (ADR-16453).
+///
+/// `non_exhaustive`: build it only inside this crate; a struct pattern in another crate needs `..`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HubRefusal {
+    /// The stable refusal code, as counted in [`HubReport::refused`] (`hub_banned`,
+    /// `hub_no_session`, `lobby_not_found`, ...).
+    pub code: String,
+    /// The hub session the refused message came from. `None` for a peer without a session (a
+    /// refused or missing `Hello`).
+    pub member: Option<MemberId>,
+    /// The transport source address, when the host knew it. Always `None` in
+    /// [`HubReport::recent_refusals`]: a report never carries a session address.
+    #[serde(default)]
+    pub addr: Option<IpAddr>,
+    /// The hub clock (milliseconds) when the host handled the message. `None` for a refusal noted
+    /// outside a host update (a core-only caller).
+    #[serde(default)]
+    pub at_ms: Option<u64>,
+}
+
 /// Longest chat line in characters, whatever the settings say (4 bytes each fit
 /// [`crate::lobby::MAX_CHAT_BYTES`]).
 pub const CHAT_LIMIT_CHARS: usize = 1024;
@@ -196,6 +226,21 @@ pub struct HubSettings {
     /// (ADR-11065; default 0: every [`HubHost::update`]). Changes inside one interval go out as
     /// one delta per session. A `List` is still answered at once. At most 60 000.
     pub flush_ms: u64,
+    /// Owner silence after which a listen lobby is closed, in milliseconds (default `None`: an
+    /// owner's lobby lives as long as the owner's session, and an expired owner hands the lobby to
+    /// its earliest member).
+    ///
+    /// When set, [`HubServer::expire`] closes every listen lobby whose owner has sent nothing
+    /// (no request, no heartbeat) for this long: each member, the owner included, gets
+    /// `Left` with [`crate::lobby::LeaveReason::Lost`] and the card leaves the directory. The owner's
+    /// session itself is still governed by [`HubSettings::idle_ms`]. Dedicated, delegated and
+    /// ownerless lobbies are not affected: their server session and grace govern them.
+    ///
+    /// [`HubSettings::sanitized`] clamps it into `1..=idle_ms`, so the lobby closes before an idle
+    /// owner would hand it off. While it is set, `Welcome` advertises it as the idle timeout, so a
+    /// client on the default heartbeat ([`HubClientConfig::heartbeat_ms`] `None`) heartbeats every
+    /// third of it and a polling owner is never mistaken for a silent one (ADR-16453).
+    pub owner_timeout_ms: Option<u32>,
 }
 
 fn default_ask_per_identity_per_10s() -> u32 {
@@ -264,6 +309,7 @@ impl Default for HubSettings {
             ask_inflight_hub: default_ask_inflight_hub(),
             presence: PresencePolicy::All,
             flush_ms: 0,
+            owner_timeout_ms: None,
         }
     }
 }
@@ -302,6 +348,20 @@ impl HubSettings {
             ask_inflight_hub: self.ask_inflight_hub.clamp(1, limits::ASK_INFLIGHT_HUB_CAP),
             presence: self.presence,
             flush_ms: self.flush_ms.min(60_000),
+            owner_timeout_ms: self.owner_timeout_ms.map(|t| {
+                let idle = u32::try_from(self.idle_ms.max(1)).unwrap_or(u32::MAX);
+                t.clamp(1, idle)
+            }),
+        }
+    }
+
+    /// The idle timeout `Welcome` advertises: [`HubSettings::idle_ms`], or
+    /// [`HubSettings::owner_timeout_ms`] when that is set and shorter, so a client's default
+    /// heartbeat keeps a polling owner inside the owner timeout (ADR-16453).
+    pub fn advertised_idle_ms(&self) -> u64 {
+        match self.owner_timeout_ms {
+            Some(t) => self.idle_ms.min(u64::from(t)).max(1),
+            None => self.idle_ms,
         }
     }
 }
@@ -503,6 +563,23 @@ pub struct HubReport {
     /// Fan-out and request-policy load (ADR-11065): `lobby.hub_load`.
     #[serde(default)]
     pub load: HubLoad,
+    /// The newest refusals not yet taken, oldest first, at most 64 (ADR-16453). Addresses are
+    /// cleared; [`HubServer::take_refusals`] has them.
+    #[serde(default)]
+    pub recent_refusals: Vec<HubRefusal>,
+    /// Refusals the refusal log dropped because it was full or its capacity is 0.
+    #[serde(default)]
+    pub refusals_dropped: u64,
+    /// The operator's notice in force ([`HubServer::set_notice`], ADR-16453), if any.
+    #[serde(default)]
+    pub notice: Option<String>,
+    /// The session cap in force ([`HubSettings::session_cap`]; [`HubServer::set_settings`]
+    /// changes it live).
+    #[serde(default)]
+    pub session_cap: usize,
+    /// The lobby cap in force ([`HubSettings::lobby_cap`]).
+    #[serde(default)]
+    pub lobby_cap: usize,
 }
 
 /// One dedicated server as `lobby.hub_servers` and [`HubReport::servers`] list it. No address and
@@ -734,6 +811,10 @@ pub enum HubError {
     /// No answer from the hub in time (a session-free list).
     #[error("the hub did not answer in time")]
     Timeout,
+    /// An operator notice that is too long, blank, or holds a control character other than a line
+    /// feed ([`check_notice`]). Returned by `set_notice`; never sent on the wire.
+    #[error("the notice is invalid")]
+    NoticeInvalid,
     /// A lobby rule (spec 89 codes).
     #[error(transparent)]
     Lobby(#[from] LobbyError),
@@ -795,6 +876,7 @@ impl HubError {
             Self::Policy(code) => code,
             Self::ListOnceUsed => "hub_list_once_used",
             Self::Timeout => "hub_timeout",
+            Self::NoticeInvalid => "hub_notice_invalid",
             Self::Lobby(e) => e.code(),
         }
     }
@@ -854,6 +936,7 @@ impl HubError {
         "hub_list_once_used",
         "hub_timeout",
         "hub_address_lobby_cap",
+        "hub_notice_invalid",
     ];
 
     /// The error for a code the hub sent: a `hub_*` code, or a [`LobbyError`] code. Unknown codes
@@ -913,6 +996,7 @@ impl HubError {
             "hub_policy_failed" => Self::Policy(POLICY_FAILED),
             "hub_list_once_used" => Self::ListOnceUsed,
             "hub_timeout" => Self::Timeout,
+            "hub_notice_invalid" => Self::NoticeInvalid,
             other => Self::Lobby(lobby_error_from_code(other)),
         }
     }

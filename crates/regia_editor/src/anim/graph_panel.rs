@@ -958,7 +958,13 @@ fn draw(
     egui::Panel::right("anim-graph-preview")
         .resizable(true)
         .default_size(300.0)
-        .show(ui, |ui| preview_ui(ui, world, editor, rig, device, dt));
+        .show(ui, |ui| {
+            // The controls above the viewport wrap into more lines in a narrow column or a long
+            // language; in a short pane they scroll instead of running past its bottom edge.
+            egui::ScrollArea::vertical()
+                .id_salt("anim-graph-preview-scroll")
+                .show(ui, |ui| preview_ui(ui, world, editor, rig, device, dt));
+        });
     egui::Panel::left("anim-graph-nodes")
         .resizable(true)
         .default_size(200.0)

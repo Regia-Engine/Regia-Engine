@@ -670,7 +670,16 @@ mod tests {
     use super::*;
     use regia_app::prelude::*;
 
-    thread_local! { static CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    thread_local! {
+        #[cfg_attr(
+            target_os = "android",
+            expect(
+                clippy::missing_const_for_thread_local,
+                reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+            )
+        )]
+        static CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     #[derive(Component, Reflect, Default)]
     #[reflect(Component, Default, Clone)]

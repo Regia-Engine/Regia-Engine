@@ -49,11 +49,13 @@ use rapier3d::dynamics::{RigidBodyHandle as RapierBodyHandle, RigidBodyType};
 use rapier3d::geometry::{ColliderHandle as RapierColliderHandle, Shape, TypedShape};
 use rapier3d::parry::bounding_volume::Aabb;
 use rapier3d::pipeline::{QueryFilter, QueryFilterFlags};
+use regia_core::math::det::{quat_mul, quat_rotate};
 use regia_core::math::{Isometry, Quat, Vec3, det_atan2, det_cos, det_sin};
 use regia_ecs::prelude::*;
 
 use crate::ccd::{
     ConvexInput, RigidMotion, ToiOptions, ToiResult, convex_distance, radius_about, time_of_impact_motion,
+    unit_rotation,
 };
 use crate::components::RigidBodyHandle;
 use crate::convert::{from_rapier_pose, from_rapier_vec3, to_rapier_pose, to_rapier_vec3};
@@ -67,9 +69,37 @@ pub const MAX_TRIANGLES_PER_PAIR: usize = 256;
 // The allocation test reads these; gameplay does not. Per thread so parallel tests
 // do not count each other's sweeps.
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CCD_FRESH_POINT_VECS: Cell<u64> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CCD_TRIANGLES: Cell<u64> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CCD_MOTION_MAPS: Cell<u64> = const { Cell::new(0) };
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CCD_MOTION_PROBES: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -95,6 +125,13 @@ struct SweepScratch {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SWEEP_SCRATCH: RefCell<SweepScratch> = const {
         RefCell::new(SweepScratch {
             body_colliders: Vec::new(),
@@ -225,8 +262,9 @@ fn det_quat_from_axis_angle(axis: Vec3, angle: f32) -> Quat {
 }
 
 /// [`Quat::from_rotation_arc`] with deterministic transcendentals. Only the 180° branch
-/// transcends: the general branch is `+`/`*` and one exact `sqrt` (normalization), which is
-/// already bit-identical on every target. Inputs must be unit vectors.
+/// transcends: the general branch is `+`/`*` and one exact `sqrt`, normalized through
+/// `unit_rotation` so the sum of squares has one order on every target. Inputs must be unit
+/// vectors.
 fn det_quat_from_rotation_arc(from: Vec3, to: Vec3) -> Quat {
     const ONE_MINUS_EPS: f32 = 1.0 - 2.0 * f32::EPSILON;
     let dot = from.dot(to);
@@ -238,7 +276,7 @@ fn det_quat_from_rotation_arc(from: Vec3, to: Vec3) -> Quat {
         det_quat_from_axis_angle(from.any_orthonormal_vector(), core::f32::consts::PI)
     } else {
         let c = from.cross(to);
-        Quat::from_xyzw(c.x, c.y, c.z, 1.0 + dot).normalize()
+        unit_rotation(Quat::from_xyzw(c.x, c.y, c.z, 1.0 + dot))
     }
 }
 
@@ -514,7 +552,9 @@ pub(crate) fn resolve(
 fn step_motion(pose0: Isometry, rb: &rapier3d::dynamics::RigidBody, dt: f32) -> RigidMotion {
     let pose1 = iso(rb.position());
     let local_com = from_rapier_vec3(rb.local_center_of_mass());
-    let mut turn = (pose1.rotation * pose0.rotation.inverse()).normalize();
+    // The quaternion product and normalization go through the fixed-order helpers: glam's
+    // NEON kernels fuse and regroup them, so the operators round differently on aarch64.
+    let mut turn = unit_rotation(quat_mul(pose1.rotation, pose0.rotation.inverse()));
     if turn.w < 0.0 {
         turn = -turn;
     }
@@ -560,9 +600,9 @@ fn other_body_motion(
     }
     let local_com = from_rapier_vec3(rb.local_center_of_mass());
     let com1 = end.transform_point(local_com);
-    let rotation0 = (det_quat_from_scaled_axis(-angular) * end.rotation).normalize();
+    let rotation0 = unit_rotation(quat_mul(det_quat_from_scaled_axis(-angular), end.rotation));
     let com0 = com1 - linear;
-    let start = Isometry::new(rotation0, com0 - rotation0 * local_com);
+    let start = Isometry::new(rotation0, com0 - quat_rotate(rotation0, local_com));
     Some((
         RigidMotion {
             start,
@@ -1008,7 +1048,10 @@ mod tests {
         let Some((motion, _)) = other_body_motion(&physics, &motions, Some(handle), dt) else {
             panic!("a moving dynamic body has a step motion");
         };
-        let expected = (expected_quat_from_scaled_axis(-angular_back) * end_rotation).normalize();
+        let expected = unit_rotation(quat_mul(
+            expected_quat_from_scaled_axis(-angular_back),
+            end_rotation,
+        ));
         assert_eq!(quat_bits(motion.start.rotation), quat_bits(expected));
     }
 

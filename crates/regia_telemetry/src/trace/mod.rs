@@ -857,6 +857,13 @@ impl Recorder {
     /// A tag already in `pass_names` does not build another `Arc<str>`.
     fn capture_fresh_passes(&self) {
         thread_local! {
+            #[cfg_attr(
+                target_os = "android",
+                expect(
+                    clippy::missing_const_for_thread_local,
+                    reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+                )
+            )]
             static FRESH: RefCell<Vec<FreshMarker>> = const { RefCell::new(Vec::new()) };
         }
         let after = self.lock().last_pass_submission;
@@ -1283,6 +1290,13 @@ pub fn mark(name: &str, data: Option<serde_json::Value>) -> MarkResult {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static THREAD_LANE: std::cell::Cell<Lane> = const { std::cell::Cell::new(Lane::Main) };
 }
 

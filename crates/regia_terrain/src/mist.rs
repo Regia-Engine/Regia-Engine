@@ -19,24 +19,44 @@ use crate::sampler::TerrainMap;
 /// apart (coarser when the map would need more than [`MIST_GRID_MAX_SIDE`] texels a side) and
 /// a concavity window of `concavity_radius_m`.
 ///
+/// The grid's minimum corner is `[-half of world_width, -half of world_width]`, the placement
+/// of a map whose centre is the origin. A map that is not the drawn terrain — a different
+/// `grid_origin`, or a heightfield placed somewhere else in the world — uses
+/// [`mist_grid_from_map_at`] and passes the drawn surface's minimum corner.
+///
 /// `None` when `cell_m` is not positive and finite.
 #[must_use]
 pub fn mist_grid_from_map(map: &TerrainMap, cell_m: f32, concavity_radius_m: f32) -> Option<MistHeightGrid> {
-    if !cell_m.is_finite() || cell_m <= 0.0 {
+    let world = map.world_width();
+    mist_grid_from_map_at(map, cell_m, concavity_radius_m, [-0.5 * world, -0.5 * world])
+}
+
+/// Samples `map` into a [`MistHeightGrid`] whose minimum corner is `origin` (world x, z).
+///
+/// Heights are read in the map's own frame and written onto `origin`: a texel at
+/// `origin + (i·cell, j·cell)` stores `map` at `world_min + (i·cell, j·cell)`. Passing
+/// `map.world_min()` puts the grid on that map. Passing the drawn terrain's minimum corner
+/// puts the same heights on a surface this map is not.
+///
+/// `None` when `cell_m` or `origin` is not finite, or `cell_m` is not positive.
+#[must_use]
+pub fn mist_grid_from_map_at(
+    map: &TerrainMap,
+    cell_m: f32,
+    concavity_radius_m: f32,
+    origin: [f32; 2],
+) -> Option<MistHeightGrid> {
+    if !cell_m.is_finite() || cell_m <= 0.0 || !origin[0].is_finite() || !origin[1].is_finite() {
         return None;
     }
     let world = map.world_width();
     let min_cell = world / (MIST_GRID_MAX_SIDE - 1) as f32;
     let cell = cell_m.max(min_cell);
     let side = ((world / cell).ceil() as u32 + 1).clamp(2, MIST_GRID_MAX_SIDE);
-    MistHeightGrid::from_fn(
-        [-0.5 * world, -0.5 * world],
-        cell,
-        side,
-        side,
-        concavity_radius_m,
-        |x, z| map.sample_bilinear(x, z),
-    )
+    let map_min = map.world_min();
+    MistHeightGrid::from_fn(origin, cell, side, side, concavity_radius_m, |x, z| {
+        map.sample_bilinear(x - origin[0] + map_min[0], z - origin[1] + map_min[1])
+    })
 }
 
 #[cfg(test)]
@@ -84,5 +104,22 @@ mod tests {
         assert!(mist_grid_from_map(&map, f32::NAN, 100.0).is_none());
         let grid = mist_grid_from_map(&map, 0.01, 100.0).expect("coarsened");
         assert!(grid.width() <= MIST_GRID_MAX_SIDE);
+    }
+
+    #[test]
+    fn an_explicit_origin_places_the_map_on_the_drawn_surface() {
+        let map = bowl_map().with_grid_origin([4_000.0, 4_000.0]).expect("origin");
+        let centred = mist_grid_from_map(&map, 20.0, 250.0).expect("centred");
+        assert_eq!(centred.origin(), [-640.0, -640.0]);
+        let drawn = [1_200.0, 80.0];
+        let placed = mist_grid_from_map_at(&map, 20.0, 250.0, drawn).expect("placed");
+        assert_eq!(placed.origin(), drawn);
+        let map_min = map.world_min();
+        for (dx, dz) in [(0.0, 0.0), (300.0, -120.0), (640.0, 640.0)] {
+            let want = map.sample_bilinear(map_min[0] + dx, map_min[1] + dz);
+            let got = placed.sample(drawn[0] + dx, drawn[1] + dz)[0];
+            assert!((got - want).abs() < 1.5, "offset ({dx}, {dz}): {got} vs {want}");
+        }
+        assert!(mist_grid_from_map_at(&map, 20.0, 100.0, [f32::NAN, 0.0]).is_none());
     }
 }

@@ -281,32 +281,7 @@ impl FrameRenderer {
         let Some(pipes) = self.pipes.as_ref() else {
             return Ok(());
         };
-        let mut params = pack_material(mat);
-        if let Some(shading) = self.material_shading.get(&key) {
-            params.shading = *shading;
-            // The table replaces the whole block; the authored specular and any sheen the table
-            // left off are laid back in (`crate::dielectric_response`).
-            crate::dielectric_response::overlay_authored(&mut params.shading, &mat.specular, &mat.sheen);
-        }
-        // Subsurface scattering (`crate::subsurface`): the words only the `SUBSURFACE` variant
-        // reads. The eye's block uses `shading_c`; it does not scatter (`Draw::subsurface`).
-        let (subsurface_word, subsurface_block) = mat.subsurface.pack();
-        if subsurface_word > 0.0 && params.shading[0][0] != crate::shading_model::MODEL_EYE {
-            params.shading[0][2] = subsurface_word;
-            params.shading[3] = subsurface_block;
-        }
-        // The normal slot's channel layout depends on what this device samples (a cooked
-        // BC5 / ASTC normal map, or its RGBA8 decode). It shares `alpha.z` with the unlit
-        // flag (bit 0) as bits 1-2; `transmit.w` is the refraction thickness.
-        params.alpha[2] += 2.0
-            * crate::compressed_texture::normal_layout(mat.compressed.as_ref(), d.features()).shader_code();
-        // Bit 3: a cooked normal map. Its normal-variance roughness is already baked into the
-        // cooked ORM mips (ADR-091), so the runtime Toksvig term must not add it again — also
-        // when the device lacks BC and samples the RGBA8 CPU decode, whose filtered length
-        // would otherwise count the same variance twice.
-        if mat.compressed.as_ref().is_some_and(|maps| maps.normal.is_some()) {
-            params.alpha[2] += 8.0;
-        }
+        let params = super::settled::entry_params(mat, self.material_shading.get(&key), d.features());
         let graph = mat.surface_graph.as_deref();
         let graph_key = graph.map(|g| g.key);
         // The graph block with the material clock in slot 0 (time, previous time) and the
@@ -340,11 +315,24 @@ impl FrameRenderer {
             .materials
             .get(&key)
             .is_some_and(|entry| entry.counted != counted);
+        // Activating a card map replaces a detail view even when the host keeps its material key.
+        let card_slots = |p: &GpuMaterial| {
+            let flags = if p.hair[1][3] > 0.5 && p.wear_tint[3] == crate::hair::cards::BLOCK_MARKER {
+                p.wear[0] as u8
+            } else {
+                0
+            };
+            (
+                flags & crate::hair::cards::ALL != 0,
+                flags & crate::hair::cards::FLOW != 0,
+            )
+        };
         let rebuild = counted_moved
-            || self
-                .materials
-                .get(&key)
-                .is_some_and(|entry| entry.graph_key != graph_key || entry.consts.foreign(arena));
+            || self.materials.get(&key).is_some_and(|entry| {
+                entry.graph_key != graph_key
+                    || entry.consts.foreign(arena)
+                    || card_slots(&entry.params) != card_slots(&params)
+            });
         if counted_moved {
             self.counted_rebinds = self.counted_rebinds.wrapping_add(1);
         }
@@ -485,11 +473,15 @@ impl FrameRenderer {
                 entry.shared_bases = Some(bases);
                 self.material_epoch = self.material_epoch.wrapping_add(1);
             }
+            // The blend pass reads this on the CPU. A material key that keeps its textures
+            // still has to publish a new width, including zero.
+            entry.mesh_blend_px = mat.mesh_blend_px.min(crate::mesh_blend::MAX_BLEND_PX);
             entry.last_used = now;
             return Ok(());
         }
         // A material first seen on the frame path: its uniform, textures and bind group.
         let _span = tracing::info_span!("material_upload", graph = graph.is_some()).entered();
+        let mark = super::upload_stats::UploadMark::now();
         let graph_bytes = if graph.is_some() {
             crate::surface_graph::GRAPH_MATERIAL_EXTRA_BYTES
         } else {
@@ -560,26 +552,35 @@ impl FrameRenderer {
             let mut shares = Vec::new();
             let sampler = mat.samplers.shared();
             let views: [wgpu::TextureView; crate::surface_graph::GRAPH_TEXTURE_SLOTS] =
-                std::array::from_fn(|i| match &graph.textures[i] {
-                    Some(tex) => {
-                        // RGBA8 keeps the full mip chain. A cooked or shared slot uploads once
-                        // and is reused by every material that holds the same image.
-                        let bind = crate::texture_residency::bind_graph_texture(
-                            &mut self.shared_textures,
-                            &env,
-                            tex,
-                            GRAPH_SLOT_NAMES[i],
-                            &pipes.white_view,
-                        );
-                        keep_slot(bind, &mut textures, &mut shares)
+                std::array::from_fn(|i| {
+                    let card = if mat.hair.enabled {
+                        mat.card_maps.texture(i)
+                    } else {
+                        None
+                    };
+                    match card.or(graph.textures[i].as_ref()) {
+                        Some(tex) => {
+                            // RGBA8 keeps the full mip chain. A cooked or shared slot uploads once
+                            // and is reused by every material that holds the same image.
+                            let bind = crate::texture_residency::bind_graph_texture(
+                                &mut self.shared_textures,
+                                &env,
+                                tex,
+                                GRAPH_SLOT_NAMES[i],
+                                &pipes.white_view,
+                            );
+                            keep_slot(bind, &mut textures, &mut shares)
+                        }
+                        None => pipes.white_view.clone(),
                     }
-                    None => pipes.white_view.clone(),
                 });
             let bg = graph_material_bind_group(d, pipes, buf, &views, sampler);
             self.cache_stats.material_uploads += 1;
+            self.upload_stats.note_material(&mark);
             self.materials.insert(
                 key,
                 MaterialEntry {
+                    owner: crate::runtime::material_identity(key, mat),
                     consts,
                     bg,
                     params,
@@ -598,8 +599,10 @@ impl FrameRenderer {
                     pinned: crate::texture_residency::pin_material(mat),
                     name,
                     last_used: now,
+                    settled_at: Default::default(),
                     texture_set: None,
                     film: None,
+                    mesh_blend_px: mat.mesh_blend_px.min(crate::mesh_blend::MAX_BLEND_PX),
                     counted,
                 },
             );
@@ -811,7 +814,7 @@ impl FrameRenderer {
             &mut textures,
             &mut shares,
         );
-        let views = [
+        let mut views = [
             albedo_view,
             normal_view,
             occ_view,
@@ -820,6 +823,20 @@ impl FrameRenderer {
             detail_n_view,
             aux_view,
         ];
+        if mat.hair.enabled {
+            for slot in [4, 5] {
+                if let Some(texture) = mat.card_maps.texture(slot) {
+                    let bind = crate::texture_residency::bind_graph_texture(
+                        &mut self.shared_textures,
+                        &env,
+                        texture,
+                        if slot == 4 { "card_strand" } else { "card_flow" },
+                        &pipes.white_view,
+                    );
+                    views[slot] = keep_slot(bind, &mut textures, &mut shares);
+                }
+            }
+        }
         let texture_set = Some(crate::texture_sets::texture_set_key(&views));
         let sampler = mat.samplers.shared();
         // Texture table path (ADR-863): the views take table indices, the record names them, and
@@ -880,9 +897,11 @@ impl FrameRenderer {
         let views = Some(Box::new(views));
         self.may_stream |= stream.is_some();
         self.cache_stats.material_uploads += 1;
+        self.upload_stats.note_material(&mark);
         self.materials.insert(
             key,
             MaterialEntry {
+                owner: crate::runtime::material_identity(key, mat),
                 consts,
                 bg,
                 params,
@@ -900,8 +919,10 @@ impl FrameRenderer {
                 pinned: crate::texture_residency::pin_material(mat),
                 name,
                 last_used: now,
+                settled_at: Default::default(),
                 texture_set,
                 film: None,
+                mesh_blend_px: mat.mesh_blend_px.min(crate::mesh_blend::MAX_BLEND_PX),
                 counted,
             },
         );
@@ -965,6 +986,7 @@ impl FrameRenderer {
         let Some(pipes) = self.pipes.as_ref() else {
             return;
         };
+        let mark = super::upload_stats::UploadMark::now();
         // Each streamed material of this frame once. The slots keep the order list and the
         // in-scene map; a mesh index stands in for the material so nothing here borrows the scene
         // for the life of the slot.
@@ -1196,6 +1218,7 @@ impl FrameRenderer {
         self.stream_frame.measure(started.elapsed());
         self.scratch.stream_order.give(order);
         self.scratch.stream_in_scene.give(in_scene);
+        self.upload_stats.note_texture_pass(&mark);
     }
 
     /// The streaming policy used for the next material's first upload, including adapter limits
@@ -1269,7 +1292,7 @@ impl FrameRenderer {
         };
         for (key, entry) in &self.materials {
             let name = entry.name.as_deref().map(str::to_string);
-            let last_seen = entry.stream.as_ref().map_or(entry.last_used, |s| s.last_seen());
+            let last_seen = entry.stream.as_ref().map_or(entry.last_use(), |s| s.last_seen());
             if let Some(stream) = entry.stream.as_ref() {
                 for t in stream.textures() {
                     report.textures.push(crate::TextureMemoryEntry {

@@ -24,6 +24,8 @@ pub(crate) mod lifeline;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod vsync_worker;
 #[cfg(target_arch = "wasm32")]
 mod web;
 #[cfg(windows)]
@@ -66,19 +68,25 @@ pub use android::{AndroidApp, AndroidAppHandle, ApkAssetMount, exit_process};
 #[cfg(target_os = "android")]
 pub(crate) use android::{
     ClipboardBackend, VsyncThread, activity_state, build_event_loop, default_vfs, display_luminance, init,
-    log_previous_exits, microphone_permission, monotonic_ns, open_url, os_info, query_safe_area,
-    request_microphone_permission, set_frame_rate_hint, set_ime_cursor_area, set_keep_screen_on,
-    set_soft_input_visible, start_vsync_thread, system_captions, system_dark_appearance, system_locale,
-    thermal_state, vibrate,
+    log_previous_exits, microphone_permission, monotonic_ns, open_url, os_info, poll_document_pick,
+    query_safe_area, request_microphone_permission, set_frame_rate_hint, set_ime_cursor_area,
+    set_keep_screen_on, set_soft_input_visible, start_document_pick, start_vsync_thread, system_captions,
+    system_dark_appearance, system_locale, thermal_state, vibrate,
 };
 #[cfg(target_os = "android")]
-pub use android::{GamepadDeviceInfo, enumerate_gamepads, gamepad_rumble};
+pub use android::{GamepadDeviceInfo, enumerate_gamepads, gamepad_rumble, native_pad_axes};
 /// The frame loop's performance hint session (ADR-5461).
 #[cfg(target_os = "android")]
 pub(crate) use android::{PerfHintSession, current_thread_id};
 /// Store asset packs (`crate::asset_packs`); Android only.
 #[cfg(target_os = "android")]
 pub(crate) use android::{asset_pack_call, asset_pack_location, asset_pack_state};
+/// Companion handoff JNI bridge (`crate::handoff`); Android only.
+#[cfg(target_os = "android")]
+pub(crate) use android::{
+    handoff_open_content_uri, handoff_reset_scan, handoff_scan_error, handoff_scan_state, handoff_start_scan,
+    handoff_take_import_intent, handoff_take_scan_result,
+};
 #[cfg(all(not(any(target_os = "android", target_arch = "wasm32")), has_window))]
 pub(crate) use desktop::FIXED_WINDOW;
 /// Linux and Windows read nothing back at startup (their crash monitor writes the bundle).
@@ -87,11 +95,11 @@ pub(crate) use desktop::log_previous_exits;
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub(crate) use desktop::{
     ClipboardBackend, activity_state, default_vfs, display_luminance, init, microphone_permission, open_url,
-    os_info, query_safe_area, request_microphone_permission, set_keep_screen_on, system_captions,
-    system_locale, thermal_state, vibrate,
+    os_info, poll_document_pick, query_safe_area, request_microphone_permission, set_keep_screen_on,
+    start_document_pick, system_captions, system_locale, thermal_state, vibrate,
 };
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-pub use desktop::{GamepadDeviceInfo, enumerate_gamepads, gamepad_rumble};
+pub use desktop::{GamepadDeviceInfo, enumerate_gamepads, gamepad_rumble, native_pad_axes};
 #[cfg(all(not(any(target_os = "android", target_arch = "wasm32")), has_window))]
 pub(crate) use desktop::{
     PerfHintSession, VsyncThread, build_event_loop, current_thread_id, monotonic_ns, set_frame_rate_hint,
@@ -201,6 +209,18 @@ pub use windows::rename_no_replace;
 
 #[cfg(all(windows, has_window))]
 pub(crate) use windows::install_alt_menu;
+
+/// Puts the executable's icon resource 1 on a new window (Windows; ADR-14501). Other platforms
+/// take the icon from the app bundle (macOS, iOS, Android) or the desktop entry (Linux).
+#[cfg(all(windows, has_window))]
+pub(crate) fn apply_exe_icon(window: &winit::window::Window) {
+    let outcome = windows::apply_exe_icon(window);
+    tracing::debug!(target: "regia_platform", ?outcome, "exe icon");
+}
+
+/// Puts the executable's icon resource 1 on a new window: nothing to do off Windows.
+#[cfg(all(not(windows), has_window))]
+pub(crate) fn apply_exe_icon(_window: &winit::window::Window) {}
 
 // The exclusive fullscreen mode test before winit's switch (ADR-10274).
 #[cfg(all(windows, has_window))]
@@ -336,8 +356,9 @@ pub use linux::WaylandPhysicalKeyboard;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::{
     ClipboardBackend, activity_state, default_vfs, display_luminance, init, log_previous_exits,
-    microphone_permission, open_url, os_info, query_safe_area, request_microphone_permission,
-    set_keep_screen_on, system_captions, system_locale, thermal_state, vibrate,
+    microphone_permission, open_url, os_info, poll_document_pick, query_safe_area,
+    request_microphone_permission, set_keep_screen_on, start_document_pick, system_captions, system_locale,
+    thermal_state, vibrate,
 };
 #[cfg(all(target_arch = "wasm32", has_window))]
 pub(crate) use web::{
@@ -346,7 +367,7 @@ pub(crate) use web::{
     system_dark_appearance, thread_sched_sample,
 };
 #[cfg(target_arch = "wasm32")]
-pub use web::{GamepadDeviceInfo, enumerate_gamepads, gamepad_rumble};
+pub use web::{GamepadDeviceInfo, enumerate_gamepads, gamepad_rumble, native_pad_axes};
 
 #[cfg(target_arch = "wasm32")]
 pub use web::set_web_canvas;
@@ -396,4 +417,196 @@ pub(crate) fn read_keymap() -> Option<crate::keymap::OsKeymap> {
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
 pub(crate) fn keymap_name() -> Option<String> {
     None
+}
+
+/// Desktop focus changes can background a running game without a suspend or occlusion event.
+#[cfg(has_window)]
+pub(crate) const PACE_BACKGROUND_WINDOWS: bool = !cfg!(any(
+    target_os = "android",
+    target_os = "ios",
+    target_arch = "wasm32"
+));
+
+#[cfg(test)]
+mod kib_windows_network_cfg_tests {
+    /// Collects the contiguous attribute block immediately preceding the first item whose trimmed
+    /// line starts with `signature`, stopping at the preceding statement or block delimiter.
+    fn leading_attr_block(source: &str, signature: &str) -> Result<String, String> {
+        let lines: Vec<&str> = source.lines().collect();
+        let idx = lines
+            .iter()
+            .position(|line| line.trim_start().starts_with(signature))
+            .ok_or_else(|| format!("missing item `{signature}`"))?;
+        let mut block = Vec::new();
+        for line in lines[..idx].iter().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("///") || trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.ends_with(';') || trimmed.ends_with('}') || trimmed.ends_with('{') {
+                break;
+            }
+            block.push(trimmed);
+        }
+        block.reverse();
+        Ok(block.join(" "))
+    }
+
+    /// Verifies that Windows `exclusive_devmode` is owned by `has_window` (and `test`) without any
+    /// `allow(...)` lint suppression, while keeping `test_exclusive_mode` window-gated and the
+    /// unit test module active under `#[cfg(test)]`.
+    fn validate_exclusive_devmode_cfg(windows_rs: &str) -> Result<(), String> {
+        let devmode_attrs = leading_attr_block(windows_rs, "fn exclusive_devmode(")?;
+        if devmode_attrs.contains("allow(") {
+            return Err(format!(
+                "`exclusive_devmode` must not suppress warnings with allow attributes: {devmode_attrs}"
+            ));
+        }
+        let compact: String = devmode_attrs.chars().filter(|c| !c.is_whitespace()).collect();
+        let has_window_gate =
+            compact.contains("#[cfg(any(has_window,test))]") || compact.contains("#[cfg(has_window)]");
+        if !has_window_gate {
+            return Err(format!(
+                "`exclusive_devmode` must be gated by `has_window` (or `any(has_window, test)`): {devmode_attrs}"
+            ));
+        }
+
+        let test_mode_attrs = leading_attr_block(windows_rs, "pub(crate) fn test_exclusive_mode(")?;
+        if test_mode_attrs.contains("allow(") {
+            return Err(format!(
+                "`test_exclusive_mode` must not use allow attributes: {test_mode_attrs}"
+            ));
+        }
+        let compact_test_mode: String = test_mode_attrs.chars().filter(|c| !c.is_whitespace()).collect();
+        if !compact_test_mode.contains("#[cfg(has_window)]") {
+            return Err(format!(
+                "`test_exclusive_mode` must remain gated by `#[cfg(has_window)]`: {test_mode_attrs}"
+            ));
+        }
+
+        let tests_attrs = leading_attr_block(windows_rs, "mod exclusive_devmode_tests")?;
+        let compact_tests: String = tests_attrs.chars().filter(|c| !c.is_whitespace()).collect();
+        if !compact_tests.contains("#[cfg(test)]") {
+            return Err(format!(
+                "`exclusive_devmode_tests` must remain `#[cfg(test)]`: {tests_attrs}"
+            ));
+        }
+
+        if !windows_rs.contains("let devmode = exclusive_devmode(") {
+            return Err("`test_exclusive_mode` must call `exclusive_devmode`".into());
+        }
+        if !windows_rs.contains("fn the_exclusive_request_names_size_depth_and_whole_hertz(") {
+            return Err("existing exclusive-mode conversion test must remain intact".into());
+        }
+        Ok(())
+    }
+
+    /// Windows `exclusive_devmode` compiles out in window-less library builds without allow
+    /// attributes while preserving the exclusive-mode conversion test module.
+    #[test]
+    fn kib_windows_network_cfg_exclusive_devmode_ownership_has_no_allow() {
+        let windows_rs = include_str!("windows.rs");
+        if let Err(err) = validate_exclusive_devmode_cfg(windows_rs) {
+            panic!("{err}");
+        }
+    }
+
+    /// Ungated or `allow(dead_code)`-suppressed `exclusive_devmode` declarations are refused.
+    #[test]
+    fn kib_windows_network_cfg_refuses_ungated_and_allow_suppressed_devmode() {
+        let base = r#"
+mod alt_menu_native;
+#[cfg(has_window)]
+pub(crate) fn test_exclusive_mode() { let devmode = exclusive_devmode(); }
+#[cfg(test)]
+mod exclusive_devmode_tests {
+    fn the_exclusive_request_names_size_depth_and_whole_hertz() {}
+}
+"#;
+        let ungated = format!("mod alt_menu_native;\nfn exclusive_devmode() {{}}\n{base}");
+        let err = validate_exclusive_devmode_cfg(&ungated).expect_err("ungated must be refused");
+        assert!(err.contains("must be gated by `has_window`"), "{err}");
+
+        let allow_dead = format!(
+            "mod alt_menu_native;\n#[allow(dead_code)]\n#[cfg(any(has_window, test))]\nfn exclusive_devmode() {{}}\n{base}"
+        );
+        let err = validate_exclusive_devmode_cfg(&allow_dead).expect_err("allow(dead_code) must be refused");
+        assert!(err.contains("allow attributes"), "{err}");
+
+        let cfg_attr_allow = format!(
+            "mod alt_menu_native;\n#[cfg_attr(\n    not(has_window),\n    allow(dead_code)\n)]\nfn exclusive_devmode() {{}}\n{base}"
+        );
+        let err =
+            validate_exclusive_devmode_cfg(&cfg_attr_allow).expect_err("cfg_attr allow must be refused");
+        assert!(err.contains("allow attributes"), "{err}");
+    }
+
+    /// `has_window` tracks the `window` feature (or Android), so headless Windows builds with
+    /// default features disabled omit window-only code.
+    #[test]
+    fn kib_windows_network_cfg_has_window_matches_feature_configuration() {
+        assert_eq!(
+            cfg!(has_window),
+            cfg!(any(feature = "window", target_os = "android"))
+        );
+        let build_rs = include_str!("../../build.rs");
+        assert!(build_rs.contains("CARGO_FEATURE_WINDOW"));
+        assert!(build_rs.contains("cargo::rustc-cfg=has_window"));
+    }
+
+    /// Exclusive-mode refusal planning and mode selection remain available in both windowed and
+    /// headless (`--no-default-features`) feature branches.
+    #[test]
+    fn kib_windows_network_cfg_exclusive_mode_planning_works_in_both_feature_branches() {
+        use crate::display_modes::{
+            EXCLUSIVE_MODE_REFUSED, FULLSCREEN_NO_MONITOR, FullscreenPlan, MonitorInfo, VideoModeInfo,
+            VideoModeRequest, choose_video_mode, plan_fullscreen,
+        };
+        use crate::window::WindowMode;
+
+        let modes = [
+            VideoModeInfo {
+                size: (1920, 1080),
+                refresh_millihertz: 60_000,
+                bit_depth: 32,
+            },
+            VideoModeInfo {
+                size: (2560, 1440),
+                refresh_millihertz: 143_000,
+                bit_depth: 32,
+            },
+        ];
+        let picked = choose_video_mode(&modes, Some((2560, 1440)), Some(143_000));
+        assert_eq!(picked, Some(1));
+
+        let monitors = [MonitorInfo {
+            name: Some(r"\\.\DISPLAY1".to_owned()),
+            physical_size: (2560, 1440),
+            position: (0, 0),
+            scale_factor: 1.0,
+            refresh_millihertz: Some(143_000),
+            primary: true,
+            current: true,
+            video_modes: modes.to_vec(),
+        }];
+        let req = WindowMode::ExclusiveFullscreen(VideoModeRequest {
+            size: Some((2560, 1440)),
+            refresh_millihertz: Some(143_000),
+            monitor: Some(0),
+        });
+        assert_eq!(
+            plan_fullscreen(req, None, false, None, &monitors, Some(0)),
+            Ok(FullscreenPlan::Exclusive {
+                monitor: 0,
+                mode: 1,
+                chosen: modes[1],
+                note: None,
+            })
+        );
+        assert_eq!(
+            plan_fullscreen(req, None, false, None, &[], None),
+            Err(FULLSCREEN_NO_MONITOR)
+        );
+        assert_eq!(EXCLUSIVE_MODE_REFUSED, "exclusive_mode_refused");
+    }
 }

@@ -187,7 +187,7 @@ Play-in-editor with several clients (spec 77 § 10.4) and the per-connection sta
 
 | Method | Mode | Params | Result |
 |---|---|---|---|
-| `session.state` | read | — | client `{ role: "client", state, reason?, detail?, server, peer_id, level, travel_id, encryption, sealed, server_key, join_snapshot: { snapshots, removed, removed_applied, records }, travel: { despawned, persistent }, mods: [{ id, version }] }`; server `{ role: "server", session_id, level, travel_id, dedicated, peers: [{ peer, players, names, state, addr, interrupted, backpressured }], players, encryption, server_key, join_snapshot: { snapshots, removed, removed_applied, records }, travel: { despawned, persistent, persistent_ids }, mods: [{ id, version }] }`; idle `{ role: "idle", state: "disconnected", mods: [{ id, version }] }` |
+| `session.state` | read | — | client `{ role: "client", state, reason?, detail?, interrupted, server, peer_id, level, travel_id, encryption, sealed, server_key, join_snapshot: { snapshots, removed, removed_applied, records }, travel: { despawned, persistent }, mods: [{ id, version }] }`; server `{ role: "server", session_id, level, travel_id, dedicated, peers: [{ peer, players, names, state, addr, interrupted, backpressured }], players, encryption, server_key, join_snapshot: { snapshots, removed, removed_applied, records }, travel: { despawned, persistent, persistent_ids }, mods: [{ id, version }] }`; idle `{ role: "idle", state: "disconnected", mods: [{ id, version }] }` |
 | `session.host` | play | `{ mode: "listen"\|"dedicated", port? (default 7777, 0 = any free port), level?, max_players?, password?, encryption? }` | `{ session_id, port }` |
 | `session.connect` | play | `{ address \| join_code, password?, players?, encryption?, server_key?, allow_unpinned? }` | `{ state }` |
 | `session.disconnect` | play | — | `{ state }` (`draining` on a server) |
@@ -293,7 +293,7 @@ code; variants with a detail carry it as a `String`.
 
 `config/net.ron` section `session` (format: `docs/formats/net-ron.md`), applied by `NetSessionPlugin` when a `NetSettings` resource is inserted before it (the dedicated host's `server.toml` encryption wins): `timeout_ms`, `interrupt_ms`, `start_grace_ms`, legacy `timeout_s`, `connect_timeout_s`,
 `handshake_timeout_s`, `loading_timeout_s`, `joining_timeout_s`, `auth_timeout_s`, `max_handshaking`,
-`reserved_slots`, `reconnect_grace_s`, `stream_share`, `stream_idle_timeout_s`, `max_stream_buffer_bytes`, `dev_allow_content_mismatch`, `encryption` ([net-crypto](net-crypto.md)). The content manifest is
+`reserved_slots`, `reconnect_grace_s`, `stream_share`, `stream_idle_timeout_s`, `max_stream_buffer_bytes`, `dev_allow_content_mismatch`, `predict_on_rules_mismatch` ([net-play-feel](net-play-feel.md)), `encryption` ([net-crypto](net-crypto.md)). The content manifest is
 `content/net-manifest.ron` in packaged builds (format: `docs/formats/net-manifest-ron.md`). `regia run` and `regia
 server` hand dev processes theirs in `REGIA_NET_MANIFEST`; a dev process started another way (an IDE run from the
 project directory) with no explicit or packaged manifest reads the newest one they wrote for the project, so `session.manifest` is not empty there
@@ -385,6 +385,7 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 ```json
 net.conditioner_apply {"preset": "bad", "seed": 7}
 net.conditioner_get
+net.rules_transfer
 session.disconnect
 session.manifest
 session.travel {"level": "levels/harbor.level.ron"}

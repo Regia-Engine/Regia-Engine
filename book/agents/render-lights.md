@@ -74,6 +74,7 @@ per-mesh test. The GPU light passes do not apply the mask yet: a masked light st
 | `debug_view_code` | the forward shader's debug view (0 = lit), see the table below |
 | `extra_directional_paths` | the paths that shade the extra lights (`forward`, `visibility_buffer`, `mobile_forward`, `terrain`, `grass`, `scatter_impostors` (ADR-10214), `ddgi_probes`, `path_tracer`, `probe_bake_gpu`, `probe_bake_cpu`, `lightmap_bake_cpu`, `lightmap_bake_gpu`; ADR-7254; `bake_description`: a `.bake.ron` v3's `suns`, ADR-7818; `level_bake_export` and `editor_bake_panel`: the level export and the editor's bake panel write the frame's suns, ADR-10204) |
 | `sun_only_paths` | the paths that still see only the sun (`water`) |
+| `night_light` | the sky body's night light (ADR-14787): `body` = the level has a `sky_body`; `fill_lux` = the illuminance it throws on a surface facing it, lux (its authored `fill_lux`, else planet shine from the sun's direction and the body's phase; 0 without a body); `night_air_cd_m2` = the horizon luminance of the air it lights, cd/m² (`NIGHT_AIR_HORIZON` × `fill_lux` / π), the only night glow the physical sky draws; 0 when `physical_atmosphere` is false, on an airless world or without a body |
 
 On a Qualcomm Adreno phone (the `fallback_sun_shadow_pcf_only` workaround, `render.get_capabilities`) the forward
 shader is composed with `FORWARD_TRIM`, which compiles out the extra directional lights, the ambient volumes and

@@ -447,11 +447,20 @@ draw2d::Draw2d impl Deref	impl Deref for Draw2d
 draw2d::Draw2d impl DerefMut	impl DerefMut for Draw2d
 draw2d::Draw2d impl Resource	derive(Resource)
 draw2d::Draw2d::draw_for_window	pub fn draw_for_window(&mut self, _: Draw2dWindowId) -> &mut Draw2dList
+draw2d::Draw2dBlendSpace	pub enum Draw2dBlendSpace { Linear, DisplaySrgb }
+draw2d::Draw2dBlendSpace impl Clone	derive(Clone)
+draw2d::Draw2dBlendSpace impl Copy	derive(Copy)
+draw2d::Draw2dBlendSpace impl Debug	derive(Debug)
+draw2d::Draw2dBlendSpace impl Default	derive(Default)
+draw2d::Draw2dBlendSpace impl Eq	derive(Eq)
+draw2d::Draw2dBlendSpace impl Hash	derive(Hash)
+draw2d::Draw2dBlendSpace impl PartialEq	derive(PartialEq)
+draw2d::Draw2dBlendSpace::as_str	pub fn as_str(self) -> &'static str
 draw2d::Draw2dFrame	pub struct Draw2dFrame { .. }
 draw2d::Draw2dFrame impl Debug	derive(Debug)
 draw2d::Draw2dFrame impl Default	derive(Default)
 draw2d::Draw2dFrame::instances	pub fn instances(&self) -> &[Draw2dInstance]
-draw2d::Draw2dGpuStats	pub struct Draw2dGpuStats { pub frames: u64, pub pipelines: u32, pub buffers: u32, pub textures: u32, pub bytes_uploaded: u64, pub instance_capacity: u64, pub instances: u32, pub tiles: Draw2dTileStats }
+draw2d::Draw2dGpuStats	pub struct Draw2dGpuStats { pub frames: u64, pub pipelines: u32, pub buffers: u32, pub textures: u32, pub bytes_uploaded: u64, pub instance_capacity: u64, pub instances: u32, pub draws: u32, pub tiles: Draw2dTileStats, pub display_fallback: bool }
 draw2d::Draw2dGpuStats impl Clone	derive(Clone)
 draw2d::Draw2dGpuStats impl Copy	derive(Copy)
 draw2d::Draw2dGpuStats impl Debug	derive(Debug)
@@ -465,6 +474,16 @@ draw2d::Draw2dImage impl Debug	derive(Debug)
 draw2d::Draw2dImage impl Eq	derive(Eq)
 draw2d::Draw2dImage impl Hash	derive(Hash)
 draw2d::Draw2dImage impl PartialEq	derive(PartialEq)
+draw2d::Draw2dImage::checked	pub fn checked(self) -> Result<Self, Draw2dImageError>
+draw2d::Draw2dImageError	#[non_exhaustive] pub enum Draw2dImageError { .. }
+draw2d::Draw2dImageError impl Clone	derive(Clone)
+draw2d::Draw2dImageError impl Copy	derive(Copy)
+draw2d::Draw2dImageError impl Debug	derive(Debug)
+draw2d::Draw2dImageError impl Display	impl Display for Draw2dImageError
+draw2d::Draw2dImageError impl Eq	derive(Eq)
+draw2d::Draw2dImageError impl Error	impl Error for Draw2dImageError
+draw2d::Draw2dImageError impl PartialEq	derive(PartialEq)
+draw2d::Draw2dImageError::SlotOutOfRange	SlotOutOfRange { slot: u8 }
 draw2d::Draw2dInstance	pub struct Draw2dInstance { pub geo: [f32; 4], pub uv: [f32; 4], pub color: [f32; 4], pub clip: [f32; 4], pub params: [f32; 4] }
 draw2d::Draw2dInstance impl Clone	derive(Clone)
 draw2d::Draw2dInstance impl Copy	derive(Copy)
@@ -482,11 +501,14 @@ draw2d::Draw2dKinds impl Eq	derive(Eq)
 draw2d::Draw2dKinds impl PartialEq	derive(PartialEq)
 draw2d::Draw2dLayer	pub struct Draw2dLayer { .. }
 draw2d::Draw2dLayer impl Default	derive(Default)
+draw2d::Draw2dLayer::blend_space	pub fn blend_space(&self) -> Draw2dBlendSpace
 draw2d::Draw2dLayer::dirty_regions	pub fn dirty_regions(&self) -> bool
 draw2d::Draw2dLayer::draw_frame	pub fn draw_frame(&mut self, _: &RenderDevice, _: &mut wgpu::CommandEncoder, _: &wgpu::TextureView, _: wgpu::TextureFormat, _: u32, _: u32, _: &mut Draw2dFrame)
+draw2d::Draw2dLayer::draw_frame_with_target	pub fn draw_frame_with_target(&mut self, _: &RenderDevice, _: &mut wgpu::CommandEncoder, _: &wgpu::TextureView, _: Option<&wgpu::Texture>, _: wgpu::TextureFormat, _: u32, _: u32, _: &mut Draw2dFrame)
 draw2d::Draw2dLayer::draw_list	pub fn draw_list(&mut self, _: &RenderDevice, _: &mut wgpu::CommandEncoder, _: &wgpu::TextureView, _: wgpu::TextureFormat, _: u32, _: u32, _: &mut Draw2dList)
 draw2d::Draw2dLayer::gpu_stats	pub fn gpu_stats(&self) -> Draw2dGpuStats
 draw2d::Draw2dLayer::new	pub fn new() -> Self
+draw2d::Draw2dLayer::set_blend_space	pub fn set_blend_space(&mut self, _: Draw2dBlendSpace)
 draw2d::Draw2dLayer::set_dirty_regions	pub fn set_dirty_regions(&mut self, _: bool)
 draw2d::Draw2dLayer::set_tile_size	pub fn set_tile_size(&mut self, _: u32, _: u32)
 draw2d::Draw2dLayer::warm	pub fn warm(&mut self, _: &RenderDevice, _: wgpu::TextureFormat)
@@ -513,6 +535,8 @@ draw2d::Draw2dList::push_triangle	pub fn push_triangle(&mut self, _: Vec2, _: Ve
 draw2d::Draw2dList::set_clip	pub fn set_clip(&mut self, _: Option<PxRect>)
 draw2d::Draw2dList::set_image	pub fn set_image(&mut self, _: Draw2dImage, _: ImmediateImage)
 draw2d::Draw2dList::stats	pub fn stats(&self) -> Draw2dListStats
+draw2d::Draw2dList::try_push_image	pub fn try_push_image(&mut self, _: Draw2dImage, _: PxRect, _: [f32; 4], _: Color) -> Result<(), Draw2dImageError>
+draw2d::Draw2dList::try_set_image	pub fn try_set_image(&mut self, _: Draw2dImage, _: ImmediateImage) -> Result<(), Draw2dImageError>
 draw2d::Draw2dListStats	pub struct Draw2dListStats { pub instances: u32, pub boxes: u32, pub outlines: u32, pub segments: u32, pub glyphs: u32, pub images: u32, pub triangles: u32, pub atlas_pages: u32, pub glyphs_cached: u32, pub glyphs_rasterized: u64, pub glyphs_refused: u64, pub pages_staged: u64 }
 draw2d::Draw2dListStats impl Clone	derive(Clone)
 draw2d::Draw2dListStats impl Copy	derive(Copy)
@@ -528,7 +552,7 @@ draw2d::Draw2dOverlay::lock	pub fn lock(&self) -> MutexGuard<'_, Draw2dShared>
 draw2d::Draw2dPlugin	pub struct Draw2dPlugin;
 draw2d::Draw2dPlugin impl Default	derive(Default)
 draw2d::Draw2dPlugin impl Plugin	impl Plugin for Draw2dPlugin
-draw2d::Draw2dSettings	pub struct Draw2dSettings { pub dirty_regions: bool, pub tile_w: u32, pub tile_h: u32 }
+draw2d::Draw2dSettings	pub struct Draw2dSettings { pub dirty_regions: bool, pub tile_w: u32, pub tile_h: u32, pub blend_space: Draw2dBlendSpace }
 draw2d::Draw2dSettings impl Clone	derive(Clone)
 draw2d::Draw2dSettings impl Copy	derive(Copy)
 draw2d::Draw2dSettings impl Debug	derive(Debug)
@@ -631,6 +655,7 @@ draw2d::TextAlign impl Eq	derive(Eq)
 draw2d::TextAlign impl Hash	derive(Hash)
 draw2d::TextAlign impl PartialEq	derive(PartialEq)
 draw2d::TextAlign::left_edge	pub fn left_edge(self, _: f32, _: f32) -> f32
+draw2d::UI_DISPLAY_FORMAT	pub const UI_DISPLAY_FORMAT: wgpu::TextureFormat
 draw2d::UI_FORMAT	pub const UI_FORMAT: wgpu::TextureFormat
 draw2d::hud	pub mod hud
 draw2d::hud::HudAnchor	pub use draw2d::HudAnchor

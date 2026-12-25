@@ -1219,6 +1219,17 @@ pub fn follow_parked_parents(
     state: &mut SystemState<FollowParkedParams<'static, 'static>>,
 ) {
     let _span = tracing::debug_span!("follow_parked_parents").entered();
+    // Nothing is parked, so there is no parent to follow and nothing to write. Return before
+    // `state` is read: that read would mark `Changed<ChildOf>` as seen, and a parent parked on
+    // a later frame would miss the reparent. A run condition would put every `PostUpdate`
+    // system on one thread.
+    let parked_now = {
+        let mut parked = world.query::<&LayerParked>();
+        parked.iter(world).next().is_some()
+    };
+    if !parked_now {
+        return;
+    }
     let Ok((changed, mut orphaned, parked)) = state.get_mut(world) else {
         return;
     };

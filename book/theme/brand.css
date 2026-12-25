@@ -604,3 +604,25 @@ h1.menu-title.pxx-lockup {
 .pxx-mark { display: inline-flex; flex: none; line-height: 0; }
 .pxx-mark svg { width: 36px; height: 36px; min-width: 24px; min-height: 24px; }
 .chapter code, #content code { font-family: "JetBrains Mono", ui-monospace, monospace; }
+.regia-page-tools {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin-left: auto;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+}
+.regia-page-tools a,
+.regia-page-tools button {
+  color: var(--links);
+  background: var(--bg);
+  border: 1px solid var(--icons);
+  font-family: inherit;
+  font-size: 0.85em;
+  padding: 4px 8px;
+  cursor: pointer;
+  text-decoration: none;
+}
+.regia-page-tools a:hover,
+.regia-page-tools button:hover {
+  background: var(--theme-hover);
+}

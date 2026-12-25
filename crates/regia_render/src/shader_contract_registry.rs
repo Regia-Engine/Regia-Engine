@@ -58,6 +58,7 @@ pub fn render_contract_rows() -> Vec<ContractRow> {
     rows.extend(crate::outdoor::contract_rows());
     rows.extend(crate::mask_decals::contract_rows());
     rows.extend(crate::visbuffer::gpu::shadow::contract_rows());
+    rows.extend(crate::frame::planar_mirror_contract_rows());
     rows.extend(crate::frame::rt_reflections_contract_rows());
     rows.extend(crate::web_game::uniforms::contract_rows());
     rows.extend(crate::oit_moments::gpu::contract_rows());
@@ -66,6 +67,13 @@ pub fn render_contract_rows() -> Vec<ContractRow> {
     rows.extend(crate::foliage_dynamics::contact_contract_rows());
     rows.extend(crate::foliage_dynamics::modal_contract_rows());
     rows.extend(crate::foliage_dynamics::t0_contract_rows());
+    rows.extend(crate::local_tone::contract_rows());
+    rows.extend(crate::lens_weather::gpu::contract_rows());
+    rows.extend(crate::underwater_optics::contract_rows());
+    rows.extend(crate::underwater_lens::contract_rows());
+    rows.extend(crate::underwater_medium::contract_rows());
+    rows.extend(crate::canopy_medium::gpu::contract_rows());
+    rows.extend(crate::mesh_blend::contract_rows());
     rows
 }
 
